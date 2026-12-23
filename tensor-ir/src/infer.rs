@@ -2,7 +2,7 @@
 
 use tensor_core::{DType, ErrorCode, TensorDescriptor, TensorError, infer_matmul};
 
-use crate::{Dim, Node, ShapeConstraint, TensorType};
+use crate::{Dim, MAX_RANK, Node, ShapeConstraint, TensorType};
 
 /// Checks everything that is known about the operands of `node`, and returns
 /// the result type. The shape is unknown if any operand shape is.
@@ -91,6 +91,18 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
 }
 
 fn infer_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, TensorError> {
+    let shape = infer_any_shape(node, operands)?;
+    // Without a limit, a few operators could make a shape of any length.
+    if shape.len() > MAX_RANK {
+        return Err(TensorError::new(
+            ErrorCode::UnsupportedRank,
+            format!("result of rank {} is above {MAX_RANK}", shape.len()),
+        ));
+    }
+    Ok(shape)
+}
+
+fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, TensorError> {
     let mismatch = || {
         TensorError::new(
             ErrorCode::ShapeMismatch,

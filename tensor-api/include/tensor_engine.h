@@ -20,7 +20,8 @@ extern "C" {
 /* Values of te_descriptor.dtype. */
 enum {
     TE_FLOAT32 = 1,
-    TE_FLOAT64 = 2
+    TE_FLOAT64 = 2,
+    TE_UINT32 = 3 /* indices; not accepted by te_matmul */
 };
 
 /* Return codes. New codes may be added; treat unknown ones as failure. */
@@ -86,6 +87,27 @@ typedef struct {
     uint64_t byte_len;
 } te_matmul_result;
 
+/* Weight of a model: one tensor, otherwise like te_batch. */
+typedef struct {
+    te_descriptor descriptor;
+    const void *data;
+    uint64_t byte_len;
+} te_weight;
+
+/* Highest rank of inputs, weights, and outputs of a model. */
+#define TE_MAX_RANK 8
+
+/* Output of te_model_execute. The fields are as in te_matmul_result. */
+typedef struct {
+    uint32_t dtype;
+    uint32_t rank;
+    uint64_t shape[TE_MAX_RANK];
+    uint64_t byte_len;
+} te_model_result;
+
+/* A graph with its weights. Immutable. */
+typedef struct te_model te_model;
+
 /* NUL-terminated UTF-8, truncated if necessary. */
 typedef struct {
     char message[256];
@@ -122,6 +144,62 @@ int32_t te_matmul(const te_batch *lhs,
                   const te_batch *rhs,
                   const te_batch_output *output,
                   te_error *error);
+
+/*
+ * Prepares a graph for execution.
+ *
+ * `graph` is `graph_len` bytes of the text format defined in
+ * docs/TENSOR_IR_SPEC.md, section 7, without a terminator. The weights are
+ * bound to its shared inputs, in order.
+ *
+ * The weights are not copied. Their `data` must stay valid and unmodified
+ * until te_model_release. Nothing else is kept after the call.
+ *
+ * Returns TE_OK, or another code on failure. `*model` is then unwritten.
+ * `error` is used as in te_matmul, here and in the functions below.
+ */
+int32_t te_model_load(const char *graph,
+                      uint64_t graph_len,
+                      const te_weight *weights,
+                      uint64_t weight_count,
+                      te_model **model,
+                      te_error *error);
+
+/* Number of inputs of a model, without its weights. */
+uint64_t te_model_input_count(const te_model *model);
+
+uint64_t te_model_output_count(const te_model *model);
+
+/*
+ * Determines the outputs of te_model_execute from the input types, without
+ * data. Writes `result_count` results, which must be the number of outputs.
+ *
+ * Returns TE_OK, or another code on failure. `results` is then unwritten.
+ */
+int32_t te_model_resolve(const te_model *model,
+                         const te_descriptor *inputs,
+                         uint64_t input_count,
+                         uint64_t rows,
+                         te_model_result *results,
+                         uint64_t result_count,
+                         te_error *error);
+
+/*
+ * Computes the outputs for every row.
+ *
+ * Returns TE_OK, or another code on failure. All outputs must then be
+ * discarded. A model may be used by several threads at once, with distinct
+ * `outputs` and `error` memory.
+ */
+int32_t te_model_execute(const te_model *model,
+                         const te_batch *inputs,
+                         uint64_t input_count,
+                         const te_batch_output *outputs,
+                         uint64_t output_count,
+                         te_error *error);
+
+/* Frees a model that no call is using. NULL is ignored. */
+void te_model_release(te_model *model);
 
 #ifdef __cplusplus
 }

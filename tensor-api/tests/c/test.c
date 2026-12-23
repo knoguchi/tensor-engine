@@ -13,6 +13,70 @@
         }                                                             \
     } while (0)
 
+/* y = exp(x) * w, for the rows [0, 0] and [0, 0]. */
+static void test_model(void) {
+    static const char graph[] =
+        "tensor-graph 1\n"
+        "input Float32 shared fixed 2\n"
+        "input Float32 per_row unknown\n"
+        "exp 1\n"
+        "mul 2 0\n"
+        "output 3\n";
+    const uint64_t shape[] = {2};
+    const float x[] = {0, 0, 0, 0};
+    float *w = (float *)malloc(2 * sizeof *w), *y;
+    te_weight weight;
+    te_batch input;
+    te_batch_output output;
+    te_model_result result;
+    te_model *model = NULL;
+    te_error error;
+
+    CHECK(w != NULL);
+    w[0] = 3;
+    w[1] = 4;
+    weight.descriptor.dtype = TE_FLOAT32;
+    weight.descriptor.rank = 1;
+    weight.descriptor.shape = shape;
+    weight.data = w;
+    weight.byte_len = 2 * sizeof *w;
+    CHECK(te_model_load(graph, 5, &weight, 1, &model, &error) ==
+          TE_INVALID_GRAPH);
+    CHECK(strlen(error.message) > 0 && model == NULL);
+    CHECK(te_model_load(graph, sizeof graph - 1, &weight, 1, &model, &error) ==
+          TE_OK);
+    CHECK(te_model_input_count(model) == 1);
+    CHECK(te_model_output_count(model) == 1);
+
+    input.descriptor = weight.descriptor;
+    input.data = x;
+    input.byte_len = sizeof x;
+    input.rows = 2;
+    input.is_constant = 0;
+    CHECK(te_model_resolve(model, &input.descriptor, 1, 2, &result, 1,
+                           &error) == TE_OK);
+    CHECK(result.dtype == TE_FLOAT32 && result.rank == 1);
+    CHECK(result.shape[0] == 2 && result.byte_len == sizeof x);
+    CHECK(sizeof result.shape / sizeof result.shape[0] == TE_MAX_RANK);
+
+    y = (float *)malloc((size_t)result.byte_len);
+    CHECK(y != NULL);
+    output.descriptor.dtype = result.dtype;
+    output.descriptor.rank = result.rank;
+    output.descriptor.shape = result.shape;
+    output.data = y;
+    output.byte_len = result.byte_len;
+    output.rows = 2;
+    CHECK(te_model_execute(model, &input, 1, &output, 1, &error) == TE_OK);
+    CHECK(error.message[0] == '\0');
+    CHECK(y[0] == 3 && y[1] == 4 && y[2] == 3 && y[3] == 4);
+
+    te_model_release(model);
+    te_model_release(NULL);
+    free(y);
+    free(w);
+}
+
 int main(void) {
     const uint64_t vector[] = {2}, matrix[] = {2, 3};
     const float features[] = {1, 2, 3, 4};
@@ -69,5 +133,6 @@ int main(void) {
                             NULL) == TE_DTYPE_MISMATCH);
 
     free(out);
+    test_model();
     return 0;
 }

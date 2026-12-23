@@ -7,7 +7,8 @@
 //! ```
 //!
 //! The arguments after the directory are the number of tokens to generate
-//! and the tokens of the prompt. The engine knows nothing about the model:
+//! and the tokens of the prompt. The graph is also written to `graph.txt`
+//! in the directory, for `tensor-api/examples/granite.c`. The engine knows nothing about the model:
 //! its structure is the graph built here. One execution computes
 //! `(next token, new cache) = step(weights, tokens, cache)`.
 
@@ -417,6 +418,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let model = Model::load(directory)?;
     let graph = build(&model)?;
+    fs::write(format!("{directory}/graph.txt"), graph.to_string())?;
     let mut cache = Cache {
         tokens: 0,
         tensors: vec![Vec::new(); 2 * model.size("layers")],

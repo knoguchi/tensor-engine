@@ -8,6 +8,8 @@ version = "0.1.0"
 dependencies = [
  "tensor-backend-cpu",
  "tensor-core",
+ "tensor-ir",
+ "tensor-runtime",
 ]
 
 [[package]]

@@ -15,8 +15,8 @@ implementation choice.
 ## 1. Role
 
 **[D]** Tensor IR is the contract between a database adapter and the
-Tensor Engine. An adapter builds a graph from SQL; the engine validates
-and executes it.
+Tensor Engine. An adapter builds a graph or passes one as text (section 7);
+the engine validates and executes it.
 
 **[D]** The IR describes computation only. It contains no:
 
@@ -161,6 +161,8 @@ the slowest-varying one. "Float" is `Float32` or `Float64`.
     or `Infer`, at most once. A graph thus works for operands of any size.
 -   **[D]** Of equal elements, `TopKIndices` returns the first. NaN comes
     after all numbers. `argmax` is `TopKIndices` with `k == 1`.
+-   **[D]** Inputs and results have at most 8 dimensions (`MAX_RANK`).
+    Others fail with `UnsupportedRank`.
 -   **[D]** An index that is out of range fails with `IndexOutOfRange`
     during execution.
 
@@ -308,7 +310,48 @@ is not part of this version.
 
 ------------------------------------------------------------------------
 
-## 7. Errors
+## 7. Text form
+
+**[D]** A graph can be written as text and read back, so that a host can
+store it as data. `Graph` implements `Display` and `FromStr`.
+
+``` text
+tensor-graph 1
+input Float32 per_row unknown       # value 0
+input Float32 shared fixed 768 256  # value 1
+matmul 0 1                          # value 2
+output 2
+```
+
+-   **[D]** The first line is `tensor-graph` and the format version.
+-   **[D]** Every following line defines one value. Values are numbered from
+    0 in this order. A line is the operator, its operands by number, and
+    its parameters, separated by spaces.
+-   **[D]** The last line is `output` and one or more value numbers.
+-   **[P]** `#` starts a comment. Blank lines are ignored.
+
+  Line                                      Parameters
+  ----------------------------------------- ---------------------------------
+  `input` dtype cardinality shape           `per_row` or `shared`; `unknown`,
+                                            or `fixed` and the dimensions
+  `scalar` dtype value
+  `matmul`, `add`, `mul` lhs rhs
+  `exp`, `sqrt`, `reciprocal`, `softmax` x
+  `reduce_sum` x axis
+  `concat` lhs rhs axis
+  `slice` x axis start len
+  `reshape` x dims                          A number, `=axis` for `Same`, or
+                                            `_` for `Infer`
+  `transpose` x permutation
+  `gather` x indices axis
+  `top_k_values`, `top_k_indices` x k
+
+**[D]** Reading makes the checks of `GraphBuilder`. The error message names
+the line. Text that is not in this format fails with `InvalidGraph`.
+
+------------------------------------------------------------------------
+
+## 8. Errors
 
 Three codes are added to the Tensor Core Semantics Specification:
 
@@ -320,16 +363,15 @@ Three codes are added to the Tensor Core Semantics Specification:
 
 ------------------------------------------------------------------------
 
-## 8. Out of scope
+## 9. Out of scope
 
 -   General graph rewriting and operator fusion
 -   Partly known or symbolic shapes
--   Distributed IR and serialization
--   C ABI for graphs
+-   Distributed IR
 
 ------------------------------------------------------------------------
 
-## 9. Example
+## 10. Example
 
 ``` rust
 let mut builder = GraphBuilder::new();
@@ -353,14 +395,14 @@ let graph = builder.finish([prediction])?; // output: Fixed([256]), PerRow
 
 ------------------------------------------------------------------------
 
-## 10. Acceptance
+## 11. Acceptance
 
 The implementation is complete when tests show, for `Float32` and
 `Float64`:
 
 1.  Every row of the section 5.1 table, and `DTypeMismatch` with an
     unknown shape.
-2.  The section 9 graph gives bit-identical results to calling `matmul`
+2.  The section 10 graph gives bit-identical results to calling `matmul`
     directly with the same batches.
 3.  The same graph with `Unknown` inputs, resolved with two different
     sets of shapes.
@@ -378,7 +420,9 @@ The implementation is complete when tests show, for `Float32` and
 12. Every operator of section 5 gives the results of NumPy, with constant
     and per-row operands (`tensor-runtime/tests/numpy`).
 13. A complete language model, `tensor-runtime/examples/granite`, generates
-    the tokens of the NumPy reference implementation.
+    the tokens of the NumPy reference implementation, from Rust and from C
+    (`tensor-api/examples/granite.c`).
+14. The text form of every operator gives the same graph again.
 
 These commands must pass without warnings:
 

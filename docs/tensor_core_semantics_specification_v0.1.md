@@ -268,9 +268,12 @@ physical buffer descriptor. They are not part of the Stage 1 API.
 
 ## 9. C ABI
 
-**[D]** The C ABI is the execution API of the Tensor Engine, with one set
-of functions per operation. It does not expose Tensor IR: hosts never see
-graphs, nodes, or value ids.
+**[D]** The C ABI is the execution API of the Tensor Engine. It has
+functions for `matmul` (9.1) and for whole models (9.2). It has no
+functions to build or inspect graphs: a host passes a graph as text, which
+it need not understand.
+
+### 9.1 `matmul`
 
 **[D]** It keeps the boundary between resolving and executing. The caller
 resolves the output type and size, allocates the output, and then
@@ -349,6 +352,52 @@ int32_t te_matmul(const te_batch *lhs,
     success and may be truncated.
 -   Panics must not cross the boundary. They are caught and returned as
     `Internal`.
+
+### 9.2 Models
+
+``` c
+typedef struct {
+    te_descriptor descriptor;
+    const void *data;
+    uint64_t byte_len;
+} te_weight;
+
+typedef struct {
+    uint32_t dtype;
+    uint32_t rank;
+    uint64_t shape[TE_MAX_RANK];  /* 8 */
+    uint64_t byte_len;            /* for all rows */
+} te_model_result;
+
+int32_t te_model_load(const char *graph, uint64_t graph_len,
+                      const te_weight *weights, uint64_t weight_count,
+                      te_model **model, te_error *error);
+uint64_t te_model_input_count(const te_model *model);
+uint64_t te_model_output_count(const te_model *model);
+int32_t te_model_resolve(const te_model *model,
+                         const te_descriptor *inputs, uint64_t input_count,
+                         uint64_t rows,
+                         te_model_result *results, uint64_t result_count,
+                         te_error *error);
+int32_t te_model_execute(const te_model *model,
+                         const te_batch *inputs, uint64_t input_count,
+                         const te_batch_output *outputs,
+                         uint64_t output_count, te_error *error);
+void te_model_release(te_model *model);
+```
+
+-   **[D]** A model is a graph (`TENSOR_IR_SPEC.md`, section 7) with its
+    weights. Weights are bound to the shared inputs of the graph and
+    `inputs` to the other ones, each in the order of the graph.
+-   **[D]** The engine does not copy the weights. The host owns them and
+    keeps them valid and unmodified until `te_model_release`. It can thus
+    account for them and evict them.
+-   **[D]** A model is immutable and has no session state. State such as a
+    key-value cache is an input and an output. Several threads may use one
+    model at once.
+-   `te_model_load` checks the graph and the types and sizes of the weights.
+-   Execution follows `TENSOR_IR_SPEC.md`, section 6. The other rules of 9.1
+    for pointers, `byte_len`, `rows`, and errors apply here too.
 
 ------------------------------------------------------------------------
 

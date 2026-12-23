@@ -10,6 +10,10 @@ use crate::{BinaryOp, Cardinality, Dim, Node, TensorType, UnaryOp};
 pub struct ValueId(usize);
 
 impl ValueId {
+    pub(crate) fn new(index: usize) -> Self {
+        Self(index)
+    }
+
     pub fn index(self) -> usize {
         self.0
     }
@@ -173,7 +177,7 @@ impl GraphBuilder {
         })
     }
 
-    fn operator(&mut self, node: Node) -> Result<ValueId, TensorError> {
+    pub(crate) fn operator(&mut self, node: Node) -> Result<ValueId, TensorError> {
         let operands = node
             .operands()
             .map(|id| self.get(id))

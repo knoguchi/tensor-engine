@@ -20,7 +20,8 @@ Early development; the API may change. Currently implemented:
 
 - `matmul` for `[n] × [n, m]` and `[k, n] × [n, m]`
 - graphs of generic operators, enough for a complete language model
-  ([example](tensor-runtime/examples/granite/main.rs)); not in the C ABI yet
+  ([Rust](tensor-runtime/examples/granite/main.rs) and
+  [C](tensor-api/examples/granite.c) examples)
 - `Float32` and `Float64`, and `UInt32` for indices
 - per-row and constant (shared) inputs
 - a single-threaded CPU backend
@@ -92,7 +93,8 @@ fn main() -> Result<(), TensorError> {
 ### C
 
 Call `te_matmul_resolve` to get the output type and size, allocate the output,
-then call `te_matmul`. See
+then call `te_matmul`. `te_model_load` and the functions after it do the same for
+a whole graph. See
 [`tensor_engine.h`](tensor-api/include/tensor_engine.h).
 
 ## Documentation

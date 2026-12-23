@@ -214,6 +214,8 @@ fn operators_match_numpy() {
                 .collect();
             let output = build(op, &mut builder, &ids).unwrap();
             let graph = builder.finish([output]).unwrap();
+            // The text form must give the same graph.
+            let graph: Graph = graph.to_string().parse().unwrap();
             let ty = graph.value_type(output);
             assert_eq!(ty.dtype, expected.descriptor.dtype, "{op}");
             if is_fixed {

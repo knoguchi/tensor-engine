@@ -697,9 +697,9 @@ The following decisions reflect the direction agreed so far:
     all rows is an attribute of the input.
 31. Validation has two stages: static checks when the graph is built, and
     runtime checks against actual tensors.
-32. The C ABI is a per-operation execution API that does not expose
-    Tensor IR. The caller resolves the output type and size, allocates
-    the output, and then executes.
+32. The C ABI executes `matmul` and whole models. A host passes a graph as
+    text and cannot build or inspect one. The caller resolves the output
+    types and sizes, allocates the outputs, and then executes.
 
 ------------------------------------------------------------------------
 

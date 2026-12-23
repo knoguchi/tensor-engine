@@ -1,0 +1,268 @@
+//! Calls the model functions of the C ABI from Rust, so that Miri can check
+//! them.
+
+use std::ffi::{CStr, c_char};
+use std::mem::MaybeUninit;
+use std::ptr::{null, null_mut};
+
+use tensor_engine::{
+    te_batch, te_batch_output, te_descriptor, te_error, te_model, te_model_execute,
+    te_model_input_count, te_model_load, te_model_output_count, te_model_release, te_model_resolve,
+    te_model_result, te_weight,
+};
+
+/// The weights surround an input, to test the order of binding:
+/// `x × w + b`, and the position of the largest element.
+const GRAPH: &str = "tensor-graph 1
+input Float32 shared fixed 2 3
+input Float32 per_row unknown
+input Float32 shared fixed 3
+matmul 1 0
+add 3 2
+top_k_indices 4 1
+output 4 5
+";
+const W: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+const B: [f32; 3] = [0.0, 0.0, -100.0];
+
+fn descriptor(dtype: u32, shape: &[u64]) -> te_descriptor {
+    te_descriptor {
+        dtype,
+        rank: shape.len() as u32,
+        shape: shape.as_ptr(),
+    }
+}
+
+fn weight(shape: &[u64], data: &[f32]) -> te_weight {
+    te_weight {
+        descriptor: descriptor(1, shape),
+        data: data.as_ptr().cast(),
+        byte_len: size_of_val(data) as u64,
+    }
+}
+
+/// Runs `call` with uninitialized error memory and returns the code.
+fn with_error(call: impl FnOnce(*mut te_error) -> i32) -> i32 {
+    let mut error = MaybeUninit::<te_error>::uninit();
+    let code = call(error.as_mut_ptr());
+    // SAFETY: the message is always set when `error` is not null.
+    let error = unsafe { error.assume_init() };
+    // SAFETY: the message is always terminated.
+    let message = unsafe { CStr::from_ptr(error.message.as_ptr()) };
+    assert_eq!(code == 0, message.is_empty(), "{message:?}");
+    code
+}
+
+struct Model(*mut te_model);
+
+// SAFETY: the header allows use of a model by several threads.
+unsafe impl Sync for Model {}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // SAFETY: it was loaded and is released once.
+        unsafe { te_model_release(self.0) };
+    }
+}
+
+fn load(graph: &[u8], weights: &[te_weight]) -> Result<Model, i32> {
+    let mut model = null_mut();
+    let code = with_error(|error| {
+        let text = graph.as_ptr().cast::<c_char>();
+        let (len, count) = (graph.len() as u64, weights.len() as u64);
+        // SAFETY: all pointers are valid, and the weights are constants.
+        unsafe { te_model_load(text, len, weights.as_ptr(), count, &mut model, error) }
+    });
+    assert_eq!(code == 0, !model.is_null());
+    if code == 0 {
+        Ok(Model(model))
+    } else {
+        Err(code)
+    }
+}
+
+fn valid() -> Model {
+    load(GRAPH.as_bytes(), &[weight(&[2, 3], &W), weight(&[3], &B)]).unwrap()
+}
+
+fn resolve(
+    model: &Model,
+    inputs: &[te_descriptor],
+    rows: u64,
+) -> Result<[te_model_result; 2], i32> {
+    let mut results = [MaybeUninit::<te_model_result>::uninit(); 2];
+    let code = with_error(|error| {
+        let results = results.as_mut_ptr().cast();
+        // SAFETY: all pointers are valid.
+        unsafe {
+            te_model_resolve(
+                model.0,
+                inputs.as_ptr(),
+                inputs.len() as u64,
+                rows,
+                results,
+                2,
+                error,
+            )
+        }
+    });
+    if code == 0 {
+        // SAFETY: the call succeeded, so the results are written.
+        Ok(results.map(|result| unsafe { result.assume_init() }))
+    } else {
+        Err(code)
+    }
+}
+
+fn check_execution(model: &Model) {
+    let x = [1.0f32, 0.0, 0.0, 1.0];
+    let mut sums = [MaybeUninit::<f32>::uninit(); 6];
+    let mut largest = [MaybeUninit::<u32>::uninit(); 2];
+    let input = te_batch {
+        descriptor: descriptor(1, &[2]),
+        data: x.as_ptr().cast(),
+        byte_len: 16,
+        rows: 2,
+        is_constant: 0,
+    };
+    let outputs = [
+        te_batch_output {
+            descriptor: descriptor(1, &[3]),
+            data: sums.as_mut_ptr().cast(),
+            byte_len: 24,
+            rows: 2,
+        },
+        te_batch_output {
+            descriptor: descriptor(3, &[1]),
+            data: largest.as_mut_ptr().cast(),
+            byte_len: 8,
+            rows: 2,
+        },
+    ];
+    // SAFETY: all pointers are valid.
+    let code =
+        with_error(|e| unsafe { te_model_execute(model.0, &input, 1, outputs.as_ptr(), 2, e) });
+    assert_eq!(code, 0);
+    // SAFETY: the call succeeded, so the outputs are initialized.
+    let sums = sums.map(|x| unsafe { x.assume_init() });
+    // SAFETY: as above.
+    let largest = largest.map(|x| unsafe { x.assume_init() });
+    assert_eq!(sums, [1.0, 2.0, -97.0, 4.0, 5.0, -94.0]);
+    assert_eq!(largest, [1, 1]);
+}
+
+#[test]
+fn loads_resolves_executes_and_releases() {
+    let model = valid();
+    // SAFETY: the model is loaded.
+    let counts = unsafe {
+        (
+            te_model_input_count(model.0),
+            te_model_output_count(model.0),
+        )
+    };
+    assert_eq!(counts, (1, 2));
+
+    let result = |dtype, rank, dims: &[u64], byte_len| {
+        let mut shape = [0; 8];
+        shape[..dims.len()].copy_from_slice(dims);
+        te_model_result {
+            dtype,
+            rank,
+            shape,
+            byte_len,
+        }
+    };
+    assert_eq!(
+        resolve(&model, &[descriptor(1, &[2])], 5),
+        Ok([result(1, 1, &[3], 60), result(3, 1, &[1], 20)])
+    );
+    assert_eq!(
+        resolve(&model, &[descriptor(1, &[4, 2])], 0),
+        Ok([result(1, 2, &[4, 3], 0), result(3, 2, &[4, 1], 0)])
+    );
+    check_execution(&model);
+}
+
+#[test]
+fn one_model_in_many_threads() {
+    let model = &valid();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| check_execution(model));
+        }
+    });
+}
+
+#[test]
+fn load_errors_have_the_specified_codes() {
+    let (w, b) = (weight(&[2, 3], &W), weight(&[3], &B));
+    let code = |graph: &[u8], weights: &[te_weight]| load(graph, weights).err();
+    let graph = GRAPH.as_bytes();
+    assert_eq!(code(b"", &[w, b]), Some(11));
+    assert_eq!(code(b"tensor-graph 1\n\xff", &[w, b]), Some(11));
+    assert_eq!(code(graph, &[w]), Some(12));
+    assert_eq!(code(graph, &[w, b, b]), Some(12));
+    assert_eq!(code(graph, &[b, w]), Some(12));
+    let mut short = w;
+    short.byte_len = 20;
+    assert_eq!(code(graph, &[short, b]), Some(8));
+    let mut no_data = w;
+    no_data.data = null();
+    assert_eq!(code(graph, &[no_data, b]), Some(8));
+
+    let text = GRAPH.as_ptr().cast();
+    let len = GRAPH.len() as u64;
+    let mut model = null_mut();
+    // SAFETY: the other pointers are valid, and null is allowed.
+    unsafe {
+        assert_eq!(
+            te_model_load(null(), len, null(), 0, &mut model, null_mut()),
+            8
+        );
+        assert_eq!(
+            te_model_load(text, len, null(), 2, &mut model, null_mut()),
+            8
+        );
+        assert_eq!(
+            te_model_load(text, len, null(), 0, null_mut(), null_mut()),
+            8
+        );
+        assert_eq!(te_model_input_count(null()), 0);
+        assert_eq!(te_model_output_count(null()), 0);
+        te_model_release(null_mut());
+    }
+    assert!(model.is_null());
+}
+
+#[test]
+fn use_errors_have_the_specified_codes() {
+    let model = valid();
+    let x = descriptor(1, &[2]);
+    assert_eq!(resolve(&model, &[], 1), Err(12));
+    assert_eq!(resolve(&model, &[x, x], 1), Err(12));
+    assert_eq!(resolve(&model, &[descriptor(2, &[2])], 1), Err(12));
+    assert_eq!(resolve(&model, &[descriptor(1, &[4])], 1), Err(4));
+    assert_eq!(resolve(&model, &[descriptor(1, &[1; 9])], 1), Err(3));
+    assert_eq!(resolve(&model, &[x], u64::MAX), Err(7));
+
+    let data = [0.0f32; 2];
+    let input = te_batch {
+        descriptor: x,
+        data: data.as_ptr().cast(),
+        byte_len: 8,
+        rows: 1,
+        is_constant: 0,
+    };
+    let e = null_mut();
+    // SAFETY: pointers are valid or null, and nothing is written on failure.
+    unsafe {
+        assert_eq!(te_model_resolve(model.0, &x, 1, 1, null_mut(), 1, e), 5);
+        assert_eq!(te_model_resolve(model.0, &x, 1, 1, null_mut(), 2, e), 8);
+        assert_eq!(te_model_resolve(null(), &x, 1, 1, null_mut(), 2, e), 8);
+        assert_eq!(te_model_execute(null(), &input, 1, null(), 0, e), 8);
+        assert_eq!(te_model_execute(model.0, null(), 1, null(), 0, e), 8);
+        assert_eq!(te_model_execute(model.0, &input, 1, null(), 2, e), 8);
+        assert_eq!(te_model_execute(model.0, &input, 1, null(), 0, e), 5);
+    }
+}

@@ -14,6 +14,8 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 tensor-backend-cpu.workspace = true
 tensor-core.workspace = true
+tensor-ir.workspace = true
+tensor-runtime.workspace = true
 
 [lints]
 workspace = true

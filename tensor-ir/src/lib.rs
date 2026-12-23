@@ -6,7 +6,11 @@ mod graph;
 mod infer;
 mod node;
 mod resolve;
+mod text;
 mod types;
+
+/// Limit for operator results and for tensors bound to inputs.
+pub const MAX_RANK: usize = 8;
 
 pub use graph::{Graph, GraphBuilder, ValueId};
 pub use node::{BinaryOp, Dim, Node, UnaryOp};

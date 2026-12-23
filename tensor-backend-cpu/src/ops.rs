@@ -90,8 +90,9 @@ fn with_dim(shape: &[usize], axis: usize, dim: usize) -> Vec<usize> {
     shape
 }
 
+/// Saturates, because part of the shape of an empty tensor can have any size.
 fn count(shape: &[usize]) -> usize {
-    shape.iter().product()
+    shape.iter().fold(1, |size, &dim| size.saturating_mul(dim))
 }
 
 /// Sizes before, of, and after an axis.
@@ -106,12 +107,12 @@ fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
 /// Element steps of a dense tensor along the axes of a broadcast result.
 fn broadcast_strides(shape: &[usize], rank: usize) -> Vec<usize> {
     let mut strides = vec![0; rank];
-    let mut stride = 1;
+    let mut stride = 1usize;
     for (axis, &dim) in shape.iter().enumerate().rev() {
         if dim != 1 {
             strides[axis + rank - shape.len()] = stride;
         }
-        stride *= dim;
+        stride = stride.saturating_mul(dim);
     }
     strides
 }
@@ -372,9 +373,9 @@ pub fn concat(
         assert_shape(output, &with_dim(&lhs.descriptor.shape, axis, dim));
         assert_shape(output, &with_dim(&rhs.descriptor.shape, axis, dim));
         let (_, len, inner) = split(&lhs.descriptor.shape, axis);
-        let lhs_len = len * inner;
+        let lhs_len = len.saturating_mul(inner);
         let (_, len, _) = split(&rhs.descriptor.shape, axis);
-        let rhs_len = len * inner;
+        let rhs_len = len.saturating_mul(inner);
         let lhs = Rows::<T>::new(lhs)?;
         let rhs = Rows::<T>::new(rhs)?;
         for_each_row(output, |row, out| {
@@ -414,7 +415,7 @@ pub fn slice(
         assert_shape(output, &with_dim(&input.descriptor.shape, axis, len));
         let (_, stride, inner) = split(&input.descriptor.shape, axis);
         assert!(start + len <= stride);
-        let len = len * inner;
+        let len = len.saturating_mul(inner);
         let input = Rows::<T>::new(input)?;
         for_each_row(output, |row, out| {
             let input = input.row(row);
@@ -631,7 +632,7 @@ pub fn matmul_nd(
             assert_eq!(rhs.descriptor.rank(), 3);
             check_indices(indices, rhs.descriptor.shape[0])?;
         }
-        let (lhs_len, rhs_len) = (count(lhs_matrix), n * m);
+        let (lhs_len, rhs_len) = (count(lhs_matrix), count(rhs_matrix));
         let lhs_strides = broadcast_strides(lhs_batch, batch_rank);
         let rhs_strides = broadcast_strides(rhs_batch, batch_rank);
 

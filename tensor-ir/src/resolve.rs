@@ -1,7 +1,7 @@
 use tensor_core::{ErrorCode, TensorDescriptor, TensorError};
 
 use crate::infer::infer_descriptor;
-use crate::{Graph, Node, ValueId};
+use crate::{Graph, MAX_RANK, Node, ValueId};
 
 /// A graph together with the actual types for one set of input shapes.
 #[derive(Debug)]
@@ -27,6 +27,12 @@ impl Graph {
         }
         // Unused inputs are checked too: inputs are bound by position.
         for (index, (&id, actual)) in self.inputs().iter().zip(inputs).enumerate() {
+            if actual.rank() > MAX_RANK {
+                return Err(TensorError::new(
+                    ErrorCode::UnsupportedRank,
+                    format!("input {index} has rank {}, above {MAX_RANK}", actual.rank()),
+                ));
+            }
             let declared = self.value_type(id);
             if !declared.accepts(actual) {
                 return Err(TensorError::new(

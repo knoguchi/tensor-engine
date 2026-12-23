@@ -1,0 +1,347 @@
+//! Loading and execution of graphs.
+
+use std::ffi::{c_char, c_void};
+use std::slice;
+
+use tensor_core::{
+    BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+};
+use tensor_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph};
+use tensor_runtime::execute;
+
+use crate::{
+    catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output, te_descriptor,
+    te_error,
+};
+
+pub const TE_MAX_RANK: usize = MAX_RANK;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct te_weight {
+    pub descriptor: te_descriptor,
+    pub data: *const c_void,
+    pub byte_len: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct te_model_result {
+    pub dtype: u32,
+    pub rank: u32,
+    pub shape: [u64; TE_MAX_RANK],
+    pub byte_len: u64,
+}
+
+/// A graph with its weights.
+#[derive(Debug)]
+pub struct te_model {
+    graph: Graph,
+    /// Bound to the shared inputs, in order. The lifetime is really that of
+    /// the model: the caller of `te_model_load` keeps the data until then.
+    weights: Vec<TensorBatch<'static>>,
+}
+
+impl te_model {
+    fn input_count(&self) -> usize {
+        self.graph.inputs().len() - self.weights.len()
+    }
+
+    /// Merges weights and inputs into the order of the graph inputs.
+    fn bind<T>(
+        &self,
+        weight: impl Fn(&TensorBatch<'static>) -> T,
+        inputs: Vec<T>,
+    ) -> Result<Vec<T>, TensorError> {
+        if inputs.len() != self.input_count() {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                format!(
+                    "model has {} inputs, got {}",
+                    self.input_count(),
+                    inputs.len()
+                ),
+            ));
+        }
+        let (mut weights, mut inputs) = (self.weights.iter(), inputs.into_iter());
+        let bound = self
+            .graph
+            .inputs()
+            .iter()
+            .filter_map(|&id| match self.graph.cardinality(id) {
+                Cardinality::Shared => weights.next().map(&weight),
+                Cardinality::PerRow => inputs.next(),
+            });
+        Ok(bound.collect())
+    }
+
+    fn resolve(&self, inputs: Vec<TensorDescriptor>) -> Result<ResolvedGraph<'_>, TensorError> {
+        self.graph
+            .resolve(&self.bind(|weight| weight.descriptor.clone(), inputs)?)
+    }
+}
+
+/// Prepares a graph for execution.
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for its type for the whole call:
+///
+/// - `graph` points to `graph_len` readable bytes.
+/// - `weights` points to `weight_count` values. Each `shape` points to
+///   `rank` readable values, and each `data` to `byte_len` initialized
+///   bytes that nothing modifies until the model is released.
+/// - `model` and `error` point to writable memory, possibly uninitialized,
+///   that nothing else accesses during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_load(
+    graph: *const c_char,
+    graph_len: u64,
+    weights: *const te_weight,
+    weight_count: u64,
+    model: *mut *mut te_model,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        if model.is_null() {
+            return Err(null("model"));
+        }
+        // SAFETY: guaranteed by the caller.
+        let (text, weights) = unsafe {
+            (
+                array(graph.cast::<u8>(), graph_len, "graph")?,
+                array(weights, weight_count, "weights")?,
+            )
+        };
+        let text = str::from_utf8(text).map_err(|error| {
+            TensorError::new(ErrorCode::InvalidGraph, format!("graph text: {error}"))
+        })?;
+        let graph: Graph = text.parse()?;
+
+        let shared: Vec<_> = graph
+            .inputs()
+            .iter()
+            .filter(|&&id| graph.cardinality(id) == Cardinality::Shared)
+            .collect();
+        if shared.len() != weights.len() {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                format!(
+                    "graph has {} shared inputs, got {} weights",
+                    shared.len(),
+                    weights.len()
+                ),
+            ));
+        }
+        let weights = weights
+            .iter()
+            .zip(shared)
+            .enumerate()
+            .map(|(index, (weight, &id))| {
+                let batch = TensorBatch {
+                    // SAFETY: guaranteed by the caller.
+                    descriptor: unsafe { descriptor(&weight.descriptor)? },
+                    // SAFETY: the caller guarantees the data until the model
+                    // is released, and nothing uses it after that.
+                    data: unsafe {
+                        BufferView::from_raw_parts(weight.data.cast(), size(weight.byte_len)?)
+                    },
+                    rows: 1,
+                    is_constant: true,
+                };
+                let declared = graph.value_type(id);
+                if !declared.accepts(&batch.descriptor) {
+                    return Err(TensorError::new(
+                        ErrorCode::InputMismatch,
+                        format!(
+                            "weight {index} is {:?}, declared as {declared:?}",
+                            batch.descriptor
+                        ),
+                    ));
+                }
+                batch.check(&format!("weight {index}"))?;
+                Ok(batch)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let value = Box::into_raw(Box::new(te_model { graph, weights }));
+        // SAFETY: not null, and guaranteed by the caller to be writable.
+        unsafe { model.write(value) };
+        Ok(())
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Returns the number of inputs without the weights, or 0 for null.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_input_count(model: *const te_model) -> u64 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { model.as_ref() }.map_or(0, |model| model.input_count() as u64)
+}
+
+/// Returns the number of outputs, or 0 for null.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_output_count(model: *const te_model) -> u64 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { model.as_ref() }.map_or(0, |model| model.graph.outputs().len() as u64)
+}
+
+/// Determines the output types and sizes of [`te_model_execute`].
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for its type for the whole call:
+///
+/// - `model` is a loaded model that is not released yet.
+/// - `inputs` points to `input_count` values, whose `shape` points to
+///   `rank` readable values.
+/// - `results` points to `result_count` writable values and `error` to
+///   writable memory, possibly uninitialized, that nothing else accesses
+///   during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_resolve(
+    model: *const te_model,
+    inputs: *const te_descriptor,
+    input_count: u64,
+    rows: u64,
+    results: *mut te_model_result,
+    result_count: u64,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        // SAFETY: guaranteed by the caller.
+        let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
+        // SAFETY: guaranteed by the caller.
+        let inputs = unsafe { array(inputs, input_count, "inputs")? }
+            .iter()
+            // SAFETY: guaranteed by the caller.
+            .map(|input| unsafe { descriptor(input) })
+            .collect::<Result<_, _>>()?;
+        let resolved = model.resolve(inputs)?;
+        let rows = size(rows)?;
+        let values = resolved
+            .output_descriptors()
+            .iter()
+            .map(|output| {
+                let mut shape = [0; TE_MAX_RANK];
+                for (to, &dim) in shape.iter_mut().zip(&output.shape) {
+                    *to = dim as u64;
+                }
+                Ok(te_model_result {
+                    dtype: output.dtype as u32,
+                    rank: output.rank() as u32,
+                    shape,
+                    byte_len: output.byte_size(rows)? as u64,
+                })
+            })
+            .collect::<Result<Vec<_>, TensorError>>()?;
+        if result_count != values.len() as u64 {
+            return Err(TensorError::new(
+                ErrorCode::OutputMismatch,
+                format!("model has {} outputs, not {result_count}", values.len()),
+            ));
+        }
+        if results.is_null() {
+            return Err(null("results"));
+        }
+        // SAFETY: not null, and guaranteed by the caller to have space for
+        // `result_count` values, which is the length of `values`.
+        unsafe { results.copy_from_nonoverlapping(values.as_ptr(), values.len()) };
+        Ok(())
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Computes the outputs for every row.
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for its type for the whole call:
+///
+/// - `model` is a loaded model that is not released yet.
+/// - `inputs` points to `input_count` values and `outputs` to
+///   `output_count` values. What these point to is as for
+///   [`te_matmul`](crate::te_matmul), and no two outputs overlap.
+/// - `error` points to writable memory, possibly uninitialized, that nothing
+///   else accesses during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_execute(
+    model: *const te_model,
+    inputs: *const te_batch,
+    input_count: u64,
+    outputs: *const te_batch_output,
+    output_count: u64,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        // SAFETY: guaranteed by the caller.
+        let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
+        // SAFETY: guaranteed by the caller.
+        let inputs = unsafe { array(inputs, input_count, "inputs")? }
+            .iter()
+            // SAFETY: guaranteed by the caller.
+            .map(|batch| unsafe { input(batch) })
+            .collect::<Result<Vec<_>, _>>()?;
+        // SAFETY: guaranteed by the caller.
+        let mut outputs = unsafe { array(outputs, output_count, "outputs")? }
+            .iter()
+            // SAFETY: guaranteed by the caller.
+            .map(|batch| unsafe { output_batch(batch) })
+            .collect::<Result<Vec<TensorBatchOutput<'_>>, _>>()?;
+
+        let types = inputs.iter().map(|input| input.descriptor.clone());
+        let resolved = model.resolve(types.collect())?;
+        // All outputs have the same number of rows, or `execute` fails.
+        let rows = outputs.first().map_or(0, |output| output.rows);
+        let weight = |weight: &TensorBatch<'static>| TensorBatch {
+            rows,
+            ..weight.clone()
+        };
+        execute(&resolved, &model.bind(weight, inputs)?, &mut outputs)
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Frees a model.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet and that
+/// no other call is using.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_release(model: *mut te_model) {
+    if !model.is_null() {
+        // SAFETY: `te_model_load` made it with `Box::into_raw`, and the
+        // caller releases it once.
+        drop(unsafe { Box::from_raw(model) });
+    }
+}
+
+/// # Safety
+///
+/// `data` must be null or point to `len` readable values for all of `'a`.
+unsafe fn array<'a, T>(data: *const T, len: u64, name: &str) -> Result<&'a [T], TensorError> {
+    if len == 0 {
+        Ok(&[])
+    } else if data.is_null() {
+        Err(null(name))
+    } else {
+        // SAFETY: not null, and guaranteed by the caller.
+        Ok(unsafe { slice::from_raw_parts(data, size(len)?) })
+    }
+}
+
+fn null(name: &str) -> TensorError {
+    TensorError::new(ErrorCode::InvalidBuffer, format!("{name} is null"))
+}
