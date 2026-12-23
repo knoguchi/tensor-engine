@@ -23,9 +23,7 @@ jobs:
       - name: Compile
         run: cargo build --workspace --all-targets --locked
       - name: Create crates
-        # With `publish = false`, cargo looks up the workspace's own crates on
-        # crates.io when it verifies them or writes their lock files.
-        run: cargo package --workspace --no-verify --exclude-lockfile
+        run: cargo package --workspace --locked
       - uses: actions/upload-artifact@v7
         with:
           name: crates
