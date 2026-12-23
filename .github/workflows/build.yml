@@ -1,0 +1,33 @@
+name: Build
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with `rust-version` in Cargo.toml.
+  RUSTUP_TOOLCHAIN: 1.92.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Compile
+        run: cargo build --workspace --all-targets --locked
+      - name: Create crates
+        # With `publish = false`, cargo looks up the workspace's own crates on
+        # crates.io when it verifies them or writes their lock files.
+        run: cargo package --workspace --no-verify --exclude-lockfile
+      - uses: actions/upload-artifact@v7
+        with:
+          name: crates
+          path: target/package/*.crate
+          if-no-files-found: error
