@@ -19,7 +19,7 @@ fn single_matmul(lhs: TensorType, rhs: TensorType) -> Result<Graph, ErrorCode> {
     let lhs = builder.input(lhs, PerRow);
     let rhs = builder.input(rhs, Shared);
     let output = builder.matmul(lhs, rhs).map_err(|e| e.code())?;
-    Ok(builder.finish(output).unwrap())
+    Ok(builder.finish([output]).unwrap())
 }
 
 #[test]
@@ -33,16 +33,32 @@ fn static_validation_table() {
         (Some(&[4]), None, Ok(None)),
         (Some(&[2, 4]), None, Ok(None)),
         (Some(&[]), None, Err(ErrorCode::UnsupportedRank)),
-        (Some(&[1, 2, 4]), None, Err(ErrorCode::UnsupportedRank)),
+        (Some(&[1, 2, 4]), None, Ok(None)),
         (None, Some(&[4, 3]), Ok(None)),
         (None, Some(&[4]), Err(ErrorCode::UnsupportedRank)),
-        (None, Some(&[1, 4, 3]), Err(ErrorCode::UnsupportedRank)),
+        (None, Some(&[1, 4, 3]), Ok(None)),
+        (
+            Some(&[5, 1, 2, 4]),
+            Some(&[6, 4, 3]),
+            Ok(Some(&[5, 6, 2, 3])),
+        ),
+        (Some(&[5, 2, 4]), Some(&[4, 3]), Ok(Some(&[5, 2, 3]))),
+        (
+            Some(&[5, 2, 4]),
+            Some(&[6, 4, 3]),
+            Err(ErrorCode::ShapeMismatch),
+        ),
+        (
+            Some(&[4]),
+            Some(&[6, 4, 3]),
+            Err(ErrorCode::UnsupportedRank),
+        ),
         (None, None, Ok(None)),
     ];
     for dtype in [Float32, Float64] {
         for (lhs, rhs, expected) in cases {
             let actual = single_matmul(ty(dtype, *lhs), ty(dtype, *rhs))
-                .map(|graph| graph.value_type(graph.output()).clone());
+                .map(|graph| graph.value_type(graph.outputs()[0]).clone());
             assert_eq!(
                 actual,
                 expected.map(|shape| ty(dtype, shape)),
@@ -79,7 +95,7 @@ fn only_two_shared_operands_give_a_shared_result() {
         let lhs = builder.input(ty(Float32, None), l);
         let rhs = builder.input(ty(Float32, None), r);
         let output = builder.matmul(lhs, rhs).unwrap();
-        let graph = builder.finish(output).unwrap();
+        let graph = builder.finish([output]).unwrap();
         assert_eq!(graph.cardinality(output), expected);
         assert_eq!(graph.inputs(), [lhs, rhs]);
         assert_eq!(*graph.node(output), Node::MatMul { lhs, rhs });
@@ -98,10 +114,10 @@ fn invalid_graphs_are_rejected() {
         let error = other.matmul(lhs, rhs).unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidGraph);
     }
-    let error = other.finish(foreign).unwrap_err();
+    let error = other.finish([foreign]).unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidGraph);
 
-    let error = builder.finish(input).unwrap_err();
+    let error = builder.finish([input]).unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidGraph);
 }
 
@@ -112,7 +128,7 @@ fn resolve_checks_inputs_and_infers_the_output() {
     let output = |inputs: &[TensorDescriptor]| {
         graph
             .resolve(inputs)
-            .map(|resolved| resolved.output_descriptor().clone())
+            .map(|resolved| resolved.output_descriptors()[0].clone())
             .map_err(|e| e.code())
     };
     assert_eq!(output(&[shape(&[4]), shape(&[4, 3])]), Ok(shape(&[3])));

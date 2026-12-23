@@ -1,7 +1,9 @@
 //! Single-threaded CPU backend for dense host tensors.
 
+pub mod ops;
+
 use std::mem::MaybeUninit;
-use std::ops::{AddAssign, Mul};
+use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 use tensor_core::{
     DType, Element, ErrorCode, MatmulDims, TensorBatch, TensorBatchOutput, TensorError,
@@ -29,9 +31,45 @@ pub fn matmul(
     }
 }
 
-trait Float: Element + Default + Mul<Output = Self> + AddAssign {}
-impl Float for f32 {}
-impl Float for f64 {}
+trait Float:
+    Element
+    + Default
+    + PartialOrd
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + AddAssign
+{
+    fn from_f64(value: f64) -> Self;
+    fn exp(self) -> Self;
+    fn sqrt(self) -> Self;
+    fn recip(self) -> Self;
+    fn is_nan(self) -> bool;
+}
+
+macro_rules! impl_float {
+    ($($ty:ty),*) => {$(
+        impl Float for $ty {
+            fn from_f64(value: f64) -> Self {
+                value as $ty
+            }
+            fn exp(self) -> Self {
+                self.exp()
+            }
+            fn sqrt(self) -> Self {
+                self.sqrt()
+            }
+            fn recip(self) -> Self {
+                self.recip()
+            }
+            fn is_nan(self) -> bool {
+                self.is_nan()
+            }
+        }
+    )*};
+}
+impl_float!(f32, f64);
 
 fn run<T: Float>(
     lhs: &TensorBatch<'_>,

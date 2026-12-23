@@ -22,6 +22,12 @@ pub fn infer_matmul(
             format!("matmul of {:?} and {:?}", lhs.dtype, rhs.dtype),
         ));
     }
+    if !lhs.dtype.is_float() {
+        return Err(TensorError::new(
+            ErrorCode::UnsupportedDType,
+            format!("matmul of {:?}", lhs.dtype),
+        ));
+    }
     let dims = dims(lhs, rhs)?;
     let shape = match lhs.rank() {
         1 => vec![dims.m],

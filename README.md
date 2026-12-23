@@ -19,7 +19,9 @@ the engine and its C ABI.
 Early development; the API may change. Currently implemented:
 
 - `matmul` for `[n] × [n, m]` and `[k, n] × [n, m]`
-- `Float32` and `Float64`
+- graphs of generic operators, enough for a complete language model
+  ([example](tensor-runtime/examples/granite/main.rs)); not in the C ABI yet
+- `Float32` and `Float64`, and `UInt32` for indices
 - per-row and constant (shared) inputs
 - a single-threaded CPU backend
 

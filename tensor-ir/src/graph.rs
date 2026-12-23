@@ -1,7 +1,7 @@
-use tensor_core::{ErrorCode, TensorError};
+use tensor_core::{DType, ErrorCode, TensorError};
 
-use crate::types::infer_matmul_type;
-use crate::{Cardinality, TensorType};
+use crate::infer::infer_type;
+use crate::{BinaryOp, Cardinality, Dim, Node, TensorType, UnaryOp};
 
 /// A value in a graph: the position of the node that defines it.
 ///
@@ -13,19 +13,6 @@ impl ValueId {
     pub fn index(self) -> usize {
         self.0
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Node {
-    /// The input bound at position `index` when the graph is executed.
-    Input {
-        index: usize,
-    },
-    MatMul {
-        lhs: ValueId,
-        rhs: ValueId,
-    },
 }
 
 #[derive(Debug)]
@@ -56,32 +43,125 @@ impl GraphBuilder {
         id
     }
 
-    pub fn matmul(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, TensorError> {
-        let (l, r) = (self.get(lhs)?, self.get(rhs)?);
-        let ty = infer_matmul_type(&l.ty, &r.ty)?;
-        let cardinality = match (l.cardinality, r.cardinality) {
-            (Cardinality::Shared, Cardinality::Shared) => Cardinality::Shared,
-            _ => Cardinality::PerRow,
-        };
-        Ok(self.push(Node::MatMul { lhs, rhs }, ty, cardinality))
+    /// A constant of rank 0. `dtype` must be a floating-point type.
+    pub fn scalar(&mut self, dtype: DType, value: f64) -> Result<ValueId, TensorError> {
+        self.operator(Node::Scalar { dtype, value })
     }
 
-    /// Completes the graph. `output` must be an operator result.
-    pub fn finish(self, output: ValueId) -> Result<Graph, TensorError> {
-        if let Node::Input { index } = self.get(output)?.node {
+    pub fn matmul(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::MatMul { lhs, rhs })
+    }
+
+    pub fn unary(&mut self, op: UnaryOp, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::Unary { op, input })
+    }
+
+    pub fn binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Binary { op, lhs, rhs })
+    }
+
+    pub fn reduce_sum(&mut self, input: ValueId, axis: usize) -> Result<ValueId, TensorError> {
+        self.operator(Node::ReduceSum { input, axis })
+    }
+
+    pub fn softmax(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::Softmax { input })
+    }
+
+    pub fn concat(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Concat { lhs, rhs, axis })
+    }
+
+    pub fn slice(
+        &mut self,
+        input: ValueId,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Slice {
+            input,
+            axis,
+            start,
+            len,
+        })
+    }
+
+    pub fn reshape(
+        &mut self,
+        input: ValueId,
+        dims: impl Into<Vec<Dim>>,
+    ) -> Result<ValueId, TensorError> {
+        let dims = dims.into();
+        self.operator(Node::Reshape { input, dims })
+    }
+
+    pub fn transpose(
+        &mut self,
+        input: ValueId,
+        permutation: impl Into<Vec<usize>>,
+    ) -> Result<ValueId, TensorError> {
+        let permutation = permutation.into();
+        self.operator(Node::Transpose { input, permutation })
+    }
+
+    pub fn gather(
+        &mut self,
+        input: ValueId,
+        indices: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Gather {
+            input,
+            indices,
+            axis,
+        })
+    }
+
+    pub fn top_k_values(&mut self, input: ValueId, k: usize) -> Result<ValueId, TensorError> {
+        self.operator(Node::TopKValues { input, k })
+    }
+
+    pub fn top_k_indices(&mut self, input: ValueId, k: usize) -> Result<ValueId, TensorError> {
+        self.operator(Node::TopKIndices { input, k })
+    }
+
+    /// Completes the graph. Outputs must be operator results.
+    pub fn finish(self, outputs: impl Into<Vec<ValueId>>) -> Result<Graph, TensorError> {
+        let outputs = outputs.into();
+        if outputs.is_empty() {
             return Err(TensorError::new(
                 ErrorCode::InvalidGraph,
-                format!("graph output is input {index}, not an operator result"),
+                "graph has no output",
             ));
+        }
+        let mut required = vec![false; self.values.len()];
+        for &output in &outputs {
+            if let Node::Input { index } = self.get(output)?.node {
+                return Err(TensorError::new(
+                    ErrorCode::InvalidGraph,
+                    format!("graph output is input {index}, not an operator result"),
+                ));
+            }
+            required[output.0] = true;
         }
 
         // Operands precede their users, so one reverse pass is enough.
-        let mut required = vec![false; self.values.len()];
-        required[output.0] = true;
-        for index in (0..=output.0).rev() {
-            if let (true, Node::MatMul { lhs, rhs }) = (required[index], &self.values[index].node) {
-                required[lhs.0] = true;
-                required[rhs.0] = true;
+        for index in (0..self.values.len()).rev() {
+            if required[index] {
+                for operand in self.values[index].node.operands() {
+                    required[operand.0] = true;
+                }
             }
         }
 
@@ -89,8 +169,26 @@ impl GraphBuilder {
             values: self.values,
             inputs: self.inputs,
             required,
-            output,
+            outputs,
         })
+    }
+
+    fn operator(&mut self, node: Node) -> Result<ValueId, TensorError> {
+        let operands = node
+            .operands()
+            .map(|id| self.get(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let types: Vec<_> = operands.iter().map(|value| &value.ty).collect();
+        let ty = infer_type(&node, &types)?;
+        let shared = operands
+            .iter()
+            .all(|value| value.cardinality == Cardinality::Shared);
+        let cardinality = if shared {
+            Cardinality::Shared
+        } else {
+            Cardinality::PerRow
+        };
+        Ok(self.push(node, ty, cardinality))
     }
 
     fn push(&mut self, node: Node, ty: TensorType, cardinality: Cardinality) -> ValueId {
@@ -121,11 +219,11 @@ pub struct Graph {
     values: Vec<Value>,
     inputs: Vec<ValueId>,
     required: Vec<bool>,
-    output: ValueId,
+    outputs: Vec<ValueId>,
 }
 
 impl Graph {
-    /// All nodes in execution order, including ones the output does not use.
+    /// All nodes in execution order, including ones no output uses.
     pub fn nodes(&self) -> impl Iterator<Item = (ValueId, &Node)> {
         self.values
             .iter()
@@ -138,8 +236,8 @@ impl Graph {
         &self.inputs
     }
 
-    pub fn output(&self) -> ValueId {
-        self.output
+    pub fn outputs(&self) -> &[ValueId] {
+        &self.outputs
     }
 
     pub fn node(&self, id: ValueId) -> &Node {
@@ -154,7 +252,7 @@ impl Graph {
         self.values[id.0].cardinality
     }
 
-    /// Whether the output depends on this value, or is this value.
+    /// Whether an output depends on this value, or is this value.
     pub fn is_required(&self, id: ValueId) -> bool {
         self.required[id.0]
     }

@@ -45,11 +45,14 @@ pub struct TensorDescriptor {
 pub enum DType {
     Float32 = 1,
     Float64 = 2,
+    UInt32 = 3,
 }
 ```
 
-**[D]** Stage 1 supports `Float32` and `Float64`. Integer dtypes are
-added in a later stage, after their overflow rules are defined.
+**[D]** `matmul` supports `Float32` and `Float64`. `UInt32` holds positions
+along an axis, such as token ids, and has no arithmetic: `matmul` fails
+with `UnsupportedDType`. Integer arithmetic is added in a later stage,
+after its overflow rules are defined.
 
 **[D]** There is no implicit conversion:
 
@@ -161,6 +164,7 @@ length that does not match the shape. NaN and infinity are valid data.
   10     `Internal`           Engine defect, including a caught panic
   11     `InvalidGraph`       See `TENSOR_IR_SPEC.md`
   12     `InputMismatch`      See `TENSOR_IR_SPEC.md`
+  13     `IndexOutOfRange`    See `TENSOR_IR_SPEC.md`
 
 **[P]** `matmul` checks for codes 1 to 8 in numeric order and reports the
 first failure. All of these checks finish before any output is written.

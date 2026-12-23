@@ -37,7 +37,8 @@ enum {
     TE_RESOURCE_EXHAUSTED = 9,
     TE_INTERNAL = 10,
     TE_INVALID_GRAPH = 11,
-    TE_INPUT_MISMATCH = 12
+    TE_INPUT_MISMATCH = 12,
+    TE_INDEX_OUT_OF_RANGE = 13
 };
 
 /* Type of one row. `shape` has `rank` entries; NULL only if rank is 0. */

@@ -1,0 +1,656 @@
+//! Operators other than the two-operand matrix product of `matmul`.
+//!
+//! Each acts on every row of its operands. Shapes and dtypes must already
+//! fit together, as graph resolution ensures: a mismatch panics.
+
+use std::cmp::Ordering;
+use std::mem::MaybeUninit;
+
+use tensor_core::{DType, Element, ErrorCode, TensorBatch, TensorBatchOutput, TensorError};
+
+use crate::{Float, kernel};
+
+/// Calls a function generic over the element type of a floating-point dtype.
+macro_rules! dispatch_float {
+    ($dtype:expr, $function:ident($($argument:expr),*)) => {
+        match $dtype {
+            DType::Float32 => $function::<f32>($($argument),*),
+            DType::Float64 => $function::<f64>($($argument),*),
+            other => Err(unsupported(other)),
+        }
+    };
+}
+
+macro_rules! dispatch {
+    ($dtype:expr, $function:ident($($argument:expr),*)) => {
+        match $dtype {
+            DType::UInt32 => $function::<u32>($($argument),*),
+            other => dispatch_float!(other, $function($($argument),*)),
+        }
+    };
+}
+
+fn unsupported(dtype: DType) -> TensorError {
+    TensorError::new(
+        ErrorCode::UnsupportedDType,
+        format!("operator does not support {dtype:?}"),
+    )
+}
+
+/// The elements of an operand, row by row.
+struct Rows<'a, T> {
+    elements: &'a [T],
+    len: usize,
+    is_constant: bool,
+}
+
+impl<'a, T: Element> Rows<'a, T> {
+    fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
+        batch.check("operand")?;
+        Ok(Self {
+            elements: batch.data.as_slice()?,
+            len: count(&batch.descriptor.shape),
+            is_constant: batch.is_constant,
+        })
+    }
+
+    fn row(&self, row: usize) -> &'a [T] {
+        let row = if self.is_constant { 0 } else { row };
+        &self.elements[row * self.len..][..self.len]
+    }
+}
+
+/// Calls `write` with each row of the output. It must initialize all of it.
+fn for_each_row<T: Element>(
+    output: &mut TensorBatchOutput<'_>,
+    mut write: impl FnMut(usize, &mut [MaybeUninit<T>]) -> Result<(), TensorError>,
+) -> Result<(), TensorError> {
+    output.check("output")?;
+    let len = count(&output.descriptor.shape);
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: every `write` in this module stores only initialized values.
+    let elements = unsafe { output.data.as_uninit_slice::<T>()? };
+    for (row, elements) in elements.chunks_exact_mut(len).enumerate() {
+        write(row, elements)?;
+    }
+    Ok(())
+}
+
+/// The loops below rely on this to initialize the whole output.
+fn assert_shape(output: &TensorBatchOutput<'_>, expected: &[usize]) {
+    assert_eq!(output.descriptor.shape, expected, "output shape");
+}
+
+/// `shape` with another size for `axis`.
+fn with_dim(shape: &[usize], axis: usize, dim: usize) -> Vec<usize> {
+    let mut shape = shape.to_vec();
+    shape[axis] = dim;
+    shape
+}
+
+fn count(shape: &[usize]) -> usize {
+    shape.iter().product()
+}
+
+/// Sizes before, of, and after an axis.
+fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
+    (
+        count(&shape[..axis]),
+        shape[axis],
+        count(&shape[axis + 1..]),
+    )
+}
+
+/// Element steps of a dense tensor along the axes of a broadcast result.
+fn broadcast_strides(shape: &[usize], rank: usize) -> Vec<usize> {
+    let mut strides = vec![0; rank];
+    let mut stride = 1;
+    for (axis, &dim) in shape.iter().enumerate().rev() {
+        if dim != 1 {
+            strides[axis + rank - shape.len()] = stride;
+        }
+        stride *= dim;
+    }
+    strides
+}
+
+/// Visits all positions of `shape` in order, with the offsets that `N` sets
+/// of strides give to each.
+fn for_each_position<const N: usize>(
+    shape: &[usize],
+    strides: [&[usize]; N],
+    mut visit: impl FnMut([usize; N]),
+) {
+    let mut position = vec![0; shape.len()];
+    let mut offsets = [0; N];
+    for _ in 0..count(shape) {
+        visit(offsets);
+        for axis in (0..shape.len()).rev() {
+            position[axis] += 1;
+            for (offset, strides) in offsets.iter_mut().zip(strides) {
+                *offset += strides[axis];
+            }
+            if position[axis] < shape[axis] {
+                break;
+            }
+            for (offset, strides) in offsets.iter_mut().zip(strides) {
+                *offset -= strides[axis] * shape[axis];
+            }
+            position[axis] = 0;
+        }
+    }
+}
+
+/// Sets every element to `value`.
+pub fn fill(value: f64, output: &mut TensorBatchOutput<'_>) -> Result<(), TensorError> {
+    fn run<T: Float>(value: f64, output: &mut TensorBatchOutput<'_>) -> Result<(), TensorError> {
+        for_each_row(output, |_, out| {
+            out.fill(MaybeUninit::new(T::from_f64(value)));
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(value, output))
+}
+
+/// Copies the elements. The shapes may differ, but not their sizes.
+pub fn copy_all(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Element>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            copy(input.row(row), out);
+            Ok(())
+        })
+    }
+    dispatch!(output.descriptor.dtype, run(input, output))
+}
+
+macro_rules! unary {
+    ($($(#[$doc:meta])* $name:ident => $method:ident;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(
+            input: &TensorBatch<'_>,
+            output: &mut TensorBatchOutput<'_>,
+        ) -> Result<(), TensorError> {
+            fn run<T: Float>(
+                input: &TensorBatch<'_>,
+                output: &mut TensorBatchOutput<'_>,
+            ) -> Result<(), TensorError> {
+                assert_shape(output, &input.descriptor.shape);
+                let input = Rows::<T>::new(input)?;
+                for_each_row(output, |row, out| {
+                    for (y, &x) in out.iter_mut().zip(input.row(row)) {
+                        y.write(x.$method());
+                    }
+                    Ok(())
+                })
+            }
+            dispatch_float!(output.descriptor.dtype, run(input, output))
+        }
+    )*};
+}
+
+unary! {
+    exp => exp;
+    sqrt => sqrt;
+    reciprocal => recip;
+}
+
+pub fn add(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        elementwise::<T>(lhs, rhs, output, |x, y| x + y)
+    }
+    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+}
+
+pub fn mul(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        elementwise::<T>(lhs, rhs, output, |x, y| x * y)
+    }
+    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+}
+
+fn elementwise<T: Float>(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+    apply: impl Fn(T, T) -> T + Copy,
+) -> Result<(), TensorError> {
+    // Two leading axes of size 1 make the last axis exist for any rank.
+    let shape = [&[1, 1], output.descriptor.shape.as_slice()].concat();
+    let lhs_strides = broadcast_strides(&lhs.descriptor.shape, shape.len());
+    let rhs_strides = broadcast_strides(&rhs.descriptor.shape, shape.len());
+    let last = shape.len() - 1;
+    let len = shape[last];
+    let lhs = Rows::<T>::new(lhs)?;
+    let rhs = Rows::<T>::new(rhs)?;
+
+    for_each_row(output, |row, out| {
+        let (a, b) = (lhs.row(row), rhs.row(row));
+        let mut lines = out.chunks_exact_mut(len);
+        for_each_position(
+            &shape[..last],
+            [&lhs_strides[..last], &rhs_strides[..last]],
+            |[i, j]| {
+                let Some(line) = lines.next() else { return };
+                // Separate loops, so that each vectorizes.
+                match (lhs_strides[last] != 0, rhs_strides[last] != 0) {
+                    (true, true) => {
+                        for ((z, &x), &y) in line.iter_mut().zip(&a[i..i + len]).zip(&b[j..j + len])
+                        {
+                            z.write(apply(x, y));
+                        }
+                    }
+                    (true, false) => {
+                        for (z, &x) in line.iter_mut().zip(&a[i..i + len]) {
+                            z.write(apply(x, b[j]));
+                        }
+                    }
+                    (false, true) => {
+                        for (z, &y) in line.iter_mut().zip(&b[j..j + len]) {
+                            z.write(apply(a[i], y));
+                        }
+                    }
+                    (false, false) => line.fill(MaybeUninit::new(apply(a[i], b[j]))),
+                }
+            },
+        );
+        Ok(())
+    })
+}
+
+/// Sums along `axis`, which keeps size 1.
+pub fn reduce_sum(
+    input: &TensorBatch<'_>,
+    axis: usize,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        input: &TensorBatch<'_>,
+        axis: usize,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &with_dim(&input.descriptor.shape, axis, 1));
+        let (_, len, inner) = split(&input.descriptor.shape, axis);
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            let input = input.row(row);
+            for (outer, sums) in out.chunks_exact_mut(inner).enumerate() {
+                let block = &input[outer * len * inner..][..len * inner];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    let mut total = T::default();
+                    for &x in block.iter().skip(i).step_by(inner) {
+                        total += x;
+                    }
+                    sum.write(total);
+                }
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(input, axis, output))
+}
+
+/// Softmax along the last axis.
+pub fn softmax(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &input.descriptor.shape);
+        let len = last_dim(&input.descriptor.shape);
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            for (xs, ys) in input
+                .row(row)
+                .chunks_exact(len)
+                .zip(out.chunks_exact_mut(len))
+            {
+                // Subtracting the largest keeps `exp` from overflowing.
+                let largest = xs.iter().fold(xs[0], |a, &b| if b > a { b } else { a });
+                let mut sum = T::default();
+                for (y, &x) in ys.iter_mut().zip(xs) {
+                    let e = (x - largest).exp();
+                    sum += e;
+                    y.write(e);
+                }
+                for y in ys {
+                    // SAFETY: the loop above initialized every element.
+                    let e = unsafe { y.assume_init() };
+                    y.write(e / sum);
+                }
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(input, output))
+}
+
+fn last_dim(shape: &[usize]) -> usize {
+    shape.last().copied().unwrap_or(1)
+}
+
+pub fn concat(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    axis: usize,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Element>(
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        axis: usize,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let dim = lhs.descriptor.shape[axis] + rhs.descriptor.shape[axis];
+        assert_shape(output, &with_dim(&lhs.descriptor.shape, axis, dim));
+        assert_shape(output, &with_dim(&rhs.descriptor.shape, axis, dim));
+        let (_, len, inner) = split(&lhs.descriptor.shape, axis);
+        let lhs_len = len * inner;
+        let (_, len, _) = split(&rhs.descriptor.shape, axis);
+        let rhs_len = len * inner;
+        let lhs = Rows::<T>::new(lhs)?;
+        let rhs = Rows::<T>::new(rhs)?;
+        for_each_row(output, |row, out| {
+            let (a, b) = (lhs.row(row), rhs.row(row));
+            for (outer, block) in out.chunks_exact_mut(lhs_len + rhs_len).enumerate() {
+                let (left, right) = block.split_at_mut(lhs_len);
+                copy(&a[outer * lhs_len..][..lhs_len], left);
+                copy(&b[outer * rhs_len..][..rhs_len], right);
+            }
+            Ok(())
+        })
+    }
+    dispatch!(output.descriptor.dtype, run(lhs, rhs, axis, output))
+}
+
+fn copy<T: Element>(from: &[T], to: &mut [MaybeUninit<T>]) {
+    assert_eq!(from.len(), to.len());
+    for (y, &x) in to.iter_mut().zip(from) {
+        y.write(x);
+    }
+}
+
+/// Copies positions `start..` of `axis`, as many as the output has.
+pub fn slice(
+    input: &TensorBatch<'_>,
+    axis: usize,
+    start: usize,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Element>(
+        input: &TensorBatch<'_>,
+        axis: usize,
+        start: usize,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let len = output.descriptor.shape[axis];
+        assert_shape(output, &with_dim(&input.descriptor.shape, axis, len));
+        let (_, stride, inner) = split(&input.descriptor.shape, axis);
+        assert!(start + len <= stride);
+        let len = len * inner;
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            let input = input.row(row);
+            for (outer, block) in out.chunks_exact_mut(len).enumerate() {
+                copy(&input[(outer * stride + start) * inner..][..len], block);
+            }
+            Ok(())
+        })
+    }
+    dispatch!(output.descriptor.dtype, run(input, axis, start, output))
+}
+
+/// Axis `i` of the output is axis `permutation[i]` of the input.
+pub fn transpose(
+    input: &TensorBatch<'_>,
+    permutation: &[usize],
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Element>(
+        input: &TensorBatch<'_>,
+        permutation: &[usize],
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let shape = &input.descriptor.shape;
+        let permuted: Vec<_> = permutation.iter().map(|&axis| shape[axis]).collect();
+        assert_shape(output, &permuted);
+        let input_strides = broadcast_strides(shape, shape.len());
+        let strides: Vec<_> = permutation
+            .iter()
+            .map(|&axis| input_strides[axis])
+            .collect();
+
+        // Trailing axes that stay in place are copied as one block.
+        let moved = permutation
+            .iter()
+            .enumerate()
+            .rposition(|(axis, &from)| axis != from)
+            .map_or(0, |last| last + 1);
+        let block = count(&shape[moved..]);
+        let outer = output.descriptor.shape[..moved].to_vec();
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            let input = input.row(row);
+            let mut blocks = out.chunks_exact_mut(block);
+            for_each_position(&outer, [&strides[..moved]], |[offset]| {
+                if let Some(out) = blocks.next() {
+                    copy(&input[offset..][..block], out);
+                }
+            });
+            Ok(())
+        })
+    }
+    dispatch!(output.descriptor.dtype, run(input, permutation, output))
+}
+
+/// Checks that every index is below `len`.
+pub fn check_indices(indices: &TensorBatch<'_>, len: usize) -> Result<(), TensorError> {
+    match indices
+        .data
+        .as_slice::<u32>()?
+        .iter()
+        .find(|&&index| index as usize >= len)
+    {
+        None => Ok(()),
+        Some(index) => Err(TensorError::new(
+            ErrorCode::IndexOutOfRange,
+            format!("index {index} on an axis of size {len}"),
+        )),
+    }
+}
+
+/// Copies the positions of `axis` that `indices` selects.
+pub fn gather(
+    input: &TensorBatch<'_>,
+    indices: &TensorBatch<'_>,
+    axis: usize,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Element>(
+        input: &TensorBatch<'_>,
+        indices: &TensorBatch<'_>,
+        axis: usize,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let shape = &input.descriptor.shape;
+        let selected = [
+            &shape[..axis],
+            &indices.descriptor.shape,
+            &shape[axis + 1..],
+        ];
+        assert_shape(output, &selected.concat());
+        let (_, len, inner) = split(shape, axis);
+        let input = Rows::<T>::new(input)?;
+        let indices = Rows::<u32>::new(indices)?;
+        for_each_row(output, |row, out| {
+            let (input, indices) = (input.row(row), indices.row(row));
+            let positions = out.chunks_exact_mut(inner).enumerate();
+            for (position, block) in positions {
+                let outer = position / indices.len();
+                let index = indices[position % indices.len()] as usize;
+                copy(&input[(outer * len + index) * inner..][..inner], block);
+            }
+            Ok(())
+        })
+    }
+    check_indices(indices, input.descriptor.shape[axis])?;
+    dispatch!(output.descriptor.dtype, run(input, indices, axis, output))
+}
+
+/// The largest elements along the last axis, as many as the output has.
+pub fn top_k_values(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        top_k::<T, T>(input, output, |xs, index| xs[index as usize])
+    }
+    dispatch_float!(input.descriptor.dtype, run(input, output))
+}
+
+/// The positions that `top_k_values` takes its elements from.
+pub fn top_k_indices(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        top_k::<T, u32>(input, output, |_, index| index)
+    }
+    dispatch_float!(input.descriptor.dtype, run(input, output))
+}
+
+fn top_k<T: Float, R: Element>(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+    result: impl Fn(&[T], u32) -> R,
+) -> Result<(), TensorError> {
+    let len = last_dim(&input.descriptor.shape);
+    let k = last_dim(&output.descriptor.shape);
+    let axis = input.descriptor.rank() - 1;
+    assert_shape(output, &with_dim(&input.descriptor.shape, axis, k));
+    let input = Rows::<T>::new(input)?;
+    let mut order: Vec<u32> = Vec::new();
+    for_each_row(output, |row, out| {
+        for (xs, ys) in input
+            .row(row)
+            .chunks_exact(len)
+            .zip(out.chunks_exact_mut(k))
+        {
+            // Largest first, then in order of position. NaN comes last.
+            let compare = |&a: &u32, &b: &u32| {
+                let (x, y) = (xs[a as usize], xs[b as usize]);
+                y.partial_cmp(&x)
+                    .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
+                    .then(a.cmp(&b))
+            };
+            if k == 1 {
+                let first = (0..len as u32).reduce(|a, b| match compare(&a, &b) {
+                    Ordering::Greater => b,
+                    _ => a,
+                });
+                ys[0].write(result(xs, first.unwrap_or(0)));
+                continue;
+            }
+            order.clear();
+            order.extend(0..len as u32);
+            if k < len {
+                order.select_nth_unstable_by(k, compare);
+            }
+            order[..k].sort_unstable_by(compare);
+            for (y, &index) in ys.iter_mut().zip(&order) {
+                y.write(result(xs, index));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Matrix product with broadcast leading dimensions. The operands have rank
+/// 2 or more.
+///
+/// If `selection` is given, `rhs` has rank 3 and the right operand is
+/// `gather(rhs, selection, 0)`. The matrices are then used in place instead
+/// of being copied.
+pub fn matmul_nd(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    selection: Option<&TensorBatch<'_>>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        selection: Option<&TensorBatch<'_>>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let batch_rank = output.descriptor.rank() - 2;
+        let (lhs_batch, lhs_matrix) = lhs.descriptor.shape.split_at(lhs.descriptor.rank() - 2);
+        let (rhs_batch, rhs_matrix) = rhs.descriptor.shape.split_at(rhs.descriptor.rank() - 2);
+        let rhs_batch = selection.map_or(rhs_batch, |indices| &indices.descriptor.shape);
+        let (batch, result) = output.descriptor.shape.split_at(batch_rank);
+        let batch = batch.to_vec();
+        let (result_len, n, m) = (count(result), rhs_matrix[0], rhs_matrix[1]);
+        assert_eq!(
+            (lhs_matrix, result),
+            (&[result[0], n][..], &[result[0], m][..])
+        );
+        if let Some(indices) = selection {
+            assert_eq!(rhs.descriptor.rank(), 3);
+            check_indices(indices, rhs.descriptor.shape[0])?;
+        }
+        let (lhs_len, rhs_len) = (count(lhs_matrix), n * m);
+        let lhs_strides = broadcast_strides(lhs_batch, batch_rank);
+        let rhs_strides = broadcast_strides(rhs_batch, batch_rank);
+
+        let lhs = Rows::<T>::new(lhs)?;
+        let rhs = Rows::<T>::new(rhs)?;
+        let selection = selection.map(Rows::<u32>::new).transpose()?;
+        for_each_row(output, |row, out| {
+            let (a, b) = (lhs.row(row), rhs.row(row));
+            let selection = selection.as_ref().map(|indices| indices.row(row));
+            let mut results = out.chunks_exact_mut(result_len);
+            for_each_position(&batch, [&lhs_strides, &rhs_strides], |[i, j]| {
+                let j = selection.map_or(j, |indices| indices[j] as usize);
+                if let Some(out) = results.next() {
+                    let (a, b) = (&a[i * lhs_len..][..lhs_len], &b[j * rhs_len..][..rhs_len]);
+                    kernel(a, b, out, n, m);
+                }
+            });
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, selection, output))
+}

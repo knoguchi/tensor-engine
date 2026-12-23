@@ -1,14 +1,15 @@
-use tensor_core::{ErrorCode, TensorDescriptor, TensorError, infer_matmul};
+use tensor_core::{ErrorCode, TensorDescriptor, TensorError};
 
+use crate::infer::infer_descriptor;
 use crate::{Graph, Node, ValueId};
 
 /// A graph together with the actual types for one set of input shapes.
 #[derive(Debug)]
 pub struct ResolvedGraph<'g> {
     graph: &'g Graph,
-    /// By value position. `None` for operators the output does not use.
+    /// By value position. `None` for operators no output uses.
     descriptors: Vec<Option<TensorDescriptor>>,
-    output: TensorDescriptor,
+    outputs: Vec<TensorDescriptor>,
 }
 
 impl Graph {
@@ -39,19 +40,26 @@ impl Graph {
         for (id, node) in self.nodes() {
             let descriptor = match *node {
                 Node::Input { index } => Some(inputs[index].clone()),
-                Node::MatMul { lhs, rhs } if self.is_required(id) => Some(infer_matmul(
-                    required(&descriptors, lhs)?,
-                    required(&descriptors, rhs)?,
-                )?),
-                Node::MatMul { .. } => None,
+                _ if self.is_required(id) => {
+                    let operands = node
+                        .operands()
+                        .map(|operand| required(&descriptors, operand))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(infer_descriptor(node, &operands)?)
+                }
+                _ => None,
             };
             descriptors.push(descriptor);
         }
-        let output = required(&descriptors, self.output())?.clone();
+        let outputs = self
+            .outputs()
+            .iter()
+            .map(|&output| required(&descriptors, output).cloned())
+            .collect::<Result<_, _>>()?;
         Ok(ResolvedGraph {
             graph: self,
             descriptors,
-            output,
+            outputs,
         })
     }
 }
@@ -75,9 +83,9 @@ impl<'g> ResolvedGraph<'g> {
         self.graph
     }
 
-    /// Type of the output for one row. The caller allocates `rows` of these.
-    pub fn output_descriptor(&self) -> &TensorDescriptor {
-        &self.output
+    /// Types of the outputs for one row. The caller allocates `rows` of each.
+    pub fn output_descriptors(&self) -> &[TensorDescriptor] {
+        &self.outputs
     }
 
     /// Actual type of a value, or `None` for an unused operator.

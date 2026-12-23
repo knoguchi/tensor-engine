@@ -1,9 +1,9 @@
-# Tensor IR Specification v0.1
+# Tensor IR Specification v0.2
 
 **Status:** Approved for implementation\
 **Date:** 2026-12-23\
-**Scope:** The first Tensor IR: inputs, `MatMul`, validation, and
-execution through the existing `matmul` API.\
+**Scope:** Tensor IR: inputs, generic operators, validation, and
+execution on the CPU backend.\
 **Related:** `tensor_core_semantics_specification_v0.1.md` (operator
 semantics, batches, memory contract, error codes)
 
@@ -46,6 +46,10 @@ backend trait is introduced together with the second backend.
 
 **[D]** The existing `matmul` and `validate_matmul` APIs do not change.
 
+**[D]** The IR has generic operators only. Model structures, such as
+attention, normalization, or mixtures of experts, are composed of them by
+whoever builds the graph.
+
 ------------------------------------------------------------------------
 
 ## 3. Types
@@ -87,6 +91,7 @@ pub struct ValueId(/* private */);
 pub enum Node {
     Input { index: usize },
     MatMul { lhs: ValueId, rhs: ValueId },
+    // and the operators of section 5
 }
 
 impl GraphBuilder {
@@ -95,7 +100,9 @@ impl GraphBuilder {
         -> ValueId;
     pub fn matmul(&mut self, lhs: ValueId, rhs: ValueId)
         -> Result<ValueId, TensorError>;
-    pub fn finish(self, output: ValueId) -> Result<Graph, TensorError>;
+    // and one method for each other operator
+    pub fn finish(self, outputs: impl Into<Vec<ValueId>>)
+        -> Result<Graph, TensorError>;
 }
 ```
 
@@ -107,8 +114,11 @@ impl GraphBuilder {
     acyclic and in execution order by construction.
 -   **[P]** Input indexes follow the order of `input` calls. Execution
     binds tensors in that order.
--   **[P]** A graph has exactly one output, and it must be an operator
-    result. An `Input` as output fails with `InvalidGraph`.
+-   **[D]** A graph has one or more outputs, and each must be an operator
+    result. No output, or an `Input` as output, fails with
+    `InvalidGraph`. A value may be output more than once.
+-   **[D]** Model weights are `Shared` inputs. They have no node type of
+    their own, because the IR contains no data.
 -   **[P]** A `ValueId` outside the graph fails with `InvalidGraph`.
 -   **[P]** `Graph` is immutable, `Send`, and `Sync`. One graph is
     reused for all batches of a query, from any thread.
@@ -117,16 +127,65 @@ impl GraphBuilder {
 
 ------------------------------------------------------------------------
 
-## 5. Static validation
+## 5. Operators
 
-**[D]** `GraphBuilder::matmul` checks everything that can be known
-without data and infers the result type.
+**[D]** Operators have no implicit dtype conversion. Axes count from 0,
+the slowest-varying one. "Float" is `Float32` or `Float64`.
 
-DType is checked first: different dtypes fail with `DTypeMismatch`, even
-if a shape is unknown. Then:
+  Operator                      Operands           Result
+  ----------------------------- ------------------ -----------------------------
+  `Scalar { dtype, value }`     none               Float constant of rank 0
+  `MatMul`                      Float, Float       See 5.1
+  `Unary`: `Exp`, `Sqrt`,       Float              Same shape
+  `Reciprocal`
+  `Binary`: `Add`, `Mul`        Float, Float       Broadcast shape
+  `ReduceSum { axis }`          Float              `axis` has size 1
+  `Softmax`                     Float              Same shape; along the last axis
+  `Concat { axis }`             Any, same dtype    Joined along `axis`
+  `Slice { axis, start, len }`  Any                `len` positions of `axis`
+  `Reshape { dims }`            Any                Same elements in another shape
+  `Transpose { permutation }`   Any                Axis `i` is operand axis
+                                                   `permutation[i]`
+  `Gather { axis }`             Any, `UInt32`      `axis` is replaced by the
+                                                   axes of the indices
+  `TopKValues { k }`            Float              `k` largest elements along
+                                                   the last axis, largest first
+  `TopKIndices { k }`           Float              Their positions, `UInt32`
 
-  lhs shape            rhs shape         Result
-  -------------------- ----------------- -------------------------------
+-   **[D]** Broadcasting aligns dimensions at the end. A missing dimension
+    counts as 1, and a dimension of 1 is repeated.
+-   **[D]** A mask is added to the operand of `Softmax`: 0 keeps an element
+    and negative infinity removes it. If a mask removes all, the result is
+    NaN.
+-   **[D]** `Reshape` dimensions are a number, `Same(axis)` of the operand,
+    or `Infer`, at most once. A graph thus works for operands of any size.
+-   **[D]** Of equal elements, `TopKIndices` returns the first. NaN comes
+    after all numbers. `argmax` is `TopKIndices` with `k == 1`.
+-   **[D]** An index that is out of range fails with `IndexOutOfRange`
+    during execution.
+
+**[D]** `GraphBuilder` checks everything that can be known without data and
+infers the result type. DType is checked first, even if a shape is
+unknown. If any operand shape is `Unknown`, so is the result shape, and
+shapes are checked by `resolve`.
+
+**[P]** The result is `Shared` if all operands are, and `PerRow`
+otherwise. `Scalar` is `Shared`.
+
+### 5.1 `MatMul`
+
+  lhs shape         rhs shape         Result
+  ----------------- ----------------- ---------------------------------
+  `[n]`             `[n, m]`          `[m]`
+  `[.., k, n]`      `[.., n, m]`      `[.., k, m]`; leading dimensions
+                                      are broadcast
+  Other ranks                         Error `UnsupportedRank`
+
+**[D]** The error is also given if only the operand with the wrong rank has
+a known shape. This is wider than the `matmul` API, which takes ranks
+(1, 2) and (2, 2).
+
+-------------------- ----------------- -------------------------------
   Fixed                Fixed             `infer_matmul` decides
   Fixed, rank 1 or 2   Unknown           `Unknown`
   Fixed, other rank    Unknown           Error `UnsupportedRank`
@@ -150,11 +209,11 @@ Graph (once per query)
   |
   |  resolve(actual input descriptors)
   v
-ResolvedGraph --> output descriptor --> caller allocates output
+ResolvedGraph --> output descriptors --> caller allocates outputs
   |
-  |  execute(input batches, output)
+  |  execute(input batches, outputs)
   v
-matmul() per operator
+one backend call per operator
 ```
 
 ``` rust
@@ -164,13 +223,13 @@ impl Graph {
 }
 
 impl ResolvedGraph<'_> {
-    pub fn output_descriptor(&self) -> &TensorDescriptor;
+    pub fn output_descriptors(&self) -> &[TensorDescriptor];
 }
 
 pub fn execute(
     graph: &ResolvedGraph<'_>,
     inputs: &[TensorBatch<'_>],
-    output: &mut TensorBatchOutput<'_>,
+    outputs: &mut [TensorBatchOutput<'_>],
 ) -> Result<(), TensorError>;
 ```
 
@@ -180,8 +239,7 @@ pub fn execute(
     Each must match its declared dtype and, if `Fixed`, its shape.
     Otherwise it fails with `InputMismatch`.
 -   **[D]** It then computes the descriptor of every operator that the
-    output depends on, using `infer_matmul`, whose errors are returned
-    unchanged. Other operators are skipped, so a shape error in one of
+    outputs depend on. Other operators are skipped, so a shape error in one of
     them is not reported. `GraphBuilder` still rejects errors that it
     can detect statically in any operator.
 -   **[P]** Input checks cover all inputs, including unused ones, because
@@ -199,22 +257,27 @@ pub fn execute(
     a host can hold a constant column at run time.
 -   **[P]** `rows` must be equal in all inputs and the output, or it
     fails with `RowCountMismatch`.
--   **[P]** All `InputMismatch` and `RowCountMismatch` checks finish
-    before any operator runs. Other checks are made by `matmul` for each
-    operator.
--   **[P]** The output holds `rows` tensors, even if its value is
+-   **[P]** Outputs must equal the resolved ones in number, dtype, and
+    shape, or it fails with `OutputMismatch`.
+-   **[P]** All checks of inputs and outputs, including their buffers,
+    finish before any operator runs. Only `IndexOutOfRange` and
+    `ResourceExhausted` can occur later.
+-   **[P]** Every output holds `rows` tensors, even if its value is
     `Shared`.
--   **[D]** If any check fails, the output is left unwritten. This
-    includes the checks made by `matmul`. If an operator fails after its
-    checks, the output contents are unspecified. The caller discards the
-    output and fails the query in both cases.
+-   **[D]** If one of these checks fails, the outputs are left unwritten.
+    If an operator fails, their contents are unspecified. The caller
+    discards the outputs and fails the query in both cases.
 -   **[P]** `execute` follows the execution contract of `matmul`:
     synchronous, reentrant, and single-threaded.
 
 ### 6.3 Lowering
 
-**[D]** Only operators that the output depends on are executed, the same
-set that `resolve` covers. Each becomes one `matmul` call, in node order.
+**[D]** Only operators that an output depends on are executed, the same
+set that `resolve` covers, in node order.
+
+**[R]** `Reshape` copies nothing. A `Gather` of whole matrices that only
+`MatMul` reads, as its right operand, is not computed: `MatMul` uses the
+matrices in place.
 
   Value                         Buffer            `rows` in the call
   ----------------------------- ----------------- ----------------------
@@ -230,8 +293,8 @@ result, it is passed with `is_constant == true` and that operator's
 **[P]** Scratch memory:
 
 -   is aligned for its dtype and may start uninitialized
--   is read only after the `matmul` that writes it has succeeded
--   is freed before `execute` returns
+-   is read only after the operator that writes it has succeeded
+-   is freed after its last use
 -   is allocated fallibly; failure gives `ResourceExhausted`
 
 **[P]** If `rows` is 0, all checks are made and no operator needs to
@@ -247,21 +310,20 @@ is not part of this version.
 
 ## 7. Errors
 
-Two codes are added to the Tensor Core Semantics Specification:
+Three codes are added to the Tensor Core Semantics Specification:
 
   Code   Name              Meaning
   ------ ----------------- ---------------------------------------------
   11     `InvalidGraph`    Invalid value id, or an input used as output
   12     `InputMismatch`   Bound inputs do not match the graph's inputs
+  13     `IndexOutOfRange` An index of `Gather` is not below the axis size
 
 ------------------------------------------------------------------------
 
 ## 8. Out of scope
 
--   Operators other than `MatMul`. Their semantics come first.
--   Graph rewriting and operator fusion
+-   General graph rewriting and operator fusion
 -   Partly known or symbolic shapes
--   Multiple outputs
 -   Distributed IR and serialization
 -   C ABI for graphs
 
@@ -286,7 +348,7 @@ let weights = builder.input(
     Cardinality::Shared,
 );
 let prediction = builder.matmul(features, weights)?;
-let graph = builder.finish(prediction)?; // output: Fixed([256]), PerRow
+let graph = builder.finish([prediction])?; // output: Fixed([256]), PerRow
 ```
 
 ------------------------------------------------------------------------
@@ -296,7 +358,7 @@ let graph = builder.finish(prediction)?; // output: Fixed([256]), PerRow
 The implementation is complete when tests show, for `Float32` and
 `Float64`:
 
-1.  Every row of the section 5 table, and `DTypeMismatch` with an
+1.  Every row of the section 5.1 table, and `DTypeMismatch` with an
     unknown shape.
 2.  The section 9 graph gives bit-identical results to calling `matmul`
     directly with the same batches.
@@ -313,6 +375,10 @@ The implementation is complete when tests show, for `Float32` and
 10. `InvalidGraph`, `InputMismatch`, and `RowCountMismatch` for each rule
     above, with the output left unwritten.
 11. One graph executed from several threads.
+12. Every operator of section 5 gives the results of NumPy, with constant
+    and per-row operands (`tensor-runtime/tests/numpy`).
+13. A complete language model, `tensor-runtime/examples/granite`, generates
+    the tokens of the NumPy reference implementation.
 
 These commands must pass without warnings:
 

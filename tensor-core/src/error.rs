@@ -18,6 +18,7 @@ pub enum ErrorCode {
     Internal = 10,
     InvalidGraph = 11,
     InputMismatch = 12,
+    IndexOutOfRange = 13,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

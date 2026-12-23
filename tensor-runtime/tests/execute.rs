@@ -53,7 +53,7 @@ fn graph<T: Element>(
         .map(|&cardinality| builder.input(unknown::<T>(), cardinality))
         .collect();
     let output = build(&mut builder, &ids);
-    builder.finish(output).unwrap()
+    builder.finish([output]).unwrap()
 }
 
 fn batch<'a, T: Element>(
@@ -78,17 +78,17 @@ fn run<T: Element>(
 ) -> Result<Vec<T>, TensorError> {
     let types: Vec<_> = inputs.iter().map(|b| b.descriptor.clone()).collect();
     let resolved = graph.resolve(&types)?;
-    let descriptor = resolved.output_descriptor().clone();
+    let descriptor = resolved.output_descriptors()[0].clone();
     let len = descriptor.byte_size(rows)? / size_of::<T>();
     let mut out: Box<[MaybeUninit<T>]> = Box::new_uninit_slice(len);
     execute(
         &resolved,
         inputs,
-        &mut TensorBatchOutput {
+        &mut [TensorBatchOutput {
             descriptor,
             data: MutableBufferView::from_uninit_slice(&mut out),
             rows,
-        },
+        }],
     )?;
     // SAFETY: `execute` initializes the whole output on success. Miri checks
     // this claim when the values are read.
@@ -145,7 +145,7 @@ mod generic {
         let f = builder.input(fixed::<T>(&[n]), PerRow);
         let w = builder.input(fixed::<T>(&[n, m]), Shared);
         let output = builder.matmul(f, w).unwrap();
-        let graph = builder.finish(output).unwrap();
+        let graph = builder.finish([output]).unwrap();
         assert_eq!(*graph.value_type(output), fixed::<T>(&[m]));
 
         let mut expected = values::<T>(&vec![0.0; rows * m]);
@@ -208,7 +208,7 @@ mod generic {
             let bc = b.matmul(v[1], v[2]).unwrap();
             b.matmul(v[0], bc).unwrap()
         });
-        assert_eq!(graph.cardinality(graph.output()), PerRow);
+        assert_eq!(graph.cardinality(graph.outputs()[0]), PerRow);
         check_chain::<T>(&graph);
     }
 
@@ -218,7 +218,7 @@ mod generic {
             let bc = b.matmul(v[0], v[1]).unwrap();
             b.matmul(bc, bc).unwrap()
         });
-        assert_eq!(graph.cardinality(graph.output()), Shared);
+        assert_eq!(graph.cardinality(graph.outputs()[0]), Shared);
         let (b, c) = (values::<T>(&B), values::<T>(&C));
         let inputs = [batch(&[2, 3], &b, 3, true), batch(&[3, 2], &c, 3, true)];
         let row = [29.0, 36.0, 36.0, 173.0];
@@ -291,11 +291,11 @@ mod generic {
             let error = execute(
                 &resolved,
                 inputs,
-                &mut TensorBatchOutput {
+                &mut [TensorBatchOutput {
                     descriptor: TensorDescriptor::new(T::DTYPE, shape),
                     data: MutableBufferView::from_slice(&mut out),
                     rows,
-                },
+                }],
             )
             .unwrap_err();
             assert_eq!(error.code(), code, "{error}");

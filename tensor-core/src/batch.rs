@@ -1,4 +1,4 @@
-use crate::{BufferView, MutableBufferView, TensorDescriptor};
+use crate::{BufferView, MutableBufferView, TensorDescriptor, TensorError};
 
 /// Input rows that share one dtype and shape.
 ///
@@ -24,4 +24,21 @@ pub struct TensorBatchOutput<'a> {
     pub descriptor: TensorDescriptor,
     pub data: MutableBufferView<'a>,
     pub rows: usize,
+}
+
+impl TensorBatch<'_> {
+    /// Checks that the buffer has the exact size and alignment.
+    pub fn check(&self, name: &str) -> Result<(), TensorError> {
+        let stored = if self.is_constant { 1 } else { self.rows };
+        let size = self.descriptor.byte_size(stored)?;
+        self.data.check(name, size, self.descriptor.dtype.size())
+    }
+}
+
+impl TensorBatchOutput<'_> {
+    /// Checks that the buffer has the exact size and alignment.
+    pub fn check(&self, name: &str) -> Result<(), TensorError> {
+        let size = self.descriptor.byte_size(self.rows)?;
+        self.data.check(name, size, self.descriptor.dtype.size())
+    }
 }

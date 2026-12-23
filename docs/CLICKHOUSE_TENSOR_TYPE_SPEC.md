@@ -67,6 +67,7 @@ Tensor(T, [d1, d2, ...])
 - 計画時に `te_matmul_resolve(rows = 0)` を呼び、結果の型を決める。
 - 実行時に同じ入力型と実際の行数で `te_matmul_resolve` を呼び、`byte_len` 分の出力を確保して `te_matmul` を1回呼ぶ。
 - 定数の引数は `is_constant = 1` で1値だけ渡し、行数分に展開しない。
+- `JOIN` が同じ値を複数行に割り当てた引数（`ColumnReplicated`）も展開しない。同じ値が続く範囲ごとに、定数として渡す。
 - 両方が定数なら1行だけ計算し、結果も定数にする。
 - 0行ならEngineを呼ばない。
 - NULL: どちらかの引数がNULLの行は結果もNULL。Engineにはnull mapを渡さない。NULL行の中身は0埋めのまま計算され、結果はnull mapで隠れる。
