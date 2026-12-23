@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { FIXED_INPUTS = 5 };
+enum { INPUTS = 6, OUTPUTS = 2 };
 
 static void fail(const char *what, const char *why) {
     fprintf(stderr, "%s: %s\n", what, why);
@@ -135,18 +135,16 @@ static te_batch input(uint32_t dtype, uint32_t rank, const uint64_t *shape, cons
 static uint32_t step(const te_model *model, const model_info *info,
                      const uint32_t *tokens, uint64_t n, uint64_t old, void **cache) {
     const uint64_t head = info->embedding / info->heads, all = old + n;
-    const uint64_t tensors = 2 * info->layers;
-    const uint64_t input_count = FIXED_INPUTS + tensors, output_count = 1 + tensors;
     const uint64_t token_shape[] = {n}, angle_shape[] = {n, head / 2, 1};
     const uint64_t mask_shape[] = {n, all}, last_shape[] = {1};
-    const uint64_t cache_shape[] = {info->kv_heads, old, head};
+    const uint64_t cache_shape[] = {2 * info->layers, info->kv_heads, old, head};
     float *cosines = (float *)allocate(n * (head / 2) * sizeof(float));
     float *sines = (float *)allocate(n * (head / 2) * sizeof(float));
     float *mask = (float *)allocate(n * all * sizeof(float));
-    te_batch *inputs = (te_batch *)allocate(input_count * sizeof *inputs);
-    te_descriptor *types = (te_descriptor *)allocate(input_count * sizeof *types);
-    te_model_result *results = (te_model_result *)allocate(output_count * sizeof *results);
-    te_batch_output *outputs = (te_batch_output *)allocate(output_count * sizeof *outputs);
+    te_batch inputs[INPUTS];
+    te_descriptor types[INPUTS];
+    te_model_result results[OUTPUTS];
+    te_batch_output outputs[OUTPUTS];
     const uint32_t last = (uint32_t)(n - 1);
     uint32_t next;
     uint64_t i, j;
@@ -166,16 +164,15 @@ static uint32_t step(const te_model *model, const model_info *info,
     inputs[2] = input(TE_FLOAT32, 3, angle_shape, sines);
     inputs[3] = input(TE_FLOAT32, 2, mask_shape, mask);
     inputs[4] = input(TE_UINT32, 1, last_shape, &last);
-    for (i = 0; i < tensors; i++)
-        inputs[FIXED_INPUTS + i] = input(TE_FLOAT32, 3, cache_shape, cache[i]);
-    for (i = 0; i < input_count; i++)
+    inputs[5] = input(TE_FLOAT32, 4, cache_shape, *cache);
+    for (i = 0; i < INPUTS; i++)
         types[i] = inputs[i].descriptor;
 
-    if (te_model_resolve(model, types, input_count, 1, results, output_count, &error) != TE_OK)
+    if (te_model_resolve(model, types, INPUTS, 1, results, OUTPUTS, &error) != TE_OK)
         fail("te_model_resolve", error.message);
     if (results[0].dtype != TE_UINT32 || results[0].byte_len != sizeof next)
         fail("te_model_resolve", "the first output is not one token");
-    for (i = 0; i < output_count; i++) {
+    for (i = 0; i < OUTPUTS; i++) {
         outputs[i].descriptor.dtype = results[i].dtype;
         outputs[i].descriptor.rank = results[i].rank;
         outputs[i].descriptor.shape = results[i].shape;
@@ -183,17 +180,11 @@ static uint32_t step(const te_model *model, const model_info *info,
         outputs[i].byte_len = results[i].byte_len;
         outputs[i].rows = 1;
     }
-    if (te_model_execute(model, inputs, input_count, outputs, output_count, &error) != TE_OK)
+    if (te_model_execute(model, inputs, INPUTS, outputs, OUTPUTS, &error) != TE_OK)
         fail("te_model_execute", error.message);
 
-    for (i = 0; i < tensors; i++) {
-        free(cache[i]);
-        cache[i] = outputs[1 + i].data;
-    }
-    free(outputs);
-    free(results);
-    free(types);
-    free(inputs);
+    free(*cache);
+    *cache = outputs[1].data;
     free(mask);
     free(sines);
     free(cosines);
@@ -213,7 +204,7 @@ int main(int argc, char **argv) {
     te_model *model;
     te_error error;
     uint32_t *tokens;
-    void **cache;
+    void *cache = NULL;
     uint64_t n, old = 0, i;
     long count, k;
     double start, prompt = 0;
@@ -227,21 +218,18 @@ int main(int argc, char **argv) {
     graph = (const char *)map_file(argv[1], "graph.txt", &graph_size);
     if (te_model_load(graph, graph_size, info.weights, info.weight_count, &model, &error) != TE_OK)
         fail("te_model_load", error.message);
-    if (te_model_input_count(model) != FIXED_INPUTS + 2 * info.layers ||
-        te_model_output_count(model) != 1 + 2 * info.layers)
+    if (te_model_input_count(model) != INPUTS ||
+        te_model_output_count(model) != OUTPUTS)
         fail("graph.txt", "does not fit model.txt");
 
     n = (uint64_t)argc - 3;
     tokens = (uint32_t *)allocate(n * sizeof *tokens);
     for (i = 0; i < n; i++)
         tokens[i] = (uint32_t)strtoul(argv[3 + i], NULL, 10);
-    cache = (void **)allocate(2 * info.layers * sizeof *cache);
-    for (i = 0; i < 2 * info.layers; i++)
-        cache[i] = NULL;
 
     start = seconds();
     for (k = 0; k < count; k++) {
-        uint32_t next = step(model, &info, tokens, n, old, cache);
+        uint32_t next = step(model, &info, tokens, n, old, &cache);
         printf(k == 0 ? "[%u" : ", %u", next);
         old += n;
         n = 1;
@@ -258,8 +246,6 @@ int main(int argc, char **argv) {
     fprintf(stderr, "\n");
 
     te_model_release(model);
-    for (i = 0; i < 2 * info.layers; i++)
-        free(cache[i]);
     for (i = 0; i < info.weight_count; i++)
         free((void *)info.weights[i].descriptor.shape);
     free(info.weights);

@@ -170,6 +170,12 @@ uint64_t te_model_input_count(const te_model *model);
 
 uint64_t te_model_output_count(const te_model *model);
 
+/* Element type, which is known without the shapes. 0 if there is no such
+ * input or output. */
+uint32_t te_model_input_dtype(const te_model *model, uint64_t index);
+
+uint32_t te_model_output_dtype(const te_model *model, uint64_t index);
+
 /*
  * Determines the outputs of te_model_execute from the input types, without
  * data. Writes `result_count` results, which must be the number of outputs.

@@ -9,8 +9,9 @@
 mod model;
 
 pub use model::{
-    TE_MAX_RANK, te_model, te_model_execute, te_model_input_count, te_model_load,
-    te_model_output_count, te_model_release, te_model_resolve, te_model_result, te_weight,
+    TE_MAX_RANK, te_model, te_model_execute, te_model_input_count, te_model_input_dtype,
+    te_model_load, te_model_output_count, te_model_output_dtype, te_model_release,
+    te_model_resolve, te_model_result, te_weight,
 };
 
 use std::any::Any;

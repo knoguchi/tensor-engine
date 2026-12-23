@@ -7,8 +7,8 @@ use std::ptr::{null, null_mut};
 
 use tensor_engine::{
     te_batch, te_batch_output, te_descriptor, te_error, te_model, te_model_execute,
-    te_model_input_count, te_model_load, te_model_output_count, te_model_release, te_model_resolve,
-    te_model_result, te_weight,
+    te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
+    te_model_output_dtype, te_model_release, te_model_resolve, te_model_result, te_weight,
 };
 
 /// The weights surround an input, to test the order of binding:
@@ -162,6 +162,17 @@ fn loads_resolves_executes_and_releases() {
         )
     };
     assert_eq!(counts, (1, 2));
+
+    // SAFETY: the model is loaded, and null is allowed.
+    unsafe {
+        assert_eq!([0, 1].map(|i| te_model_input_dtype(model.0, i)), [1, 0]);
+        assert_eq!(
+            [0, 1, 2, u64::MAX].map(|i| te_model_output_dtype(model.0, i)),
+            [1, 3, 0, 0]
+        );
+        assert_eq!(te_model_input_dtype(null(), 0), 0);
+        assert_eq!(te_model_output_dtype(null(), 0), 0);
+    }
 
     let result = |dtype, rank, dims: &[u64], byte_len| {
         let mut shape = [0; 8];

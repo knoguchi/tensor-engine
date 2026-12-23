@@ -17,9 +17,9 @@ FROM inference_data;
 | 項目 | 最初の実装 |
 |---|---|
 | 固定shape `Tensor(Float32, [768])` | 対応 |
-| 可変shape `Tensor(Float32)` | `NOT_IMPLEMENTED` エラー |
-| 要素型 | `Float32`, `Float64` |
-| 関数 | `matmul` |
+| 可変shape `Tensor(Float32)` | 対応（2.1節） |
+| 要素型 | `Float32`, `Float64`。可変shapeでは `UInt32` も |
+| 関数 | `matmul`（固定shapeのみ）、`tensor_run`（7節） |
 
 ## 2. 型
 
@@ -35,6 +35,18 @@ Tensor(T, [d1, d2, ...])
 - 既定値は全要素0。
 - 比較、`ORDER BY`、テーブルのキーは未対応。`Array` にCASTして行う。`GROUP BY` と `DISTINCT` はバイト単位の一致で動く。
 - 列の作成とCASTには `allow_experimental_tensor_type = 1` が必要。
+
+### 2.1 可変shape
+
+```sql
+Tensor(T)
+```
+
+- 値ごとにshapeが違ってよい。`T` は `Float32`、`Float64`、`UInt32`。次元は0でもよい。
+- 実体は `Tuple(shape Array(UInt64), data Array(T))` に名前を付けたもの（`Point` と同じ方式）。保存、通信、テキスト、CASTは `Tuple` のまま。
+- 値の書き方: `([2, 3], [1, 2, 3, 4, 5, 6])::Tensor(Float32)`。`x.shape` と `x.data` で取り出せる。
+- `shape` と `data` の要素数が合うかは、計算に使うときに検査する。違えば `SIZES_OF_ARRAYS_DONT_MATCH`。
+- 名前が落ちた同じ構造の `Tuple` も、関数は受け付ける。
 
 ## 3. 列
 
@@ -85,9 +97,52 @@ Tensor(T, [d1, d2, ...])
 
 メッセージには `te_error.message` を含める。型が固定shapeなので、入力の誤りはすべて計画時に見つかる。
 
-## 7. Rustの組み込み
+## 7. tensor_run
+
+```sql
+tensor_run(graph, weights_table, input1, ...)
+```
+
+各行で、計算グラフの出力をすべて計算する。
+
+- `graph`: `TENSOR_IR_SPEC.md` 7節のテキスト。定数。
+- `weights_table`: 重みのテーブル名。定数。
+- `input`: グラフのper-row入力を順番に。固定・可変どちらの `Tensor` でもよい。`NULL` は受け付けない。
+- 結果: `Tuple(Tensor(T), ...)`。出力が1つでも `Tuple`。`T` は計画時に決まり、shapeは実行時に決まる。
+- 状態を持たない。KVキャッシュのような状態は入力と出力の値として渡す。
+- 同じshapeの行が続く範囲をまとめて1回で計算する。
+- 定数の引数は行数分に展開しない。全引数が定数なら1行だけ計算して複製する。計画時（`EXPLAIN` を含む）には計算しない。
+- `allow_experimental_tensor_type = 1` が必要。
+
+### 重みのテーブル
+
+`MergeTree` 系のテーブルで、次の列を持つ。
+
+| 列 | 型 | 内容 |
+|---|---|---|
+| `position` | 符号なし整数 | グラフのshared入力の番号。0から連番 |
+| `tensor` | `Tensor(T)` | 重み |
+
+### 重みの版とキャッシュ
+
+- 版は、テーブルのUUIDと名前、有効なパーツの名前とチェックサムから作る。テーブルが変われば版が変わる。
+- クエリの解析時に版を決めて重みを保持する。実行中にテーブルが変わっても、キャッシュから追い出されても、そのクエリの結果は変わらない。
+- 読んだ重みはサーバー全体のキャッシュに置く。大きさはサーバー設定 `tensor_weight_cache_size`（既定16 GiB、上限は他のキャッシュと同じくRAMの割合）。古いものから追い出す。
+- 重みのメモリはサーバーのものとして数え、読んだクエリには課金しない。
+- キャッシュにあっても、毎回 `position` と `tensor` の `SELECT` 権限を検査する。行ポリシーがあるテーブルは `ACCESS_DENIED`。
+
+### エラー
+
+| Engine | ClickHouse |
+|---|---|
+| グラフが不正、入力数・重みの数の不一致 | `BAD_ARGUMENTS` |
+| dtype、rank、shape不一致 | `BAD_ARGUMENTS` |
+| 添字が範囲外 | `ARGUMENT_OUT_OF_BOUND` |
+| その他 | 6節と同じ |
+
+## 8. Rustの組み込み
 
 - `contrib/tensor-engine`: Tensor Engineのソース。
 - `contrib/tensor-engine-cmake`: ClickHouseのRust workspaceのメンバー。`pcodec-cmake` と同じ構成。
 - CMake: `ENABLE_TENSOR_ENGINE`、ターゲット `ch_rust::tensor_engine`、マクロ `USE_TENSOR_ENGINE`。
-- `Tensor` 型は常にビルドされる。`matmul` は `USE_TENSOR_ENGINE` のときだけ登録される。
+- `Tensor` 型は常にビルドされる。`matmul` と `tensor_run` は `USE_TENSOR_ENGINE` のときだけ登録される。

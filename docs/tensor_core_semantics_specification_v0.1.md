@@ -374,6 +374,8 @@ int32_t te_model_load(const char *graph, uint64_t graph_len,
                       te_model **model, te_error *error);
 uint64_t te_model_input_count(const te_model *model);
 uint64_t te_model_output_count(const te_model *model);
+uint32_t te_model_input_dtype(const te_model *model, uint64_t index);
+uint32_t te_model_output_dtype(const te_model *model, uint64_t index);
 int32_t te_model_resolve(const te_model *model,
                          const te_descriptor *inputs, uint64_t input_count,
                          uint64_t rows,
@@ -396,6 +398,8 @@ void te_model_release(te_model *model);
     key-value cache is an input and an output. Several threads may use one
     model at once.
 -   `te_model_load` checks the graph and the types and sizes of the weights.
+-   Element types are known from the graph alone. Shapes need
+    `te_model_resolve`. A planner can thus determine column types first.
 -   Execution follows `TENSOR_IR_SPEC.md`, section 6. The other rules of 9.1
     for pointers, `byte_len`, `rows`, and errors apply here too.
 

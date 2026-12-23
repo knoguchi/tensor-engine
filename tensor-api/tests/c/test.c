@@ -47,6 +47,9 @@ static void test_model(void) {
           TE_OK);
     CHECK(te_model_input_count(model) == 1);
     CHECK(te_model_output_count(model) == 1);
+    CHECK(te_model_input_dtype(model, 0) == TE_FLOAT32);
+    CHECK(te_model_output_dtype(model, 0) == TE_FLOAT32);
+    CHECK(te_model_output_dtype(model, 1) == 0);
 
     input.descriptor = weight.descriptor;
     input.data = x;

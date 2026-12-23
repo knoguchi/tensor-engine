@@ -149,7 +149,7 @@ impl Builder<'_> {
         g.reshape(rotated, shape)
     }
 
-    /// Returns the result and the keys and values including the old ones.
+    /// Returns the result, and the keys and values of the new tokens.
     fn attention(
         &mut self,
         layer: usize,
@@ -186,6 +186,7 @@ impl Builder<'_> {
         };
         let (k, v) = (split_heads("k")?, split_heads("v")?);
         let k = self.rope(k, 3, angles)?;
+        let new = (k, v);
         let k = self.graph.concat(old.0, k, 1)?;
         let v = self.graph.concat(old.1, v, 1)?;
 
@@ -204,7 +205,7 @@ impl Builder<'_> {
         let mixed = g.transpose(mixed, [2, 0, 1, 3])?;
         let mixed = g.reshape(mixed, [Dim::Same(0), Dim::Infer])?;
         let result = g.matmul(mixed, self.weights[name("output").as_str()])?;
-        Ok((result, (k, v)))
+        Ok((result, new))
     }
 
     /// Mixture of experts. `x` is [tokens, embedding].
@@ -250,10 +251,11 @@ struct Angles {
 }
 
 /// Inputs: the weights in file order, tokens [n], cos and sin [n, head / 2,
-/// 1], mask [n, all tokens], position of the last token [1], and the keys
-/// and values of every layer, [kv_heads, old tokens, head].
+/// 1], mask [n, all tokens], position of the last token [1], and the cache
+/// [2 * layers, kv_heads, old tokens, head], with the keys and the values of
+/// every layer in turn.
 ///
-/// Outputs: the next token [1, 1], and the new keys and values.
+/// Outputs: the next token [1, 1], and the cache for all tokens.
 fn build(model: &Model) -> Result<Graph> {
     let mut graph = GraphBuilder::new();
     let weights = model
@@ -275,9 +277,7 @@ fn build(model: &Model) -> Result<Graph> {
     let (cos, sin) = (input(DType::Float32), input(DType::Float32));
     let mask = input(DType::Float32);
     let last = input(DType::UInt32);
-    let cache: Vec<_> = (0..model.size("layers"))
-        .map(|_| (input(DType::Float32), input(DType::Float32)))
-        .collect();
+    let cache = input(DType::Float32);
 
     let mut b = Builder {
         graph,
@@ -297,8 +297,14 @@ fn build(model: &Model) -> Result<Graph> {
     let x = b.graph.gather(embeddings, tokens, 1)?;
     let x = b.graph.transpose(x, [1, 0])?;
     let mut x = b.scale(x, model.parameter("embedding_scale"))?;
-    let mut outputs = Vec::new();
-    for (layer, old) in cache.into_iter().enumerate() {
+    let mut new_parts = Vec::new();
+    for layer in 0..model.size("layers") {
+        let mut part = |index| {
+            let part = b.graph.slice(cache, 0, index, 1)?;
+            b.graph
+                .reshape(part, [Dim::Same(1), Dim::Same(2), Dim::Same(3)])
+        };
+        let old = (part(2 * layer)?, part(2 * layer + 1)?);
         let h = b.rms_norm(x, &format!("blk.{layer}.attn_norm.weight"))?;
         let (h, new) = b.attention(layer, h, old, mask, &angles)?;
         let h = b.scale(h, residual_scale)?;
@@ -307,20 +313,34 @@ fn build(model: &Model) -> Result<Graph> {
         let h = b.experts(layer, h)?;
         let h = b.scale(h, residual_scale)?;
         x = b.graph.binary(Add, x, h)?;
-        outputs.extend([new.0, new.1]);
+        for part in [new.0, new.1] {
+            let dims = [Dim::Fixed(1), Dim::Same(0), Dim::Same(1), Dim::Same(2)];
+            new_parts.push(b.graph.reshape(part, dims)?);
+        }
     }
     let x = b.graph.gather(x, last, 0)?;
     let x = b.rms_norm(x, "output_norm.weight")?;
     // `logit_scale` divides all logits, which does not change the largest.
     let logits = b.graph.matmul(x, embeddings)?;
-    outputs.insert(0, b.graph.top_k_indices(logits, 1)?);
-    b.graph.finish(outputs)
+    let next = b.graph.top_k_indices(logits, 1)?;
+
+    // Joining neighbours copies each part only a few times.
+    while new_parts.len() > 1 {
+        new_parts = new_parts
+            .chunks(2)
+            .map(|parts| match *parts {
+                [first, second] => b.graph.concat(first, second, 0),
+                _ => Ok(parts[0]),
+            })
+            .collect::<Result<_>>()?;
+    }
+    let cache = b.graph.concat(cache, new_parts[0], 2)?;
+    b.graph.finish([next, cache])
 }
 
 struct Cache {
     tokens: usize,
-    /// Keys and values of every layer.
-    tensors: Vec<Vec<f32>>,
+    data: Vec<f32>,
 }
 
 fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(u32, Cache)> {
@@ -371,14 +391,12 @@ fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(
         ),
         input(&[n, all], DType::Float32, BufferView::from_slice(&mask)),
         input(&[1], DType::UInt32, BufferView::from_slice(&last)),
-    ]);
-    inputs.extend(cache.tensors.iter().map(|tensor| {
         input(
-            &[kv_heads, old, head],
+            &[2 * model.size("layers"), kv_heads, old, head],
             DType::Float32,
-            BufferView::from_slice(tensor),
-        )
-    }));
+            BufferView::from_slice(&cache.data),
+        ),
+    ]);
 
     let types: Vec<_> = inputs
         .iter()
@@ -386,10 +404,13 @@ fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(
         .collect();
     let resolved = graph.resolve(&types)?;
     let mut next = [0u32];
-    let mut tensors = vec![vec![0f32; kv_heads * all * head]; cache.tensors.len()];
-    let data = std::iter::once(MutableBufferView::from_slice(&mut next))
-        .chain(tensors.iter_mut().map(|x| MutableBufferView::from_slice(x)));
-    let mut outputs: Vec<_> = data
+    let mut data = vec![0f32; 2 * model.size("layers") * kv_heads * all * head];
+    let data_views = [
+        MutableBufferView::from_slice(&mut next),
+        MutableBufferView::from_slice(&mut data),
+    ];
+    let mut outputs: Vec<_> = data_views
+        .into_iter()
         .zip(resolved.output_descriptors())
         .map(|(data, descriptor)| TensorBatchOutput {
             descriptor: descriptor.clone(),
@@ -399,13 +420,7 @@ fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(
         .collect();
     execute(&resolved, &inputs, &mut outputs)?;
     drop(outputs);
-    Ok((
-        next[0],
-        Cache {
-            tokens: all,
-            tensors,
-        },
-    ))
+    Ok((next[0], Cache { tokens: all, data }))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -421,7 +436,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::write(format!("{directory}/graph.txt"), graph.to_string())?;
     let mut cache = Cache {
         tokens: 0,
-        tensors: vec![Vec::new(); 2 * model.size("layers")],
+        data: Vec::new(),
     };
     let mut result = Vec::new();
     let mut times = Vec::new();

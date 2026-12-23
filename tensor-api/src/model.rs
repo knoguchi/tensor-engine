@@ -6,7 +6,7 @@ use std::slice;
 use tensor_core::{
     BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
-use tensor_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph};
+use tensor_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph, ValueId};
 use tensor_runtime::execute;
 
 use crate::{
@@ -193,6 +193,47 @@ pub unsafe extern "C" fn te_model_input_count(model: *const te_model) -> u64 {
 pub unsafe extern "C" fn te_model_output_count(model: *const te_model) -> u64 {
     // SAFETY: guaranteed by the caller.
     unsafe { model.as_ref() }.map_or(0, |model| model.graph.outputs().len() as u64)
+}
+
+/// Returns the element type of an input, or 0 if there is none.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_input_dtype(model: *const te_model, index: u64) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    let Some(model) = (unsafe { model.as_ref() }) else {
+        return 0;
+    };
+    let inputs = model.graph.inputs().iter();
+    let mut inputs = inputs.filter(|&&id| model.graph.cardinality(id) == Cardinality::PerRow);
+    dtype(
+        model,
+        usize::try_from(index).ok().and_then(|i| inputs.nth(i)),
+    )
+}
+
+/// Returns the element type of an output, or 0 if there is none.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_output_dtype(model: *const te_model, index: u64) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    let Some(model) = (unsafe { model.as_ref() }) else {
+        return 0;
+    };
+    let outputs = model.graph.outputs();
+    dtype(
+        model,
+        usize::try_from(index).ok().and_then(|i| outputs.get(i)),
+    )
+}
+
+fn dtype(model: &te_model, id: Option<&ValueId>) -> u32 {
+    id.map_or(0, |&id| model.graph.value_type(id).dtype as u32)
 }
 
 /// Determines the output types and sizes of [`te_model_execute`].
