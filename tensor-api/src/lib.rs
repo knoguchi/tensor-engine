@@ -1,0 +1,313 @@
+//! C ABI of the Tensor Engine.
+//!
+//! Defined in `docs/tensor_core_semantics_specification_v0.1.md`, section 9.
+//! Keep this file in step with `include/tensor_engine.h`.
+
+// The names match the C header.
+#![allow(non_camel_case_types)]
+
+use std::any::Any;
+use std::ffi::{c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::slice;
+
+use tensor_backend_cpu::matmul;
+use tensor_core::{
+    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError, infer_matmul,
+};
+
+pub const TE_ABI_VERSION: u32 = 1;
+pub const TE_OK: i32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct te_descriptor {
+    pub dtype: u32,
+    pub rank: u32,
+    pub shape: *const u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct te_batch {
+    pub descriptor: te_descriptor,
+    pub data: *const c_void,
+    pub byte_len: u64,
+    pub rows: u64,
+    pub is_constant: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct te_batch_output {
+    pub descriptor: te_descriptor,
+    pub data: *mut c_void,
+    pub byte_len: u64,
+    pub rows: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct te_matmul_result {
+    pub dtype: u32,
+    pub rank: u32,
+    pub shape: [u64; 2],
+    pub byte_len: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct te_error {
+    pub message: [c_char; 256],
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn te_abi_version() -> u32 {
+    TE_ABI_VERSION
+}
+
+/// Determines the output type and size of [`te_matmul`] without data.
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for its type for the whole call:
+///
+/// - `shape` points to `rank` readable values.
+/// - `result` and `error` point to writable memory, possibly uninitialized,
+///   that nothing else accesses during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_matmul_resolve(
+    lhs: *const te_descriptor,
+    rhs: *const te_descriptor,
+    rows: u64,
+    result: *mut te_matmul_result,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        // SAFETY: the caller guarantees that non-null pointers are valid.
+        let (lhs, rhs) = unsafe { (lhs.as_ref(), rhs.as_ref()) };
+        let (Some(lhs), Some(rhs), false) = (lhs, rhs, result.is_null()) else {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "lhs, rhs, or result is null",
+            ));
+        };
+        // SAFETY: the caller guarantees the shape pointers.
+        let (lhs, rhs) = unsafe { (descriptor(lhs)?, descriptor(rhs)?) };
+        let output = infer_matmul(&lhs, &rhs)?;
+        let mut shape = [0; 2];
+        for (to, &dim) in shape.iter_mut().zip(&output.shape) {
+            *to = dim as u64;
+        }
+        let value = te_matmul_result {
+            dtype: output.dtype as u32,
+            rank: output.rank() as u32,
+            shape,
+            byte_len: output.byte_size(size(rows)?)? as u64,
+        };
+        // SAFETY: not null, and guaranteed by the caller to be writable.
+        unsafe { result.write(value) };
+        Ok(())
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Multiplies each row of `lhs` by the matching row of `rhs`.
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for its type for the whole call:
+///
+/// - `shape` points to `rank` readable values.
+/// - Input `data` points to `byte_len` initialized bytes that nothing
+///   modifies during the call.
+/// - Output `data` points to `byte_len` writable bytes, possibly
+///   uninitialized, that nothing else accesses during the call.
+/// - `error` points to writable memory, possibly uninitialized, that nothing
+///   else accesses during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_matmul(
+    lhs: *const te_batch,
+    rhs: *const te_batch,
+    output: *const te_batch_output,
+    error: *mut te_error,
+) -> i32 {
+    let result = catch(|| {
+        // SAFETY: the caller guarantees that non-null pointers are valid.
+        let (lhs, rhs, output) = unsafe { (lhs.as_ref(), rhs.as_ref(), output.as_ref()) };
+        let (Some(lhs), Some(rhs), Some(output)) = (lhs, rhs, output) else {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "lhs, rhs, or output is null",
+            ));
+        };
+        // SAFETY: the caller guarantees the shape and data pointers.
+        let (lhs, rhs, mut output) = unsafe { (input(lhs)?, input(rhs)?, output_batch(output)?) };
+        matmul(&lhs, &rhs, &mut output)
+    });
+
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&result, error) }
+}
+
+/// Sets the message and returns the code.
+///
+/// # Safety
+///
+/// `error` must be null or valid for writes. It may be uninitialized.
+unsafe fn report(result: &Result<(), TensorError>, error: *mut te_error) -> i32 {
+    let (code, message) = match result {
+        Ok(()) => (TE_OK, ""),
+        Err(e) => (e.code() as i32, e.message()),
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { write_message(error, message) };
+    code
+}
+
+/// Turns a panic into an `Internal` error, so that it cannot cross the ABI.
+fn catch(f: impl FnOnce() -> Result<(), TensorError>) -> Result<(), TensorError> {
+    // Unwind safety: on failure the caller discards all results, which are the
+    // only state that `f` changes.
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        Err(TensorError::new(
+            ErrorCode::Internal,
+            format!("panic: {}", panic_message(&*payload)),
+        ))
+    })
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message
+    } else {
+        "unknown cause"
+    }
+}
+
+/// # Safety
+///
+/// `batch.descriptor.shape` and `batch.data` must be null or as described
+/// for [`te_matmul`], for all of `'a`.
+unsafe fn input<'a>(batch: &te_batch) -> Result<TensorBatch<'a>, TensorError> {
+    Ok(TensorBatch {
+        // SAFETY: guaranteed by the caller.
+        descriptor: unsafe { descriptor(&batch.descriptor)? },
+        // SAFETY: guaranteed by the caller.
+        data: unsafe { BufferView::from_raw_parts(batch.data.cast(), size(batch.byte_len)?) },
+        rows: size(batch.rows)?,
+        is_constant: batch.is_constant != 0,
+    })
+}
+
+/// # Safety
+///
+/// `batch.descriptor.shape` and `batch.data` must be null or as described
+/// for [`te_matmul`], for all of `'a`.
+unsafe fn output_batch<'a>(batch: &te_batch_output) -> Result<TensorBatchOutput<'a>, TensorError> {
+    Ok(TensorBatchOutput {
+        // SAFETY: guaranteed by the caller.
+        descriptor: unsafe { descriptor(&batch.descriptor)? },
+        // SAFETY: guaranteed by the caller.
+        data: unsafe {
+            MutableBufferView::from_raw_parts(batch.data.cast(), size(batch.byte_len)?)
+        },
+        rows: size(batch.rows)?,
+    })
+}
+
+/// # Safety
+///
+/// `raw.shape` must be null or point to `raw.rank` readable values.
+unsafe fn descriptor(raw: &te_descriptor) -> Result<TensorDescriptor, TensorError> {
+    let dtype = DType::try_from(raw.dtype)?;
+    let shape = if raw.rank == 0 {
+        &[]
+    } else if raw.shape.is_null() {
+        return Err(TensorError::new(
+            ErrorCode::InvalidBuffer,
+            format!("shape of rank {} is null", raw.rank),
+        ));
+    } else {
+        // SAFETY: not null, and guaranteed by the caller to hold `rank`
+        // values.
+        unsafe { slice::from_raw_parts(raw.shape, size(raw.rank.into())?) }
+    };
+    let shape = shape
+        .iter()
+        .map(|&dim| size(dim))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TensorDescriptor::new(dtype, shape))
+}
+
+fn size(value: u64) -> Result<usize, TensorError> {
+    usize::try_from(value).map_err(|_| {
+        TensorError::new(
+            ErrorCode::SizeOverflow,
+            format!("{value} does not fit in usize"),
+        )
+    })
+}
+
+/// Writes `message`, cut at a character boundary if it is too long.
+///
+/// # Safety
+///
+/// `error` must be null or valid for writes. It may be uninitialized.
+unsafe fn write_message(error: *mut te_error, message: &str) {
+    if error.is_null() {
+        return;
+    }
+    let mut buffer = [0 as c_char; 256];
+    let end = message.floor_char_boundary(buffer.len() - 1);
+    for (to, &from) in buffer.iter_mut().zip(&message.as_bytes()[..end]) {
+        *to = from as c_char;
+    }
+    // SAFETY: not null, and guaranteed by the caller to be writable.
+    unsafe { error.write(te_error { message: buffer }) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+    use std::mem::MaybeUninit;
+
+    use super::*;
+
+    #[test]
+    fn panics_become_internal_errors() {
+        for panic in [
+            (|| panic!("fixed")) as fn() -> Result<(), TensorError>,
+            || panic!("{}", "formatted"),
+        ] {
+            let error = catch(panic).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::Internal);
+            assert!(error.message().starts_with("panic: f"));
+        }
+    }
+
+    #[test]
+    fn long_messages_are_cut_between_characters() {
+        let written = |message: &str| {
+            let mut error = MaybeUninit::uninit();
+            // SAFETY: `error` is writable.
+            unsafe { write_message(error.as_mut_ptr(), message) };
+            // SAFETY: `write_message` initialized the whole struct.
+            let error = unsafe { error.assume_init() };
+            // SAFETY: `write_message` always adds a terminator.
+            let text = unsafe { CStr::from_ptr(error.message.as_ptr()) };
+            text.to_str().unwrap().to_owned()
+        };
+        assert_eq!(written("short"), "short");
+        assert_eq!(written(&"x".repeat(255)), "x".repeat(255));
+        assert_eq!(written(&"x".repeat(256)), "x".repeat(255));
+        // 3-byte characters: 255 = 85 * 3, then shifted by one byte.
+        assert_eq!(written(&"行".repeat(100)), "行".repeat(85));
+        let shifted = format!("x{}", "行".repeat(100));
+        assert_eq!(written(&shifted), format!("x{}", "行".repeat(84)));
+    }
+}

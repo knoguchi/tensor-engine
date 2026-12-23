@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "tensor-core",
+    "tensor-ir",
+    "tensor-backend-cpu",
+    "tensor-runtime",
+    "tensor-api",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"

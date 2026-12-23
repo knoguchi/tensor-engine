@@ -1,0 +1,12 @@
+[package]
+name = "tensor-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tensor-core = { path = "../tensor-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "tensor-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "tensor_engine"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tensor-backend-cpu = { path = "../tensor-backend-cpu" }
+tensor-core = { path = "../tensor-core" }
+
+[lints]
+workspace = true
