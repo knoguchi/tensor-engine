@@ -2,13 +2,15 @@
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+mod int8;
 pub mod ops;
+mod q8;
 
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 use tensor_core::{
-    DType, Element, ErrorCode, MatmulDims, TensorBatch, TensorBatchOutput, TensorError,
+    DType, Element, ErrorCode, MatmulDims, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
     validate_matmul,
 };
 
@@ -23,13 +25,40 @@ pub fn matmul(
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     let dims = validate_matmul(lhs, rhs, output)?;
-    match output.descriptor.dtype {
-        DType::Float32 => run::<f32>(lhs, rhs, output, dims),
-        DType::Float64 => run::<f64>(lhs, rhs, output, dims),
-        other => Err(TensorError::new(
+    match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
+        (DType::Float32, DType::Float32) => run::<f32, f32>(lhs, rhs, output, dims),
+        (DType::Float32, DType::Int8) => run::<f32, i8>(lhs, rhs, output, dims),
+        (DType::Float32, DType::Q8_0) => run::<f32, Q8Block>(lhs, rhs, output, dims),
+        (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, output, dims),
+        (lhs, rhs) => Err(TensorError::new(
             ErrorCode::UnsupportedDType,
-            format!("matmul does not support {other:?}"),
+            format!("matmul does not support {lhs:?} and {rhs:?}"),
         )),
+    }
+}
+
+/// What the right operand of a product of `T` is stored as. Its type decides
+/// how the product is computed.
+trait Matrix<T>: Element {
+    /// Dense `[_, n] × [n, m]`. Initializes all of `out`. `m` must not be 0.
+    fn multiply(a: &[T], b: &[Self], out: &mut [MaybeUninit<T>], n: usize, m: usize);
+}
+
+impl<T: Float> Matrix<T> for T {
+    fn multiply(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
+        kernel(a, b, out, n, m);
+    }
+}
+
+impl Matrix<f32> for i8 {
+    fn multiply(a: &[f32], b: &[i8], out: &mut [MaybeUninit<f32>], n: usize, m: usize) {
+        int8::multiply(a, b, out, n, m);
+    }
+}
+
+impl Matrix<f32> for Q8Block {
+    fn multiply(a: &[f32], b: &[Q8Block], out: &mut [MaybeUninit<f32>], n: usize, m: usize) {
+        q8::multiply(a, b, out, n, m);
     }
 }
 
@@ -106,7 +135,7 @@ macro_rules! impl_float {
 }
 impl_float!(f32 => float32, f64 => float64);
 
-fn run<T: Float>(
+fn run<T: Float, M: Matrix<T>>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
@@ -114,7 +143,7 @@ fn run<T: Float>(
 ) -> Result<(), TensorError> {
     let rows = output.rows;
     let a = lhs.data.as_slice::<T>()?;
-    let b = rhs.data.as_slice::<T>()?;
+    let b = rhs.data.as_slice::<M>()?;
     // SAFETY: only initialized values are written below.
     let out = unsafe { output.data.as_uninit_slice::<T>()? };
     if out.is_empty() {
@@ -124,13 +153,13 @@ fn run<T: Float>(
     // Lengths of one row. These cannot overflow: the output is not empty, so
     // `k`, `m`, and `rows` are not 0, and validation checked the products.
     let MatmulDims { k, n, m } = dims;
-    let (a_len, b_len, out_len) = (k * n, n * m, k * m);
+    let (a_len, b_len, out_len) = (k * n, n / M::LEN * m, k * m);
 
     match (lhs.is_constant, rhs.is_constant) {
         // Stacking the left rows gives one [rows * k, n] × [n, m] product.
-        (false, true) => kernel(a, b, out, n, m),
+        (false, true) => M::multiply(a, b, out, n, m),
         (true, true) => {
-            kernel(a, b, &mut out[..out_len], n, m);
+            M::multiply(a, b, &mut out[..out_len], n, m);
             for row in 1..rows {
                 out.copy_within(..out_len, row * out_len);
             }
@@ -138,7 +167,7 @@ fn run<T: Float>(
         (lhs_constant, false) => {
             for row in 0..rows {
                 let a_start = if lhs_constant { 0 } else { row * a_len };
-                kernel(
+                M::multiply(
                     &a[a_start..a_start + a_len],
                     &b[row * b_len..(row + 1) * b_len],
                     &mut out[row * out_len..(row + 1) * out_len],

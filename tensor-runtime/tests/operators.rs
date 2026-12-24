@@ -94,7 +94,7 @@ fn run(graph: &Graph, operands: &[Operand], rows: usize) -> Result<Vec<Data>, Te
     let mut results: Vec<_> = resolved
         .output_descriptors()
         .iter()
-        .map(|ty| Data::new(ty.dtype, ty.byte_size(rows).unwrap() / ty.dtype.size()))
+        .map(|ty| Data::new(ty.dtype, ty.byte_size(rows).unwrap() / ty.dtype.block().1))
         .collect();
     let mut outputs: Vec<_> = results
         .iter_mut()
@@ -371,4 +371,41 @@ fn invalid_operands_are_rejected_when_the_graph_is_built() {
         &[(Float32, &[2]), (UInt32, &[1])],
         "gather 1",
     );
+}
+
+/// Slices of the first axis are used in place when there is one row.
+#[test]
+fn slices_of_slices() {
+    let mut builder = GraphBuilder::new();
+    let x = builder.input(unknown(Float32), PerRow);
+    // [3, 2, 2] -> [1, 2, 2] -> [2, 2] -> [1, 2]
+    let matrix = builder.slice(x, 0, 1, 1).unwrap();
+    let matrix = builder
+        .reshape(matrix, [Dim::Same(1), Dim::Same(2)])
+        .unwrap();
+    let vector = builder.slice(matrix, 0, 1, 1).unwrap();
+    // The second axis can be sliced in place too, now that the first is 1.
+    let element = builder.slice(vector, 1, 1, 1).unwrap();
+    let sum = builder.binary(BinaryOp::Add, matrix, element).unwrap();
+    let graph = builder.finish([matrix, vector, element, sum]).unwrap();
+    for rows in [1, 2] {
+        let data = (0..12 * rows).map(|i| i as f32).collect();
+        let x = operand::<f32>(&[3, 2, 2], Data::F32(data), false);
+        let results = run(&graph, &[x], rows).unwrap();
+        let expect = |of_row: &dyn Fn(f32) -> Vec<f32>| {
+            Data::F32(
+                (0..rows)
+                    .flat_map(|row| of_row(12.0 * row as f32))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            results[0],
+            expect(&|r| vec![r + 4.0, r + 5.0, r + 6.0, r + 7.0])
+        );
+        assert_eq!(results[1], expect(&|r| vec![r + 6.0, r + 7.0]));
+        assert_eq!(results[2], expect(&|r| vec![r + 7.0]));
+        let sums = |r: f32| [4.0, 5.0, 6.0, 7.0].map(|x| r + x + r + 7.0).to_vec();
+        assert_eq!(results[3], expect(&sums));
+    }
 }

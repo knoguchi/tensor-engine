@@ -11,6 +11,7 @@ use tensor_engine::{
 
 const FLOAT32: u32 = 1;
 const FLOAT64: u32 = 2;
+const Q8_0: u32 = 4;
 
 fn descriptor(dtype: u32, shape: &[u64]) -> te_descriptor {
     te_descriptor {
@@ -126,6 +127,28 @@ fn resolve_errors_have_the_specified_codes() {
 #[test]
 fn version_matches() {
     assert_eq!(te_abi_version(), TE_ABI_VERSION);
+}
+
+/// The blocks are bytes, which need not be aligned.
+#[test]
+fn multiplies_by_blocks_of_8_bit_numbers() {
+    // An unused byte, the scale 0.5, and the numbers -16 to 15.
+    let mut bytes = vec![0u8, 0x00, 0x38];
+    bytes.extend((-16i8..16).map(|x| x as u8));
+    let ones = [1.0f32; 32];
+    let mut out = [0.0f32; 1];
+    let result = call(
+        &batch(FLOAT32, &[32], &ones, 1, 0),
+        &batch(Q8_0, &[32, 1], &bytes[1..], 1, 1),
+        &output(FLOAT32, &[1], &mut out, 1),
+    );
+    assert_eq!(result, (0, String::new()));
+    assert_eq!(out, [-8.0]);
+
+    let vector = descriptor(FLOAT32, &[33]);
+    assert_eq!(resolve(&vector, &descriptor(Q8_0, &[33, 1]), 1), Err(4));
+    let vector = descriptor(FLOAT64, &[32]);
+    assert_eq!(resolve(&vector, &descriptor(Q8_0, &[32, 1]), 1), Err(2));
 }
 
 #[test]

@@ -10,10 +10,6 @@ use crate::{BinaryOp, Cardinality, Dim, Node, TensorType, UnaryOp};
 pub struct ValueId(usize);
 
 impl ValueId {
-    pub(crate) fn new(index: usize) -> Self {
-        Self(index)
-    }
-
     pub fn index(self) -> usize {
         self.0
     }
@@ -132,6 +128,10 @@ impl GraphBuilder {
         })
     }
 
+    pub fn dequantize(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::Dequantize { input })
+    }
+
     pub fn top_k_values(&mut self, input: ValueId, k: usize) -> Result<ValueId, TensorError> {
         self.operator(Node::TopKValues { input, k })
     }
@@ -202,6 +202,10 @@ impl GraphBuilder {
             cardinality,
         });
         ValueId(self.values.len() - 1)
+    }
+
+    pub(crate) fn dtype(&self, id: ValueId) -> Result<DType, TensorError> {
+        self.get(id).map(|value| value.ty.dtype)
     }
 
     fn get(&self, id: ValueId) -> Result<&Value, TensorError> {

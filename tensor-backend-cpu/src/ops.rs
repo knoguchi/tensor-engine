@@ -6,9 +6,11 @@
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
-use tensor_core::{DType, Element, ErrorCode, TensorBatch, TensorBatchOutput, TensorError};
+use tensor_core::{
+    DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
+};
 
-use crate::{Float, kernel};
+use crate::{Float, Matrix};
 
 /// Calls a function generic over the element type of a floating-point dtype.
 macro_rules! dispatch_float {
@@ -25,6 +27,7 @@ macro_rules! dispatch {
     ($dtype:expr, $function:ident($($argument:expr),*)) => {
         match $dtype {
             DType::UInt32 => $function::<u32>($($argument),*),
+            DType::Int8 => $function::<i8>($($argument),*),
             other => dispatch_float!(other, $function($($argument),*)),
         }
     };
@@ -49,7 +52,7 @@ impl<'a, T: Element> Rows<'a, T> {
         batch.check("operand")?;
         Ok(Self {
             elements: batch.data.as_slice()?,
-            len: count(&batch.descriptor.shape),
+            len: count(&batch.descriptor.shape) / T::LEN,
             is_constant: batch.is_constant,
         })
     }
@@ -66,7 +69,7 @@ fn for_each_row<T: Element>(
     mut write: impl FnMut(usize, &mut [MaybeUninit<T>]) -> Result<(), TensorError>,
 ) -> Result<(), TensorError> {
     output.check("output")?;
-    let len = count(&output.descriptor.shape);
+    let len = count(&output.descriptor.shape) / T::LEN;
     if len == 0 {
         return Ok(());
     }
@@ -170,7 +173,10 @@ pub fn copy_all(
             Ok(())
         })
     }
-    dispatch!(output.descriptor.dtype, run(input, output))
+    match output.descriptor.dtype {
+        DType::Q8_0 => run::<Q8Block>(input, output),
+        other => dispatch!(other, run(input, output)),
+    }
 }
 
 macro_rules! unary {
@@ -448,21 +454,35 @@ pub fn transpose(
             .map(|&axis| input_strides[axis])
             .collect();
 
-        // Trailing axes that stay in place are copied as one block.
+        // Trailing axes that stay in place are copied as one block. The last
+        // axis that moves is a loop of its own.
         let moved = permutation
             .iter()
             .enumerate()
             .rposition(|(axis, &from)| axis != from)
             .map_or(0, |last| last + 1);
         let block = count(&shape[moved..]);
-        let outer = output.descriptor.shape[..moved].to_vec();
+        let outer = moved.saturating_sub(1);
+        let (len, stride) = match moved {
+            0 => (1, 0),
+            _ => (permuted[outer], strides[outer]),
+        };
         let input = Rows::<T>::new(input)?;
         for_each_row(output, |row, out| {
             let input = input.row(row);
-            let mut blocks = out.chunks_exact_mut(block);
-            for_each_position(&outer, [&strides[..moved]], |[offset]| {
-                if let Some(out) = blocks.next() {
-                    copy(&input[offset..][..block], out);
+            let mut parts = out.chunks_exact_mut(len * block);
+            for_each_position(&permuted[..outer], [&strides[..outer]], |[offset]| {
+                let Some(out) = parts.next() else { return };
+                if block == 1 {
+                    // Single elements, for which `copy` is slow.
+                    let input = input[offset..].iter().step_by(stride.max(1));
+                    for (y, &x) in out.iter_mut().zip(input) {
+                        y.write(x);
+                    }
+                    return;
+                }
+                for (i, out) in out.chunks_exact_mut(block).enumerate() {
+                    copy(&input[offset + i * stride..][..block], out);
                 }
             });
             Ok(())
@@ -507,7 +527,17 @@ pub fn gather(
             &shape[axis + 1..],
         ];
         assert_shape(output, &selected.concat());
-        let (_, len, inner) = split(shape, axis);
+        // Matrices of blocks are stored column by column. Of those, only
+        // whole matrices or columns can be selected.
+        let (_, len, inner) = if T::LEN == 1 {
+            split(shape, axis)
+        } else if axis == shape.len() - 1 {
+            (1, shape[axis], shape[axis - 1] / T::LEN)
+        } else {
+            assert!(axis < shape.len() - 2);
+            let (outer, len, inner) = split(shape, axis);
+            (outer, len, inner / T::LEN)
+        };
         let input = Rows::<T>::new(input)?;
         let indices = Rows::<u32>::new(indices)?;
         for_each_row(output, |row, out| {
@@ -522,7 +552,46 @@ pub fn gather(
         })
     }
     check_indices(indices, input.descriptor.shape[axis])?;
-    dispatch!(output.descriptor.dtype, run(input, indices, axis, output))
+    match output.descriptor.dtype {
+        DType::Q8_0 => run::<Q8Block>(input, indices, axis, output),
+        other => dispatch!(other, run(input, indices, axis, output)),
+    }
+}
+
+/// The elements of an 8-bit tensor as `Float32`, row-major.
+pub fn dequantize(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    assert_shape(output, &input.descriptor.shape);
+    if input.descriptor.dtype == DType::Int8 {
+        let input = Rows::<i8>::new(input)?;
+        return for_each_row(output, |row, out| {
+            for (y, &x) in out.iter_mut().zip(input.row(row)) {
+                y.write(f32::from(x));
+            }
+            Ok(())
+        });
+    }
+    let [.., n, m] = input.descriptor.shape[..] else {
+        return Err(unsupported(input.descriptor.dtype));
+    };
+    let input = Rows::<Q8Block>::new(input)?;
+    for_each_row(output, |row, out| {
+        let matrices = input.row(row).chunks_exact(n / Q8Block::LEN * m);
+        for (blocks, out) in matrices.zip(out.chunks_exact_mut(n * m)) {
+            for (column, blocks) in blocks.chunks_exact(n / Q8Block::LEN).enumerate() {
+                let elements = blocks.iter().flat_map(|block| {
+                    let scale = block.scale();
+                    block.values.iter().map(move |&x| scale * f32::from(x))
+                });
+                for (y, x) in out[column..].iter_mut().step_by(m).zip(elements) {
+                    y.write(x);
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The largest elements along the last axis, as many as the output has.
@@ -611,7 +680,7 @@ pub fn matmul_nd(
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float>(
+    fn run<T: Float, M: Matrix<T>>(
         lhs: &TensorBatch<'_>,
         rhs: &TensorBatch<'_>,
         selection: Option<&TensorBatch<'_>>,
@@ -632,12 +701,12 @@ pub fn matmul_nd(
             assert_eq!(rhs.descriptor.rank(), 3);
             check_indices(indices, rhs.descriptor.shape[0])?;
         }
-        let (lhs_len, rhs_len) = (count(lhs_matrix), count(rhs_matrix));
+        let (lhs_len, rhs_len) = (count(lhs_matrix), count(rhs_matrix) / M::LEN);
         let lhs_strides = broadcast_strides(lhs_batch, batch_rank);
         let rhs_strides = broadcast_strides(rhs_batch, batch_rank);
 
         let lhs = Rows::<T>::new(lhs)?;
-        let rhs = Rows::<T>::new(rhs)?;
+        let rhs = Rows::<M>::new(rhs)?;
         let selection = selection.map(Rows::<u32>::new).transpose()?;
         for_each_row(output, |row, out| {
             let (a, b) = (lhs.row(row), rhs.row(row));
@@ -647,11 +716,17 @@ pub fn matmul_nd(
                 let j = selection.map_or(j, |indices| indices[j] as usize);
                 if let Some(out) = results.next() {
                     let (a, b) = (&a[i * lhs_len..][..lhs_len], &b[j * rhs_len..][..rhs_len]);
-                    kernel(a, b, out, n, m);
+                    M::multiply(a, b, out, n, m);
                 }
             });
             Ok(())
         })
     }
-    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, selection, output))
+    match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
+        (DType::Float32, DType::Float32) => run::<f32, f32>(lhs, rhs, selection, output),
+        (DType::Float32, DType::Int8) => run::<f32, i8>(lhs, rhs, selection, output),
+        (DType::Float32, DType::Q8_0) => run::<f32, Q8Block>(lhs, rhs, selection, output),
+        (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, selection, output),
+        (_, other) => Err(unsupported(other)),
+    }
 }

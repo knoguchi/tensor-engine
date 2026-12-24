@@ -13,6 +13,6 @@ mod matmul;
 pub use batch::{TensorBatch, TensorBatchOutput};
 pub use buffer::{BufferView, MutableBufferView};
 pub use descriptor::TensorDescriptor;
-pub use dtype::{DType, Element};
+pub use dtype::{DType, Element, Q8Block};
 pub use error::{ErrorCode, TensorError};
-pub use matmul::{MatmulDims, infer_matmul, validate_matmul};
+pub use matmul::{MatmulDims, infer_matmul, infer_matmul_dtype, validate_matmul};

@@ -1,6 +1,8 @@
 //! Result types of the operators.
 
-use tensor_core::{DType, ErrorCode, TensorDescriptor, TensorError, infer_matmul};
+use tensor_core::{
+    DType, ErrorCode, TensorDescriptor, TensorError, infer_matmul, infer_matmul_dtype,
+};
 
 use crate::{Dim, MAX_RANK, Node, ShapeConstraint, TensorType};
 
@@ -18,7 +20,10 @@ pub(crate) fn infer_type(node: &Node, operands: &[&TensorType]) -> Result<Tensor
         })
         .collect();
     let shape = match fixed {
-        Some(shapes) => ShapeConstraint::Fixed(infer_shape(node, &shapes)?),
+        Some(shapes) => {
+            check_selection(node, dtype, &shapes)?;
+            ShapeConstraint::Fixed(infer_shape(node, &shapes)?)
+        }
         None => {
             if let Node::MatMul { .. } = node {
                 check_known_rank("left", operands[0], 1)?;
@@ -37,10 +42,26 @@ pub(crate) fn infer_descriptor(
 ) -> Result<TensorDescriptor, TensorError> {
     let dtypes: Vec<_> = operands.iter().map(|ty| ty.dtype).collect();
     let shapes: Vec<_> = operands.iter().map(|ty| ty.shape.as_slice()).collect();
-    Ok(TensorDescriptor::new(
-        infer_dtype(node, &dtypes)?,
-        infer_shape(node, &shapes)?,
-    ))
+    let dtype = infer_dtype(node, &dtypes)?;
+    check_selection(node, dtype, &shapes)?;
+    Ok(TensorDescriptor::new(dtype, infer_shape(node, &shapes)?))
+}
+
+/// `gather` from `Q8_0` must keep the columns, which consist of blocks: it
+/// selects whole matrices, or columns with a list of indices.
+fn check_selection(node: &Node, dtype: DType, operands: &[&[usize]]) -> Result<(), TensorError> {
+    match *node {
+        Node::Gather { axis, .. } if dtype == DType::Q8_0 => {
+            match (operands[0].len().checked_sub(axis), operands[1].len()) {
+                (Some(3..), _) | (Some(1), 1) => Ok(()),
+                _ => Err(TensorError::new(
+                    ErrorCode::ShapeMismatch,
+                    format!("{node:?} of {dtype:?} with shapes {operands:?}"),
+                )),
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
@@ -54,9 +75,14 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
             ))
         }
     };
+    let plain = |dtype: DType| match dtype {
+        DType::UInt32 | DType::Int8 => Ok(dtype),
+        _ => float(dtype),
+    };
     match node {
         Node::Scalar { dtype, .. } => float(*dtype),
-        Node::MatMul { .. } | Node::Binary { .. } | Node::Concat { .. } => {
+        Node::MatMul { .. } => infer_matmul_dtype(operands[0], operands[1]),
+        Node::Binary { .. } | Node::Concat { .. } => {
             if operands[0] != operands[1] {
                 return Err(TensorError::new(
                     ErrorCode::DTypeMismatch,
@@ -64,7 +90,7 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
                 ));
             }
             match node {
-                Node::Concat { .. } => Ok(operands[0]),
+                Node::Concat { .. } => plain(operands[0]),
                 _ => float(operands[0]),
             }
         }
@@ -73,7 +99,14 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
         | Node::Softmax { .. }
         | Node::TopKValues { .. } => float(operands[0]),
         Node::TopKIndices { .. } => float(operands[0]).map(|_| DType::UInt32),
-        Node::Slice { .. } | Node::Reshape { .. } | Node::Transpose { .. } => Ok(operands[0]),
+        Node::Slice { .. } | Node::Reshape { .. } | Node::Transpose { .. } => plain(operands[0]),
+        Node::Dequantize { .. } => match operands[0] {
+            DType::Int8 | DType::Q8_0 => Ok(DType::Float32),
+            other => Err(TensorError::new(
+                ErrorCode::UnsupportedDType,
+                format!("{node:?} of {other:?}"),
+            )),
+        },
         Node::Gather { .. } => {
             if operands[1] != DType::UInt32 {
                 return Err(TensorError::new(
@@ -112,7 +145,7 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
     match node {
         Node::Input { .. } | Node::Scalar { .. } => Ok(Vec::new()),
         Node::MatMul { .. } => infer_matmul_shape(operands[0], operands[1]),
-        Node::Unary { .. } => Ok(operands[0].to_vec()),
+        Node::Unary { .. } | Node::Dequantize { .. } => Ok(operands[0].to_vec()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]).ok_or_else(mismatch),
         Node::ReduceSum { axis, .. } => {
             let mut shape = operands[0].to_vec();
