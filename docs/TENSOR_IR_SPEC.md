@@ -31,17 +31,17 @@ the engine validates and executes it.
 
 ## 2. Crates
 
-  Crate                Contents                       Depends on
-  -------------------- ------------------------------ ----------------------
-  `tensor-ir`          Types, graph, builder,         `tensor-core`
-                       static checks, `resolve`
-  `tensor-runtime`     `execute`                      `tensor-core`,
-                                                      `tensor-ir`,
-                                                      `tensor-backend-cpu`
+  Crate                    Contents                       Depends on
+  ------------------------ ------------------------------ -------------------------
+  `tensor-engine-ir`       Types, graph, builder,         `tensor-engine-core`
+                           static checks, `resolve`
+  `tensor-engine-runtime`  `execute`                      `tensor-engine-core`,
+                                                          `tensor-engine-ir`,
+                                                          `tensor-engine-cpu`
 
-**[D]** `tensor-ir` must not depend on a backend.
+**[D]** `tensor-engine-ir` must not depend on a backend.
 
-**[R]** `tensor-runtime` calls `tensor_backend_cpu::matmul` directly. A
+**[R]** `tensor-engine-runtime` calls `tensor_engine_cpu::matmul` directly. A
 backend trait is introduced together with the second backend.
 
 **[D]** The existing `matmul` and `validate_matmul` APIs do not change.
@@ -438,10 +438,10 @@ The implementation is complete when tests show, for `Float32` and
     above, with the output left unwritten.
 11. One graph executed from several threads.
 12. Every operator of section 5 gives the results of NumPy, with constant
-    and per-row operands (`tensor-runtime/tests/numpy`).
-13. A complete language model, `tensor-runtime/examples/granite`, generates
+    and per-row operands (`tensor-engine-runtime/tests/numpy`).
+13. A complete language model, `tensor-engine-runtime/examples/granite`, generates
     the tokens of the NumPy reference implementation, from Rust and from C
-    (`tensor-api/examples/granite.c`).
+    (`tensor-engine/examples/granite.c`).
 14. The text form of every operator gives the same graph again.
 
 These commands must pass without warnings:

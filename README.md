@@ -20,8 +20,8 @@ Early development; the API may change. Currently implemented:
 
 - `matmul` for `[n] × [n, m]` and `[k, n] × [n, m]`
 - graphs of generic operators, enough for a complete language model
-  ([Rust](tensor-runtime/examples/granite/main.rs) and
-  [C](tensor-api/examples/granite.c) examples)
+  ([Rust](tensor-engine-runtime/examples/granite/main.rs) and
+  [C](tensor-engine/examples/granite.c) examples)
 - `Float32` and `Float64`, `UInt32` for indices, and `Int8` and `Q8_0` for
   the matrices of a model
 - per-row and constant (shared) inputs
@@ -31,11 +31,11 @@ Early development; the API may change. Currently implemented:
 
 | Crate | Purpose |
 |-------|---------|
-| `tensor-core` | Data types, descriptors, batches, and the `matmul` contract |
-| `tensor-ir` | Typed computation graph with shape resolution |
-| `tensor-backend-cpu` | CPU implementation of the operations |
-| `tensor-runtime` | Graph execution |
-| `tensor-api` | C ABI, built as the static library `libtensor_engine.a` |
+| `tensor-engine-core` | Data types, descriptors, batches, and the `matmul` contract |
+| `tensor-engine-ir` | Typed computation graph with shape resolution |
+| `tensor-engine-cpu` | CPU implementation of the operations |
+| `tensor-engine-runtime` | Graph execution |
+| `tensor-engine` | C ABI, built as the static library `libtensor_engine.a` |
 
 ## Build
 
@@ -46,7 +46,7 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
-`tensor-api/tests/c/run.sh` tests the C ABI from C and C++.
+`tensor-engine/tests/c/run.sh` tests the C ABI from C and C++.
 
 ## Usage
 
@@ -55,8 +55,8 @@ cargo test --workspace
 Two rows of features multiplied by one shared weight matrix:
 
 ```rust
-use tensor_backend_cpu::matmul;
-use tensor_core::{
+use tensor_engine_cpu::matmul;
+use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     TensorError,
 };
@@ -96,7 +96,7 @@ fn main() -> Result<(), TensorError> {
 Call `te_matmul_resolve` to get the output type and size, allocate the output,
 then call `te_matmul`. `te_model_load` and the functions after it do the same for
 a whole graph. See
-[`tensor_engine.h`](tensor-api/include/tensor_engine.h).
+[`tensor_engine.h`](tensor-engine/include/tensor_engine.h).
 
 ## Documentation
 

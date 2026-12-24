@@ -338,40 +338,40 @@ final crate/API commitment.
 ``` text
 tensor-engine/
 |
-+-- tensor-core/
++-- tensor-engine-core/
 |   +-- Tensor, DType, Shape
 |   +-- Tensor metadata and errors
 |
-+-- tensor-ir/
++-- tensor-engine-ir/
 |   +-- Tensor operators
 |   +-- Computation graph
 |   +-- IR transformations
 |
-+-- tensor-optimizer/
++-- tensor-engine-optimizer/
 |   +-- Graph and operator optimization
 |   +-- Fusion
 |   +-- Memory planning
 |
-+-- tensor-storage/
++-- tensor-engine-storage/
 |   +-- Logical storage interfaces
 |   +-- Dense / tiled / sparse representations
 |   +-- Tensor object metadata
 |
-+-- tensor-runtime/
++-- tensor-engine-runtime/
 |   +-- Local execution
 |   +-- Distributed execution interfaces
 |
-+-- tensor-scheduler/
++-- tensor-engine-scheduler/
 |   +-- Local scheduling
 |   +-- Distributed task scheduling
 |
-+-- tensor-communication/
++-- tensor-engine-communication/
 |   +-- Inter-node transport abstractions
 |
-+-- tensor-backend-cpu/
-+-- tensor-backend-gpu/
++-- tensor-engine-cpu/
++-- tensor-engine-gpu/
 |
-+-- tensor-api/
++-- tensor-engine/
     +-- Public Rust API
     +-- C ABI / FFI boundary
 ```

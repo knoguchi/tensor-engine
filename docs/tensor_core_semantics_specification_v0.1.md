@@ -301,9 +301,9 @@ resolves the output type and size, allocates the output, and then
 executes. Fixed-shape inputs need one resolve for type checking, and
 variable-shape inputs one per group of equal shapes.
 
-**[P]** The C ABI mirrors section 6. The `tensor-api` crate implements it
+**[P]** The C ABI mirrors section 6. The `tensor-engine` crate implements it
 as the static library `libtensor_engine.a`, with the header
-`tensor-api/include/tensor_engine.h`.
+`tensor-engine/include/tensor_engine.h`.
 
 ``` c
 typedef struct {
