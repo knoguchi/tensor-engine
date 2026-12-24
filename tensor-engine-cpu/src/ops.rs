@@ -655,6 +655,12 @@ fn top_k<T: Float, R: Element>(
                 continue;
             }
             order.clear();
+            order.try_reserve_exact(len).map_err(|error| {
+                TensorError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!("cannot allocate {len} top-k indices: {error}"),
+                )
+            })?;
             order.extend(0..len as u32);
             if k < len {
                 order.select_nth_unstable_by(k, compare);
