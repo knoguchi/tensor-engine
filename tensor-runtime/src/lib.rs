@@ -5,7 +5,7 @@
 
 mod scratch;
 
-use scratch::Scratch;
+use scratch::{Pool, Scratch};
 use tensor_backend_cpu::{matmul, ops};
 use tensor_core::{BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorError};
 use tensor_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
@@ -24,7 +24,8 @@ pub fn execute(
     check_inputs(graph, inputs, rows)?;
 
     let ir = graph.graph();
-    let plan = Plan::new(graph);
+    let plan = Plan::new(graph, rows);
+    let mut pool = Pool::default();
     let mut state = State {
         graph,
         inputs,
@@ -50,7 +51,7 @@ pub fn execute(
                 let descriptor = graph
                     .descriptor(id)
                     .ok_or_else(|| internal(id, "has no type"))?;
-                let result = Scratch::compute(descriptor.byte_size(rows)?, |data| {
+                let result = Scratch::compute(&mut pool, descriptor.byte_size(rows)?, |data| {
                     state.compute(
                         id,
                         &plan,
@@ -66,15 +67,17 @@ pub fn execute(
             }
         }
         for operand in plan.reads(node) {
-            if plan.last_use[operand.index()] == id.index() {
-                state.results[operand.index()] = None;
+            if plan.last_use[operand.index()] == id.index()
+                && let Some(result) = state.results[operand.index()].take()
+            {
+                pool.put(result);
             }
         }
     }
 
     for (position, (&id, output)) in ir.outputs().iter().zip(outputs).enumerate() {
         if plan.direct_output[id.index()] != Some(position) {
-            // The descriptor differs only for a reshaped value.
+            // The value is also used elsewhere, or a part of another value.
             ops::copy_all(&state.operand(id, &plan, rows)?, output)?;
         }
     }
@@ -84,8 +87,11 @@ pub fn execute(
 /// How the operators of a graph map to calls of the backend.
 struct Plan<'g> {
     graph: &'g ResolvedGraph<'g>,
-    /// The value that holds the elements. A reshaped value has none itself.
+    /// The value that holds the elements. A reshaped value and a slice that
+    /// is contiguous in its operand have none themselves.
     storage: Vec<ValueId>,
+    /// Where a value starts in its storage, in bytes, if it is a part of it.
+    start: Vec<Option<usize>>,
     /// Values that are never computed on their own.
     skip: Vec<bool>,
     /// The output that a value is computed into, if nothing else reads it.
@@ -95,23 +101,35 @@ struct Plan<'g> {
 }
 
 impl<'g> Plan<'g> {
-    fn new(graph: &'g ResolvedGraph<'g>) -> Self {
+    fn new(graph: &'g ResolvedGraph<'g>, rows: usize) -> Self {
         let ir = graph.graph();
         let mut plan = Plan {
             graph,
             storage: Vec::new(),
+            start: Vec::new(),
             skip: Vec::new(),
             direct_output: Vec::new(),
             last_use: Vec::new(),
         };
         for (id, node) in ir.nodes() {
-            let reshaped = match *node {
-                Node::Reshape { input, .. } => Some(plan.storage[input.index()]),
+            let one_row = rows == 1 || ir.cardinality(id) == Cardinality::Shared;
+            let part = match *node {
+                Node::Reshape { input, .. } => Some((input, plan.start[input.index()])),
+                Node::Slice {
+                    input, axis, start, ..
+                } if one_row => plan
+                    .start_of_slice(input, axis, start)
+                    .map(|start| (input, Some(start))),
                 _ => None,
             };
-            plan.storage.push(reshaped.unwrap_or(id));
             plan.skip
-                .push(reshaped.is_some() || matches!(node, Node::Input { .. }));
+                .push(part.is_some() || matches!(node, Node::Input { .. }));
+            let (storage, start) = match part {
+                Some((input, start)) => (plan.storage[input.index()], start),
+                None => (id, None),
+            };
+            plan.storage.push(storage);
+            plan.start.push(start);
         }
 
         // `matmul` can use selected matrices in place. Do that if it makes
@@ -163,6 +181,19 @@ impl<'g> Plan<'g> {
             plan.last_use[storage] = usize::MAX;
         }
         plan
+    }
+
+    /// Where a slice of `input` starts in the storage of `input`, in bytes, if
+    /// it is contiguous.
+    fn start_of_slice(&self, input: ValueId, axis: usize, start: usize) -> Option<usize> {
+        let ty = self.graph.descriptor(input)?;
+        // An empty tensor can have dimensions whose product overflows.
+        if ty.shape.contains(&0) || ty.shape[..axis].iter().any(|&dim| dim != 1) {
+            return None;
+        }
+        let (elements, bytes) = ty.dtype.block();
+        let offset = start * ty.shape[axis + 1..].iter().product::<usize>() / elements * bytes;
+        Some(self.start[input.index()].unwrap_or(0) + offset)
     }
 
     fn rank(&self, id: ValueId) -> usize {
@@ -257,6 +288,7 @@ impl State<'_> {
                 indices,
                 axis,
             } => ops::gather(&get(input)?, &get(indices)?, axis, output),
+            Node::Dequantize { input } => ops::dequantize(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
             _ => Err(internal(id, "is not computed by the backend")),
@@ -283,12 +315,17 @@ impl State<'_> {
                 None => return Err(internal(id, "was used before it was computed")),
             },
         };
+        let descriptor = self
+            .graph
+            .descriptor(id)
+            .ok_or_else(|| internal(id, "has no type"))?
+            .clone();
+        let data = match plan.start[id.index()] {
+            Some(start) => data.subview(start, descriptor.byte_size(1)?),
+            None => data,
+        };
         Ok(TensorBatch {
-            descriptor: self
-                .graph
-                .descriptor(id)
-                .ok_or_else(|| internal(id, "has no type"))?
-                .clone(),
+            descriptor,
             data,
             rows,
             is_constant,

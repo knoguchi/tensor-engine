@@ -58,7 +58,8 @@ impl fmt::Display for Graph {
                 Node::MatMul { .. }
                 | Node::Unary { .. }
                 | Node::Binary { .. }
-                | Node::Softmax { .. } => {}
+                | Node::Softmax { .. }
+                | Node::Dequantize { .. } => {}
             }
             writeln!(f)?;
         }
@@ -95,6 +96,7 @@ fn name(node: &Node) -> &'static str {
         Node::Reshape { .. } => "reshape",
         Node::Transpose { .. } => "transpose",
         Node::Gather { .. } => "gather",
+        Node::Dequantize { .. } => "dequantize",
         Node::TopKValues { .. } => "top_k_values",
         Node::TopKIndices { .. } => "top_k_indices",
     }
@@ -213,6 +215,9 @@ fn parse_line(builder: &mut GraphBuilder, line: &str) -> Result<Option<Vec<Value
             indices: words.value()?,
             axis: words.number()?,
         },
+        "dequantize" => Node::Dequantize {
+            input: words.value()?,
+        },
         "top_k_values" => Node::TopKValues {
             input: words.value()?,
             k: words.number()?,
@@ -269,6 +274,8 @@ impl<'a> Words<'a> {
             "Float32" => Ok(DType::Float32),
             "Float64" => Ok(DType::Float64),
             "UInt32" => Ok(DType::UInt32),
+            "Q8_0" => Ok(DType::Q8_0),
+            "Int8" => Ok(DType::Int8),
             other => Err(TensorError::new(
                 ErrorCode::UnsupportedDType,
                 format!("unknown dtype {other}"),

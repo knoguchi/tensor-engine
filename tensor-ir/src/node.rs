@@ -85,11 +85,16 @@ pub enum Node {
         input: ValueId,
         permutation: Vec<usize>,
     },
-    /// Replaces `axis` by the axes of `indices`, a `UInt32` tensor.
+    /// Replaces `axis` by the axes of `indices`, a `UInt32` tensor. A `Q8_0`
+    /// tensor keeps its blocks, so rows of its matrices cannot be selected.
     Gather {
         input: ValueId,
         indices: ValueId,
         axis: usize,
+    },
+    /// The elements of an `Int8` or `Q8_0` tensor as `Float32`.
+    Dequantize {
+        input: ValueId,
     },
     /// The `k` largest elements along the last axis, largest first.
     TopKValues {
@@ -117,6 +122,7 @@ impl Node {
             | Node::Slice { input, .. }
             | Node::Reshape { input, .. }
             | Node::Transpose { input, .. }
+            | Node::Dequantize { input }
             | Node::TopKValues { input, .. }
             | Node::TopKIndices { input, .. } => (Some(input), None),
         };

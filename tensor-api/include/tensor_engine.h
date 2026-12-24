@@ -21,7 +21,16 @@ extern "C" {
 enum {
     TE_FLOAT32 = 1,
     TE_FLOAT64 = 2,
-    TE_UINT32 = 3 /* indices; not accepted by te_matmul */
+    TE_UINT32 = 3, /* indices; not accepted by te_matmul */
+    /*
+     * 8-bit matrices, the right operand of a product with TE_FLOAT32. A block
+     * of 34 bytes is a little-endian half precision scale and 32 int8_t; an
+     * element is the scale times its int8_t. Blocks divide the columns of a
+     * matrix, and the columns are contiguous: unlike all other tensors, these
+     * are column-major. The number of rows is a multiple of 32.
+     */
+    TE_Q8_0 = 4,
+    TE_INT8 = 5 /* the right operand of a product with TE_FLOAT32 */
 };
 
 /* Return codes. New codes may be added; treat unknown ones as failure. */
@@ -50,8 +59,8 @@ typedef struct {
 } te_descriptor;
 
 /*
- * Input rows of one type: dense, row-major, aligned to the element size,
- * and fully initialized. `data` holds one tensor if `is_constant` is
+ * Input rows of one type: dense, row-major except for TE_Q8_0, aligned to
+ * the element size (TE_Q8_0: not aligned), and fully initialized. `data` holds one tensor if `is_constant` is
  * nonzero, and `rows` tensors otherwise. NULL only if `byte_len` is 0.
  */
 typedef struct {

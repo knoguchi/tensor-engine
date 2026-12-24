@@ -22,7 +22,8 @@ Early development; the API may change. Currently implemented:
 - graphs of generic operators, enough for a complete language model
   ([Rust](tensor-runtime/examples/granite/main.rs) and
   [C](tensor-api/examples/granite.c) examples)
-- `Float32` and `Float64`, and `UInt32` for indices
+- `Float32` and `Float64`, `UInt32` for indices, and `Int8` and `Q8_0` for
+  the matrices of a model
 - per-row and constant (shared) inputs
 - a single-threaded CPU backend
 

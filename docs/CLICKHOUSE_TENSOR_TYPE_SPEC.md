@@ -42,11 +42,13 @@ Tensor(T, [d1, d2, ...])
 Tensor(T)
 ```
 
-- 値ごとにshapeが違ってよい。`T` は `Float32`、`Float64`、`UInt32`。次元は0でもよい。
+- 値ごとにshapeが違ってよい。`T` は `Float32`、`Float64`、`UInt32`、`Int8`。次元は0でもよい。
 - 実体は `Tuple(shape Array(UInt64), data Array(T))` に名前を付けたもの（`Point` と同じ方式）。保存、通信、テキスト、CASTは `Tuple` のまま。
 - 値の書き方: `([2, 3], [1, 2, 3, 4, 5, 6])::Tensor(Float32)`。`x.shape` と `x.data` で取り出せる。
 - `shape` と `data` の要素数が合うかは、計算に使うときに検査する。違えば `SIZES_OF_ARRAYS_DONT_MATCH`。
 - 名前が落ちた同じ構造の `Tuple` も、関数は受け付ける。
+- `Tensor(Q8_0)` は8ビットの行列。実体は `Tuple(shape Array(UInt64), data Array(UInt8))` で、`data` は `Q8_0` のブロックのバイト列。`shape` は要素数。計算できるのは `tensor_run` だけ。
+- `tensor_run` の重みの列は、型が混ざるなら `Variant(Tensor(Float32), Tensor(Q8_0))` にする。
 
 ## 3. 列
 

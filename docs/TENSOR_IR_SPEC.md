@@ -151,6 +151,14 @@ the slowest-varying one. "Float" is `Float32` or `Float64`.
   `TopKValues { k }`            Float              `k` largest elements along
                                                    the last axis, largest first
   `TopKIndices { k }`           Float              Their positions, `UInt32`
+  `Dequantize`                  `Int8`, `Q8_0`     The same elements as `Float32`
+
+-   **[D]** "Any" is Float, `UInt32` or `Int8`. `MatMul` also accepts
+    `Int8` as the right operand of `Float32`. `Q8_0` is accepted only by
+    `Dequantize`, by `MatMul` as the right operand of `Float32`, and by
+    `Gather`. `Gather` of `Q8_0` selects whole matrices (an axis before the
+    last two) or columns (the last axis, by indices of rank 1). Otherwise it
+    fails with `ShapeMismatch`, because rows would divide the blocks.
 
 -   **[D]** Broadcasting aligns dimensions at the end. A missing dimension
     counts as 1, and a dimension of 1 is repeated.
@@ -277,7 +285,8 @@ pub fn execute(
 **[D]** Only operators that an output depends on are executed, the same
 set that `resolve` covers, in node order.
 
-**[R]** `Reshape` copies nothing. A `Gather` of whole matrices that only
+**[R]** `Reshape` copies nothing, and neither does a `Slice` that is
+contiguous in its operand, that is, of the first axis of one row. A `Gather` of whole matrices that only
 `MatMul` reads, as its right operand, is not computed: `MatMul` uses the
 matrices in place.
 
@@ -296,7 +305,8 @@ result, it is passed with `is_constant == true` and that operator's
 
 -   is aligned for its dtype and may start uninitialized
 -   is read only after the operator that writes it has succeeded
--   is freed after its last use
+-   is reused by later operators after its last use, and freed when
+    `execute` returns
 -   is allocated fallibly; failure gives `ResourceExhausted`
 
 **[P]** If `rows` is 0, all checks are made and no operator needs to
@@ -336,7 +346,8 @@ output 2
                                             or `fixed` and the dimensions
   `scalar` dtype value
   `matmul`, `add`, `mul` lhs rhs
-  `exp`, `sqrt`, `reciprocal`, `softmax` x
+  `exp`, `sqrt`, `reciprocal`, `softmax`,
+  `dequantize` x
   `reduce_sum` x axis
   `concat` lhs rhs axis
   `slice` x axis start len

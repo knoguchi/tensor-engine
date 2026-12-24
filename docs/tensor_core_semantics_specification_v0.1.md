@@ -46,6 +46,8 @@ pub enum DType {
     Float32 = 1,
     Float64 = 2,
     UInt32 = 3,
+    Q8_0 = 4,
+    Int8 = 5,
 }
 ```
 
@@ -59,9 +61,28 @@ after its overflow rules are defined.
   Left      Right     Result
   --------- --------- ---------------------
   Float32   Float32   Float32
+  Float32   Int8      Float32
+  Float32   Q8_0      Float32
   Float64   Float64   Float64
   Float32   Float64   Error `DTypeMismatch`
   Float64   Float32   Error `DTypeMismatch`
+  Float64   Int8      Error `DTypeMismatch`
+  Float64   Q8_0      Error `DTypeMismatch`
+
+**[D]** `Int8` holds 8-bit weights. They are plain numbers: a scale is a
+tensor of its own, which the graph multiplies the product by.
+
+**[D]** `Q8_0` holds matrices of 8-bit numbers in the format of llama.cpp.
+Every 32 elements of a column are a block of 34 bytes: a little-endian
+half precision `scale` and 32 `i8`. An element is `scale` times its `i8`.
+
+-   The columns of a matrix are contiguous: `Q8_0` is column-major, unlike
+    all other types. Shapes are the same as for other types, so
+    `[1024, 512]` has 512 columns of 32 blocks.
+-   The rank is at least 2, and the number of rows is a multiple of 32.
+-   The data has no alignment.
+-   `matmul` accepts it as the right operand. The result is that of the
+    `Float32` matrix with the same elements, except for rounding of sums.
 
 ------------------------------------------------------------------------
 

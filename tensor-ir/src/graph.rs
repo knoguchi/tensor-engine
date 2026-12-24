@@ -132,6 +132,10 @@ impl GraphBuilder {
         })
     }
 
+    pub fn dequantize(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::Dequantize { input })
+    }
+
     pub fn top_k_values(&mut self, input: ValueId, k: usize) -> Result<ValueId, TensorError> {
         self.operator(Node::TopKValues { input, k })
     }

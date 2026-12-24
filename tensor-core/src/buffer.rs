@@ -56,6 +56,14 @@ impl<'a> BufferView<'a> {
         self.byte_len
     }
 
+    /// The `byte_len` bytes from `start` on. Panics if the buffer has fewer.
+    pub fn subview(&self, start: usize, byte_len: usize) -> BufferView<'a> {
+        assert!(start <= self.byte_len && byte_len <= self.byte_len - start);
+        // SAFETY: the range is within this buffer, whose bytes are
+        // initialized and not modified for `'a`.
+        unsafe { BufferView::from_raw_parts(self.ptr.add(start), byte_len) }
+    }
+
     /// Checks the length, and the pointer unless the buffer is empty.
     pub(crate) fn check(
         &self,

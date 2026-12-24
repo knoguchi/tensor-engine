@@ -1,4 +1,4 @@
-use crate::{ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError};
+use crate::{DType, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError};
 
 /// Per-row dimensions of a multiplication `[k, n] × [n, m]`. A rank-1 left
 /// operand has `k == 1`.
@@ -9,6 +9,23 @@ pub struct MatmulDims {
     pub m: usize,
 }
 
+/// Returns the result dtype of `matmul`: that of the left operand. The right
+/// one has the same, or is 8-bit for `Float32`.
+pub fn infer_matmul_dtype(lhs: DType, rhs: DType) -> Result<DType, TensorError> {
+    match (lhs, rhs) {
+        (DType::Float32, DType::Float32 | DType::Int8 | DType::Q8_0) => Ok(DType::Float32),
+        _ if lhs != rhs => Err(TensorError::new(
+            ErrorCode::DTypeMismatch,
+            format!("matmul of {lhs:?} and {rhs:?}"),
+        )),
+        (DType::Float64, _) => Ok(DType::Float64),
+        _ => Err(TensorError::new(
+            ErrorCode::UnsupportedDType,
+            format!("matmul of {lhs:?}"),
+        )),
+    }
+}
+
 /// Returns the per-row result type of `matmul`.
 ///
 /// Needs no data, so a planner can use it for static checks.
@@ -16,24 +33,14 @@ pub fn infer_matmul(
     lhs: &TensorDescriptor,
     rhs: &TensorDescriptor,
 ) -> Result<TensorDescriptor, TensorError> {
-    if lhs.dtype != rhs.dtype {
-        return Err(TensorError::new(
-            ErrorCode::DTypeMismatch,
-            format!("matmul of {:?} and {:?}", lhs.dtype, rhs.dtype),
-        ));
-    }
-    if !lhs.dtype.is_float() {
-        return Err(TensorError::new(
-            ErrorCode::UnsupportedDType,
-            format!("matmul of {:?}", lhs.dtype),
-        ));
-    }
+    let dtype = infer_matmul_dtype(lhs.dtype, rhs.dtype)?;
     let dims = dims(lhs, rhs)?;
+    rhs.check_blocks()?;
     let shape = match lhs.rank() {
         1 => vec![dims.m],
         _ => vec![dims.k, dims.m],
     };
-    Ok(TensorDescriptor::new(lhs.dtype, shape))
+    Ok(TensorDescriptor::new(dtype, shape))
 }
 
 /// Performs every check that `matmul` requires before writing output, in
@@ -65,10 +72,13 @@ pub fn validate_matmul(
     let rhs_size = rhs.descriptor.byte_size(stored(rhs))?;
     let output_size = result.byte_size(output.rows)?;
 
-    let align = result.dtype.size();
-    lhs.data.check("lhs", lhs_size, align)?;
-    rhs.data.check("rhs", rhs_size, align)?;
-    output.data.check("output", output_size, align)?;
+    lhs.data
+        .check("lhs", lhs_size, lhs.descriptor.dtype.align())?;
+    rhs.data
+        .check("rhs", rhs_size, rhs.descriptor.dtype.align())?;
+    output
+        .data
+        .check("output", output_size, result.dtype.align())?;
 
     dims(&lhs.descriptor, &rhs.descriptor)
 }
