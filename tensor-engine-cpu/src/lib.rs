@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+mod bytes;
 mod int8;
 pub mod ops;
 mod q8;
@@ -41,24 +42,49 @@ pub fn matmul(
 /// how the product is computed.
 trait Matrix<T>: Element {
     /// Dense `[_, n] × [n, m]`. Initializes all of `out`. `m` must not be 0.
-    fn multiply(a: &[T], b: &[Self], out: &mut [MaybeUninit<T>], n: usize, m: usize);
+    fn multiply(
+        a: &[T],
+        b: &[Self],
+        out: &mut [MaybeUninit<T>],
+        n: usize,
+        m: usize,
+    ) -> Result<(), TensorError>;
 }
 
 impl<T: Float> Matrix<T> for T {
-    fn multiply(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
+    fn multiply(
+        a: &[T],
+        b: &[T],
+        out: &mut [MaybeUninit<T>],
+        n: usize,
+        m: usize,
+    ) -> Result<(), TensorError> {
         kernel(a, b, out, n, m);
+        Ok(())
     }
 }
 
 impl Matrix<f32> for i8 {
-    fn multiply(a: &[f32], b: &[i8], out: &mut [MaybeUninit<f32>], n: usize, m: usize) {
-        int8::multiply(a, b, out, n, m);
+    fn multiply(
+        a: &[f32],
+        b: &[i8],
+        out: &mut [MaybeUninit<f32>],
+        n: usize,
+        m: usize,
+    ) -> Result<(), TensorError> {
+        int8::multiply(a, b, out, n, m)
     }
 }
 
 impl Matrix<f32> for Q8Block {
-    fn multiply(a: &[f32], b: &[Q8Block], out: &mut [MaybeUninit<f32>], n: usize, m: usize) {
-        q8::multiply(a, b, out, n, m);
+    fn multiply(
+        a: &[f32],
+        b: &[Q8Block],
+        out: &mut [MaybeUninit<f32>],
+        n: usize,
+        m: usize,
+    ) -> Result<(), TensorError> {
+        q8::multiply(a, b, out, n, m)
     }
 }
 
@@ -157,9 +183,9 @@ fn run<T: Float, M: Matrix<T>>(
 
     match (lhs.is_constant, rhs.is_constant) {
         // Stacking the left rows gives one [rows * k, n] × [n, m] product.
-        (false, true) => M::multiply(a, b, out, n, m),
+        (false, true) => M::multiply(a, b, out, n, m)?,
         (true, true) => {
-            M::multiply(a, b, &mut out[..out_len], n, m);
+            M::multiply(a, b, &mut out[..out_len], n, m)?;
             for row in 1..rows {
                 out.copy_within(..out_len, row * out_len);
             }
@@ -173,7 +199,7 @@ fn run<T: Float, M: Matrix<T>>(
                     &mut out[row * out_len..(row + 1) * out_len],
                     n,
                     m,
-                );
+                )?;
             }
         }
     }
@@ -281,3 +307,8 @@ mod tests {
         }
     }
 }
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

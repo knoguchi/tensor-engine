@@ -81,8 +81,19 @@ half precision `scale` and 32 `i8`. An element is `scale` times its `i8`.
     `[1024, 512]` has 512 columns of 32 blocks.
 -   The rank is at least 2, and the number of rows is a multiple of 32.
 -   The data has no alignment.
--   `matmul` accepts it as the right operand. The result is that of the
-    `Float32` matrix with the same elements, except for rounding of sums.
+-   `matmul` accepts it as the right operand.
+
+**[D]** The product of `Float32` and `Int8` or `Q8_0` is computed with
+8-bit integers, as in llama.cpp. Every 32 elements of a row of the left
+operand, starting with the first, are a block. The last block may be
+shorter. `matmul` replaces each element `x` of a block by
+`scale * round(x / scale)`, where `scale` is the largest absolute value of
+the block divided by 127. The products are then those of the rounded
+elements.
+
+-   An error of an element is at most half a `scale`.
+-   If a block has an infinity or NaN, the results of its row are NaN.
+-   The result for a row does not depend on the other rows.
 
 ------------------------------------------------------------------------
 

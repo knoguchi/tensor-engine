@@ -31,6 +31,10 @@ enum {
      */
     TE_Q8_0 = 4,
     TE_INT8 = 5 /* the right operand of a product with TE_FLOAT32 */
+    /*
+     * A product with TE_Q8_0 or TE_INT8 rounds the left operand to 8 bits
+     * too, 32 elements of a row at a time.
+     */
 };
 
 /* Return codes. New codes may be added; treat unknown ones as failure. */

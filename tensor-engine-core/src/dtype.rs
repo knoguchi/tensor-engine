@@ -13,7 +13,8 @@ pub enum DType {
     /// for the right operand of `matmul`, `gather`, and `dequantize`.
     Q8_0 = 4,
     /// 8-bit weights. For the right operand of `matmul`, `dequantize`, and
-    /// the operators that only move elements.
+    /// the operators that only move elements. `matmul` rounds the left
+    /// operand to 8 bits too.
     Int8 = 5,
 }
 
