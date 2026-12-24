@@ -1,8 +1,7 @@
 /*
  * C ABI of the Tensor Engine.
  *
- * Semantics and the memory contract are defined in
- * docs/tensor_core_semantics_specification_v0.1.md, sections 3 to 9.
+ * See docs/c-api.md in this crate for the calling convention and examples.
  * Keep this file in step with tensor-engine/src/lib.rs.
  */
 #ifndef TENSOR_ENGINE_H
@@ -31,6 +30,10 @@ enum {
      */
     TE_Q8_0 = 4,
     TE_INT8 = 5 /* the right operand of a product with TE_FLOAT32 */
+    /*
+     * A product with TE_Q8_0 or TE_INT8 rounds the left operand to 8 bits
+     * too, 32 elements of a row at a time.
+     */
 };
 
 /* Return codes. New codes may be added; treat unknown ones as failure. */
@@ -73,7 +76,7 @@ typedef struct {
 
 /*
  * Caller-allocated space for `rows` tensors. It may be uninitialized and
- * must not overlap an input. NULL only if `byte_len` is 0.
+ * must not overlap an input, a weight or any other output. NULL only if `byte_len` is 0.
  */
 typedef struct {
     te_descriptor descriptor;
@@ -157,9 +160,9 @@ int32_t te_matmul(const te_batch *lhs,
 /*
  * Prepares a graph for execution.
  *
- * `graph` is `graph_len` bytes of the text format defined in
- * docs/TENSOR_IR_SPEC.md, section 7, without a terminator. The weights are
- * bound to its shared inputs, in order.
+ * `graph` is a UTF-8 S-expression of `graph_len` bytes, without a terminator.
+ * Bind weights to shared inputs in declaration order. The graph language
+ * guide ships with tensor-engine-ir.
  *
  * The weights are not copied. Their `data` must stay valid and unmodified
  * until te_model_release. Nothing else is kept after the call.

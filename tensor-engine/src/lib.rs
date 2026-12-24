@@ -1,8 +1,4 @@
-//! C ABI of the Tensor Engine.
-//!
-//! Defined in `docs/tensor_core_semantics_specification_v0.1.md`, section 9.
-//! Keep this file in step with `include/tensor_engine.h`.
-
+#![doc = include_str!("../docs/c-api.md")]
 // The names match the C header.
 #![allow(non_camel_case_types)]
 
@@ -319,3 +315,8 @@ mod tests {
         assert_eq!(written(&shifted), format!("x{}", "行".repeat(84)));
     }
 }
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

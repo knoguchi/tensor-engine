@@ -2,51 +2,42 @@
 
 [![Build](https://github.com/knoguchi/tensor-engine/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/knoguchi/tensor-engine/actions/workflows/build.yml)
 
-A database-independent tensor library in Rust. It runs tensor operations over
-batches of rows, so that a database can evaluate them inside a SQL query. The
-first target is machine-learning inference in ClickHouse:
+Tensor Engine runs tensor computations over batches of database rows. The host
+owns the columns, schedules the work and supplies the output buffers. Each call
+runs synchronously on one CPU thread. Use Rust directly or link the C library.
 
-```sql
-SELECT id, matmul(features, weights) AS prediction
-FROM inference_data;
-```
+- **Multiply a column by a shared matrix** with [`matmul`](#rust).
+- **Run a model** with the [graph language](tensor-engine-ir/docs/graph-language.md)
+  and [runtime](tensor-engine-runtime/README.md#example).
+- **Embed in C or C++** with the [C API](tensor-engine/docs/c-api.md).
+- **Try SQL** in the separate [ClickHouse integration](docs/clickhouse-integration.md).
 
-The ClickHouse integration is developed separately. This repository contains
-the engine and its C ABI.
-
-## Status
-
-Early development; the API may change. Currently implemented:
-
-- `matmul` for `[n] × [n, m]` and `[k, n] × [n, m]`
-- graphs of generic operators, enough for a complete language model
-  ([Rust](tensor-engine-runtime/examples/granite/main.rs) and
-  [C](tensor-engine/examples/granite.c) examples)
-- `Float32` and `Float64`, `UInt32` for indices, and `Int8` and `Q8_0` for
-  the matrices of a model
-- per-row and constant (shared) inputs
-- a single-threaded CPU backend
+The API is under development. GPU and distributed execution are
+[planned experiments](docs/roadmap.md). For a complete inference example,
+see Granite in [Rust](tensor-engine-runtime/examples/granite/main.rs)
+or [C](tensor-engine/examples/granite.c).
 
 ## Crates
 
 | Crate | Purpose |
 |-------|---------|
-| `tensor-engine-core` | Data types, descriptors, batches, and the `matmul` contract |
-| `tensor-engine-ir` | Typed computation graph with shape resolution |
-| `tensor-engine-cpu` | CPU implementation of the operations |
-| `tensor-engine-runtime` | Graph execution |
-| `tensor-engine` | C ABI, built as the static library `libtensor_engine.a` |
+| [`tensor-engine-core`](tensor-engine-core/README.md) | Data types, descriptors, batches, and the `matmul` contract |
+| [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
+| [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations |
+| [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
+| [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 
 ## Build
 
 Requires Rust 1.92 or later.
 
 ```bash
-cargo build --workspace --release
-cargo test --workspace
+cargo build --workspace --release --locked
+cargo test --workspace --locked
 ```
 
-`tensor-engine/tests/c/run.sh` tests the C ABI from C and C++.
+Run `bash tensor-engine/tests/c/run.sh` with a C and C++ toolchain that supports
+AddressSanitizer and UndefinedBehaviorSanitizer. It tests the ABI and runs the C examples.
 
 ## Usage
 
@@ -100,10 +91,19 @@ a whole graph. See
 
 ## Documentation
 
-- [Architecture](docs/tensor_engine_tensor_sql_architecture_v0.1.md)
-- [Core semantics and C ABI](docs/tensor_core_semantics_specification_v0.1.md)
-- [Tensor IR](docs/TENSOR_IR_SPEC.md)
-- [ClickHouse `Tensor` type](docs/CLICKHOUSE_TENSOR_TYPE_SPEC.md) (Japanese)
+Start with the [architecture](docs/architecture.md) for a walkthrough of one
+batch. Each crate includes its guide in the source package and in Rustdoc.
+Run `cargo doc --workspace --no-deps --open` to browse the local API.
+
+| Guide | Use it to |
+| --- | --- |
+| [Tensor semantics](tensor-engine-core/docs/tensor-semantics.md) | Choose shapes, allocate buffers and interpret error codes |
+| [Graph language](tensor-engine-ir/docs/graph-language.md) | Write S-expressions and check operator constraints |
+| [CPU execution](tensor-engine-cpu/docs/cpu-execution.md) | Understand quantization and CPU dispatch |
+| [Memory management](tensor-engine-runtime/docs/memory-management.md) | Bind inputs and reuse intermediate storage |
+| [C API](tensor-engine/docs/c-api.md) | Link the static library and manage a model handle |
+| [ClickHouse integration](docs/clickhouse-integration.md) | Run the classifier from SQL |
+| [Roadmap](docs/roadmap.md) | Explore GPU and distributed attention experiments |
 
 ## License
 

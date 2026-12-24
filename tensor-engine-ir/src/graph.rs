@@ -1,7 +1,7 @@
-use tensor_engine_core::{DType, ErrorCode, TensorError};
+use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::infer::infer_type;
-use crate::{BinaryOp, Cardinality, Dim, Node, TensorType, UnaryOp};
+use crate::{BinaryOp, Cardinality, Dim, MAX_RANK, Node, ShapeConstraint, TensorType, UnaryOp};
 
 /// A value in a graph: the position of the node that defines it.
 ///
@@ -148,6 +148,20 @@ impl GraphBuilder {
                 ErrorCode::InvalidGraph,
                 "graph has no output",
             ));
+        }
+        for &id in &self.inputs {
+            let ty = &self.values[id.index()].ty;
+            if let ShapeConstraint::Fixed(shape) = &ty.shape {
+                if shape.len() > MAX_RANK {
+                    return Err(TensorError::new(
+                        ErrorCode::UnsupportedRank,
+                        format!("input rank {} exceeds {}", shape.len(), MAX_RANK),
+                    ));
+                }
+                if ty.dtype == DType::Q8_0 {
+                    TensorDescriptor::new(ty.dtype, shape.clone()).check_blocks()?;
+                }
+            }
         }
         let mut required = vec![false; self.values.len()];
         for &output in &outputs {

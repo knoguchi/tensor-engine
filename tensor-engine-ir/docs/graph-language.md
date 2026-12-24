@@ -1,0 +1,112 @@
+# Graph language
+
+A graph describes a computation for one row. It is a UTF-8 S-expression.
+Parse it into a `Graph`, resolve the input descriptors, then use the result
+to size the output buffers. Parsing and resolution require no tensor data.
+
+## A complete example
+
+```rust
+use tensor_engine_core::{DType, TensorDescriptor, TensorError};
+use tensor_engine_ir::Graph;
+
+fn main() -> Result<(), TensorError> {
+    let graph: Graph = "(graph
+        (shared w Float32 (3 2))
+        (shared bias Float32 (2))
+        (per_row x Float32)
+        (let* ((scores (add (matmul x w) bias)))
+          (output (softmax scores) (top_k_indices scores 1))))".parse()?;
+    let resolved = graph.resolve(&[
+        TensorDescriptor::new(DType::Float32, [3, 2]),
+        TensorDescriptor::new(DType::Float32, [2]),
+        TensorDescriptor::new(DType::Float32, [3]),
+    ])?;
+    assert_eq!(resolved.output_descriptors(), &[
+        TensorDescriptor::new(DType::Float32, [2]),
+        TensorDescriptor::new(DType::UInt32, [1]),
+    ]);
+    Ok(())
+}
+```
+
+The two outputs share one computation of `scores`. For scores `[6, 5]` the
+probabilities are approximately `[0.731, 0.269]` and the winning index is `[0]`.
+
+## Syntax and binding
+
+```text
+graph       = "(" "graph" input* body ")"
+input       = "(" ("shared" | "per_row") name dtype shape? ")"
+shape       = "(" dimension* ")"
+body        = output | "(" "let*" "(" binding* ")" output ")"
+binding     = "(" name value ")"
+output      = "(" "output" value+ ")"
+value       = name | operation
+```
+
+- A semicolon starts a comment through the end of the line. Names begin with
+  a letter or underscore, cannot be numbers, and can be defined only once.
+- `shared` declares one value for a batch. `per_row` permits a different value
+  per row. Rust callers bind all inputs in declaration order. C model calls
+  bind the shared subset at load time and the per-row subset at execution.
+- Dimensions are nonnegative integers. Omit the shape to defer it until
+  resolution. Write `()` for a scalar. Input and result ranks are limited to eight.
+- `let*` binds values in order. A binding can refer to earlier names.
+  Expressions may nest up to 100 operators. Fan-out does not require nesting.
+- Output order is significant. Every output must be an operator result.
+  An input passed through a name is still an input.
+- `GraphBuilder` constructs the same representation from Rust. `Graph::to_string`
+  generates names for values. Save the source separately if names or comments matter.
+
+## Operator reference
+
+Axes are zero-based. Floating types are `Float32` and `Float64`. Plain types
+also include `UInt32` and `Int8`. Unless specified, an operation preserves
+the input dtype. Parameters such as axes and lengths are integer literals.
+
+| Expression | Result and constraints |
+| --- | --- |
+| `(scalar dtype number)` | A floating-point scalar of the given type. |
+| `(add a b)`, `(mul a b)` | Elementwise sum or product with broadcasting. Floating operands must match. One operand may be a numeric literal. |
+| `(exp x)`, `(sqrt x)`, `(reciprocal x)` | Elementwise exponential, square root or reciprocal of a floating tensor. |
+| `(matmul a b)` | Matrix product. See the shape rules below. |
+| `(reduce_sum x axis)` | Sum a floating tensor along an axis and keep that dimension at size one. |
+| `(softmax x)` | Normalize each slice along the last axis of a floating tensor. An all-negative-infinity slice yields NaNs. |
+| `(concat a b axis)` | Join two plain tensors of equal dtype. All other dimensions must match. |
+| `(slice x axis start length)` | Select the half-open range starting at `start` with the given length. The range must fit the axis. Plain types only. |
+| `(reshape x dim ...)` | Preserve element count and order. Each dimension is a size, `(size axis)` from the input, or one inferred `_`. Plain types only. |
+| `(transpose x axis ...)` | List every input axis once in output order. Plain types only. |
+| `(gather x indices axis)` | Replace the selected axis with the shape of the `UInt32` indices. Indices must be in range. |
+| `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. |
+| `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
+| `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. |
+
+## Shape rules
+
+Broadcasting aligns trailing axes. Equal dimensions match, and missing
+dimensions or dimensions of one expand to match the other operand.
+
+- `[n] × [n, m]` gives `[m]`.
+- For two tensors of rank at least two, the final dimensions are
+  `[k, n] × [n, m] → [k, m]`. Leading axes broadcast. For example,
+  `[2, 1, 3] × [2, 3, 4]` gives `[2, 1, 4]`.
+- A vector on the left requires a rank-two right operand. Insert a size-one
+  row axis to multiply against a batch of matrices.
+
+`matmul` accepts matching floating types. A `Float32` left operand can also
+use `Int8` or `Q8_0` weights. The result has the left operand's type.
+For per-column scales use `(mul (matmul x weights) scales)` with plain `Int8`.
+
+A `Q8_0` tensor has at least two axes. Its penultimate dimension is a multiple
+of 32. Gather whole matrices along a leading axis or select columns along
+the last axis with a rank-one index tensor. To operate on individual rows,
+dequantize first.
+
+## When checks happen
+
+Parsing checks syntax, declarations, operator types and statically known
+shapes. Resolution checks every input descriptor, including unused ones,
+and infers the shapes needed for the outputs. A change of input shape
+requires resolution again. Values such as gather indices are checked at
+execution. Use the error code for control flow and the message for context.

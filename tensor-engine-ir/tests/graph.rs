@@ -19,7 +19,7 @@ fn single_matmul(lhs: TensorType, rhs: TensorType) -> Result<Graph, ErrorCode> {
     let lhs = builder.input(lhs, PerRow);
     let rhs = builder.input(rhs, Shared);
     let output = builder.matmul(lhs, rhs).map_err(|e| e.code())?;
-    Ok(builder.finish([output]).unwrap())
+    builder.finish([output]).map_err(|e| e.code())
 }
 
 #[test]
@@ -156,4 +156,32 @@ fn resolve_checks_inputs_and_infers_the_output() {
         output(&[shape(&[]), shape(&[4, 3])]),
         Err(ErrorCode::UnsupportedRank)
     );
+}
+
+#[test]
+fn q8_columns_need_whole_blocks_at_build_and_resolution() {
+    let dtype = DType::Q8_0;
+    let err = single_matmul(ty(Float32, None), ty(dtype, Some(&[31, 2]))).unwrap_err();
+    assert_eq!(err, ErrorCode::ShapeMismatch);
+    let graph = single_matmul(ty(Float32, None), ty(dtype, None)).unwrap();
+    let resolve = |n| {
+        graph.resolve(&[
+            TensorDescriptor::new(Float32, [n]),
+            TensorDescriptor::new(dtype, [n, 2]),
+        ])
+    };
+    assert_eq!(resolve(31).unwrap_err().code(), ErrorCode::ShapeMismatch);
+    assert_eq!(resolve(32).unwrap().output_descriptors()[0].shape, [2]);
+}
+
+#[test]
+fn dynamic_left_operand_accepts_a_batch_of_matrices() {
+    let graph = single_matmul(ty(Float32, None), ty(Float32, Some(&[2, 3, 4]))).unwrap();
+    let resolved = graph
+        .resolve(&[
+            TensorDescriptor::new(Float32, [2, 1, 3]),
+            TensorDescriptor::new(Float32, [2, 3, 4]),
+        ])
+        .unwrap();
+    assert_eq!(resolved.output_descriptors()[0].shape, [2, 1, 4]);
 }

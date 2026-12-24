@@ -47,12 +47,14 @@ fn products_of_selected_matrices_are_scaled() {
     let body = "(shared scales Float32 (2 1 3)) (per_row x Float32) (per_row chosen UInt32)
                 (output (mul (matmul x (gather w chosen 0)) (gather scales chosen 0)))";
     let scales = [1.0f32, 1.0, 1.0, 0.5, 1.0, 2.0];
+    // With 127 as the largest element, integers are not rounded.
     let inputs = [
         batch(&[2, 1, 3], &scales),
-        batch(&[1, 1, 2], &[1.0f32, 2.0]),
+        batch(&[1, 1, 2], &[127.0f32, -64.0]),
         batch(&[2], &[1u32, 0]),
     ];
-    assert_eq!(run(body, &inputs), [-65.0, 129.0, 40.0, 9.0, 12.0, 15.0]);
+    let expected = [-8096.0, 16065.0, -1280.0, -129.0, -66.0, -3.0];
+    assert_eq!(run(body, &inputs), expected);
 }
 
 #[test]

@@ -1,0 +1,78 @@
+# Architecture
+
+Tensor Engine runs dense tensor computations over batches of rows. A host such as
+ClickHouse decides which rows to read, how to schedule the work, and where to store
+the result. A call executes synchronously on one CPU thread.
+
+## Choose an entry point
+
+| Task | Rust | C or C++ |
+| --- | --- | --- |
+| Check a vector or matrix product | `tensor_engine_core::infer_matmul` | `te_matmul_resolve` |
+| Multiply into a caller-owned buffer | `tensor_engine_cpu::matmul` | `te_matmul` |
+| Prepare a graph | Parse a `Graph` or use `GraphBuilder` | `te_model_load` with shared weights |
+| Determine output shapes | `Graph::resolve` | `te_model_resolve` |
+| Evaluate a batch | `tensor_engine_runtime::execute` | `te_model_execute` |
+| Release a graph | Drop the Rust value | `te_model_release` |
+
+A direct product needs no graph. Use a graph for chained operations, shared
+intermediate results, multiple outputs, or matrix products with leading dimensions.
+
+## Follow a batch through the engine
+
+Consider a classifier with two input rows. Each row has three features. Both
+rows use the same weight matrix and bias.
+
+```text
+features [3]    weights [3, 2]
+         \       /
+          matmul      bias [2]
+               \      /
+               add → scores [2]
+                   /       \
+             softmax       top_k_indices(1)
+                |                 |
+          Float32 [2]         UInt32 [1]
+```
+
+1. **Describe one row.** The host declares `features` as a per-row input and
+   `weights` and `bias` as shared. The graph has no database row count.
+2. **Resolve shapes.** The IR checks types and determines the output descriptors.
+   A fixed shape can be checked before any data is read. Unknown input shapes
+   become concrete at resolution.
+3. **Allocate outputs.** For two rows the host supplies 16 bytes for probabilities
+   and 8 bytes for class indices. It can write directly into destination columns.
+4. **Execute.** The runtime plans storage and evaluates required nodes in order.
+   Both consumers read the same scores. Scratch storage becomes reusable after
+   the last reader finishes.
+5. **Consume or discard.** On success the host owns both complete outputs.
+   On failure it discards both, even if some bytes were written.
+
+The [runtime example](../tensor-engine-runtime/README.md#example) runs this
+classifier. The [C example](../tensor-engine/README.md#example) returns just
+the probabilities.
+
+## Crate boundaries
+
+| Crate | Responsibility | Direct workspace dependencies |
+| --- | --- | --- |
+| [core](../tensor-engine-core/docs/tensor-semantics.md) | Data layout, buffers, error codes, direct product validation | None |
+| [ir](../tensor-engine-ir/docs/graph-language.md) | Graph syntax, types, dependencies, shape inference | core |
+| [cpu](../tensor-engine-cpu/docs/cpu-execution.md) | Numeric kernels and CPU dispatch | core |
+| [runtime](../tensor-engine-runtime/docs/memory-management.md) | Input binding, storage planning, operator execution | core, ir, cpu |
+| [C ABI](../tensor-engine/docs/c-api.md) | Host pointers, model handles and status codes | core, ir, cpu, runtime |
+
+The IR has no dependency on a device or a database. The runtime calls the CPU
+backend directly. The C wrapper binds weights when loading a model. Rust callers
+supply all the inputs on each execution.
+
+## What survives a call?
+
+The host can reuse a graph, immutable weights and compatible output allocations.
+The runtime's scratch pool lasts for one execution. A C model borrows its weights
+until release. It holds no generation history.
+
+For token generation, make the KV cache a graph input and the updated cache an
+output. The host decides whether to run another step and which cache to use.
+See [ClickHouse integration](clickhouse-integration.md) for an example of a
+recursive query driving this loop and [the roadmap](roadmap.md) for experiments.

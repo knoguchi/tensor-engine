@@ -1,4 +1,4 @@
-//! Stage 1 acceptance tests (specification section 11).
+//! Direct product validation and numerical accuracy.
 
 use std::fmt::Debug;
 use std::mem::MaybeUninit;
@@ -106,7 +106,7 @@ impl Rng {
 }
 
 /// Compares against exact integer arithmetic using the bound in
-/// specification section 3.2.
+/// the CPU execution guide.
 fn check_against_exact<T: TestFloat>(rng: &mut Rng, lhs_rank: usize, dims: [usize; 4]) {
     let [rows, k, n, m] = dims;
     let k = if lhs_rank == 1 { 1 } else { k };

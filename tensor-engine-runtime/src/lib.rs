@@ -1,7 +1,4 @@
-//! Executes resolved Tensor IR graphs on batches of rows.
-//!
-//! The rules implemented here are defined in `docs/TENSOR_IR_SPEC.md`,
-//! section 6.
+#![doc = include_str!("../docs/memory-management.md")]
 
 mod scratch;
 
@@ -23,8 +20,12 @@ pub fn execute(
     let rows = check_outputs(graph, outputs)?;
     check_inputs(graph, inputs, rows)?;
 
+    if rows == 0 {
+        return Ok(());
+    }
+
     let ir = graph.graph();
-    let plan = Plan::new(graph, rows);
+    let plan = Plan::new(graph, rows)?;
     let mut pool = Pool::default();
     let mut state = State {
         graph,
@@ -51,7 +52,7 @@ pub fn execute(
                 let descriptor = graph
                     .descriptor(id)
                     .ok_or_else(|| internal(id, "has no type"))?;
-                let result = Scratch::compute(&mut pool, descriptor.byte_size(rows)?, |data| {
+                let result = Scratch::compute(&mut pool, plan.byte_len[id.index()], |data| {
                     state.compute(
                         id,
                         &plan,
@@ -90,6 +91,8 @@ struct Plan<'g> {
     /// The value that holds the elements. A reshaped value and a slice that
     /// is contiguous in its operand have none themselves.
     storage: Vec<ValueId>,
+    /// Checked size of a materialized value. Shared intermediates use one row.
+    byte_len: Vec<usize>,
     /// Where a value starts in its storage, in bytes, if it is a part of it.
     start: Vec<Option<usize>>,
     /// Values that are never computed on their own.
@@ -101,11 +104,12 @@ struct Plan<'g> {
 }
 
 impl<'g> Plan<'g> {
-    fn new(graph: &'g ResolvedGraph<'g>, rows: usize) -> Self {
+    fn new(graph: &'g ResolvedGraph<'g>, rows: usize) -> Result<Self, TensorError> {
         let ir = graph.graph();
         let mut plan = Plan {
             graph,
             storage: Vec::new(),
+            byte_len: Vec::with_capacity(ir.nodes().count()),
             start: Vec::new(),
             skip: Vec::new(),
             direct_output: Vec::new(),
@@ -113,6 +117,17 @@ impl<'g> Plan<'g> {
         };
         for (id, node) in ir.nodes() {
             let one_row = rows == 1 || ir.cardinality(id) == Cardinality::Shared;
+            // Check before planning dependent slice offsets or writing any output.
+            // Reducing an empty axis can give a nonempty, oversized result.
+            let bytes = if ir.is_required(id) && !matches!(node, Node::Input { .. }) {
+                graph
+                    .descriptor(id)
+                    .ok_or_else(|| internal(id, "has no type"))?
+                    .byte_size(if one_row { 1 } else { rows })?
+            } else {
+                0
+            };
+            plan.byte_len.push(bytes);
             let part = match *node {
                 Node::Reshape { input, .. } => Some((input, plan.start[input.index()])),
                 Node::Slice {
@@ -180,7 +195,7 @@ impl<'g> Plan<'g> {
             // Never reached, so the value is kept until the end.
             plan.last_use[storage] = usize::MAX;
         }
-        plan
+        Ok(plan)
     }
 
     /// Where a slice of `input` starts in the storage of `input`, in bytes, if
@@ -419,3 +434,8 @@ fn internal(id: ValueId, problem: &str) -> TensorError {
         format!("value {} {problem}", id.index()),
     )
 }
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

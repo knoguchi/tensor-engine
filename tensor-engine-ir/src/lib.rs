@@ -1,6 +1,4 @@
-//! Backend-independent tensor computation graphs.
-//!
-//! The rules implemented here are defined in `docs/TENSOR_IR_SPEC.md`.
+#![doc = include_str!("../docs/graph-language.md")]
 
 mod graph;
 mod infer;
@@ -16,3 +14,8 @@ pub use graph::{Graph, GraphBuilder, ValueId};
 pub use node::{BinaryOp, Dim, Node, UnaryOp};
 pub use resolve::ResolvedGraph;
 pub use types::{Cardinality, ShapeConstraint, TensorType};
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

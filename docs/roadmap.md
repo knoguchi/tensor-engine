@@ -1,0 +1,33 @@
+# Roadmap
+
+The current engine runs on one CPU thread per call and operates on dense host
+memory. The following experiments have no scheduled release. The
+[architecture](architecture.md) describes what works today.
+
+## GPU execution
+
+Start with one graph and one device. Keep weights on the device across calls
+and measure the cost of bringing inputs in and results back to the host.
+
+- Compare a single matrix multiplication, a batch of rows and one token of
+  autoregressive decoding. Report transfer and synchronization time separately.
+- Compare results against the CPU backend, including shapes, output order,
+  quantization error and non-finite values.
+- Decide how an adapter will describe device memory and signal completion
+  before it reuses a buffer. A host pointer currently denotes CPU-accessible memory.
+
+## Distributed attention
+
+Split the key and value matrices across machines and measure how much work
+each machine can do locally for one new token. Weights remain fixed while the KV
+cache grows, so vary context length independently of model size.
+
+- Compare the distributed result with attention over the full cache. Check
+  normalization across partitions, including uneven and fully masked partitions.
+- Record bytes exchanged per token, peak memory per machine and end-to-end
+  latency. Compare with one machine at the same precision.
+- Decide which component owns each partition and what happens when a query
+  is cancelled or retried.
+
+These experiments will inform the backend and memory interfaces. Applications
+can keep using the current synchronous CPU API while those questions are open.

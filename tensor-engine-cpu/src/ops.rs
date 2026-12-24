@@ -655,6 +655,12 @@ fn top_k<T: Float, R: Element>(
                 continue;
             }
             order.clear();
+            order.try_reserve_exact(len).map_err(|error| {
+                TensorError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!("cannot allocate {len} top-k indices: {error}"),
+                )
+            })?;
             order.extend(0..len as u32);
             if k < len {
                 order.select_nth_unstable_by(k, compare);
@@ -712,14 +718,15 @@ pub fn matmul_nd(
             let (a, b) = (lhs.row(row), rhs.row(row));
             let selection = selection.as_ref().map(|indices| indices.row(row));
             let mut results = out.chunks_exact_mut(result_len);
+            let mut outcome = Ok(());
             for_each_position(&batch, [&lhs_strides, &rhs_strides], |[i, j]| {
                 let j = selection.map_or(j, |indices| indices[j] as usize);
-                if let Some(out) = results.next() {
+                if let (Ok(()), Some(out)) = (&outcome, results.next()) {
                     let (a, b) = (&a[i * lhs_len..][..lhs_len], &b[j * rhs_len..][..rhs_len]);
-                    M::multiply(a, b, out, n, m);
+                    outcome = M::multiply(a, b, out, n, m);
                 }
             });
-            Ok(())
+            outcome
         })
     }
     match (lhs.descriptor.dtype, rhs.descriptor.dtype) {

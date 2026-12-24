@@ -1,5 +1,4 @@
-//! Acceptance tests (`docs/TENSOR_IR_SPEC.md`, section 10). Static validation is
-//! tested in `tensor-engine-ir`.
+//! Batch execution tests. Static validation is covered by `tensor-engine-ir`.
 
 use std::fmt::Debug;
 use std::mem::MaybeUninit;
@@ -338,4 +337,29 @@ mod generic {
             }
         });
     }
+}
+
+#[test]
+fn intermediate_size_overflow_leaves_all_outputs_untouched() {
+    // A reduction can turn an empty input into a nonempty intermediate.
+    let graph: Graph = "(graph (per_row x Float32)
+        (output (scalar Float32 42) (reduce_sum (reduce_sum x 0) 1)))"
+        .parse()
+        .unwrap();
+    let x = batch::<f32>(&[0, usize::MAX], &[], 1, false);
+    let resolved = graph.resolve(std::slice::from_ref(&x.descriptor)).unwrap();
+    let mut data = [[-1.0f32]; 2];
+    let mut outputs: Vec<_> = resolved
+        .output_descriptors()
+        .iter()
+        .zip(&mut data)
+        .map(|(descriptor, row)| TensorBatchOutput {
+            descriptor: descriptor.clone(),
+            data: MutableBufferView::from_slice(row),
+            rows: 1,
+        })
+        .collect();
+    let error = execute(&resolved, &[x], &mut outputs).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::SizeOverflow);
+    assert_eq!(data, [[-1.0]; 2]);
 }

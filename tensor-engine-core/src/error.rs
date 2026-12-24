@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Stable error codes (specification section 5.1). Never renumber these.
+/// Stable error codes shared with the C ABI. Never renumber these.
 /// Code 0 is reserved for success in the C ABI.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

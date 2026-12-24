@@ -1,0 +1,108 @@
+# C API
+
+Use the static library `libtensor_engine.a` with the matching
+`include/tensor_engine.h`. The header contains the exact declarations for
+C and C++. Compare `te_abi_version()` with `TE_ABI_VERSION` before making
+other calls. The library owns model handles. The caller owns tensor data.
+
+## Multiply two tensors
+
+Use `te_matmul_resolve` to obtain the result descriptor and buffer size.
+Pass zero rows for a type check or the actual row count for allocation.
+Call `te_matmul` with the same shapes and the actual row count.
+
+This C99 example computes `[1, 2, 3] × [[1, 0], [0, 1], [1, 1]]`.
+Save it as `product.c` in the crate directory (the one containing `include/`).
+
+```c
+#include "tensor_engine.h"
+#include <stdio.h>
+
+int main(void) {
+    if (te_abi_version() != TE_ABI_VERSION) return 1;
+    const uint64_t xs[] = {3}, ws[] = {3, 2};
+    const float x[] = {1, 2, 3}, w[] = {1, 0, 0, 1, 1, 1};
+    const te_batch a = {{TE_FLOAT32, 1, xs}, x, sizeof x, 1, 0};
+    const te_batch b = {{TE_FLOAT32, 2, ws}, w, sizeof w, 1, 1};
+    te_matmul_result type;
+    te_error error;
+    if (te_matmul_resolve(&a.descriptor, &b.descriptor, 1, &type, &error) != TE_OK) {
+        fprintf(stderr, "%s\n", error.message);
+        return 1;
+    }
+    float y[2];
+    if (type.dtype != TE_FLOAT32 || type.byte_len != sizeof y) return 1;
+    te_batch_output out = {{type.dtype, type.rank, type.shape}, y, sizeof y, 1};
+    if (te_matmul(&a, &b, &out, &error) != TE_OK) {
+        fprintf(stderr, "%s\n", error.message);
+        return 1;
+    }
+    printf("%.0f %.0f\n", y[0], y[1]);
+    return 0;
+}
+```
+
+Build on a Unix host with Rust and a C compiler. The explicit target
+directory gives the same paths inside a workspace and in an unpacked crate.
+
+```sh
+cargo build --release --target-dir target
+cc -std=c99 -Iinclude product.c target/release/libtensor_engine.a -lpthread -ldl -lm -o product
+./product
+```
+
+Expected output is `4 5`. For each row, the left shape is `[n]` or `[k, n]`
+and the right shape is `[n, m]`. The output is `[m]` or `[k, m]`. Use
+matching floating types or a `TE_FLOAT32` left operand with `TE_INT8` or
+`TE_Q8_0` weights. The latter paths round the input in groups of up to 32
+values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
+
+## Run a model
+
+```lisp
+(graph
+  (shared w Float32 (3 2))
+  (per_row x Float32)
+  (output (matmul x w)))
+```
+
+1. **Load.** Call `te_model_load` with the UTF-8 graph bytes, their byte
+   length excluding the terminating NUL, and one `te_weight` per shared
+   input in declaration order. Here `w` is the only weight. The caller
+   can release graph text and shape arrays after loading. Keep the weight
+   data alive and immutable until `te_model_release`.
+2. **Inspect.** `te_model_input_count` counts only per-row inputs. Here it
+   returns one for `x`. Use `te_model_output_count` to size the result array.
+   The two `*_dtype` accessors take zero-based indices and return zero
+   for an invalid index.
+3. **Resolve.** Pass per-row descriptors to `te_model_resolve` in declaration
+   order. Allocate a `te_model_result` for each output. Its `shape` describes
+   one tensor and its `byte_len` covers the whole batch. If a descriptor
+   borrows the inline shape array, keep the result object in place.
+4. **Execute.** Supply the corresponding `te_batch` and `te_batch_output`
+   arrays to `te_model_execute`. Resolve sizes again when shapes or the row
+   count change. The model stores no session state.
+5. **Release.** Wait for all callers, release the model exactly once, then
+   release the weight data. A failed load leaves the output handle unwritten.
+
+The crate README includes a complete classifier using this lifecycle.
+
+## Memory and errors
+
+- A descriptor contains the dtype, rank and a pointer to `rank` dimensions.
+  Model inputs and results support up to `TE_MAX_RANK` dimensions. Rank zero
+  denotes a scalar. A dimension of zero denotes an empty tensor.
+- Give all batches the same logical row count. A nonzero `is_constant` means
+  one stored input tensor. Outputs always store one tensor per row.
+- Use exact byte lengths. Align 32-bit elements to four bytes, 64-bit elements
+  to eight bytes and byte types to one byte. Store ordinary tensors in row-major
+  order. Q8_0 stores columns of 34-byte blocks, each with a little-endian
+  binary16 scale followed by 32 signed bytes.
+- Inputs must be readable and initialized. Outputs must be writable and
+  disjoint from inputs, weights and other outputs. A null data pointer is
+  permitted for zero bytes. Keep all argument storage valid through the call.
+- Resolve, load and execute functions return `TE_OK` on success. On error,
+  discard all output buffers. A non-null `te_error` receives a NUL-terminated
+  diagnostic. Branch on the status code rather than parsing the message.
+- Concurrent calls may share an immutable model. Give each call distinct
+  output and error storage. A call completes synchronously.
