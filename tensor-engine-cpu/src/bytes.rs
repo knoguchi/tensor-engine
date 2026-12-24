@@ -64,11 +64,24 @@ impl Block {
         }
         let inverse = 127.0 / max;
         if !inverse.is_finite() {
-            // All elements are 0, or too small to matter.
-            return Block::ZERO;
+            return Self::round_small(x, max);
         }
         let values = x.map(|x| (x * inverse).round_ties_even() as i8);
         Block::new(values, max / 127.0)
+    }
+
+    // The reciprocal can overflow while the scale itself is representable.
+    // Use division on this rare path. For a subnormal scale, one ULP can
+    // change the largest quantized value by more than one integer.
+    fn round_small(x: &[f32; LEN], max: f32) -> Self {
+        if max == 0.0 {
+            return Self::ZERO;
+        }
+        let mut scale = (max / 127.0).max(f32::from_bits(1));
+        if (max / scale).round_ties_even() > 127.0 {
+            scale = scale.next_up();
+        }
+        Self::new(x.map(|v| (v / scale).round_ties_even() as i8), scale)
     }
 }
 
@@ -309,8 +322,8 @@ mod rounding {
 
     /// Like `Block::round`.
     #[target_feature(enable = "avx2,fma")]
-    pub(super) fn round(x: &[f32; LEN]) -> Block {
-        let x = x.as_chunks::<LANES>().0;
+    pub(super) fn round(input: &[f32; LEN]) -> Block {
+        let x = input.as_chunks::<LANES>().0;
         let x: [__m256; LEN / LANES] = std::array::from_fn(|i| {
             // SAFETY: `x[i]` has eight elements.
             unsafe { _mm256_loadu_ps(x[i].as_ptr()) }
@@ -334,7 +347,7 @@ mod rounding {
         let max = _mm_cvtss_f32(_mm_max_ss(max, _mm_movehdup_ps(max)));
         let inverse = 127.0 / max;
         if !inverse.is_finite() {
-            return Block::ZERO;
+            return Block::round_small(input, max);
         }
         let x = x.map(|x| _mm256_cvtps_epi32(_mm256_mul_ps(x, _mm256_set1_ps(inverse))));
         let x = _mm256_packs_epi16(
@@ -651,6 +664,20 @@ mod instructions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_nonzero_inputs_survive_reciprocal_overflow() {
+        for &cpu in Cpu::available() {
+            for x in [1e-37f32, 1e-40, f32::from_bits(128), f32::from_bits(1)] {
+                let blocks = cpu.round(&[x, -x], 2).unwrap();
+                let block = &blocks[0];
+                assert!(block.scale > 0.0);
+                assert_eq!(block.values[0], -block.values[1]);
+                let restored = block.scale * f32::from(block.values[0]);
+                assert!((restored - x).abs() <= block.scale * 0.5, "{cpu:?}: {x}");
+            }
+        }
+    }
 
     #[test]
     fn all_processors_round_in_the_same_way() {
