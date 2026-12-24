@@ -1,7 +1,4 @@
-//! Database-independent tensor types and contracts.
-//!
-//! The rules implemented here are defined in
-//! `docs/tensor_core_semantics_specification_v0.1.md`.
+#![doc = include_str!("../docs/tensor-semantics.md")]
 
 mod batch;
 mod buffer;

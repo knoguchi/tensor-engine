@@ -1,4 +1,4 @@
-//! Text form of a graph, defined in `docs/TENSOR_IR_SPEC.md`, section 7.
+//! Parsing and formatting graphs as S-expressions.
 
 use std::collections::HashMap;
 use std::fmt;

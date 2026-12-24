@@ -1,4 +1,4 @@
-//! Single-threaded CPU backend for dense host tensors.
+#![doc = include_str!("../docs/cpu-execution.md")]
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -17,9 +17,8 @@ use tensor_engine_core::{
 
 /// Multiplies each row of `lhs` by the matching row of `rhs`.
 ///
-/// Semantics, checks, and the memory contract are defined in
-/// `docs/tensor_core_semantics_specification_v0.1.md`. On success every output
-/// element is initialized. On error the output must be discarded.
+/// Uses [`validate_matmul`] before writing. On success every output element
+/// is initialized. On error discard the output.
 pub fn matmul(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,

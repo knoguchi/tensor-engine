@@ -3,10 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine-core.svg)](https://crates.io/crates/tensor-engine-core)
 [![docs.rs](https://docs.rs/tensor-engine-core/badge.svg)](https://docs.rs/tensor-engine-core)
 
-The types that the crates of Tensor Engine share: element types, shapes, batches of rows and errors. It has no
-dependencies.
+Define tensor shapes, validate buffers and infer matrix product types without
+running a kernel. This crate has no dependencies.
 
 Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
+
+Read the [Tensor semantics guide](docs/tensor-semantics.md) or open the [crate documentation](https://docs.rs/tensor-engine-core/).
 
 ## Types
 
@@ -19,8 +21,8 @@ Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor lib
 | `TensorBatchOutput` | the same for a result |
 | `TensorError` | an error code and a message |
 
-A batch holds the tensors of all rows one after another, each in row-major order. With `is_constant`, it holds a
-single tensor that all rows share, like the weights of a model.
+A batch stores dense tensors in row-major order except for `Q8_0`, which stores columns of blocks.
+With `is_constant`, it holds one tensor shared by all rows, such as a weight matrix.
 
 ## Element types
 

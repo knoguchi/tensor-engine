@@ -3,15 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine.svg)](https://crates.io/crates/tensor-engine)
 [![docs.rs](https://docs.rs/tensor-engine/badge.svg)](https://docs.rs/tensor-engine)
 
-A tensor library that runs inside a database. It multiplies matrices and runs graphs of tensor operations over
-batches of rows, through a C ABI.
+Link a Rust static library from C or C++ to multiply matrices or execute a graph
+over a batch of rows. The caller owns column buffers. A loaded model borrows
+immutable weights until release. Each call runs synchronously and returns any
+updated state, such as a KV cache, in its outputs.
 
-- **Any database that can call C can use it.** It knows nothing about SQL or tables.
-- **The caller owns the memory.** Inputs are read in place, and results are written into buffers that the caller
-  allocates.
-- **Calls keep no state**, so a database can run them on any thread and in any order.
-- **A graph is text**, so a new computation needs no new code. The operators are enough for a complete
-  [language model](https://github.com/knoguchi/tensor-engine/blob/main/tensor-engine/examples/granite.c).
+Read the [C API guide](docs/c-api.md) or open the [crate documentation](https://docs.rs/tensor-engine/).
 
 ## Build
 
@@ -24,8 +21,7 @@ cargo build --release -p tensor-engine
 This makes the static library `target/release/libtensor_engine.a`. The header is
 [`tensor-engine/include/tensor_engine.h`](https://github.com/knoguchi/tensor-engine/blob/main/tensor-engine/include/tensor_engine.h).
 
-A database that already links a Rust library can add this crate to it instead. The C functions are then part of that
-library:
+To expose the C functions through an existing Rust library, add the dependency and re-export the API.
 
 ```toml
 [dependencies]
@@ -38,7 +34,8 @@ pub use tensor_engine::*;
 
 ## Example
 
-This graph is a linear classifier. It returns the probabilities of 2 classes for each row of 3 features:
+Save the following C99 program as `classifier.c` in the workspace root. It computes
+two class probabilities for each row of three features.
 
 ```c
 #include <stdio.h>
@@ -53,6 +50,7 @@ static const char *graph =
     "  (output (softmax (add (matmul features weights) bias))))";
 
 int main(void) {
+    if (te_abi_version() != TE_ABI_VERSION) return 1;
     const float weights[] = {1, 0, 0, 1, 1, 1};
     const float bias[] = {2, 0};
     const float features[] = {1, 2, 3, 0, 3, 0}; /* two rows */
@@ -75,7 +73,12 @@ int main(void) {
     int32_t code = te_model_resolve(model, &input_type, 1, 2, &type, 1, &error);
 
     float result[4];
-    if (code == TE_OK && type.byte_len == sizeof result) {
+    if (code == TE_OK && (type.dtype != TE_FLOAT32 || type.byte_len != sizeof result)) {
+        fprintf(stderr, "Unexpected classifier output layout\n");
+        te_model_release(model);
+        return 1;
+    }
+    if (code == TE_OK) {
         const te_batch input = {input_type, features, sizeof features, 2, 0};
         const te_batch_output output = {{type.dtype, type.rank, type.shape}, result, sizeof result, 2};
         code = te_model_execute(model, &input, 1, &output, 1, &error);
@@ -115,7 +118,8 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_execute` | computes the outputs |
 | `te_model_release` | frees the model |
 
-The functions return `TE_OK` or an error code, and write a message to `te_error`.
+Load, resolve and execute return `TE_OK` or an error code and accept an optional `te_error`.
+The version, count and dtype accessors return values directly.
 
 The language of the graphs is described in [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir).
 

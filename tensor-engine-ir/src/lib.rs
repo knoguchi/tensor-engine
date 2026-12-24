@@ -1,6 +1,4 @@
-//! Backend-independent tensor computation graphs.
-//!
-//! The rules implemented here are defined in `docs/TENSOR_IR_SPEC.md`.
+#![doc = include_str!("../docs/graph-language.md")]
 
 mod graph;
 mod infer;

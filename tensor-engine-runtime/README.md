@@ -3,10 +3,13 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine-runtime.svg)](https://crates.io/crates/tensor-engine-runtime)
 [![docs.rs](https://docs.rs/tensor-engine-runtime/badge.svg)](https://docs.rs/tensor-engine-runtime)
 
-Runs graphs of tensor operations on batches of rows. The graphs come from
-[`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir), and the operators from [`tensor-engine-cpu`](https://crates.io/crates/tensor-engine-cpu).
+Execute a [resolved graph](https://crates.io/crates/tensor-engine-ir) on a batch
+of rows. The runtime plans temporary storage and calls the
+[CPU kernels](https://crates.io/crates/tensor-engine-cpu).
 
 Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
+
+Read the [Memory management guide](docs/memory-management.md) or open the [crate documentation](https://docs.rs/tensor-engine-runtime/).
 
 ## Example
 
@@ -71,12 +74,23 @@ fn main() -> Result<(), TensorError> {
 }
 ```
 
+## Running a batch
+
+Resolve the graph with the descriptors of all inputs, including unused ones. Reuse the
+resolved graph for batches with those same descriptors. For each output descriptor,
+allocate `descriptor.byte_size(rows)?` bytes with the alignment required by its dtype.
+
+All batches have the same logical row count. A shared input must be constant. A per-row
+input may also be constant if the column repeats one value. A constant input stores one
+tensor. Each output stores one tensor per row, even when every row has the same value.
+If execution fails, discard all outputs.
+
 ## How it runs a graph
 
-- Values that depend only on `shared` inputs are computed once, not once per row.
+- Shared intermediate results are computed once per batch.
 - Values that no output needs are not computed.
 - The memory of intermediate results is reused.
-- Nothing is kept after the call. State, such as the KV cache of a language model, is an input and an output.
+- Scratch storage is released after each call. State such as a KV cache is an input and an output.
 
 The [Granite example](https://github.com/knoguchi/tensor-engine/blob/main/tensor-engine-runtime/examples/granite/main.rs) runs a complete language model.
 

@@ -3,10 +3,12 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine-cpu.svg)](https://crates.io/crates/tensor-engine-cpu)
 [![docs.rs](https://docs.rs/tensor-engine-cpu/badge.svg)](https://docs.rs/tensor-engine-cpu)
 
-The operators of Tensor Engine for the CPU. They work on batches of rows, read the inputs in place, and write into
-memory that the caller allocates.
+Multiply a batch of vectors or matrices on one CPU thread. The kernel reads
+borrowed inputs and writes into memory allocated by the caller.
 
 Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
+
+Read the [CPU execution guide](docs/cpu-execution.md) or open the [crate documentation](https://docs.rs/tensor-engine-cpu/).
 
 ## Example
 
@@ -59,8 +61,8 @@ fn main() -> Result<(), TensorError> {
 With an 8-bit matrix, `matmul` rounds the left operand to 8 bits too, with a scale for every 32 elements, and multiplies
 integers. llama.cpp does the same.
 
-`matmul` uses AVX2 and FMA if the CPU has them, and AVX-VNNI for integers. It checks this at run time. Otherwise it runs portable Rust code. It
-uses one thread, because a database already runs a query on several.
+On x86-64, `matmul` detects AVX2 and FMA at run time. The 8-bit kernels also require F16C
+and can use AVX-VNNI. Other CPUs use portable Rust. Each call uses one thread.
 
 ## Other operators
 

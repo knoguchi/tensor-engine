@@ -1,7 +1,4 @@
-//! Executes resolved Tensor IR graphs on batches of rows.
-//!
-//! The rules implemented here are defined in `docs/TENSOR_IR_SPEC.md`,
-//! section 6.
+#![doc = include_str!("../docs/memory-management.md")]
 
 mod scratch;
 

@@ -1,8 +1,4 @@
-//! C ABI of the Tensor Engine.
-//!
-//! Defined in `docs/tensor_core_semantics_specification_v0.1.md`, section 9.
-//! Keep this file in step with `include/tensor_engine.h`.
-
+#![doc = include_str!("../docs/c-api.md")]
 // The names match the C header.
 #![allow(non_camel_case_types)]
 

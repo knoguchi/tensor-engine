@@ -1,5 +1,4 @@
-//! Acceptance tests (`docs/TENSOR_IR_SPEC.md`, section 10). Static validation is
-//! tested in `tensor-engine-ir`.
+//! Batch execution tests. Static validation is covered by `tensor-engine-ir`.
 
 use std::fmt::Debug;
 use std::mem::MaybeUninit;
