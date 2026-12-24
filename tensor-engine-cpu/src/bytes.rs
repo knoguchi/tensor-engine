@@ -176,6 +176,7 @@ impl Cpu {
 
     /// Multiplies up to `TILE` rows of blocks by a panel. `rows` has them one
     /// after another, and each is as long as the panel.
+    #[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))]
     pub(crate) fn multiply_panel(self, full: Full, panel: &[Panel], rows: &[Block]) -> Sums {
         let mut sums = [[0.0; WIDTH]; TILE];
         match self {
