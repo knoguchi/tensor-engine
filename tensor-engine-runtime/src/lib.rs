@@ -419,3 +419,8 @@ fn internal(id: ValueId, problem: &str) -> TensorError {
         format!("value {} {problem}", id.index()),
     )
 }
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

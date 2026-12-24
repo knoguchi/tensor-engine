@@ -16,3 +16,8 @@ pub use graph::{Graph, GraphBuilder, ValueId};
 pub use node::{BinaryOp, Dim, Node, UnaryOp};
 pub use resolve::ResolvedGraph;
 pub use types::{Cardinality, ShapeConstraint, TensorType};
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

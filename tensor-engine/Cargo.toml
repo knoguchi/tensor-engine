@@ -1,7 +1,6 @@
 [package]
 name = "tensor-engine"
 description = "Tensor library for databases, with a C ABI"
-readme = "../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

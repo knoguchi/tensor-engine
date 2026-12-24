@@ -319,3 +319,8 @@ mod tests {
         assert_eq!(written(&shifted), format!("x{}", "行".repeat(84)));
     }
 }
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

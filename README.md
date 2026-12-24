@@ -31,11 +31,11 @@ Early development; the API may change. Currently implemented:
 
 | Crate | Purpose |
 |-------|---------|
-| `tensor-engine-core` | Data types, descriptors, batches, and the `matmul` contract |
-| `tensor-engine-ir` | Typed computation graph with shape resolution |
-| `tensor-engine-cpu` | CPU implementation of the operations |
-| `tensor-engine-runtime` | Graph execution |
-| `tensor-engine` | C ABI, built as the static library `libtensor_engine.a` |
+| [`tensor-engine-core`](tensor-engine-core/README.md) | Data types, descriptors, batches, and the `matmul` contract |
+| [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
+| [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations |
+| [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
+| [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 
 ## Build
 
