@@ -23,7 +23,7 @@ fn weights() -> Vec<Q8Block> {
 }
 
 fn graph(body: &str) -> Result<Graph, ErrorCode> {
-    format!("tensor-graph 1\ninput Q8_0 shared fixed 3 32 2\n{body}")
+    format!("(graph (shared w Q8_0 (3 32 2)) {body})")
         .parse()
         .map_err(|error: tensor_core::TensorError| error.code())
 }
@@ -66,14 +66,14 @@ fn elements(factors: [usize; 2]) -> impl Iterator<Item = f32> {
 #[test]
 fn matrices_and_columns_are_selected() {
     let two: [u32; 2] = [2, 0];
-    let matrices = "input UInt32 per_row unknown\ngather 0 1 0\ndequantize 2\noutput 3";
+    let matrices = "(per_row i UInt32) (output (dequantize (gather w i 0)))";
     let expected: Vec<f32> = elements([5, 6]).chain(elements([1, 2])).collect();
     let input = BufferView::from_slice(&two);
     assert_eq!(run(matrices, &[2], input, DType::UInt32), expected);
 
     // Columns 1, 0, and 1 of every matrix.
     let three: [u32; 3] = [1, 0, 1];
-    let columns = "input UInt32 per_row unknown\ngather 0 1 2\ndequantize 2\noutput 3";
+    let columns = "(per_row i UInt32) (output (dequantize (gather w i 2)))";
     let expected: Vec<f32> = [[2, 1, 2], [4, 3, 4], [6, 5, 6]]
         .into_iter()
         .flat_map(|factors| (0..N).flat_map(move |k| factors.map(|factor| (factor * k) as f32)))
@@ -86,7 +86,7 @@ fn matrices_and_columns_are_selected() {
 #[test]
 fn blocks_can_be_an_output() {
     let graph =
-        graph("input UInt32 per_row unknown\ngather 0 1 0\ndequantize 2\noutput 2 3").unwrap();
+        graph("(per_row i UInt32) (let* ((m (gather w i 0))) (output m (dequantize m)))").unwrap();
     let (weights, one) = (weights(), [1u32]);
     let batch = |descriptor, data| TensorBatch {
         descriptor,
@@ -130,7 +130,7 @@ fn blocks_can_be_an_output() {
 fn products_use_the_elements() {
     let ones = vec![1.0f32; 3 * N];
     let input = BufferView::from_slice(&ones);
-    let body = "input Float32 per_row unknown\nmatmul 1 0\noutput 2";
+    let body = "(per_row x Float32) (output (matmul x w))";
     // The sum of 0..32 is 496.
     let expected = [1, 2, 3, 4, 5, 6].map(|factor| (factor * 496) as f32);
     let shape = [3, 1, N];
@@ -139,31 +139,31 @@ fn products_use_the_elements() {
 
 #[test]
 fn other_operators_reject_blocks() {
-    for (line, code) in [
-        ("exp 0", ErrorCode::UnsupportedDType),
-        ("add 0 0", ErrorCode::UnsupportedDType),
-        ("concat 0 0 0", ErrorCode::UnsupportedDType),
-        ("slice 0 0 0 1", ErrorCode::UnsupportedDType),
-        ("reshape 0 96 2", ErrorCode::UnsupportedDType),
-        ("transpose 0 0 2 1", ErrorCode::UnsupportedDType),
-        ("matmul 0 0", ErrorCode::UnsupportedDType),
-        ("softmax 0", ErrorCode::UnsupportedDType),
-        ("top_k_indices 0 1", ErrorCode::UnsupportedDType),
+    for (body, code) in [
+        ("(output (exp w))", ErrorCode::UnsupportedDType),
+        ("(output (add w w))", ErrorCode::UnsupportedDType),
+        ("(output (concat w w 0))", ErrorCode::UnsupportedDType),
+        ("(output (slice w 0 0 1))", ErrorCode::UnsupportedDType),
+        ("(output (reshape w 96 2))", ErrorCode::UnsupportedDType),
+        ("(output (transpose w 0 2 1))", ErrorCode::UnsupportedDType),
+        ("(output (matmul w w))", ErrorCode::UnsupportedDType),
+        ("(output (softmax w))", ErrorCode::UnsupportedDType),
+        ("(output (top_k_indices w 1))", ErrorCode::UnsupportedDType),
         // Rows of a matrix, which would divide the blocks.
         (
-            "input UInt32 shared fixed 1\ngather 0 1 1",
+            "(shared i UInt32 (1)) (output (gather w i 1))",
             ErrorCode::ShapeMismatch,
         ),
         // Columns that would become more than one axis.
         (
-            "input UInt32 shared fixed 1 1\ngather 0 1 2",
+            "(shared i UInt32 (1 1)) (output (gather w i 2))",
             ErrorCode::ShapeMismatch,
         ),
         (
-            "input Float32 shared fixed 1\ndequantize 1",
+            "(shared x Float32 (1)) (output (dequantize x))",
             ErrorCode::UnsupportedDType,
         ),
     ] {
-        assert_eq!(graph(line).unwrap_err(), code, "{line}");
+        assert_eq!(graph(body).unwrap_err(), code, "{body}");
     }
 }

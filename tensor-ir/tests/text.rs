@@ -1,32 +1,36 @@
-use tensor_core::{DType, ErrorCode};
+use tensor_core::{DType, ErrorCode, TensorError};
 use tensor_ir::{Cardinality, Graph, ShapeConstraint};
 
 const EVERY_OPERATOR: &str = "\
-tensor-graph 1
-input Float32 per_row unknown
-input Float32 shared fixed 2 3
-input UInt32 per_row fixed 2
-input Float64 shared fixed
-scalar Float32 0.1
-scalar Float64 -inf
-scalar Float32 1e-6
-matmul 0 1
-exp 1
-sqrt 8
-reciprocal 9
-add 10 4
-mul 11 11
-reduce_sum 12 1
-softmax 12
-concat 13 14 1
-slice 15 1 1 3
-reshape 16 =0 _ 1
-transpose 17 2 0 1
-gather 1 2 0
-top_k_values 19 2
-top_k_indices 19 1
-output 18 21 7 18
+(graph
+  (per_row t0 Float32)
+  (shared t1 Float32 (2 3))
+  (per_row t2 UInt32 (2))
+  (shared t3 Float64 ())
+  (let* ((t4 (scalar Float32 0.1))
+         (t5 (scalar Float64 -inf))
+         (t6 (scalar Float32 1e-6))
+         (t7 (matmul t0 t1))
+         (t8 (exp t1))
+         (t9 (sqrt t8))
+         (t10 (reciprocal t9))
+         (t11 (add t10 t4))
+         (t12 (mul t11 t11))
+         (t13 (reduce_sum t12 1))
+         (t14 (softmax t12))
+         (t15 (concat t13 t14 1))
+         (t16 (slice t15 1 1 3))
+         (t17 (reshape t16 (size 0) _ 1))
+         (t18 (transpose t17 2 0 1))
+         (t19 (gather t1 t2 0))
+         (t20 (top_k_values t19 2))
+         (t21 (top_k_indices t19 1)))
+    (output t18 t21 t7 t18)))
 ";
+
+fn error(text: &str) -> TensorError {
+    text.parse::<Graph>().unwrap_err()
+}
 
 #[test]
 fn text_round_trips() {
@@ -41,65 +45,116 @@ fn text_round_trips() {
 }
 
 #[test]
-fn comments_and_blank_lines_are_ignored() {
-    let text = "\r\n# a model\n tensor-graph 1 # version\r\n\n\
-                input Float32\tper_row unknown # x\r\n  exp 0\noutput 1\n\n# end\n";
+fn operators_nest_and_names_are_reused() {
+    let text = "\r\n; a classifier\n(graph (shared weights Float32 (3 2)) ; two classes\r\n\
+                \t(shared bias Float32(2))(per_row features Float32)\n\
+                (let* ((scores (add (matmul features weights) bias)))\n\
+                (output (softmax scores) (top_k_indices scores 1)))) ; end\n";
     let graph: Graph = text.parse().unwrap();
-    assert_eq!(
-        graph.to_string(),
-        "tensor-graph 1\ninput Float32 per_row unknown\nexp 0\noutput 1\n"
-    );
+    let expected = "\
+(graph
+  (shared t0 Float32 (3 2))
+  (shared t1 Float32 (2))
+  (per_row t2 Float32)
+  (let* ((t3 (matmul t2 t0))
+         (t4 (add t3 t1))
+         (t5 (softmax t4))
+         (t6 (top_k_indices t4 1)))
+    (output t5 t6)))
+";
+    assert_eq!(graph.to_string(), expected);
+    let without_let = "(graph (per_row x Float32) (output (exp x)))";
+    assert!(without_let.parse::<Graph>().is_ok());
+}
+
+/// A number takes the dtype of the other operand.
+#[test]
+fn numbers_are_operands_of_add_and_mul() {
+    let text = "(graph (per_row x Float64) (output (add (mul -2 x) 2.5)))";
+    let expected = "\
+(graph
+  (per_row t0 Float64)
+  (let* ((t1 (scalar Float64 -2.0))
+         (t2 (mul t1 t0))
+         (t3 (scalar Float64 2.5))
+         (t4 (add t2 t3)))
+    (output t4)))
+";
+    assert_eq!(text.parse::<Graph>().unwrap().to_string(), expected);
 }
 
 #[test]
 fn errors_name_the_line() {
     use ErrorCode::*;
-    let input = "input Float32 per_row fixed 2 3";
-    for (line, code) in [
-        ("what 0", InvalidGraph),
-        ("exp", InvalidGraph),
-        ("exp 0 0", InvalidGraph),
-        ("exp 1", InvalidGraph),
-        ("exp -1", InvalidGraph),
-        ("exp 99999999999999999999999", InvalidGraph),
-        ("scalar Float32 x", InvalidGraph),
-        ("scalar Float16 1", UnsupportedDType),
-        ("scalar UInt32 1", UnsupportedDType),
-        ("input Float32 some unknown", InvalidGraph),
-        ("input Float32 shared", InvalidGraph),
-        ("input Float32 shared unknown 2", InvalidGraph),
-        (
-            "input Float32 shared fixed 1 1 1 1 1 1 1 1 1",
-            UnsupportedRank,
-        ),
-        ("reshape 0 ?", InvalidGraph),
-        ("reshape 0 5", ShapeMismatch),
-        ("reshape 0 6 1 1 1 1 1 1 1 1", UnsupportedRank),
-        ("matmul 0 0", ShapeMismatch),
-        ("output 1", InvalidGraph),
-        ("output 0\nexp 0", InvalidGraph),
+    for (value, code) in [
+        ("(what x)", InvalidGraph),
+        ("()", InvalidGraph),
+        ("y", InvalidGraph),
+        ("2", InvalidGraph),
+        ("(exp)", InvalidGraph),
+        ("(exp x x)", InvalidGraph),
+        ("(exp y)", InvalidGraph),
+        ("(exp 1)", InvalidGraph),
+        ("(add 1 2)", InvalidGraph),
+        ("(add x)", InvalidGraph),
+        ("(add i 1)", UnsupportedDType),
+        ("(slice x 0 0 -1)", InvalidGraph),
+        ("(slice x 0 0 99999999999999999999999)", InvalidGraph),
+        ("(scalar Float32 x)", InvalidGraph),
+        ("(scalar Float16 1)", UnsupportedDType),
+        ("(scalar UInt32 1)", UnsupportedDType),
+        ("(reshape x ?)", InvalidGraph),
+        ("(reshape x (axis 0))", InvalidGraph),
+        ("(reshape x 5)", ShapeMismatch),
+        ("(reshape x 6 1 1 1 1 1 1 1 1)", UnsupportedRank),
+        ("(matmul\nx x)", ShapeMismatch),
     ] {
-        let text = format!("tensor-graph 1\n{input}\n{line}\noutput 1");
-        let error = text.parse::<Graph>().unwrap_err();
-        assert_eq!(error.code(), code, "{line}: {error}");
-        // Outputs are checked when the graph is complete.
-        if line != "output 1" {
-            let start = if line.contains('\n') {
-                "line 4: "
-            } else {
-                "line 3: "
-            };
-            assert!(error.message().starts_with(start), "{line}: {error}");
-        }
+        let text = format!(
+            "(graph (per_row x Float32 (2 3)) (per_row i UInt32)\n(let* ((z\n{value}\n))\n(output z)))"
+        );
+        let error = error(&text);
+        assert_eq!(error.code(), code, "{value}: {error}");
+        assert!(error.message().starts_with("line 3: "), "{value}: {error}");
     }
+    let nested = |depth| {
+        let (open, close) = ("(exp ".repeat(depth), ")".repeat(depth));
+        format!("(graph (per_row x Float32) (output {open}x{close}))")
+    };
+    assert!(nested(100).parse::<Graph>().is_ok());
+    assert_eq!(error(&nested(101)).code(), InvalidGraph);
+    assert_eq!(error(&nested(1_000_000)).code(), InvalidGraph);
+}
+
+#[test]
+fn structure_is_checked() {
     for text in [
         "",
-        "tensor-graph 2\noutput 0",
-        "tensor-graph 1",
-        "tensor-graph 1\ninput Float32 per_row unknown\noutput",
-        "tensor-graph 1\ninput Float32 per_row unknown\noutput 0",
+        "graph",
+        "tensor-graph 1\ninput Float32 per_row unknown\nexp 0\noutput 1",
+        "(graph)",
+        "(graph (output))",
+        "(graph (input x Float32) (output (exp x)))",
+        "(graph (per_row x) (output (exp x)))",
+        "(graph (per_row x Float32) (output x))",
+        "(graph (per_row x Float32) (output (exp x))",
+        "(graph (per_row x Float32) (output (exp x))))",
+        "(graph (per_row x Float32) (output (exp x)) (output (exp x)))",
+        "(graph (per_row x Float32) (let* ((y (exp x)))))",
+        "(graph (per_row x Float32) (let* ((y (exp y))) (output y)))",
+        "(graph (per_row x Float32) (let* ((x (exp x))) (output x)))",
+        "(graph (per_row x Float32) (let* ((2 (exp x))) (output 2)))",
+        "(graph (per_row x Float32) (let* ((inf (exp x))) (output inf)))",
+        "(graph (per_row ( Float32) (output (exp x)))",
     ] {
-        let error = text.parse::<Graph>().unwrap_err();
-        assert_eq!(error.code(), InvalidGraph, "{text}");
+        let error = error(text);
+        // A missing dtype is reported as an unknown one.
+        let expected = if text.contains("(per_row x) ") {
+            ErrorCode::UnsupportedDType
+        } else {
+            ErrorCode::InvalidGraph
+        };
+        assert_eq!(error.code(), expected, "{text}: {error}");
     }
+    let error = error("(graph (shared x Float32 (1 1 1 1 1 1 1 1 1)) (output (exp x)))");
+    assert_eq!(error.code(), ErrorCode::UnsupportedRank);
 }

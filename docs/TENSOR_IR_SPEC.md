@@ -323,39 +323,48 @@ is not part of this version.
 ## 7. Text form
 
 **[D]** A graph can be written as text and read back, so that a host can
-store it as data. `Graph` implements `Display` and `FromStr`.
+store it as data. `Graph` implements `Display` and `FromStr`. The text is
+an S-expression:
 
-``` text
-tensor-graph 1
-input Float32 per_row unknown       # value 0
-input Float32 shared fixed 768 256  # value 1
-matmul 0 1                          # value 2
-output 2
+``` lisp
+(graph
+  (shared weights Float32 (3 2))
+  (shared bias Float32 (2))
+  (per_row features Float32)
+  (let* ((scores (add (matmul features weights) bias)))
+    (output (softmax scores)
+            (top_k_indices scores 1))))
 ```
 
--   **[D]** The first line is `tensor-graph` and the format version.
--   **[D]** Every following line defines one value. Values are numbered from
-    0 in this order. A line is the operator, its operands by number, and
-    its parameters, separated by spaces.
--   **[D]** The last line is `output` and one or more value numbers.
--   **[P]** `#` starts a comment. Blank lines are ignored.
+-   **[D]** `(shared name dtype shape)` and `(per_row name dtype shape)`
+    declare the inputs, in the order of binding. The shape is a list of
+    dimensions. Without it, it is `Unknown`.
+-   **[D]** `(let* ((name value) ...) (output value ...))` names values. A
+    value can use the names before it. Without names, `(output value ...)`
+    is enough.
+-   **[D]** A value is a name or an operator with its operands and then its
+    parameters. An operand of `add` or `mul` can also be a number, which
+    becomes a `Scalar` with the dtype of the other operand.
+-   **[P]** A name starts with a letter or `_`, is not a number, and is
+    defined once.
+-   **[P]** Operators can be nested 100 deep. `;` starts a comment.
+-   **[P]** `Display` names every operator and declares the inputs first.
 
-  Line                                      Parameters
+  Expression
   ----------------------------------------- ---------------------------------
-  `input` dtype cardinality shape           `per_row` or `shared`; `unknown`,
-                                            or `fixed` and the dimensions
-  `scalar` dtype value
-  `matmul`, `add`, `mul` lhs rhs
-  `exp`, `sqrt`, `reciprocal`, `softmax`,
-  `dequantize` x
-  `reduce_sum` x axis
-  `concat` lhs rhs axis
-  `slice` x axis start len
-  `reshape` x dims                          A number, `=axis` for `Same`, or
-                                            `_` for `Infer`
-  `transpose` x permutation
-  `gather` x indices axis
-  `top_k_values`, `top_k_indices` x k
+  `(scalar dtype number)`
+  `(matmul a b)`, `(add a b)`, `(mul a b)`
+  `(exp a)`, `(sqrt a)`, `(reciprocal a)`,
+  `(softmax a)`, `(dequantize a)`
+  `(reduce_sum a axis)`
+  `(concat a b axis)`
+  `(slice a axis start len)`
+  `(reshape a dim ...)`                     A number, `(size axis)` for
+                                            `Same`, or `_` for `Infer`
+  `(transpose a axis ...)`
+  `(gather a indices axis)`
+  `(top_k_values a k)`,
+  `(top_k_indices a k)`
 
 **[D]** Reading makes the checks of `GraphBuilder`. The error message names
 the line. Text that is not in this format fails with `InvalidGraph`.

@@ -16,12 +16,8 @@
 /* y = exp(x) * w, for the rows [0, 0] and [0, 0]. */
 static void test_model(void) {
     static const char graph[] =
-        "tensor-graph 1\n"
-        "input Float32 shared fixed 2\n"
-        "input Float32 per_row unknown\n"
-        "exp 1\n"
-        "mul 2 0\n"
-        "output 3\n";
+        "(graph (shared w Float32 (2)) (per_row x Float32)"
+        " (output (mul (exp x) w)))";
     const uint64_t shape[] = {2};
     const float x[] = {0, 0, 0, 0};
     float *w = (float *)malloc(2 * sizeof *w), *y;

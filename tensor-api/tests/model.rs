@@ -13,15 +13,12 @@ use tensor_engine::{
 
 /// The weights surround an input, to test the order of binding:
 /// `x × w + b`, and the position of the largest element.
-const GRAPH: &str = "tensor-graph 1
-input Float32 shared fixed 2 3
-input Float32 per_row unknown
-input Float32 shared fixed 3
-matmul 1 0
-add 3 2
-top_k_indices 4 1
-output 4 5
-";
+const GRAPH: &str = "(graph
+  (shared w Float32 (2 3))
+  (per_row x Float32)
+  (shared b Float32 (3))
+  (let* ((y (add (matmul x w) b)))
+    (output y (top_k_indices y 1))))";
 const W: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
 const B: [f32; 3] = [0.0, 0.0, -100.0];
 
@@ -211,7 +208,7 @@ fn load_errors_have_the_specified_codes() {
     let code = |graph: &[u8], weights: &[te_weight]| load(graph, weights).err();
     let graph = GRAPH.as_bytes();
     assert_eq!(code(b"", &[w, b]), Some(11));
-    assert_eq!(code(b"tensor-graph 1\n\xff", &[w, b]), Some(11));
+    assert_eq!(code(b"(graph \xff", &[w, b]), Some(11));
     assert_eq!(code(graph, &[w]), Some(12));
     assert_eq!(code(graph, &[w, b, b]), Some(12));
     assert_eq!(code(graph, &[b, w]), Some(12));
