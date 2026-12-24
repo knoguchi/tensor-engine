@@ -1,5 +1,7 @@
 //! Single-threaded CPU backend for dense host tensors.
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 pub mod ops;
 
 use std::mem::MaybeUninit;
@@ -46,10 +48,18 @@ trait Float:
     fn sqrt(self) -> Self;
     fn recip(self) -> Self;
     fn is_nan(self) -> bool;
+    /// Does the work of `kernel` with vector instructions, if the CPU has them.
+    fn vector_kernel(
+        a: &[Self],
+        b: &[Self],
+        out: &mut [MaybeUninit<Self>],
+        n: usize,
+        m: usize,
+    ) -> bool;
 }
 
 macro_rules! impl_float {
-    ($($ty:ty),*) => {$(
+    ($($ty:ty => $module:ident),*) => {$(
         impl Float for $ty {
             fn from_f64(value: f64) -> Self {
                 value as $ty
@@ -66,10 +76,35 @@ macro_rules! impl_float {
             fn is_nan(self) -> bool {
                 self.is_nan()
             }
+            #[cfg(target_arch = "x86_64")]
+            fn vector_kernel(
+                a: &[Self],
+                b: &[Self],
+                out: &mut [MaybeUninit<Self>],
+                n: usize,
+                m: usize,
+            ) -> bool {
+                if !avx2::is_available() {
+                    return false;
+                }
+                // SAFETY: the CPU has the instructions.
+                unsafe { avx2::$module::multiply(a, b, out, n, m) };
+                true
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            fn vector_kernel(
+                _: &[Self],
+                _: &[Self],
+                _: &mut [MaybeUninit<Self>],
+                _: usize,
+                _: usize,
+            ) -> bool {
+                false
+            }
         }
     )*};
 }
-impl_float!(f32, f64);
+impl_float!(f32 => float32, f64 => float64);
 
 fn run<T: Float>(
     lhs: &TensorBatch<'_>,
@@ -117,9 +152,16 @@ fn run<T: Float>(
 }
 
 /// Dense `[_, n] × [n, m]`. Initializes all of `out`. `m` must not be 0.
+fn kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
+    if !T::vector_kernel(a, b, out, n, m) {
+        portable_kernel(a, b, out, n, m);
+    }
+}
+
+/// `kernel` for any CPU.
 ///
 /// Scans `b` in memory order, so the inner loop vectorizes.
-fn kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
+fn portable_kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
     for (i, out_row) in out.chunks_exact_mut(m).enumerate() {
         // Writing zeros first also gives the defined result for `n == 0`.
         out_row.fill(MaybeUninit::new(T::default()));
@@ -132,6 +174,81 @@ fn kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: u
             for (y, &z) in out_row.iter_mut().zip(&b[p * m..(p + 1) * m]) {
                 *y += x * z;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Kernel<T> = fn(&[T], &[T], &mut [MaybeUninit<T>], usize, usize);
+
+    fn multiply<T: Float>(kernel: Kernel<T>, a: &[T], b: &[T], n: usize, m: usize) -> Vec<T> {
+        let rows = a.len() / n;
+        let mut out = Box::new_uninit_slice(rows * m);
+        kernel(a, b, &mut out, n, m);
+        // SAFETY: kernels initialize all of `out`. Miri checks this claim.
+        unsafe { out.assume_init() }.into_vec()
+    }
+
+    /// Row counts and widths around the sizes of tiles, panels, and vectors,
+    /// and an `n` for which `b` is copied in several parts.
+    fn sizes() -> Vec<[usize; 3]> {
+        if cfg!(miri) {
+            return vec![[1, 9, 11], [13, 3, 17], [12, 2, 16], [2, 8, 3]];
+        }
+        let mut sizes = vec![[13, 5000, 100]];
+        for rows in [1, 2, 11, 12, 13, 14, 15, 16, 17, 18] {
+            for n in [1, 7, 8, 9, 16, 33] {
+                for m in [1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33] {
+                    sizes.push([rows, n, m]);
+                }
+            }
+        }
+        sizes
+    }
+
+    /// Small integers, whose products and sums are exact.
+    fn ints<T: Float>(len: usize, step: usize) -> Vec<T> {
+        (0..len)
+            .map(|i| T::from_f64((i * step % 23) as f64 - 11.0))
+            .collect()
+    }
+
+    fn kernels_are_exact<T: Float + std::fmt::Debug>() {
+        for [rows, n, m] in sizes() {
+            let (a, b) = (ints::<T>(rows * n, 7), ints::<T>(n * m, 5));
+            let mut expected = vec![T::default(); rows * m];
+            for (i, sum) in expected.iter_mut().enumerate() {
+                for p in 0..n {
+                    *sum += a[i / m * n + p] * b[p * m + i % m];
+                }
+            }
+            for used in [kernel::<T> as Kernel<T>, portable_kernel::<T>] {
+                assert_eq!(multiply(used, &a, &b, n, m), expected, "{rows} {n} {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn vector_and_portable_kernels_are_exact_for_integers() {
+        kernels_are_exact::<f32>();
+        kernels_are_exact::<f64>();
+    }
+
+    /// The database chooses how many rows it passes at once. That must not
+    /// change a result, even by rounding.
+    #[test]
+    fn results_do_not_depend_on_the_number_of_rows() {
+        for [rows, n, m] in sizes() {
+            let value = |i: usize| (i as f32 * 0.7).sin();
+            let a: Vec<f32> = (0..rows * n).map(value).collect();
+            let b: Vec<f32> = (0..n * m).map(value).collect();
+            let single: Vec<f32> = (a.chunks_exact(n))
+                .flat_map(|a| multiply(kernel, a, &b, n, m))
+                .collect();
+            assert_eq!(multiply(kernel, &a, &b, n, m), single, "{rows} {n} {m}");
         }
     }
 }
