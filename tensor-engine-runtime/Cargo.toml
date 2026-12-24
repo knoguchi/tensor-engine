@@ -1,0 +1,16 @@
+[package]
+name = "tensor-engine-runtime"
+description = "Executes tensor computation graphs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tensor-engine-cpu.workspace = true
+tensor-engine-core.workspace = true
+tensor-engine-ir.workspace = true
+
+[lints]
+workspace = true

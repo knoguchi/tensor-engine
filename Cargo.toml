@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
-    "tensor-core",
-    "tensor-ir",
-    "tensor-backend-cpu",
-    "tensor-runtime",
-    "tensor-api",
+    "tensor-engine-core",
+    "tensor-engine-ir",
+    "tensor-engine-cpu",
+    "tensor-engine-runtime",
+    "tensor-engine",
 ]
 
 [workspace.package]
@@ -16,10 +16,10 @@ license = "Apache-2.0"
 repository = "https://github.com/knoguchi/tensor-engine"
 
 [workspace.dependencies]
-tensor-backend-cpu = { path = "tensor-backend-cpu", version = "0.1.0" }
-tensor-core = { path = "tensor-core", version = "0.1.0" }
-tensor-ir = { path = "tensor-ir", version = "0.1.0" }
-tensor-runtime = { path = "tensor-runtime", version = "0.1.0" }
+tensor-engine-cpu = { path = "tensor-engine-cpu", version = "0.1.0" }
+tensor-engine-core = { path = "tensor-engine-core", version = "0.1.0" }
+tensor-engine-ir = { path = "tensor-engine-ir", version = "0.1.0" }
+tensor-engine-runtime = { path = "tensor-engine-runtime", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
