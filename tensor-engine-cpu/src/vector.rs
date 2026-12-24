@@ -1,14 +1,18 @@
-//! Matrix multiplication with AVX2 and FMA.
+//! Matrix multiplication with vector instructions: AVX-512, AVX2 with FMA, or
+//! NEON.
 //!
-//! Many rows are multiplied in tiles of `TILE_ROWS` rows and two vectors of
+//! Many rows are multiplied in tiles of several rows and two vectors of
 //! columns, which stay in registers for the whole sum. `b` is first copied
 //! into panels as wide as a tile, so that a tile reads it in order. For a few
 //! rows the copy does not pay off, and rows of `b` are added up instead.
+//!
+//! Every product is fused with its addition, in the same order, so that all
+//! instructions give the same result to the last bit.
 
-use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
-const TILE_ROWS: usize = 6;
+/// Rows of the largest tile that is used for the last rows.
+const MAX_REST_ROWS: usize = 6;
 /// The number of rows from which on copying `b` pays off.
 const MIN_PACKED_ROWS: usize = 12;
 /// Rows of `b` that are added to the output at once.
@@ -16,13 +20,82 @@ const GROUP: usize = 8;
 /// The copied part of `b` should fit into the L2 cache.
 const MAX_PACKED_BYTES: usize = 1 << 20;
 
-pub(crate) fn is_available() -> bool {
-    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+/// Instructions for vectors of floating-point numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Simd {
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
+
+impl Simd {
+    /// The fastest one last.
+    const ALL: &[Simd] = &[
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx2,
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx512,
+        #[cfg(target_arch = "aarch64")]
+        Simd::Neon,
+    ];
+
+    fn is_available(self) -> bool {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Simd::Avx2 => is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
+            #[cfg(target_arch = "x86_64")]
+            Simd::Avx512 => Simd::Avx2.is_available() && is_x86_feature_detected!("avx512f"),
+            #[cfg(target_arch = "aarch64")]
+            Simd::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+        }
+    }
+
+    /// All that this processor can run, the fastest one last.
+    pub(crate) fn available() -> impl DoubleEndedIterator<Item = Simd> {
+        (Simd::ALL.iter().copied()).filter(|simd| simd.is_available())
+    }
+
+    pub(crate) fn best() -> Option<Simd> {
+        Simd::available().next_back()
+    }
+}
+
+/// Adds the last columns in `add_rows`, which are fewer than a vector has.
+macro_rules! scalar_rest {
+    ($t:ty, $features:literal) => {
+        /// # Safety
+        ///
+        /// Unless `replace` is set, `out` must be initialized.
+        #[target_feature(enable = $features)]
+        unsafe fn add_rest<const ROWS: usize>(
+            a: &[$t],
+            b: &[$t],
+            m: usize,
+            out: &mut [MaybeUninit<$t>],
+            replace: bool,
+        ) {
+            for (j, out) in out.iter_mut().enumerate() {
+                let start = if replace {
+                    0.0
+                } else {
+                    // SAFETY: the caller initialized `out`.
+                    unsafe { out.assume_init() }
+                };
+                let sum =
+                    (a.iter().enumerate()).fold(start, |sum, (i, &x)| x.mul_add(b[i * m + j], sum));
+                out.write(sum);
+            }
+        }
+    };
 }
 
 macro_rules! kernel {
     (
-        $name:ident, $t:ty, $lanes:literal,
+        $name:ident, $t:ty, $features:literal, lanes: $lanes:literal,
+        tile_rows: $tile_rows:literal, align: $align:literal, rest: { $($rest:tt)* },
         $zero:ident, $splat:ident, $load:ident, $store:ident, $mul_add:ident
     ) => {
         pub(crate) mod $name {
@@ -30,10 +103,16 @@ macro_rules! kernel {
 
             const LANES: usize = $lanes;
             const WIDTH: usize = 2 * LANES;
-            type Panel = [$t; WIDTH];
+            const TILE_ROWS: usize = $tile_rows;
+            /// Aligned, so that no vector crosses a cache line.
+            #[derive(Clone, Copy)]
+            #[repr(C, align($align))]
+            struct Panel([$t; WIDTH]);
+
+            $($rest)*
 
             /// Dense `[_, n] × [n, m]`. Initializes all of `out`.
-            #[target_feature(enable = "avx2,fma")]
+            #[target_feature(enable = $features)]
             pub(crate) fn multiply(
                 a: &[$t],
                 b: &[$t],
@@ -64,7 +143,10 @@ macro_rules! kernel {
                     pack(b, m, first, end, &mut packed);
                     let mut row = 0;
                     while row < rows {
-                        let tile_rows = TILE_ROWS.min(rows - row);
+                        let tile_rows = match rows - row {
+                            TILE_ROWS.. => TILE_ROWS,
+                            rest => rest.min(MAX_REST_ROWS),
+                        };
                         let a = &a[row * n..][..tile_rows * n];
                         let out = &mut out[row * m..][..tile_rows * m];
                         for (panel, column) in
@@ -76,6 +158,7 @@ macro_rules! kernel {
                                 3 => multiply_tile::<3>(a, panel, out, m, column),
                                 4 => multiply_tile::<4>(a, panel, out, m, column),
                                 5 => multiply_tile::<5>(a, panel, out, m, column),
+                                6 => multiply_tile::<6>(a, panel, out, m, column),
                                 _ => multiply_tile::<TILE_ROWS>(a, panel, out, m, column),
                             }
                         }
@@ -85,14 +168,14 @@ macro_rules! kernel {
             }
 
             /// Copies the columns `first..end` of `b`, filled up with zeros.
-            #[target_feature(enable = "avx2,fma")]
+            #[target_feature(enable = $features)]
             fn pack(b: &[$t], m: usize, first: usize, end: usize, packed: &mut Vec<Panel>) {
                 packed.clear();
                 for column in (first..end).step_by(WIDTH) {
                     let width = WIDTH.min(end - column);
                     packed.extend(b.chunks_exact(m).map(|row| {
-                        let mut panel = [0.0; WIDTH];
-                        panel[..width].copy_from_slice(&row[column..column + width]);
+                        let mut panel = Panel([0.0; WIDTH]);
+                        panel.0[..width].copy_from_slice(&row[column..column + width]);
                         panel
                     }));
                 }
@@ -100,7 +183,7 @@ macro_rules! kernel {
 
             /// Computes `ROWS` rows of `out`, from `column` on as many columns
             /// as a panel has or as are left.
-            #[target_feature(enable = "avx2,fma")]
+            #[target_feature(enable = $features)]
             fn multiply_tile<const ROWS: usize>(
                 a: &[$t],
                 panel: &[Panel],
@@ -113,7 +196,7 @@ macro_rules! kernel {
                 let mut sums = [[$zero(); 2]; ROWS];
                 for (p, b) in panel.iter().enumerate() {
                     // SAFETY: `b` has two vectors of elements.
-                    let b = unsafe { [$load(b.as_ptr()), $load(b.as_ptr().add(LANES))] };
+                    let b = unsafe { [$load(b.0.as_ptr()), $load(b.0.as_ptr().add(LANES))] };
                     for (i, sum) in sums.iter_mut().enumerate() {
                         // SAFETY: `i < ROWS` and `p < n`, and `a` has `ROWS * n`
                         // elements.
@@ -146,7 +229,7 @@ macro_rules! kernel {
             }
 
             /// `[n] × [n, m]`, where `n` is not 0. Reads `b` in memory order.
-            #[target_feature(enable = "avx2,fma")]
+            #[target_feature(enable = $features)]
             fn multiply_row(a: &[$t], b: &[$t], out: &mut [MaybeUninit<$t>]) {
                 let m = out.len();
                 let groups = a.chunks_exact(GROUP);
@@ -154,42 +237,44 @@ macro_rules! kernel {
                 let mut is_first = true;
                 for (a, b) in groups.zip(b.chunks_exact(GROUP * m)) {
                     // SAFETY: only the first call may find `out` uninitialized.
-                    unsafe { add_rows::<GROUP>(a, b, out, is_first) };
+                    unsafe { add_rows::<GROUP>(a, b, m, out, is_first) };
                     is_first = false;
                 }
                 let done = a.len() - rest.len();
                 for (a, b) in rest.chunks_exact(1).zip(b[done * m..].chunks_exact(m)) {
                     // SAFETY: as above.
-                    unsafe { add_rows::<1>(a, b, out, is_first) };
+                    unsafe { add_rows::<1>(a, b, m, out, is_first) };
                     is_first = false;
                 }
             }
 
             /// Adds the rows of `b`, multiplied by the elements of `a`, to `out`,
-            /// or replaces `out` by their sum.
+            /// or replaces `out` by their sum. The rows start `m` elements
+            /// apart.
             ///
             /// # Safety
             ///
             /// Unless `replace` is set, `out` must be initialized.
-            #[target_feature(enable = "avx2,fma")]
-            unsafe fn add_rows<const ROWS: usize>(
+            #[target_feature(enable = $features)]
+            pub(crate) unsafe fn add_rows<const ROWS: usize>(
                 a: &[$t],
                 b: &[$t],
+                m: usize,
                 out: &mut [MaybeUninit<$t>],
                 replace: bool,
             ) {
-                let m = out.len();
-                assert!(a.len() == ROWS && b.len() == ROWS * m);
+                let len = out.len();
+                assert!(a.len() == ROWS && len <= m && b.len() >= (ROWS - 1) * m + len);
                 let mut factors = [$zero(); ROWS];
                 for (factor, &x) in factors.iter_mut().zip(a) {
                     *factor = $splat(x);
                 }
-                let vectors_end = m - m % LANES;
+                let vectors_end = len - len % LANES;
                 for j in (0..vectors_end).step_by(LANES) {
                     let to = out[j..].as_mut_ptr().cast::<$t>();
-                    // SAFETY: `j + LANES <= m`, which is the length of `out` and
-                    // of each row of `b`. The caller initialized `out` if it is
-                    // read.
+                    // SAFETY: `j + LANES <= len`, which is the length of `out`,
+                    // and each row of `b` has as many elements. The caller
+                    // initialized `out` if it is read.
                     unsafe {
                         let mut sum = if replace { $zero() } else { $load(to) };
                         for (i, &factor) in factors.iter().enumerate() {
@@ -198,39 +283,91 @@ macro_rules! kernel {
                         $store(to, sum);
                     }
                 }
-                for j in vectors_end..m {
-                    let start = if replace {
-                        0.0
-                    } else {
-                        // SAFETY: the caller initialized `out`.
-                        unsafe { out[j].assume_init() }
+                if vectors_end < len {
+                    // SAFETY: the caller initialized `out` if it is read.
+                    unsafe {
+                        add_rest::<ROWS>(
+                            a,
+                            &b[vectors_end..],
+                            m,
+                            &mut out[vectors_end..],
+                            replace,
+                        )
                     };
-                    let sum = (a.iter().enumerate())
-                        .fold(start, |sum, (i, &x)| x.mul_add(b[i * m + j], sum));
-                    out[j].write(sum);
                 }
             }
         }
     };
 }
 
-kernel!(
-    float32,
-    f32,
-    8,
-    _mm256_setzero_ps,
-    _mm256_set1_ps,
-    _mm256_loadu_ps,
-    _mm256_storeu_ps,
-    _mm256_fmadd_ps
-);
-kernel!(
-    float64,
-    f64,
-    4,
-    _mm256_setzero_pd,
-    _mm256_set1_pd,
-    _mm256_loadu_pd,
-    _mm256_storeu_pd,
-    _mm256_fmadd_pd
-);
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx2 {
+    use std::arch::x86_64::*;
+
+    use super::*;
+
+    kernel!(
+        float32, f32, "avx2,fma", lanes: 8,
+        tile_rows: 6, align: 64, rest: { scalar_rest!(f32, "avx2,fma"); },
+        _mm256_setzero_ps, _mm256_set1_ps, _mm256_loadu_ps, _mm256_storeu_ps, _mm256_fmadd_ps
+    );
+    kernel!(
+        float64, f64, "avx2,fma", lanes: 4,
+        tile_rows: 6, align: 64, rest: { scalar_rest!(f64, "avx2,fma"); },
+        _mm256_setzero_pd, _mm256_set1_pd, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_fmadd_pd
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512 {
+    use std::arch::x86_64::*;
+
+    use super::*;
+
+    kernel!(
+        float32, f32, "avx2,fma,avx512f", lanes: 16,
+        tile_rows: 12, align: 64, rest: { use super::super::avx2::float32::add_rows as add_rest; },
+        _mm512_setzero_ps, _mm512_set1_ps, _mm512_loadu_ps, _mm512_storeu_ps, _mm512_fmadd_ps
+    );
+    kernel!(
+        float64, f64, "avx2,fma,avx512f", lanes: 8,
+        tile_rows: 12, align: 64, rest: { use super::super::avx2::float64::add_rows as add_rest; },
+        _mm512_setzero_pd, _mm512_set1_pd, _mm512_loadu_pd, _mm512_storeu_pd, _mm512_fmadd_pd
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod neon {
+    use std::arch::aarch64::*;
+
+    use super::*;
+
+    macro_rules! instructions {
+        ($zero:ident, $mul_add:ident, $t:ty, $splat:ident, $fused:ident) => {
+            #[target_feature(enable = "neon")]
+            #[inline]
+            fn $zero() -> $t {
+                $splat(0.0)
+            }
+
+            #[target_feature(enable = "neon")]
+            #[inline]
+            fn $mul_add(x: $t, y: $t, sum: $t) -> $t {
+                $fused(sum, x, y)
+            }
+        };
+    }
+    instructions!(zero_f32, mul_add_f32, float32x4_t, vdupq_n_f32, vfmaq_f32);
+    instructions!(zero_f64, mul_add_f64, float64x2_t, vdupq_n_f64, vfmaq_f64);
+
+    kernel!(
+        float32, f32, "neon", lanes: 4,
+        tile_rows: 12, align: 32, rest: { scalar_rest!(f32, "neon"); },
+        zero_f32, vdupq_n_f32, vld1q_f32, vst1q_f32, mul_add_f32
+    );
+    kernel!(
+        float64, f64, "neon", lanes: 2,
+        tile_rows: 12, align: 32, rest: { scalar_rest!(f64, "neon"); },
+        zero_f64, vdupq_n_f64, vld1q_f64, vst1q_f64, mul_add_f64
+    );
+}

@@ -62,8 +62,10 @@ same weight scale. The example above uses a weight scale of one.
 
 ## Dispatch and accuracy
 
-On x86-64 the floating-point kernels use AVX2 and FMA when available.
-The 8-bit paths also require F16C and can use AVX-VNNI. Other CPUs use
+The kernels are chosen at run time, the best ones that the CPU has. On x86-64
+the floating-point kernels use AVX-512, or AVX2 with FMA. The 8-bit kernels
+use AVX-512 VNNI, AVX-VNNI, or AVX2 with FMA and F16C. On ARM64 they use NEON,
+and the 8-bit kernels need its dot product instructions. Other CPUs use
 portable Rust. The implementation chooses between direct reads and packing
 panels according to the shape. Benchmark both single-row and batched calls
 with representative weights.

@@ -1,11 +1,14 @@
 #![doc = include_str!("../docs/cpu-execution.md")]
 
-#[cfg(target_arch = "x86_64")]
-mod avx2;
 mod bytes;
 mod int8;
 pub mod ops;
 mod q8;
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(unused)
+)]
+mod vector;
 
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
@@ -14,6 +17,7 @@ use tensor_engine_core::{
     DType, Element, ErrorCode, MatmulDims, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
     validate_matmul,
 };
+use vector::Simd;
 
 /// Multiplies each row of `lhs` by the matching row of `rhs`.
 ///
@@ -102,14 +106,16 @@ trait Float:
     fn sqrt(self) -> Self;
     fn recip(self) -> Self;
     fn is_nan(self) -> bool;
-    /// Does the work of `kernel` with vector instructions, if the CPU has them.
+    /// Does the work of `kernel` with vector instructions, which must be
+    /// available.
     fn vector_kernel(
+        simd: Simd,
         a: &[Self],
         b: &[Self],
         out: &mut [MaybeUninit<Self>],
         n: usize,
         m: usize,
-    ) -> bool;
+    );
 }
 
 macro_rules! impl_float {
@@ -130,30 +136,29 @@ macro_rules! impl_float {
             fn is_nan(self) -> bool {
                 self.is_nan()
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg_attr(
+                not(any(target_arch = "x86_64", target_arch = "aarch64")),
+                expect(unused_variables)
+            )]
             fn vector_kernel(
+                simd: Simd,
                 a: &[Self],
                 b: &[Self],
                 out: &mut [MaybeUninit<Self>],
                 n: usize,
                 m: usize,
-            ) -> bool {
-                if !avx2::is_available() {
-                    return false;
+            ) {
+                match simd {
+                    // SAFETY: `Simd::available` found the instructions.
+                    #[cfg(target_arch = "x86_64")]
+                    Simd::Avx2 => unsafe { vector::avx2::$module::multiply(a, b, out, n, m) },
+                    // SAFETY: as above.
+                    #[cfg(target_arch = "x86_64")]
+                    Simd::Avx512 => unsafe { vector::avx512::$module::multiply(a, b, out, n, m) },
+                    // SAFETY: as above.
+                    #[cfg(target_arch = "aarch64")]
+                    Simd::Neon => unsafe { vector::neon::$module::multiply(a, b, out, n, m) },
                 }
-                // SAFETY: the CPU has the instructions.
-                unsafe { avx2::$module::multiply(a, b, out, n, m) };
-                true
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            fn vector_kernel(
-                _: &[Self],
-                _: &[Self],
-                _: &mut [MaybeUninit<Self>],
-                _: usize,
-                _: usize,
-            ) -> bool {
-                false
             }
         }
     )*};
@@ -207,8 +212,9 @@ fn run<T: Float, M: Matrix<T>>(
 
 /// Dense `[_, n] × [n, m]`. Initializes all of `out`. `m` must not be 0.
 fn kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
-    if !T::vector_kernel(a, b, out, n, m) {
-        portable_kernel(a, b, out, n, m);
+    match Simd::best() {
+        Some(simd) => T::vector_kernel(simd, a, b, out, n, m),
+        None => portable_kernel(a, b, out, n, m),
     }
 }
 
@@ -236,12 +242,18 @@ fn portable_kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: us
 mod tests {
     use super::*;
 
-    type Kernel<T> = fn(&[T], &[T], &mut [MaybeUninit<T>], usize, usize);
+    /// The portable kernel, and those with vector instructions.
+    fn kernels() -> impl Iterator<Item = Option<Simd>> {
+        std::iter::once(None).chain(Simd::available().map(Some))
+    }
 
-    fn multiply<T: Float>(kernel: Kernel<T>, a: &[T], b: &[T], n: usize, m: usize) -> Vec<T> {
+    fn multiply<T: Float>(simd: Option<Simd>, a: &[T], b: &[T], n: usize, m: usize) -> Vec<T> {
         let rows = a.len() / n;
         let mut out = Box::new_uninit_slice(rows * m);
-        kernel(a, b, &mut out, n, m);
+        match simd {
+            Some(simd) => T::vector_kernel(simd, a, b, &mut out, n, m),
+            None => portable_kernel(a, b, &mut out, n, m),
+        }
         // SAFETY: kernels initialize all of `out`. Miri checks this claim.
         unsafe { out.assume_init() }.into_vec()
     }
@@ -253,7 +265,7 @@ mod tests {
             return vec![[1, 9, 11], [13, 3, 17], [12, 2, 16], [2, 8, 3]];
         }
         let mut sizes = vec![[13, 5000, 100]];
-        for rows in [1, 2, 11, 12, 13, 14, 15, 16, 17, 18] {
+        for rows in [1, 2, 11, 12, 13, 14, 15, 16, 17, 18, 24, 31] {
             for n in [1, 7, 8, 9, 16, 33] {
                 for m in [1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33] {
                     sizes.push([rows, n, m]);
@@ -279,10 +291,19 @@ mod tests {
                     *sum += a[i / m * n + p] * b[p * m + i % m];
                 }
             }
-            for used in [kernel::<T> as Kernel<T>, portable_kernel::<T>] {
-                assert_eq!(multiply(used, &a, &b, n, m), expected, "{rows} {n} {m}");
+            for simd in kernels() {
+                let result = multiply(simd, &a, &b, n, m);
+                assert_eq!(result, expected, "{simd:?} {rows} {n} {m}");
             }
         }
+    }
+
+    /// CI looks for this output, to know that no kernel was left out.
+    #[test]
+    fn print_available_kernels() {
+        let floats: Vec<Simd> = Simd::available().collect();
+        let bytes: Vec<bytes::Cpu> = bytes::Cpu::available().collect();
+        println!("kernels: {floats:?} {bytes:?}");
     }
 
     #[test]
@@ -299,10 +320,17 @@ mod tests {
             let value = |i: usize| (i as f32 * 0.7).sin();
             let a: Vec<f32> = (0..rows * n).map(value).collect();
             let b: Vec<f32> = (0..n * m).map(value).collect();
-            let single: Vec<f32> = (a.chunks_exact(n))
-                .flat_map(|a| multiply(kernel, a, &b, n, m))
-                .collect();
-            assert_eq!(multiply(kernel, &a, &b, n, m), single, "{rows} {n} {m}");
+            let mut results = vec![];
+            for simd in kernels() {
+                let single: Vec<f32> = (a.chunks_exact(n))
+                    .flat_map(|a| multiply(simd, a, &b, n, m))
+                    .collect();
+                let all = multiply(simd, &a, &b, n, m);
+                assert_eq!(all, single, "{simd:?} {rows} {n} {m}");
+                results.push(single);
+            }
+            // Nor does it matter which vector instructions there are.
+            assert!(results[1..].windows(2).all(|pair| pair[0] == pair[1]));
         }
     }
 }
