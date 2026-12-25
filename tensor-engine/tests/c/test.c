@@ -21,7 +21,7 @@ static void test_model(void) {
     const uint64_t shape[] = {2};
     const float x[] = {0, 0, 0, 0};
     float *w = (float *)malloc(2 * sizeof *w), *y;
-    te_shared weight;
+    te_shared shared_input;
     te_batch input;
     te_batch_output output;
     te_model_result result;
@@ -31,15 +31,15 @@ static void test_model(void) {
     CHECK(w != NULL);
     w[0] = 3;
     w[1] = 4;
-    weight.descriptor.dtype = TE_FLOAT32;
-    weight.descriptor.rank = 1;
-    weight.descriptor.shape = shape;
-    weight.data = w;
-    weight.byte_len = 2 * sizeof *w;
-    CHECK(te_model_load(graph, 5, &weight, 1, &model, &error) ==
+    shared_input.descriptor.dtype = TE_FLOAT32;
+    shared_input.descriptor.rank = 1;
+    shared_input.descriptor.shape = shape;
+    shared_input.data = w;
+    shared_input.byte_len = 2 * sizeof *w;
+    CHECK(te_model_load(graph, 5, &shared_input, 1, &model, &error) ==
           TE_INVALID_GRAPH);
     CHECK(strlen(error.message) > 0 && model == NULL);
-    CHECK(te_model_load(graph, sizeof graph - 1, &weight, 1, &model, &error) ==
+    CHECK(te_model_load(graph, sizeof graph - 1, &shared_input, 1, &model, &error) ==
           TE_OK);
     CHECK(te_model_input_count(model) == 1);
     CHECK(te_model_output_count(model) == 1);
@@ -47,7 +47,7 @@ static void test_model(void) {
     CHECK(te_model_output_dtype(model, 0) == TE_FLOAT32);
     CHECK(te_model_output_dtype(model, 1) == 0);
 
-    input.descriptor = weight.descriptor;
+    input.descriptor = shared_input.descriptor;
     input.data = x;
     input.byte_len = sizeof x;
     input.rows = 2;
@@ -80,7 +80,7 @@ static void test_model(void) {
 int main(void) {
     const uint64_t vector[] = {2}, matrix[] = {2, 3};
     const float features[] = {1, 2, 3, 4};
-    const float weights[] = {1, 2, 3, 4, 5, 6};
+    const float shared_inputs[] = {1, 2, 3, 4, 5, 6};
     const float expected[] = {9, 12, 15, 19, 26, 33};
     float *out;
     te_matmul_result result;
@@ -102,8 +102,8 @@ int main(void) {
     rhs.descriptor.dtype = TE_FLOAT32;
     rhs.descriptor.rank = 2;
     rhs.descriptor.shape = matrix;
-    rhs.data = weights;
-    rhs.byte_len = sizeof weights;
+    rhs.data = shared_inputs;
+    rhs.byte_len = sizeof shared_inputs;
     rhs.rows = 2;
     rhs.is_constant = 1;
     rhs.cache_key = NULL;

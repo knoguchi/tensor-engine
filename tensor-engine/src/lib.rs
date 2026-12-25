@@ -128,7 +128,7 @@ pub struct te_error {
 
 /// Uses the CUDA device with the given ordinal, from 0, for products with
 /// constant inputs, or the CPU only if `index` is negative. The previous
-/// device, with its cached weights, is dropped.
+/// device, with its cached shared inputs, is dropped.
 ///
 /// # Safety
 ///
@@ -154,7 +154,7 @@ pub unsafe extern "C" fn te_gpu_set_device(index: i32, error: *mut te_error) -> 
 ///
 /// The stream must stay valid until the device is replaced by another call to `te_gpu_set_device` or
 /// `te_gpu_set_stream`, or until the process exits. A negative `index` is an error here: use `te_gpu_set_device`
-/// with -1 to return to the CPU. The previous device is dropped, with its cached weights.
+/// with -1 to return to the CPU. The previous device is dropped, with its cached shared inputs.
 ///
 /// # Safety
 ///
