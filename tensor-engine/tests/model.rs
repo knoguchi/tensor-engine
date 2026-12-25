@@ -7,6 +7,8 @@ use std::ptr::{null, null_mut};
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use tensor_engine::te_gpu_set_device;
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
     te_batch, te_batch_output, te_descriptor, te_error, te_model, te_model_execute,
     te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
@@ -342,4 +344,15 @@ fn cuda_gives_the_cpu_results() {
     }
     // SAFETY: the error is null, which is allowed.
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}
+
+/// Without a GPU the request fails, and the models still run on the CPU.
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[test]
+fn gpu_request_falls_back_to_the_cpu() {
+    let model = valid();
+    // SAFETY: the error pointer comes from `with_error`, which is valid.
+    let code = with_error(|e| unsafe { te_gpu_set_device(0, e) });
+    assert_ne!(code, 0);
+    check_execution(&model);
 }
