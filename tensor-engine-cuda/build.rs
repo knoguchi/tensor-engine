@@ -28,6 +28,17 @@ fn main() {
     let ptx = out_dir.join("matmul.ptx");
     let source = Path::new("kernels/matmul.cu");
 
+    // Without nvcc the crate still builds, for checks and tests that do not run a GPU. The device then refuses to open,
+    // with an error that names the cause, see `Device::open`.
+    if !nvcc.is_file() {
+        println!(
+            "cargo:warning=nvcc not found at {}: the CUDA kernels are not compiled, and the CUDA device cannot be opened",
+            nvcc.display()
+        );
+        std::fs::write(&ptx, "").expect("cannot write the empty PTX");
+        return;
+    }
+
     // compute_75 PTX runs on every NVIDIA GPU from Turing on: the driver compiles it for the device.
     let status = Command::new(&nvcc)
         .args(["-ptx", "-O3", "-arch=compute_75", "-o"])

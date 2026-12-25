@@ -280,6 +280,12 @@ impl Device {
             Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
             None => context.default_stream(),
         };
+        if PTX.is_empty() {
+            return Err(error(
+                ErrorCode::Internal,
+                "the crate was built without nvcc, so it has no CUDA kernels",
+            ));
+        }
         let module = context
             .load_module(Ptx::from_src(PTX))
             .map_err(|e| driver_error("load the kernels", &e))?;
