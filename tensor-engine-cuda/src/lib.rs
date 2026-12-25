@@ -1,8 +1,8 @@
 //! Matrix multiplication on an NVIDIA GPU with CUDA. Only Linux has this
 //! backend; on other systems the crate is empty.
 //!
-//! A [`Device`] owns a CUDA context, a stream and the kernels compiled with
-//! NVRTC. [`Device::upload`] copies a constant right operand into device
+//! A [`Device`] owns a CUDA context, a stream and the kernels, which nvcc
+//! compiles to PTX when the crate is built. [`Device::upload`] copies a constant right operand into device
 //! memory once. Each [`Device::matmul`] call copies the left operand to the
 //! device, runs the kernels, waits for the stream and copies the result back.
 //! The same [`DeviceMatrix`] can serve any number of calls.
@@ -12,8 +12,8 @@
 //! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
 //!
-//! The CUDA driver and NVRTC are loaded when [`Device::new`] runs, so the crate
-//! builds without the CUDA toolkit. The GPU may fuse operations differently
+//! The CUDA driver is loaded when [`Device::new`] runs. Building the crate
+//! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
 //! from the CPU, so floating-point results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.
 
@@ -27,7 +27,7 @@ use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError, LaunchConfig,
     PushKernelArg, ValidAsZeroBits,
 };
-use cudarc::nvrtc::compile_ptx;
+use cudarc::nvrtc::Ptx;
 use tensor_engine_core::{
     DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
     TensorDescriptor, TensorError, infer_matmul,
@@ -39,171 +39,7 @@ use tensor_engine_core::{
 /// `lhs_period` is 0 when the left operand has a row for every output row,
 /// and otherwise the number of rows it is stored with, since a constant
 /// operand repeats.
-const SOURCE: &str = r#"
-#define GROUP 32
-
-extern "C" __global__ void matmul_f32(
-    const float *lhs, const float *rhs, float *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lhs_row = lhs_period == 0 ? row : row % lhs_period;
-    const float *a = lhs + (size_t)lhs_row * n;
-    float sum = 0.0f;
-    for (unsigned int i = 0; i < n; i++) {
-        sum = fmaf(a[i], rhs[(size_t)i * m + col], sum);
-    }
-    out[(size_t)row * m + col] = sum;
-}
-
-extern "C" __global__ void matmul_f64(
-    const double *lhs, const double *rhs, double *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lhs_row = lhs_period == 0 ? row : row % lhs_period;
-    const double *a = lhs + (size_t)lhs_row * n;
-    double sum = 0.0;
-    for (unsigned int i = 0; i < n; i++) {
-        sum = fma(a[i], rhs[(size_t)i * m + col], sum);
-    }
-    out[(size_t)row * m + col] = sum;
-}
-
-/// Rounds one group of up to 32 values of the left operand to 8 bits, as the
-/// CPU does: the scale is max|x| / 127, and values are rounded to the nearest
-/// integer with ties to even. A group with NaN or infinity gets a NaN scale,
-/// and an all-zero group gets scale 0.
-extern "C" __global__ void quantize(
-    const float *x, signed char *q, float *scales,
-    unsigned int rows, unsigned int n, unsigned int blocks)
-{
-    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= rows * blocks) {
-        return;
-    }
-    unsigned int r = idx / blocks;
-    unsigned int b = idx % blocks;
-    unsigned int start = b * GROUP;
-    unsigned int end = min(n, start + GROUP);
-    const float *xs = x + (size_t)r * n;
-    signed char *qs = q + (size_t)r * n;
-
-    float maxabs = 0.0f;
-    bool finite = true;
-    for (unsigned int i = start; i < end; i++) {
-        float v = xs[i];
-        finite = finite && isfinite(v);
-        maxabs = fmaxf(maxabs, fabsf(v));
-    }
-    if (!finite) {
-        scales[idx] = __int_as_float(0x7fc00000);
-        for (unsigned int i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    if (maxabs == 0.0f) {
-        scales[idx] = 0.0f;
-        for (unsigned int i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    float s = maxabs / 127.0f;
-    float inv = 1.0f / s;
-    for (unsigned int i = start; i < end; i++) {
-        float v;
-        if (isfinite(inv)) {
-            v = rintf(xs[i] * inv);
-        } else {
-            // The scale is subnormal, so the reciprocal does not fit in a float.
-            v = (float)rint((double)xs[i] / ((double)maxabs / 127.0));
-        }
-        v = fminf(fmaxf(v, -127.0f), 127.0f);
-        qs[i] = (signed char)v;
-    }
-    scales[idx] = s;
-}
-
-/// Converts an IEEE 754 half-precision number, given as its bits.
-__device__ float half_to_float(unsigned int h) {
-    unsigned int sign = (h >> 15) & 1u;
-    unsigned int exponent = (h >> 10) & 0x1Fu;
-    unsigned int mantissa = h & 0x3FFu;
-    float v;
-    if (exponent == 0) {
-        v = ldexpf((float)mantissa, -24);
-    } else if (exponent == 31) {
-        v = mantissa ? __int_as_float(0x7fc00000) : __int_as_float(0x7f800000);
-    } else {
-        v = ldexpf((float)(mantissa | 0x400u), (int)exponent - 25);
-    }
-    return sign ? -v : v;
-}
-
-/// Products of quantized rows and `Int8` weights, which are row-major.
-extern "C" __global__ void matmul_i8(
-    const signed char *q, const float *scales, const signed char *w, float *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int blocks,
-    unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lr = lhs_period == 0 ? row : row % lhs_period;
-    const signed char *qr = q + (size_t)lr * n;
-    const float *sr = scales + (size_t)lr * blocks;
-    float acc = 0.0f;
-    for (unsigned int b = 0; b < blocks; b++) {
-        unsigned int start = b * GROUP;
-        unsigned int end = min(n, start + GROUP);
-        int isum = 0;
-        for (unsigned int i = start; i < end; i++) {
-            isum += (int)qr[i] * (int)w[(size_t)i * m + col];
-        }
-        acc = fmaf((float)isum, sr[b], acc);
-    }
-    out[(size_t)row * m + col] = acc;
-}
-
-/// Products of quantized rows and `Q8_0` weights. Each column is a run of
-/// 34-byte blocks: a half-precision scale, then 32 values.
-extern "C" __global__ void matmul_q8(
-    const signed char *q, const float *scales, const unsigned char *w, float *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int blocks,
-    unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lr = lhs_period == 0 ? row : row % lhs_period;
-    const signed char *qr = q + (size_t)lr * n;
-    const float *sr = scales + (size_t)lr * blocks;
-    float acc = 0.0f;
-    for (unsigned int b = 0; b < blocks; b++) {
-        const unsigned char *blk = w + ((size_t)col * blocks + b) * 34;
-        float wscale = half_to_float((unsigned int)blk[0] | ((unsigned int)blk[1] << 8));
-        const signed char *vals = (const signed char *)(blk + 2);
-        unsigned int start = b * GROUP;
-        unsigned int end = min(n, start + GROUP);
-        int isum = 0;
-        for (unsigned int i = start; i < end; i++) {
-            isum += (int)qr[i] * (int)vals[i - start];
-        }
-        acc = fmaf((float)isum * wscale, sr[b], acc);
-    }
-    out[(size_t)row * m + col] = acc;
-}
-"#;
+const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/matmul.ptx"));
 
 const BLOCK: u32 = 16;
 const GROUP: usize = 32;
@@ -302,6 +138,17 @@ impl CachedDevice {
 }
 
 impl MatmulAccelerator for CachedDevice {
+    fn forget(&mut self, identity: &[u8; 16]) {
+        let cached_bytes = &mut self.cached_bytes;
+        self.matrices.retain(|(id, _, _), entry| {
+            if id != identity {
+                return true;
+            }
+            *cached_bytes -= entry.bytes;
+            false
+        });
+    }
+
     fn matmul(
         &mut self,
         cache_key: &[u8; 16],
@@ -426,10 +273,6 @@ impl Device {
                 "no CUDA driver library (libcuda)",
             ));
         }
-        // SAFETY: as above, for NVRTC.
-        if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
-            return Err(error(ErrorCode::ResourceExhausted, "no NVRTC library"));
-        }
         let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
         let stream = match external_stream {
             // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
@@ -437,14 +280,14 @@ impl Device {
             Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
             None => context.default_stream(),
         };
-        let ptx = compile_ptx(SOURCE).map_err(|e| {
-            error(
+        if PTX.is_empty() {
+            return Err(error(
                 ErrorCode::Internal,
-                format!("cannot compile the kernels: {e:?}"),
-            )
-        })?;
+                "the crate was built without nvcc, so it has no CUDA kernels",
+            ));
+        }
         let module = context
-            .load_module(ptx)
+            .load_module(Ptx::from_src(PTX))
             .map_err(|e| driver_error("load the kernels", &e))?;
         let function = |name: &str| {
             module

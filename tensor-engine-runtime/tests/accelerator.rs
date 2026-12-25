@@ -17,6 +17,8 @@ struct Recorder {
 }
 
 impl MatmulAccelerator for Recorder {
+    fn forget(&mut self, _: &[u8; 16]) {}
+
     fn matmul(
         &mut self,
         cache_key: &[u8; 16],

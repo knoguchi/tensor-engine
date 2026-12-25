@@ -1,0 +1,163 @@
+#define GROUP 32
+
+extern "C" __global__ void matmul_f32(
+    const float *lhs, const float *rhs, float *out,
+    unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)
+{
+    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= rows || col >= m) {
+        return;
+    }
+    unsigned int lhs_row = lhs_period == 0 ? row : row % lhs_period;
+    const float *a = lhs + (size_t)lhs_row * n;
+    float sum = 0.0f;
+    for (unsigned int i = 0; i < n; i++) {
+        sum = fmaf(a[i], rhs[(size_t)i * m + col], sum);
+    }
+    out[(size_t)row * m + col] = sum;
+}
+
+extern "C" __global__ void matmul_f64(
+    const double *lhs, const double *rhs, double *out,
+    unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)
+{
+    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= rows || col >= m) {
+        return;
+    }
+    unsigned int lhs_row = lhs_period == 0 ? row : row % lhs_period;
+    const double *a = lhs + (size_t)lhs_row * n;
+    double sum = 0.0;
+    for (unsigned int i = 0; i < n; i++) {
+        sum = fma(a[i], rhs[(size_t)i * m + col], sum);
+    }
+    out[(size_t)row * m + col] = sum;
+}
+
+/// Rounds one group of up to 32 values of the left operand to 8 bits, as the
+/// CPU does: the scale is max|x| / 127, and values are rounded to the nearest
+/// integer with ties to even. A group with NaN or infinity gets a NaN scale,
+/// and an all-zero group gets scale 0.
+extern "C" __global__ void quantize(
+    const float *x, signed char *q, float *scales,
+    unsigned int rows, unsigned int n, unsigned int blocks)
+{
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * blocks) {
+        return;
+    }
+    unsigned int r = idx / blocks;
+    unsigned int b = idx % blocks;
+    unsigned int start = b * GROUP;
+    unsigned int end = min(n, start + GROUP);
+    const float *xs = x + (size_t)r * n;
+    signed char *qs = q + (size_t)r * n;
+
+    float maxabs = 0.0f;
+    bool finite = true;
+    for (unsigned int i = start; i < end; i++) {
+        float v = xs[i];
+        finite = finite && isfinite(v);
+        maxabs = fmaxf(maxabs, fabsf(v));
+    }
+    if (!finite) {
+        scales[idx] = __int_as_float(0x7fc00000);
+        for (unsigned int i = start; i < end; i++) qs[i] = 0;
+        return;
+    }
+    if (maxabs == 0.0f) {
+        scales[idx] = 0.0f;
+        for (unsigned int i = start; i < end; i++) qs[i] = 0;
+        return;
+    }
+    float s = maxabs / 127.0f;
+    float inv = 1.0f / s;
+    for (unsigned int i = start; i < end; i++) {
+        float v;
+        if (isfinite(inv)) {
+            v = rintf(xs[i] * inv);
+        } else {
+            // The scale is subnormal, so the reciprocal does not fit in a float.
+            v = (float)rint((double)xs[i] / ((double)maxabs / 127.0));
+        }
+        v = fminf(fmaxf(v, -127.0f), 127.0f);
+        qs[i] = (signed char)v;
+    }
+    scales[idx] = s;
+}
+
+/// Converts an IEEE 754 half-precision number, given as its bits.
+__device__ float half_to_float(unsigned int h) {
+    unsigned int sign = (h >> 15) & 1u;
+    unsigned int exponent = (h >> 10) & 0x1Fu;
+    unsigned int mantissa = h & 0x3FFu;
+    float v;
+    if (exponent == 0) {
+        v = ldexpf((float)mantissa, -24);
+    } else if (exponent == 31) {
+        v = mantissa ? __int_as_float(0x7fc00000) : __int_as_float(0x7f800000);
+    } else {
+        v = ldexpf((float)(mantissa | 0x400u), (int)exponent - 25);
+    }
+    return sign ? -v : v;
+}
+
+/// Products of quantized rows and `Int8` weights, which are row-major.
+extern "C" __global__ void matmul_i8(
+    const signed char *q, const float *scales, const signed char *w, float *out,
+    unsigned int rows, unsigned int n, unsigned int m, unsigned int blocks,
+    unsigned int lhs_period)
+{
+    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= rows || col >= m) {
+        return;
+    }
+    unsigned int lr = lhs_period == 0 ? row : row % lhs_period;
+    const signed char *qr = q + (size_t)lr * n;
+    const float *sr = scales + (size_t)lr * blocks;
+    float acc = 0.0f;
+    for (unsigned int b = 0; b < blocks; b++) {
+        unsigned int start = b * GROUP;
+        unsigned int end = min(n, start + GROUP);
+        int isum = 0;
+        for (unsigned int i = start; i < end; i++) {
+            isum += (int)qr[i] * (int)w[(size_t)i * m + col];
+        }
+        acc = fmaf((float)isum, sr[b], acc);
+    }
+    out[(size_t)row * m + col] = acc;
+}
+
+/// Products of quantized rows and `Q8_0` weights. Each column is a run of
+/// 34-byte blocks: a half-precision scale, then 32 values.
+extern "C" __global__ void matmul_q8(
+    const signed char *q, const float *scales, const unsigned char *w, float *out,
+    unsigned int rows, unsigned int n, unsigned int m, unsigned int blocks,
+    unsigned int lhs_period)
+{
+    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= rows || col >= m) {
+        return;
+    }
+    unsigned int lr = lhs_period == 0 ? row : row % lhs_period;
+    const signed char *qr = q + (size_t)lr * n;
+    const float *sr = scales + (size_t)lr * blocks;
+    float acc = 0.0f;
+    for (unsigned int b = 0; b < blocks; b++) {
+        const unsigned char *blk = w + ((size_t)col * blocks + b) * 34;
+        float wscale = half_to_float((unsigned int)blk[0] | ((unsigned int)blk[1] << 8));
+        const signed char *vals = (const signed char *)(blk + 2);
+        unsigned int start = b * GROUP;
+        unsigned int end = min(n, start + GROUP);
+        int isum = 0;
+        for (unsigned int i = start; i < end; i++) {
+            isum += (int)qr[i] * (int)vals[i - start];
+        }
+        acc = fmaf((float)isum * wscale, sr[b], acc);
+    }
+    out[(size_t)row * m + col] = acc;
+}

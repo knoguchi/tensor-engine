@@ -7,8 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# The CUDA driver and NVRTC are loaded at run time, so the crate builds
-# without the CUDA toolkit.
+# The CUDA driver is loaded at run time. The kernels are compiled to PTX by nvcc at build time (see build.rs).
+# The `nvrtc` feature only provides the `Ptx` type and `load_module`, which loads the PTX that nvcc produced.
+# NVRTC itself is never called, so libnvrtc is not loaded.
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
 

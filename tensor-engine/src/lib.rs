@@ -35,6 +35,10 @@ pub(crate) enum NoDevice {}
 
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 impl tensor_engine_core::MatmulAccelerator for NoDevice {
+    fn forget(&mut self, _: &[u8; 16]) {
+        match *self {}
+    }
+
     fn matmul(
         &mut self,
         _: &[u8; 16],
@@ -142,6 +146,37 @@ pub unsafe extern "C" fn te_gpu_set_device(index: i32, error: *mut te_error) -> 
             Some(open_device(index as usize)?)
         };
         *DEVICE.lock().unwrap_or_else(|error| error.into_inner()) = device;
+        Ok(())
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Drops the device copy of the constant with `identity`, which must point to 16 bytes. The copy is dropped only
+/// when the device keeps one; without a device there is nothing to drop.
+///
+/// # Safety
+///
+/// `identity` must point to 16 readable bytes, and `error` is null or points to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_forget_constant(identity: *const u8, error: *mut te_error) -> i32 {
+    let outcome = catch(|| {
+        if identity.is_null() {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "the identity is null",
+            ));
+        }
+        // SAFETY: guaranteed by the caller.
+        let identity = unsafe { *identity.cast::<[u8; 16]>() };
+        use tensor_engine_core::MatmulAccelerator as _;
+        if let Some(device) = DEVICE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            device.forget(&identity);
+        }
         Ok(())
     });
     // SAFETY: guaranteed by the caller.
@@ -268,8 +303,25 @@ pub unsafe extern "C" fn te_matmul(
                 "lhs, rhs, or output is null",
             ));
         };
+        check_cache_key(rhs, "rhs")?;
+        let identity = rhs.cache_key;
         // SAFETY: the caller guarantees the shape and data pointers.
         let (lhs, rhs, mut output) = unsafe { (input(lhs)?, input(rhs)?, output_batch(output)?) };
+        // As in `te_model_execute`: a product with a constant right operand that has an identity may run on the device.
+        // SAFETY: a non-null identity points to 16 bytes, guaranteed by the caller.
+        let identity = (!identity.is_null()).then(|| unsafe { *identity.cast::<[u8; 16]>() });
+        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        if let (Some(device), Some(identity)) = (device.as_mut(), identity)
+            && tensor_engine_core::MatmulAccelerator::matmul(
+                device,
+                &identity,
+                &lhs,
+                &rhs,
+                &mut output,
+            )?
+        {
+            return Ok(());
+        }
         matmul(&lhs, &rhs, &mut output)
     });
 
