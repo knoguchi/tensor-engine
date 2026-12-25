@@ -1,11 +1,11 @@
 //! Matrix multiplication on the GPU with Metal. Only macOS has this backend;
 //! on other systems the crate is empty.
 //!
-//! A [`Device`] owns the Metal device, a command queue and the compiled
-//! kernels. [`Device::upload`] copies a constant right operand into device
-//! memory once. Each [`Device::matmul`] call copies the left operand to the
+//! A `Device` owns the Metal device, a command queue and the compiled
+//! kernels. `Device::upload` copies a constant right operand into device
+//! memory once. Each `Device::matmul` call copies the left operand to the
 //! device, runs the kernels, waits for them to finish and copies the result
-//! back. The same [`DeviceMatrix`] can serve any number of calls.
+//! back. The same `DeviceMatrix` can serve any number of calls.
 //!
 //! The supported operands are `Float32` times `Float32`, `Int8` or `Q8_0`.
 //! Apple GPUs have no double precision, so `Float64` is not supported. For the
