@@ -148,8 +148,17 @@ kernel void matmul_i8(
         uint start = b * GROUP;
         uint end = min(p.n, start + GROUP);
         int isum = 0;
-        for (uint i = start; i < end; i++) {
-            isum += int(qr[i]) * int(w[i * p.m + col]);
+        if (end - start == GROUP) {
+            // A full group needs no bounds checks, so the loop unrolls.
+            #pragma unroll
+            for (uint k = 0; k < GROUP; k++) {
+                uint i = start + k;
+                isum += int(qr[i]) * int(w[i * p.m + col]);
+            }
+        } else {
+            for (uint i = start; i < end; i++) {
+                isum += int(qr[i]) * int(w[i * p.m + col]);
+            }
         }
         acc = fma(float(isum), sr[b], acc);
     }
