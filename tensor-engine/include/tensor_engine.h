@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /* Changes whenever a type or function below changes incompatibly. */
-#define TE_ABI_VERSION 1u
+#define TE_ABI_VERSION 2u
 
 /* Values of te_descriptor.dtype. */
 enum {
@@ -72,6 +72,11 @@ typedef struct {
     uint64_t byte_len;
     uint64_t rows;
     uint8_t is_constant;
+    /*
+     * Identity of a constant: 16 bytes, equal only for equal contents, valid
+     * for the call. NULL if none. Only a constant may have one.
+     */
+    const uint8_t *weight_uuid;
 } te_batch;
 
 /*

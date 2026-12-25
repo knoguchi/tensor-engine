@@ -121,6 +121,7 @@ fn check_execution(model: &Model) {
         byte_len: 16,
         rows: 2,
         is_constant: 0,
+        weight_uuid: std::ptr::null(),
     };
     let outputs = [
         te_batch_output {
@@ -261,6 +262,7 @@ fn use_errors_have_the_specified_codes() {
         byte_len: 8,
         rows: 1,
         is_constant: 0,
+        weight_uuid: std::ptr::null(),
     };
     let e = null_mut();
     // SAFETY: pointers are valid or null, and nothing is written on failure.
