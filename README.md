@@ -25,8 +25,8 @@ or [C](tensor-engine/examples/granite.c).
 | [`tensor-engine-core`](tensor-engine-core/README.md) | Data types, descriptors, batches, and the `matmul` contract |
 | [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
 | [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations |
-| [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for `Float32` matrix products (Linux) |
-| [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for `Float32` matrix products (macOS) |
+| [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for matrix products (Linux) |
+| [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for matrix products (macOS) |
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 

@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine-metal.svg)](https://crates.io/crates/tensor-engine-metal)
 [![docs.rs](https://docs.rs/tensor-engine-metal/badge.svg)](https://docs.rs/tensor-engine-metal)
 
-Multiply batches of `Float32` vectors and matrices on the GPU with Metal. Only macOS
+Multiply batches of vectors and matrices on the GPU with Metal: `Float32`, `Int8` or `Q8_0` weights. Only macOS
 has this backend. On other systems the crate compiles to nothing.
 
 Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
@@ -59,7 +59,8 @@ fn main() -> Result<(), TensorError> {
   Each call copies the left operand to the device, waits for the GPU and copies the result back.
 - Results match `tensor_engine_cpu::matmul` up to the rounding error of the sum. The GPU may
   combine operations differently, so the results are not bit-identical.
-- Only `Float32` is supported. Other operators run on the CPU.
+- Supported operands: `Float32` times `Float32`, `Int8` or `Q8_0`. Apple GPUs have no double precision,
+  so `Float64` is not supported. Other operators run on the CPU.
 
 ## License
 
