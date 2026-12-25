@@ -87,6 +87,19 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 
 The crate README includes a complete classifier using this lifecycle.
 
+Set `te_batch::weight_uuid` for a constant input to a 16-byte identity of its
+contents. Equal identities must mean equal contents, and the identity is read
+only during the call. Pass `NULL` when there is none, which keeps the product on
+the CPU.
+
+## Select a GPU
+
+`te_gpu_set_device` chooses the device for the whole process. Pass a
+negative index to return to the CPU. Without CUDA support, or when the driver
+is missing, the call fails and the device stays as it was, so the CPU path
+keeps working. `te_gpu_set_stream` does the same on a CUDA stream that the
+caller owns. Its stream must outlive the device selection.
+
 ## Memory and errors
 
 - A descriptor contains the dtype, rank and a pointer to `rank` dimensions.

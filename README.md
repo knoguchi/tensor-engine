@@ -50,8 +50,8 @@ backends can run it.
 | Metal | macOS | GPU with Metal support | Apple M4 Pro |
 
 Apple GPUs have no double precision, so `Float64` is not available on Metal.
-- **Graphs.** Only the CPU backend runs whole graphs. The GPU backends run direct products, with weights kept on the
-  device.
+- **Graphs.** Graphs run on the CPU. A matrix product in a graph whose right operand is a loaded weight also runs on a
+  GPU backend when one is selected. The weights stay on the device between calls. Other operations stay on the CPU.
 
 ## Build
 
