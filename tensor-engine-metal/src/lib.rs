@@ -166,8 +166,7 @@ kernel void matmul_i8(
 }
 
 /// Products of quantized rows and `Q8_0` weights. Each column is a run of
-/// 34-byte blocks: a half-precision scale, then 32 values. The 32 lanes of a
-/// SIMD group read one block together, so the reads are contiguous.
+/// 34-byte blocks: a half-precision scale, then 32 values.
 kernel void matmul_q8(
     device const char *q [[buffer(0)]],
     device const float *scales [[buffer(1)]],
@@ -176,8 +175,7 @@ kernel void matmul_q8(
     constant Params &p [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint lane = gid.x % 32;
-    uint col = gid.x / 32;
+    uint col = gid.x;
     uint row = gid.y;
     if (row >= p.rows || col >= p.m) {
         return;
@@ -191,14 +189,15 @@ kernel void matmul_q8(
         ushort bits = ushort(blk[0]) | (ushort(blk[1]) << 8);
         float wscale = float(as_type<half>(bits));
         device const char *vals = (device const char *)(blk + 2);
-        uint i = b * 32 + lane;
-        int product = i < p.n ? int(qr[i]) * int(vals[lane]) : 0;
-        int isum = simd_sum(product);
+        uint start = b * GROUP;
+        uint end = min(p.n, start + GROUP);
+        int isum = 0;
+        for (uint i = start; i < end; i++) {
+            isum += int(qr[i]) * int(vals[i - start]);
+        }
         acc = fma(float(isum) * wscale, sr[b], acc);
     }
-    if (lane == 0) {
-        out[row * p.m + col] = acc;
-    }
+    out[row * p.m + col] = acc;
 }
 "#;
 
@@ -415,18 +414,12 @@ impl Device {
                     &params,
                     (stored_rows * blocks, 1),
                 );
-                // `Q8_0` products use 32 lanes per output column.
-                let grid = if dtype == DType::Int8 {
-                    (m, rows)
-                } else {
-                    (m * 32, rows)
-                };
                 self.step(
                     &encoder,
                     kernel,
                     &[&quantized, &scales, &rhs.buffer, &out_buffer],
                     &params,
-                    grid,
+                    (m, rows),
                 );
             }
         }
