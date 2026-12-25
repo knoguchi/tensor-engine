@@ -163,3 +163,79 @@ fn cache_stays_within_its_limit() {
         assert_eq!(device.cached_bytes(), matrix_bytes);
     }
 }
+
+/// Products on a stream that the caller owns match the CPU, and the caller can still use the stream afterwards.
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
+fn external_stream_matches_the_cpu() {
+    use cudarc::driver::CudaContext;
+
+    let (rows, n, m) = (37usize, 65, 19);
+    let mut builder = GraphBuilder::new();
+    let lhs = builder.input(unknown(), Cardinality::PerRow);
+    let weights = builder.input(unknown(), Cardinality::PerRow);
+    let output = builder.matmul(lhs, weights).unwrap();
+    let graph = builder.finish([output]).unwrap();
+
+    let features: Vec<f32> = (0..rows * n)
+        .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+        .collect();
+    let values: Vec<f32> = (0..n * m)
+        .map(|i| ((i * 53) % 97) as f32 / 48.0 - 1.0)
+        .collect();
+    let inputs = [
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float32, [n]),
+            data: BufferView::from_slice(&features),
+            rows,
+            is_constant: false,
+        },
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float32, [n, m]),
+            data: BufferView::from_slice(&values),
+            rows,
+            is_constant: true,
+        },
+    ];
+    let types: Vec<_> = inputs.iter().map(|b| b.descriptor.clone()).collect();
+    let resolved = graph.resolve(&types).unwrap();
+    let out_descriptor = resolved.output_descriptors()[0].clone();
+
+    let mut cpu = vec![0.0f32; rows * m];
+    execute(
+        &resolved,
+        &inputs,
+        &mut [TensorBatchOutput {
+            descriptor: out_descriptor.clone(),
+            data: MutableBufferView::from_slice(&mut cpu),
+            rows,
+        }],
+    )
+    .unwrap();
+
+    // The caller's stream: the device runs its products on it, in its order.
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.new_stream().unwrap();
+    // SAFETY: the stream belongs to the primary context of device 0 and outlives the device below.
+    let mut device = unsafe { CachedDevice::with_external_stream(0, stream.cu_stream()) }.unwrap();
+
+    let mut gpu = vec![0.0f32; rows * m];
+    execute_with(
+        &resolved,
+        &inputs,
+        &[None, Some([7u8; 16])],
+        &mut [TensorBatchOutput {
+            descriptor: out_descriptor.clone(),
+            data: MutableBufferView::from_slice(&mut gpu),
+            rows,
+        }],
+        Some(&mut device),
+    )
+    .unwrap();
+    for (i, (g, c)) in gpu.iter().zip(&cpu).enumerate() {
+        let bound = 1e-4 * (1.0 + c.abs());
+        assert!((g - c).abs() <= bound, "element {i}: gpu {g} cpu {c}");
+    }
+    // The stream is still the caller's: it can be synchronized and used after the products.
+    stream.synchronize().unwrap();
+}

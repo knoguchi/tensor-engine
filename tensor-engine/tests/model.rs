@@ -8,9 +8,10 @@ use std::ptr::{null, null_mut};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
-    te_batch, te_batch_output, te_descriptor, te_error, te_model, te_model_execute,
-    te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
-    te_model_output_dtype, te_model_release, te_model_resolve, te_model_result, te_weight,
+    te_batch, te_batch_output, te_descriptor, te_error, te_gpu_set_stream, te_model,
+    te_model_execute, te_model_input_count, te_model_input_dtype, te_model_load,
+    te_model_output_count, te_model_output_dtype, te_model_release, te_model_resolve,
+    te_model_result, te_weight,
 };
 
 /// The weights surround an input, to test the order of binding:
@@ -316,6 +317,14 @@ fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
     // SAFETY: as above.
     let largest = largest.map(|x| unsafe { x.assume_init() });
     (sums, largest)
+}
+
+/// A stream of the device needs a device index and a stream; neither may be missing.
+#[test]
+fn gpu_stream_rejects_a_missing_stream_or_index() {
+    // SAFETY: the error is null, which is allowed. The index is checked before the stream is used, so no stream is read.
+    assert_ne!(unsafe { te_gpu_set_stream(0, null_mut(), null_mut()) }, 0);
+    assert_ne!(unsafe { te_gpu_set_stream(-1, 1 as *mut _, null_mut()) }, 0);
 }
 
 /// The CUDA device gives the CPU's results, also when the weights are reused.

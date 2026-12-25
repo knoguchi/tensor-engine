@@ -52,6 +52,24 @@ fn open_device(ordinal: usize) -> Result<tensor_engine_cuda::CachedDevice, Tenso
     tensor_engine_cuda::CachedDevice::with_ordinal(ordinal)
 }
 
+/// Opens the device with the given ordinal, from 0, on the caller's stream.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn open_device_on_stream(
+    ordinal: usize,
+    cu_stream: *mut c_void,
+) -> Result<tensor_engine_cuda::CachedDevice, TensorError> {
+    // SAFETY: `te_gpu_set_stream` makes the caller guarantee that the stream belongs to the device and outlives it.
+    unsafe { tensor_engine_cuda::CachedDevice::with_external_stream(ordinal, cu_stream as _) }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+fn open_device_on_stream(_: usize, _: *mut c_void) -> Result<NoDevice, TensorError> {
+    Err(TensorError::new(
+        tensor_engine_core::ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
+}
+
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 fn open_device(_: usize) -> Result<NoDevice, TensorError> {
     Err(TensorError::new(
@@ -124,6 +142,45 @@ pub unsafe extern "C" fn te_gpu_set_device(index: i32, error: *mut te_error) -> 
             Some(open_device(index as usize)?)
         };
         *DEVICE.lock().unwrap_or_else(|error| error.into_inner()) = device;
+        Ok(())
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Like `te_gpu_set_device`, but the products run on `cu_stream`, a `CUstream` of the primary context of the device
+/// `index`, which the caller owns. Work queued on the stream before a product runs before it, in stream order, and
+/// the products are queued on the stream, so the caller can order its own work after them.
+///
+/// The stream must stay valid until the device is replaced by another call to `te_gpu_set_device` or
+/// `te_gpu_set_stream`, or until the process exits. A negative `index` is an error here: use `te_gpu_set_device`
+/// with -1 to return to the CPU. The previous device is dropped, with its cached weights.
+///
+/// # Safety
+///
+/// `cu_stream` is a valid `CUstream` of the device's primary context, and `error` is null or points to writable
+/// memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_gpu_set_stream(
+    index: i32,
+    cu_stream: *mut c_void,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        if index < 0 {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "the device index of a stream is negative",
+            ));
+        }
+        if cu_stream.is_null() {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "the stream is null",
+            ));
+        }
+        let device = open_device_on_stream(index as usize, cu_stream)?;
+        *DEVICE.lock().unwrap_or_else(|error| error.into_inner()) = Some(device);
         Ok(())
     });
     // SAFETY: guaranteed by the caller.
