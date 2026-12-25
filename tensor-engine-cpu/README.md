@@ -61,8 +61,14 @@ fn main() -> Result<(), TensorError> {
 With an 8-bit matrix, `matmul` rounds the left operand to 8 bits too, with a scale for every 32 elements, and multiplies
 integers. llama.cpp does the same.
 
-On x86-64, `matmul` detects AVX2 and FMA at run time. The 8-bit kernels also require F16C
-and can use AVX-VNNI. Other CPUs use portable Rust. Each call uses one thread.
+`matmul` detects the instructions of the CPU at run time and uses the best ones. Each call uses one thread.
+
+| | floating point | 8-bit matrices |
+|---|---|---|
+| x86-64 | AVX-512, or AVX2 with FMA | AVX-512 VNNI, AVX-VNNI, or AVX2 with FMA and F16C |
+| ARM64 | NEON | NEON with dot products |
+
+Other CPUs use portable Rust.
 
 ## Other operators
 

@@ -150,7 +150,7 @@ mod tests {
                 let expected: Vec<f32> = (0..rows * m)
                     .map(|i| (0..n).map(|p| a[i / m * n + p] * element(p, i % m)).sum())
                     .collect();
-                for &cpu in Cpu::available() {
+                for cpu in Cpu::available() {
                     let result = run(cpu, &a, &b, n, m, rows);
                     assert_eq!(result, expected, "{cpu:?} {rows} {n} {m}");
                 }
@@ -176,7 +176,7 @@ mod tests {
             (x.into_iter().map(|x| (!x.is_nan()).then_some(x.to_bits()))).collect()
         };
         let mut results = vec![];
-        for &cpu in Cpu::available() {
+        for cpu in Cpu::available() {
             let single: Vec<f32> = (a.chunks_exact(n))
                 .flat_map(|a| run(cpu, a, &b, n, m, 1))
                 .collect();
@@ -186,6 +186,6 @@ mod tests {
             results.push(single);
         }
         // Nor does it matter which vector instructions there are.
-        assert!(results.len() < 3 || results[1] == results[2]);
+        assert!(results[1..].windows(2).all(|pair| pair[0] == pair[1]));
     }
 }

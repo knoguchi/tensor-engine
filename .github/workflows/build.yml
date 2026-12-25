@@ -17,7 +17,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -35,8 +35,48 @@ jobs:
           CC: clang
           CXX: clang++
 
+  # The runners have either Intel or AMD processors, and not always the same
+  # ones. An emulator makes sure that every x86-64 kernel is tested.
+  x86-kernels:
+    strategy:
+      matrix:
+        include:
+          # Intel from Haswell on, AMD from Zen on
+          - chip: hsw
+            kernels: "[Avx2] [Portable, Avx2]"
+          # Intel Alder Lake
+          - chip: adl
+            kernels: "[Avx2] [Portable, Avx2, AvxVnni]"
+          # Intel Ice Lake, AMD Zen 4
+          - chip: icx
+            kernels: "[Avx2, Avx512] [Portable, Avx2, Avx512Vnni]"
+          # Intel Sapphire Rapids, AMD Zen 5
+          - chip: spr
+            kernels: "[Avx2, Avx512] [Portable, Avx2, AvxVnni, Avx512Vnni]"
+    runs-on: ubuntu-latest
+    env:
+      SDE: sde-external-9.58.0-2025-06-16-lin
+      SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Install the Intel Software Development Emulator
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/sde.tar.xz" "https://downloadmirror.intel.com/859732/$SDE.tar.xz"
+          echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP"
+      - name: Test the kernels
+        env:
+          CHIP: ${{ matrix.chip }}
+          KERNELS: ${{ matrix.kernels }}
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/$SDE/sde64 -$CHIP --"
+          cargo test -p tensor-engine-cpu --lib --tests --locked -- --nocapture | tee "$RUNNER_TEMP/log"
+          grep -F "kernels: $KERNELS" "$RUNNER_TEMP/log"
+
   build:
-    needs: test
+    needs: [test, x86-kernels]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

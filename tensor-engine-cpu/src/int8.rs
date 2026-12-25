@@ -136,7 +136,7 @@ mod tests {
                             .sum()
                     })
                     .collect();
-                for &cpu in Cpu::available() {
+                for cpu in Cpu::available() {
                     let result = run(cpu, &a, &b, n, m, rows);
                     assert_eq!(result, expected, "{cpu:?} {rows} {n} {m}");
                 }
@@ -155,7 +155,7 @@ mod tests {
         let rows = MIN_PACKED_ROWS;
         let a = integers(rows, n);
         let b: Vec<i8> = (0..n * m).map(|i| (i * 37 % 251) as u8 as i8).collect();
-        for &cpu in Cpu::available() {
+        for cpu in Cpu::available() {
             let all = run(cpu, &a, &b, n, m, rows);
             assert!(run(cpu, &a[..n], &b, n, m, 1) == all[..m], "{cpu:?}");
         }
@@ -178,7 +178,7 @@ mod tests {
             (x.into_iter().map(|x| (!x.is_nan()).then_some(x.to_bits()))).collect()
         };
         let mut results = vec![];
-        for &cpu in Cpu::available() {
+        for cpu in Cpu::available() {
             let single: Vec<f32> = (a.chunks_exact(n))
                 .flat_map(|a| run(cpu, a, &b, n, m, 1))
                 .collect();
@@ -188,6 +188,6 @@ mod tests {
             results.push(single);
         }
         // Nor does it matter which vector instructions there are.
-        assert!(results.len() < 3 || results[1] == results[2]);
+        assert!(results[1..].windows(2).all(|pair| pair[0] == pair[1]));
     }
 }
