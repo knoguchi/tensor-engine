@@ -14,7 +14,7 @@ Read the [crate documentation](https://docs.rs/tensor-engine-cuda/) for the API.
 
 Upload a constant weight matrix once, then multiply rows of features by it:
 
-```rust
+```rust,no_run
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     TensorError,

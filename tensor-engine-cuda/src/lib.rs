@@ -77,6 +77,19 @@ impl DeviceMatrix {
 impl Device {
     /// Opens the first CUDA device and compiles the kernel.
     pub fn new() -> Result<Self, TensorError> {
+        // Without the libraries, cudarc panics instead of returning an error.
+        // Check first, so that callers without a GPU get an error.
+        // SAFETY: the checks only try to load the libraries.
+        if !unsafe { cudarc::driver::sys::is_culib_present() } {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "no CUDA driver library (libcuda)",
+            ));
+        }
+        // SAFETY: as above, for NVRTC.
+        if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
+            return Err(error(ErrorCode::ResourceExhausted, "no NVRTC library"));
+        }
         let context = CudaContext::new(0).map_err(|e| driver_error("open the device", &e))?;
         let stream = context.default_stream();
         let ptx = compile_ptx(SOURCE).map_err(|e| {
