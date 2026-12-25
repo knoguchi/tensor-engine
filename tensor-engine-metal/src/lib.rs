@@ -16,6 +16,7 @@
 
 #![cfg(target_os = "macos")]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, size_of_val};
 use std::ptr::NonNull;
@@ -212,6 +213,18 @@ pub struct Device {
     quantize: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_i8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Buffers reused by every call, grown when a call needs more room.
+    scratch: Scratch,
+}
+
+type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+#[derive(Default)]
+struct Scratch {
+    lhs: RefCell<Option<SharedBuffer>>,
+    out: RefCell<Option<SharedBuffer>>,
+    quantized: RefCell<Option<SharedBuffer>>,
+    scales: RefCell<Option<SharedBuffer>>,
 }
 
 /// A constant matrix `[n, m]` that stays in device memory.
@@ -258,6 +271,7 @@ impl Device {
             matmul_q8: pipeline("matmul_q8")?,
             device,
             queue,
+            scratch: Scratch::default(),
         })
     }
 
@@ -352,8 +366,8 @@ impl Device {
         to_u32(stored_rows * n)?;
 
         let lhs_values = lhs.data.as_slice::<f32>()?;
-        let lhs_buffer = self.buffer_with(lhs_values)?;
-        let out_buffer = self.empty_buffer(out_elements * size_of::<f32>())?;
+        let lhs_buffer = self.staged(&self.scratch.lhs, lhs_values)?;
+        let out_buffer = self.reusable(&self.scratch.out, out_elements * size_of::<f32>())?;
 
         let command = self
             .queue
@@ -373,8 +387,11 @@ impl Device {
             ),
             dtype => {
                 // The left rows are rounded to 8 bits first, then multiplied.
-                let quantized = self.empty_buffer(stored_rows * n)?;
-                let scales = self.empty_buffer(stored_rows * blocks * size_of::<f32>())?;
+                let quantized = self.reusable(&self.scratch.quantized, stored_rows * n)?;
+                let scales = self.reusable(
+                    &self.scratch.scales,
+                    stored_rows * blocks * size_of::<f32>(),
+                )?;
                 let kernel = if dtype == DType::Int8 {
                     &self.matmul_i8
                 } else {
@@ -490,6 +507,44 @@ impl Device {
             )
         }
         .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))
+    }
+
+    /// Returns the slot's buffer, allocating a larger one when needed.
+    fn reusable(
+        &self,
+        slot: &RefCell<Option<SharedBuffer>>,
+        bytes: usize,
+    ) -> Result<SharedBuffer, TensorError> {
+        let bytes = bytes.max(size_of::<f32>());
+        if let Some(buffer) = slot.borrow().as_ref()
+            && buffer.length() >= bytes
+        {
+            return Ok(buffer.clone());
+        }
+        let buffer = self.empty_buffer(bytes)?;
+        *slot.borrow_mut() = Some(buffer.clone());
+        Ok(buffer)
+    }
+
+    /// Copies `values` into the slot's reusable buffer.
+    fn staged<T: Copy>(
+        &self,
+        slot: &RefCell<Option<SharedBuffer>>,
+        values: &[T],
+    ) -> Result<SharedBuffer, TensorError> {
+        let bytes = size_of_val(values);
+        let buffer = self.reusable(slot, bytes)?;
+        // SAFETY: the buffer holds at least `bytes` bytes, the source holds
+        // `bytes` initialized bytes, and the two do not overlap, because the
+        // buffer is owned by the device and not borrowed from `values`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr().cast::<u8>(),
+                buffer.contents().as_ptr().cast::<u8>(),
+                bytes,
+            );
+        }
+        Ok(buffer)
     }
 
     fn empty_buffer(
