@@ -3,7 +3,11 @@
 mod scratch;
 
 use scratch::{Pool, Scratch};
-use tensor_engine_core::{BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorError};
+use std::cell::RefCell;
+
+use tensor_engine_core::{
+    BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
+};
 use tensor_engine_cpu::{matmul, ops};
 use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
 
@@ -16,6 +20,23 @@ pub fn execute(
     graph: &ResolvedGraph<'_>,
     inputs: &[TensorBatch<'_>],
     outputs: &mut [TensorBatchOutput<'_>],
+) -> Result<(), TensorError> {
+    execute_with(graph, inputs, &[], outputs, None)
+}
+
+/// Like `execute`, with the identities of constant inputs and an optional
+/// device for products.
+///
+/// `identities` follow the inputs, and a missing or `None` entry means the
+/// input has no identity. A product is given to `accelerator` only if its
+/// right operand is a whole constant input with an identity. Otherwise, or
+/// if the device does not handle it, the CPU computes it.
+pub fn execute_with(
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    identities: &[Option<[u8; 16]>],
+    outputs: &mut [TensorBatchOutput<'_>],
+    accelerator: Option<&mut dyn MatmulAccelerator>,
 ) -> Result<(), TensorError> {
     let rows = check_outputs(graph, outputs)?;
     check_inputs(graph, inputs, rows)?;
@@ -30,6 +51,8 @@ pub fn execute(
     let mut state = State {
         graph,
         inputs,
+        identities,
+        accelerator: RefCell::new(accelerator),
         // Results of operators, by value position.
         results: Vec::new(),
         rows,
@@ -239,14 +262,36 @@ impl<'g> Plan<'g> {
     }
 }
 
-struct State<'a> {
+struct State<'a, 'd> {
     graph: &'a ResolvedGraph<'a>,
     inputs: &'a [TensorBatch<'a>],
+    identities: &'a [Option<[u8; 16]>],
+    accelerator: RefCell<Option<&'d mut dyn MatmulAccelerator>>,
     results: Vec<Option<Scratch>>,
     rows: usize,
 }
 
-impl State<'_> {
+impl State<'_, '_> {
+    /// The identity of `id` if it is a whole constant input, as stored in the
+    /// graph's input order.
+    fn constant_identity(&self, id: ValueId, plan: &Plan<'_>) -> Option<[u8; 16]> {
+        if plan.start[id.index()].is_some() {
+            return None;
+        }
+        let storage = plan.storage[id.index()];
+        match *self.graph.graph().node(storage) {
+            Node::Input { index } => {
+                let input = self.inputs.get(index)?;
+                let declared = self.graph.descriptor(id)?;
+                if !input.is_constant || input.descriptor != *declared {
+                    return None;
+                }
+                self.identities.get(index).copied().flatten()
+            }
+            _ => None,
+        }
+    }
+
     /// Computes one operator for `rows` rows.
     fn compute(
         &self,
@@ -258,13 +303,21 @@ impl State<'_> {
         debug_assert!(rows == 1 || rows == self.rows);
         let get = |id| self.operand(id, plan, rows);
         match *self.graph.graph().node(id) {
-            Node::MatMul { lhs, rhs } => {
-                if let Some((matrices, indices)) = plan.selection(rhs) {
+            Node::MatMul { lhs, rhs: rhs_id } => {
+                if let Some((matrices, indices)) = plan.selection(rhs_id) {
                     let selection = get(indices)?;
                     return ops::matmul_nd(&get(lhs)?, &get(matrices)?, Some(&selection), output);
                 }
-                let (lhs, rhs) = (get(lhs)?, get(rhs)?);
+                let (lhs, rhs) = (get(lhs)?, get(rhs_id)?);
                 if lhs.descriptor.rank() <= 2 && rhs.descriptor.rank() == 2 {
+                    if let Some(identity) = self.constant_identity(rhs_id, plan) {
+                        let mut accelerator = self.accelerator.borrow_mut();
+                        if let Some(device) = accelerator.as_deref_mut()
+                            && device.matmul(&identity, &lhs, &rhs, output)?
+                        {
+                            return Ok(());
+                        }
+                    }
                     matmul(&lhs, &rhs, output)
                 } else {
                     ops::matmul_nd(&lhs, &rhs, None, output)

@@ -19,6 +19,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cudarc::driver::{
@@ -27,8 +28,8 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::compile_ptx;
 use tensor_engine_core::{
-    DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor,
-    TensorError, infer_matmul,
+    DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError, infer_matmul,
 };
 
 /// Kernels. Each output element is one thread, except in `quantize`, where
@@ -221,6 +222,47 @@ pub struct Device {
     quantize: CudaFunction,
     kernel_i8: CudaFunction,
     kernel_q8: CudaFunction,
+}
+
+/// A device that keeps each constant matrix in device memory, once per
+/// identity, so the runtime can reuse it for every call.
+///
+/// The cache is not bounded. A model's weights stay until the device is
+/// dropped.
+pub struct CachedDevice {
+    device: Device,
+    matrices: HashMap<([u8; 16], TensorDescriptor, usize), DeviceMatrix>,
+}
+
+impl CachedDevice {
+    /// Opens the first CUDA device, like `Device::new`.
+    pub fn new() -> Result<Self, TensorError> {
+        Ok(Self {
+            device: Device::new()?,
+            matrices: HashMap::new(),
+        })
+    }
+}
+
+impl MatmulAccelerator for CachedDevice {
+    fn matmul(
+        &mut self,
+        identity: &[u8; 16],
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<bool, TensorError> {
+        // Equal identities name equal contents, and the descriptor and size
+        // are part of the key, so a mismatched reuse cannot happen.
+        let key = (*identity, rhs.descriptor.clone(), rhs.data.byte_len());
+        if !self.matrices.contains_key(&key) {
+            let matrix = self.device.upload(rhs)?;
+            self.matrices.insert(key.clone(), matrix);
+        }
+        let matrix = &self.matrices[&key];
+        self.device.matmul(lhs, matrix, output)?;
+        Ok(true)
+    }
 }
 
 /// A constant matrix `[n, m]` that stays in device memory.

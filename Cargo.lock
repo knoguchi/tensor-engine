@@ -55,6 +55,8 @@ dependencies = [
  "cudarc",
  "tensor-engine-core",
  "tensor-engine-cpu",
+ "tensor-engine-ir",
+ "tensor-engine-runtime",
 ]
 
 [[package]]
