@@ -1,0 +1,519 @@
+#![cfg(target_os = "macos")]
+//! Compares the Metal kernel with the CPU backend.
+
+use tensor_engine_core::{
+    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, infer_matmul,
+};
+use tensor_engine_cpu::matmul as cpu_matmul;
+use tensor_engine_metal::Device;
+
+/// Unit roundoff of `f32`.
+const U: f64 = 1.0 / (1u64 << 24) as f64;
+
+/// Deterministic values in roughly [-1, 1).
+fn values(len: usize, seed: u32) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        })
+        .collect()
+}
+
+/// Runs the product on both backends and checks that the GPU result is within
+/// the rounding error of the sum. For each element the bound is
+/// `2 · (n u / (1 − n u)) · Σ |aᵢ bᵢ|`, which allows for both sums.
+fn check_against_cpu(
+    device: &Device,
+    lhs_shape: &[usize],
+    lhs_constant: bool,
+    rows: usize,
+    n: usize,
+    m: usize,
+) {
+    let lhs_desc = TensorDescriptor::new(DType::Float32, lhs_shape.to_vec());
+    let rhs_desc = TensorDescriptor::new(DType::Float32, [n, m]);
+    let out_desc = infer_matmul(&lhs_desc, &rhs_desc).unwrap();
+    let k = if lhs_shape.len() == 1 {
+        1
+    } else {
+        lhs_shape[0]
+    };
+
+    let stored_lhs = if lhs_constant { k } else { rows * k };
+    let lhs_data = values(stored_lhs * n, (rows * 31 + n) as u32);
+    let rhs_data = values(n * m, (n * 7 + m) as u32);
+    let lhs = TensorBatch {
+        descriptor: lhs_desc.clone(),
+        data: BufferView::from_slice(&lhs_data),
+        rows,
+        is_constant: lhs_constant,
+    };
+    let rhs = TensorBatch {
+        descriptor: rhs_desc.clone(),
+        data: BufferView::from_slice(&rhs_data),
+        rows,
+        is_constant: true,
+    };
+    let matrix = device.upload(&rhs).unwrap();
+
+    let out_len = out_desc.byte_size(rows).unwrap() / 4;
+    let mut gpu = vec![0.0f32; out_len];
+    device
+        .matmul(
+            &lhs,
+            &matrix,
+            &mut TensorBatchOutput {
+                descriptor: out_desc.clone(),
+                data: MutableBufferView::from_slice(&mut gpu),
+                rows,
+            },
+        )
+        .unwrap();
+
+    let mut cpu = vec![0.0f32; out_len];
+    cpu_matmul(
+        &lhs,
+        &rhs,
+        &mut TensorBatchOutput {
+            descriptor: out_desc,
+            data: MutableBufferView::from_slice(&mut cpu),
+            rows,
+        },
+    )
+    .unwrap();
+
+    // Each output element is the product of one stacked lhs row and one column.
+    let total_rows = rows * k;
+    let bound_factor = 2.0 * (n as f64 * U) / (1.0 - n as f64 * U);
+    for row in 0..total_rows {
+        let lhs_row = if lhs_constant { row % k } else { row };
+        for col in 0..m {
+            let index = row * m + col;
+            let abs_sum: f64 = (0..n)
+                .map(|p| (lhs_data[lhs_row * n + p] as f64 * rhs_data[p * m + col] as f64).abs())
+                .sum();
+            let bound = bound_factor * abs_sum + f64::MIN_POSITIVE;
+            let diff = (gpu[index] as f64 - cpu[index] as f64).abs();
+            assert!(
+                diff <= bound,
+                "shape {lhs_shape:?} constant={lhs_constant} rows={rows} n={n} m={m}: \
+                 element {index} gpu {} cpu {} diff {diff} > bound {bound}",
+                gpu[index],
+                cpu[index]
+            );
+        }
+    }
+}
+
+#[test]
+fn matches_cpu_for_vectors_and_matrices() {
+    let device = Device::new().unwrap();
+    for rows in [1, 2, 13, 40] {
+        for n in [1, 7, 32, 100] {
+            for m in [1, 3, 16, 33] {
+                check_against_cpu(&device, &[n], false, rows, n, m);
+                check_against_cpu(&device, &[3, n], false, rows, n, m);
+                check_against_cpu(&device, &[n], true, rows, n, m);
+                check_against_cpu(&device, &[3, n], true, rows, n, m);
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_for_small_integers() {
+    let device = Device::new().unwrap();
+    let lhs_data = [1.0f32, 2.0, 3.0, 4.0];
+    let rhs_data = [1.0f32, 0.0, 1.0, 0.0, 1.0, 1.0];
+    let lhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [2]),
+        data: BufferView::from_slice(&lhs_data),
+        rows: 2,
+        is_constant: false,
+    };
+    let rhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [2, 3]),
+        data: BufferView::from_slice(&rhs_data),
+        rows: 1,
+        is_constant: true,
+    };
+    let matrix = device.upload(&rhs).unwrap();
+    let mut out = [0.0f32; 6];
+    device
+        .matmul(
+            &lhs,
+            &matrix,
+            &mut TensorBatchOutput {
+                descriptor: TensorDescriptor::new(DType::Float32, [3]),
+                data: MutableBufferView::from_slice(&mut out),
+                rows: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(out, [1.0, 2.0, 3.0, 3.0, 4.0, 7.0]);
+}
+
+#[test]
+fn one_device_matrix_serves_many_calls() {
+    let device = Device::new().unwrap();
+    let rhs_data = values(12, 9);
+    let rhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [4, 3]),
+        data: BufferView::from_slice(&rhs_data),
+        rows: 1,
+        is_constant: true,
+    };
+    let matrix = device.upload(&rhs).unwrap();
+    assert_eq!(matrix.descriptor().shape, [4, 3]);
+    for seed in 0..5 {
+        let lhs_data = values(8, seed);
+        let lhs = TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float32, [2, 4]),
+            data: BufferView::from_slice(&lhs_data),
+            rows: 1,
+            is_constant: false,
+        };
+        let mut gpu = [0.0f32; 6];
+        device
+            .matmul(
+                &lhs,
+                &matrix,
+                &mut TensorBatchOutput {
+                    descriptor: TensorDescriptor::new(DType::Float32, [2, 3]),
+                    data: MutableBufferView::from_slice(&mut gpu),
+                    rows: 1,
+                },
+            )
+            .unwrap();
+        let mut expected = [0.0f32; 6];
+        for i in 0..2 {
+            for j in 0..3 {
+                expected[i * 3 + j] = (0..4)
+                    .map(|p| lhs_data[i * 4 + p] * rhs_data[p * 3 + j])
+                    .sum();
+            }
+        }
+        for (g, e) in gpu.iter().zip(expected) {
+            assert!((g - e).abs() < 1e-5, "{g} vs {e}");
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_uploads_and_calls() {
+    let device = Device::new().unwrap();
+    let data = [1.0f32; 6];
+    let rhs = |dtype, shape: &[usize], is_constant| TensorBatch {
+        descriptor: TensorDescriptor::new(dtype, shape.to_vec()),
+        data: BufferView::from_slice(&data),
+        rows: 1,
+        is_constant,
+    };
+
+    let err = device
+        .upload(&rhs(DType::Float32, &[2, 3], false))
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), ErrorCode::InputMismatch);
+    let err = device
+        .upload(&rhs(DType::Float64, &[2, 3], true))
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), ErrorCode::UnsupportedDType);
+    let err = device
+        .upload(&rhs(DType::Float32, &[6], true))
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), ErrorCode::UnsupportedRank);
+
+    let matrix = device.upload(&rhs(DType::Float32, &[2, 3], true)).unwrap();
+    let lhs_data = [1.0f32, 2.0];
+    let lhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [2]),
+        data: BufferView::from_slice(&lhs_data),
+        rows: 1,
+        is_constant: false,
+    };
+    let mut out = [0.0f32; 3];
+    let err = device
+        .matmul(
+            &lhs,
+            &matrix,
+            &mut TensorBatchOutput {
+                descriptor: TensorDescriptor::new(DType::Float32, [2]),
+                data: MutableBufferView::from_slice(&mut out[..2]),
+                rows: 1,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::OutputMismatch);
+
+    let err = device
+        .matmul(
+            &lhs,
+            &matrix,
+            &mut TensorBatchOutput {
+                descriptor: TensorDescriptor::new(DType::Float32, [3]),
+                data: MutableBufferView::from_slice(&mut out),
+                rows: 2,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RowCountMismatch);
+}
+
+use tensor_engine_core::Q8Block;
+
+/// Weights for the 8-bit tests.
+enum Weights {
+    Int8(Vec<i8>),
+    /// Column-major blocks: column `j` is `blocks` blocks from `j * blocks`.
+    Q8(Vec<Q8Block>),
+}
+
+impl Weights {
+    fn dtype(&self) -> DType {
+        match self {
+            Weights::Int8(_) => DType::Int8,
+            Weights::Q8(_) => DType::Q8_0,
+        }
+    }
+
+    /// The weight at row `i` and column `j`, as the kernels read it.
+    fn dense(&self, n: usize, m: usize, i: usize, j: usize) -> f64 {
+        match self {
+            Weights::Int8(values) => f64::from(values[i * m + j]),
+            Weights::Q8(blocks) => {
+                let blocks_per_column = n / 32;
+                let block = &blocks[j * blocks_per_column + i / 32];
+                let scale = f16_to_f64(u16::from_le_bytes(block.scale));
+                scale * f64::from(block.values[i % 32])
+            }
+        }
+    }
+}
+
+/// Converts a half-precision number given as bits. Only the values that
+/// `f16_bits` produces are needed here.
+fn f16_to_f64(bits: u16) -> f64 {
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let mantissa = f64::from(bits & 0x3ff);
+    let magnitude = if exponent == 0 {
+        mantissa * 2f64.powi(-24)
+    } else {
+        (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15)
+    };
+    if bits & 0x8000 != 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// Half-precision bits of `value`, which must have at most 10 mantissa bits.
+fn f16_bits(value: f32) -> u16 {
+    if value == 0.0 {
+        return 0;
+    }
+    let exponent = value.log2().floor() as i32;
+    let mantissa = (value / 2f32.powi(exponent) - 1.0) * 1024.0;
+    (((exponent + 15) as u16) << 10) | (mantissa as u16)
+}
+
+/// Random `Q8_0` weights of shape `[n, m]`, with scales that are exact in
+/// half precision.
+fn q8_weights(n: usize, m: usize, seed: u32) -> Vec<Q8Block> {
+    let raw = values(n * m, seed);
+    let blocks_per_column = n / 32;
+    let mut blocks = Vec::with_capacity(m * blocks_per_column);
+    for j in 0..m {
+        for b in 0..blocks_per_column {
+            let scale = f32::from((b as u8 + j as u8) % 31 + 1) / 16.0;
+            let mut block = Q8Block {
+                scale: f16_bits(scale).to_le_bytes(),
+                values: [0; 32],
+            };
+            for (i, value) in block.values.iter_mut().enumerate() {
+                let index = (j * n + b * 32 + i) % raw.len();
+                *value = (raw[index] * 127.0) as i8;
+            }
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+fn int8_weights(n: usize, m: usize, seed: u32) -> Vec<i8> {
+    values(n * m, seed)
+        .into_iter()
+        .map(|v| (v * 127.0) as i8)
+        .collect()
+}
+
+/// Compares the GPU with the CPU for an 8-bit right operand. Both round the
+/// left operand with the same steps, so the only difference is in the order
+/// of the floating-point sums. The bound allows for that and no more.
+fn check_8bit_against_cpu(
+    device: &Device,
+    weights: &Weights,
+    lhs_shape: &[usize],
+    lhs_constant: bool,
+    rows: usize,
+    n: usize,
+    m: usize,
+) {
+    let lhs_desc = TensorDescriptor::new(DType::Float32, lhs_shape.to_vec());
+    let rhs_desc = TensorDescriptor::new(weights.dtype(), [n, m]);
+    let out_desc = infer_matmul(&lhs_desc, &rhs_desc).unwrap();
+    let k = if lhs_shape.len() == 1 {
+        1
+    } else {
+        lhs_shape[0]
+    };
+
+    let stored_lhs = if lhs_constant { k } else { rows * k };
+    let lhs_data = values(stored_lhs * n, (rows * 17 + n) as u32);
+    let lhs = TensorBatch {
+        descriptor: lhs_desc.clone(),
+        data: BufferView::from_slice(&lhs_data),
+        rows,
+        is_constant: lhs_constant,
+    };
+    let rhs = match weights {
+        Weights::Int8(values) => TensorBatch {
+            descriptor: rhs_desc.clone(),
+            data: BufferView::from_slice(values),
+            rows,
+            is_constant: true,
+        },
+        Weights::Q8(blocks) => TensorBatch {
+            descriptor: rhs_desc.clone(),
+            data: BufferView::from_slice(blocks),
+            rows,
+            is_constant: true,
+        },
+    };
+    let matrix = device.upload(&rhs).unwrap();
+
+    let out_len = out_desc.byte_size(rows).unwrap() / 4;
+    let mut gpu = vec![0.0f32; out_len];
+    device
+        .matmul(
+            &lhs,
+            &matrix,
+            &mut TensorBatchOutput {
+                descriptor: out_desc.clone(),
+                data: MutableBufferView::from_slice(&mut gpu),
+                rows,
+            },
+        )
+        .unwrap();
+
+    let mut cpu = vec![0.0f32; out_len];
+    cpu_matmul(
+        &lhs,
+        &rhs,
+        &mut TensorBatchOutput {
+            descriptor: out_desc,
+            data: MutableBufferView::from_slice(&mut cpu),
+            rows,
+        },
+    )
+    .unwrap();
+
+    let total_rows = rows * k;
+    for row in 0..total_rows {
+        let lhs_row = if lhs_constant { row % k } else { row };
+        for col in 0..m {
+            let index = row * m + col;
+            let abs_sum: f64 = (0..n)
+                .map(|p| {
+                    f64::from(lhs_data[lhs_row * n + p]).abs() * weights.dense(n, m, p, col).abs()
+                })
+                .sum();
+            let bound = 1e-4 * abs_sum + 1e-6;
+            let diff = (f64::from(gpu[index]) - f64::from(cpu[index])).abs();
+            assert!(
+                diff <= bound,
+                "{:?} shape {lhs_shape:?} constant={lhs_constant} rows={rows} n={n} m={m}: \
+                 element {index} gpu {} cpu {} diff {diff} > bound {bound}",
+                weights.dtype(),
+                gpu[index],
+                cpu[index]
+            );
+        }
+    }
+}
+
+#[test]
+fn int8_matches_cpu() {
+    let device = Device::new().unwrap();
+    for rows in [1, 2, 13, 40] {
+        for n in [1, 7, 32, 100] {
+            for m in [1, 3, 16, 33] {
+                let weights = Weights::Int8(int8_weights(n, m, (n * 7 + m) as u32));
+                check_8bit_against_cpu(&device, &weights, &[n], false, rows, n, m);
+                check_8bit_against_cpu(&device, &weights, &[3, n], false, rows, n, m);
+                check_8bit_against_cpu(&device, &weights, &[n], true, rows, n, m);
+                check_8bit_against_cpu(&device, &weights, &[3, n], true, rows, n, m);
+            }
+        }
+    }
+}
+
+#[test]
+fn q8_matches_cpu() {
+    let device = Device::new().unwrap();
+    for rows in [1, 2, 13, 40] {
+        for n in [32, 64, 96] {
+            for m in [1, 3, 16, 33] {
+                let weights = Weights::Q8(q8_weights(n, m, (n * 5 + m) as u32));
+                check_8bit_against_cpu(&device, &weights, &[n], false, rows, n, m);
+                check_8bit_against_cpu(&device, &weights, &[3, n], false, rows, n, m);
+                check_8bit_against_cpu(&device, &weights, &[n], true, rows, n, m);
+                check_8bit_against_cpu(&device, &weights, &[3, n], true, rows, n, m);
+            }
+        }
+    }
+}
+
+#[test]
+fn nan_in_a_group_gives_nan_for_the_row() {
+    let device = Device::new().unwrap();
+    let weights = Weights::Int8(int8_weights(32, 2, 3));
+    let Weights::Int8(ref w) = weights else {
+        unreachable!()
+    };
+    let mut lhs_data = values(32, 4);
+    lhs_data[5] = f32::NAN;
+    let lhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [32]),
+        data: BufferView::from_slice(&lhs_data),
+        rows: 1,
+        is_constant: false,
+    };
+    let matrix = device
+        .upload(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Int8, [32, 2]),
+            data: BufferView::from_slice(w),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let mut out = [0.0f32; 2];
+    device
+        .matmul(
+            &lhs,
+            &matrix,
+            &mut TensorBatchOutput {
+                descriptor: TensorDescriptor::new(DType::Float32, [2]),
+                data: MutableBufferView::from_slice(&mut out),
+                rows: 1,
+            },
+        )
+        .unwrap();
+    assert!(out.iter().all(|v| v.is_nan()), "{out:?}");
+}

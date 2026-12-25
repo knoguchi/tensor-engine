@@ -12,7 +12,8 @@ runs synchronously on one CPU thread. Use Rust directly or link the C library.
 - **Embed in C or C++** with the [C API](tensor-engine/docs/c-api.md).
 - **Try SQL** in the separate [ClickHouse integration](docs/clickhouse-integration.md).
 
-The API is under development. GPU and distributed execution are
+The API is under development. A Metal backend for matrix products exists on macOS.
+Graph execution on GPU and distributed execution are
 [planned experiments](docs/roadmap.md). For a complete inference example,
 see Granite in [Rust](tensor-engine-runtime/examples/granite/main.rs)
 or [C](tensor-engine/examples/granite.c).
@@ -24,9 +25,33 @@ or [C](tensor-engine/examples/granite.c).
 | [`tensor-engine-core`](tensor-engine-core/README.md) | Data types, descriptors, batches, and the `matmul` contract |
 | [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
 | [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations |
-| [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for `Float32` matrix products (Linux) |
+| [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for matrix products (Linux) |
+| [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for matrix products (macOS) |
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
+
+## Compatibility
+
+`matmul` computes a direct product of a `Float32` or `Float64` row and a matrix. The operand types decide which
+backends can run it.
+
+| Left operand | Right operand | Result | [CPU](tensor-engine-cpu/README.md) | [CUDA](tensor-engine-cuda/README.md) (Linux, NVIDIA) | [Metal](tensor-engine-metal/README.md) (macOS) |
+|---|---|---|:---:|:---:|:---:|
+| `Float32` | `Float32` | `Float32` | yes | yes | yes |
+| `Float32` | `Int8` | `Float32` | yes | yes | yes |
+| `Float32` | `Q8_0` | `Float32` | yes | yes | yes |
+| `Float64` | `Float64` | `Float64` | yes | yes | no |
+| `Int8` | `Int8` | | no | no | no |
+
+| Backend | Operating systems | Hardware | Tested on |
+|---|---|---|---|
+| CPU | Linux, macOS | x86-64 (AVX2, AVX-512, AVX-VNNI) and ARM64 (NEON), others portable | Linux x86-64 and ARM64 in CI, macOS locally |
+| CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda` and NVRTC | Linux x86-64, GeForce RTX 4070 Ti SUPER |
+| Metal | macOS | GPU with Metal support | Apple M4 Pro |
+
+Apple GPUs have no double precision, so `Float64` is not available on Metal.
+- **Graphs.** Only the CPU backend runs whole graphs. The GPU backends run direct products, with weights kept on the
+  device.
 
 ## Build
 

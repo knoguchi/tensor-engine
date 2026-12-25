@@ -10,6 +10,11 @@ memory. The following experiments have no scheduled release. The
 `Float32` matrix product on an NVIDIA GPU on Linux, with weights kept on the
 device. It does not yet run graphs. Each call still copies inputs and results.
 
+[`tensor-engine-metal`](../tensor-engine-metal/README.md) runs a direct
+`Float32` matrix product on the default Metal device, with weights kept on
+the device. It does not yet run graphs, and each call still copies inputs and
+results. The next steps are below.
+
 Start with one graph and one device. Keep weights on the device across calls
 and measure the cost of bringing inputs in and results back to the host.
 
