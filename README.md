@@ -43,8 +43,13 @@ backends can run it.
 | `Float64` | `Float64` | `Float64` | yes | yes | no |
 | `Int8` | `Int8` | | no | no | no |
 
-- **Platforms.** The CPU backend runs everywhere. CUDA needs an NVIDIA driver and runs on Linux. Metal runs on macOS
-  GPUs with Metal support. Apple GPUs have no double precision, so `Float64` is not available on Metal.
+| Backend | Operating systems | Hardware | Tested on |
+|---|---|---|---|
+| CPU | Linux, macOS | x86-64 (AVX2, AVX-512, AVX-VNNI) and ARM64 (NEON), others portable | Linux x86-64 and ARM64 in CI, macOS locally |
+| CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda` and NVRTC | Linux x86-64, GeForce RTX 4070 Ti SUPER |
+| Metal | macOS | GPU with Metal support | Apple M4 Pro |
+
+Apple GPUs have no double precision, so `Float64` is not available on Metal.
 - **Graphs.** Only the CPU backend runs whole graphs. The GPU backends run direct products, with weights kept on the
   device.
 
