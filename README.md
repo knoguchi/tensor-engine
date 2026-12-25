@@ -46,7 +46,7 @@ backends can run it.
 | Backend | Operating systems | Hardware | Tested on |
 |---|---|---|---|
 | CPU | Linux, macOS | x86-64 (AVX2, AVX-512, AVX-VNNI) and ARM64 (NEON), others portable | Linux x86-64 and ARM64 in CI, macOS locally |
-| CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda` and NVRTC | Linux x86-64, GeForce RTX 4070 Ti SUPER |
+| CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda`; building needs nvcc | Linux x86-64, GeForce RTX 4070 Ti SUPER |
 | Metal | macOS | GPU with Metal support | Apple M4 Pro |
 
 Apple GPUs have no double precision, so `Float64` is not available on Metal.

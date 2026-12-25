@@ -152,6 +152,15 @@ int32_t te_gpu_set_device(int32_t index, te_error *error);
 int32_t te_gpu_set_stream(int32_t index, void *cu_stream, te_error *error);
 
 /*
+ * Drops the device copy of the constant with the 16-byte `identity`, so that
+ * the device memory of it is freed. Later products with the identity upload
+ * the constant again, so the identity must not be used after this call.
+ * Without a device, or when the device keeps no copy of it, this does
+ * nothing. Returns 0 on success.
+ */
+int32_t te_forget_constant(const uint8_t *identity, te_error *error);
+
+/*
  * Determines the output of te_matmul from the input types, without data.
  *
  * Call it once per combination of input shapes, allocate

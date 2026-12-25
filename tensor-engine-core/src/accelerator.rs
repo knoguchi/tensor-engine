@@ -15,4 +15,8 @@ pub trait MatmulAccelerator {
         rhs: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError>;
+
+    /// Drops the copy of the constant with `identity`, if the device keeps one. Later calls with the identity
+    /// upload the constant again, so an identity must not be used again after it is forgotten.
+    fn forget(&mut self, identity: &[u8; 16]);
 }

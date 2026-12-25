@@ -55,9 +55,9 @@ fn main() -> Result<(), TensorError> {
 
 ## Behavior
 
-- The CUDA driver and NVRTC are loaded when `Device::new` runs. The crate builds without the CUDA toolkit,
-  and `Device::new` fails with `Internal` when no driver or GPU is present.
-- The kernel is compiled at run time with NVRTC for the device's architecture.
+- The CUDA driver is loaded when `Device::new` runs. Building the crate needs nvcc from the CUDA toolkit: `build.rs`
+  compiles `kernels/matmul.cu` to PTX, which the driver compiles for the device. Set `NVCC` when nvcc is not in `PATH`
+  or in `/usr/local/cuda/bin`. `Device::new` fails with `Internal` when no driver or GPU is present.
 - The weight matrix stays in device memory until the `DeviceMatrix` is dropped. Each call copies the left
   operand to the device, waits for the stream and copies the result back.
 - Results match `tensor_engine_cpu::matmul` up to the rounding error of the sum.

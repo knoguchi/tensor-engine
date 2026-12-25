@@ -3,7 +3,8 @@
 #![cfg(target_os = "linux")]
 
 use tensor_engine_core::{
-    BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    BufferView, DType, MatmulAccelerator, MutableBufferView, TensorBatch, TensorBatchOutput,
+    TensorDescriptor,
 };
 use tensor_engine_cuda::CachedDevice;
 use tensor_engine_ir::{Cardinality, GraphBuilder, ShapeConstraint, TensorType};
@@ -238,4 +239,44 @@ fn external_stream_matches_the_cpu() {
     }
     // The stream is still the caller's: it can be synchronized and used after the products.
     stream.synchronize().unwrap();
+}
+
+/// A forgotten constant is uploaded again on the next product, and the results do not change.
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -p tensor-engine-cuda -- --ignored"]
+fn forgotten_constant_is_uploaded_again() {
+    let (rows, n, m) = (5usize, 8, 3);
+    let features: Vec<f32> = (0..rows * n).map(|i| (i % 7) as f32 - 3.0).collect();
+    let values: Vec<f32> = (0..n * m).map(|i| (i % 5) as f32 - 2.0).collect();
+    let lhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [n]),
+        data: BufferView::from_slice(&features),
+        rows,
+        is_constant: false,
+    };
+    let rhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [n, m]),
+        data: BufferView::from_slice(&values),
+        rows: 1,
+        is_constant: true,
+    };
+    let identity = [7u8; 16];
+    let mut device = CachedDevice::new().unwrap();
+
+    let mut run = |device: &mut CachedDevice| {
+        let mut out = vec![0.0f32; rows * m];
+        let mut output = TensorBatchOutput {
+            descriptor: TensorDescriptor::new(DType::Float32, [m]),
+            data: MutableBufferView::from_slice(&mut out),
+            rows,
+        };
+        assert!(device.matmul(&identity, &lhs, &rhs, &mut output).unwrap());
+        out
+    };
+    let first = run(&mut device);
+    let second = run(&mut device);
+    device.forget(&identity);
+    let third = run(&mut device);
+    assert_eq!(first, second);
+    assert_eq!(first, third);
 }

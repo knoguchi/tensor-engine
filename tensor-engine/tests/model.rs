@@ -8,8 +8,8 @@ use std::ptr::{null, null_mut};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
-    te_batch, te_batch_output, te_descriptor, te_error, te_gpu_set_stream, te_model,
-    te_model_execute, te_model_input_count, te_model_input_dtype, te_model_load,
+    te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant, te_gpu_set_stream,
+    te_model, te_model_execute, te_model_input_count, te_model_input_dtype, te_model_load,
     te_model_output_count, te_model_output_dtype, te_model_release, te_model_resolve,
     te_model_result, te_weight,
 };
@@ -351,4 +351,16 @@ fn cuda_gives_the_cpu_results() {
     }
     // SAFETY: the error is null, which is allowed.
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}
+
+#[test]
+fn forget_constant_rejects_a_null_identity() {
+    let identity = [0u8; 16];
+    // SAFETY: the error is null, which is allowed. The identity is 16 readable bytes.
+    assert_ne!(unsafe { te_forget_constant(null(), null_mut()) }, 0);
+    // SAFETY: as above. Without a device, forgetting an identity has nothing to drop.
+    assert_eq!(
+        unsafe { te_forget_constant(identity.as_ptr(), null_mut()) },
+        0
+    );
 }
