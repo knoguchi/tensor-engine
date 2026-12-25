@@ -25,8 +25,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCopyAllDevices,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use tensor_engine_core::{
     DType, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
@@ -230,7 +230,10 @@ impl DeviceMatrix {
 impl Device {
     /// Opens the default Metal device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
+        // On some Macs with two GPUs the default device is missing for a
+        // process, although the GPUs are listed. Then use the first GPU listed.
         let device = MTLCreateSystemDefaultDevice()
+            .or_else(|| MTLCopyAllDevices().firstObject())
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no Metal device"))?;
         let queue = device
             .newCommandQueue()
