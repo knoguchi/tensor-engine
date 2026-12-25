@@ -4,6 +4,7 @@ members = [
     "tensor-engine-core",
     "tensor-engine-ir",
     "tensor-engine-cpu",
+    "tensor-engine-metal",
     "tensor-engine-runtime",
     "tensor-engine-cuda",
     "tensor-engine",

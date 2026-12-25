@@ -12,7 +12,8 @@ runs synchronously on one CPU thread. Use Rust directly or link the C library.
 - **Embed in C or C++** with the [C API](tensor-engine/docs/c-api.md).
 - **Try SQL** in the separate [ClickHouse integration](docs/clickhouse-integration.md).
 
-The API is under development. GPU and distributed execution are
+The API is under development. A Metal backend for matrix products exists on macOS.
+Graph execution on GPU and distributed execution are
 [planned experiments](docs/roadmap.md). For a complete inference example,
 see Granite in [Rust](tensor-engine-runtime/examples/granite/main.rs)
 or [C](tensor-engine/examples/granite.c).
@@ -25,6 +26,7 @@ or [C](tensor-engine/examples/granite.c).
 | [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
 | [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations |
 | [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for `Float32` matrix products (Linux) |
+| [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for `Float32` matrix products (macOS) |
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 

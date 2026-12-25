@@ -35,6 +35,16 @@ jobs:
           CC: clang
           CXX: clang++
 
+  # The macOS runners have a Metal GPU. The tests compare it with the CPU.
+  metal:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - run: cargo clippy -p tensor-engine-metal --all-targets --locked -- -D warnings
+      - run: cargo test -p tensor-engine-metal --locked
+
   # The runners have either Intel or AMD processors, and not always the same
   # ones. An emulator makes sure that every x86-64 kernel is tested.
   x86-kernels:
@@ -76,7 +86,7 @@ jobs:
           grep -F "kernels: $KERNELS" "$RUNNER_TEMP/log"
 
   build:
-    needs: [test, x86-kernels]
+    needs: [test, x86-kernels, metal]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
