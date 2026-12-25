@@ -237,8 +237,13 @@ pub struct CachedDevice {
 impl CachedDevice {
     /// Opens the first CUDA device, like `Device::new`.
     pub fn new() -> Result<Self, TensorError> {
+        Self::with_ordinal(0)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0.
+    pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
         Ok(Self {
-            device: Device::new()?,
+            device: Device::with_ordinal(ordinal)?,
             matrices: HashMap::new(),
         })
     }
@@ -304,6 +309,11 @@ struct Dims {
 impl Device {
     /// Opens the first CUDA device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
+        Self::with_ordinal(0)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0.
+    pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
         // Without the libraries, cudarc panics instead of returning an error.
         // Check first, so that callers without a GPU get an error.
         // SAFETY: the checks only try to load the libraries.
@@ -317,7 +327,7 @@ impl Device {
         if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
             return Err(error(ErrorCode::ResourceExhausted, "no NVRTC library"));
         }
-        let context = CudaContext::new(0).map_err(|e| driver_error("open the device", &e))?;
+        let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
         let stream = context.default_stream();
         let ptx = compile_ptx(SOURCE).map_err(|e| {
             error(

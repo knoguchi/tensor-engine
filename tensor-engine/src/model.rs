@@ -7,7 +7,7 @@ use tensor_engine_core::{
     BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph, ValueId};
-use tensor_engine_runtime::execute;
+use tensor_engine_runtime::execute_with;
 
 use crate::{
     catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output, te_descriptor,
@@ -40,6 +40,9 @@ pub struct te_model {
     /// Bound to the shared inputs, in order. The lifetime is really that of
     /// the model: the caller of `te_model_load` keeps the data until then.
     weights: Vec<TensorBatch<'static>>,
+    /// Identity of each weight, generated at load. The weights do not change
+    /// while the model exists, so the identity stays valid.
+    weight_ids: Vec<[u8; 16]>,
 }
 
 impl te_model {
@@ -50,7 +53,7 @@ impl te_model {
     /// Merges weights and inputs into the order of the graph inputs.
     fn bind<T>(
         &self,
-        weight: impl Fn(&TensorBatch<'static>) -> T,
+        weight: impl Fn(usize, &TensorBatch<'static>) -> T,
         inputs: Vec<T>,
     ) -> Result<Vec<T>, TensorError> {
         if inputs.len() != self.input_count() {
@@ -63,13 +66,15 @@ impl te_model {
                 ),
             ));
         }
-        let (mut weights, mut inputs) = (self.weights.iter(), inputs.into_iter());
+        let (mut weights, mut inputs) = (self.weights.iter().enumerate(), inputs.into_iter());
         let bound = self
             .graph
             .inputs()
             .iter()
             .filter_map(|&id| match self.graph.cardinality(id) {
-                Cardinality::Shared => weights.next().map(&weight),
+                Cardinality::Shared => weights
+                    .next()
+                    .map(|(index, weight_batch)| weight(index, weight_batch)),
                 Cardinality::PerRow => inputs.next(),
             });
         Ok(bound.collect())
@@ -77,7 +82,7 @@ impl te_model {
 
     fn resolve(&self, inputs: Vec<TensorDescriptor>) -> Result<ResolvedGraph<'_>, TensorError> {
         self.graph
-            .resolve(&self.bind(|weight| weight.descriptor.clone(), inputs)?)
+            .resolve(&self.bind(|_, weight| weight.descriptor.clone(), inputs)?)
     }
 }
 
@@ -164,7 +169,12 @@ pub unsafe extern "C" fn te_model_load(
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let value = Box::into_raw(Box::new(te_model { graph, weights }));
+        let weight_ids = weights.iter().map(|_| random_identity()).collect();
+        let value = Box::into_raw(Box::new(te_model {
+            graph,
+            weights,
+            weight_ids,
+        }));
         // SAFETY: not null, and guaranteed by the caller to be writable.
         unsafe { model.write(value) };
         Ok(())
@@ -328,11 +338,17 @@ pub unsafe extern "C" fn te_model_execute(
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
         // SAFETY: guaranteed by the caller.
-        let inputs = unsafe { array(inputs, input_count, "inputs")? }
+        let batches = unsafe { array(inputs, input_count, "inputs")? };
+        let inputs = batches
             .iter()
             // SAFETY: guaranteed by the caller.
             .map(|batch| unsafe { input(batch) })
             .collect::<Result<Vec<_>, _>>()?;
+        let call_identities = batches
+            .iter()
+            // SAFETY: guaranteed by the caller.
+            .map(|batch| unsafe { identity(batch) })
+            .collect::<Vec<_>>();
         // SAFETY: guaranteed by the caller.
         let mut outputs = unsafe { array(outputs, output_count, "outputs")? }
             .iter()
@@ -344,11 +360,19 @@ pub unsafe extern "C" fn te_model_execute(
         let resolved = model.resolve(types.collect())?;
         // All outputs have the same number of rows, or `execute` fails.
         let rows = outputs.first().map_or(0, |output| output.rows);
-        let weight = |weight: &TensorBatch<'static>| TensorBatch {
+        let weight = |_: usize, weight: &TensorBatch<'static>| TensorBatch {
             rows,
             ..weight.clone()
         };
-        execute(&resolved, &model.bind(weight, inputs)?, &mut outputs)
+        let bound = model.bind(weight, inputs)?;
+        let identities = model.bind(|index, _| Some(model.weight_ids[index]), call_identities)?;
+        let mut device = crate::DEVICE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let accelerator = device
+            .as_mut()
+            .map(|device| device as &mut dyn tensor_engine_core::MatmulAccelerator);
+        execute_with(&resolved, &bound, &identities, &mut outputs, accelerator)
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
@@ -385,4 +409,37 @@ unsafe fn array<'a, T>(data: *const T, len: u64, name: &str) -> Result<&'a [T], 
 
 fn null(name: &str) -> TensorError {
     TensorError::new(ErrorCode::InvalidBuffer, format!("{name} is null"))
+}
+
+/// The identity that a caller gave a constant input, if any.
+///
+/// # Safety
+///
+/// If `batch.weight_uuid` is not null, it points to 16 readable bytes.
+unsafe fn identity(batch: &te_batch) -> Option<[u8; 16]> {
+    if batch.weight_uuid.is_null() {
+        return None;
+    }
+    // SAFETY: guaranteed by the caller.
+    Some(unsafe { std::ptr::read_unaligned(batch.weight_uuid.cast::<[u8; 16]>()) })
+}
+
+/// A 128-bit identity that is unlikely to repeat in this process. Each half
+/// hashes a counter with a random key from the operating system.
+fn random_identity() -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let half = |tag: u8| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(counter);
+        hasher.write_u8(tag);
+        hasher.finish().to_le_bytes()
+    };
+    let mut identity = [0u8; 16];
+    identity[..8].copy_from_slice(&half(0));
+    identity[8..].copy_from_slice(&half(1));
+    identity
 }

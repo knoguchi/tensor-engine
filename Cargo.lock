@@ -33,6 +33,7 @@ version = "0.2.0"
 dependencies = [
  "tensor-engine-core",
  "tensor-engine-cpu",
+ "tensor-engine-cuda",
  "tensor-engine-ir",
  "tensor-engine-runtime",
 ]
