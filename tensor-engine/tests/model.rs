@@ -126,7 +126,7 @@ fn check_execution(model: &Model) {
         byte_len: 16,
         rows: 2,
         is_constant: 0,
-        cache_id: std::ptr::null(),
+        cache_key: std::ptr::null(),
     };
     let outputs = [
         te_batch_output {
@@ -267,7 +267,7 @@ fn use_errors_have_the_specified_codes() {
         byte_len: 8,
         rows: 1,
         is_constant: 0,
-        cache_id: std::ptr::null(),
+        cache_key: std::ptr::null(),
     };
     let e = null_mut();
     // SAFETY: pointers are valid or null, and nothing is written on failure.
@@ -294,7 +294,7 @@ fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
         byte_len: 8,
         rows: 1,
         is_constant: 0,
-        cache_id: std::ptr::null(),
+        cache_key: std::ptr::null(),
     };
     let outputs = [
         te_batch_output {

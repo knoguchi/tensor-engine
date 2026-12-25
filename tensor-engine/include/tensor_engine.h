@@ -76,7 +76,7 @@ typedef struct {
      * Identity of a constant: 16 bytes, equal only for equal contents, valid
      * for the call. NULL if none. Only a constant may have one.
      */
-    const uint8_t *cache_id;
+    const uint8_t *cache_key;
 } te_batch;
 
 /*

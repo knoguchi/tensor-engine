@@ -87,7 +87,7 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 
 The crate README includes a complete classifier using this lifecycle.
 
-Set `te_batch::cache_id` for a constant input to a 16-byte cache key, with the
+Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
 same value for the same contents. The device may reuse its copy of an input
 whose key it has seen, so equal keys must mean equal contents. The key is read
 only during the call. Pass `NULL` when there is none. The product then runs on

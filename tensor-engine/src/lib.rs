@@ -99,7 +99,7 @@ pub struct te_batch {
     pub is_constant: u8,
     /// Identity of a constant: 16 bytes that are equal only for equal
     /// contents. NULL if the caller gives none.
-    pub cache_id: *const u8,
+    pub cache_key: *const u8,
 }
 
 #[repr(C)]
@@ -319,7 +319,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 /// `batch.descriptor.shape` and `batch.data` must be null or as described
 /// for [`te_matmul`], for all of `'a`.
 unsafe fn input<'a>(batch: &te_batch) -> Result<TensorBatch<'a>, TensorError> {
-    check_cache_id(batch, "input")?;
+    check_cache_key(batch, "input")?;
     Ok(TensorBatch {
         // SAFETY: guaranteed by the caller.
         descriptor: unsafe { descriptor(&batch.descriptor)? },
@@ -330,12 +330,12 @@ unsafe fn input<'a>(batch: &te_batch) -> Result<TensorBatch<'a>, TensorError> {
     })
 }
 
-/// Checks that an cache_id is given only for a constant.
-fn check_cache_id(batch: &te_batch, name: &str) -> Result<(), TensorError> {
-    if !batch.cache_id.is_null() && batch.is_constant == 0 {
+/// Checks that an cache_key is given only for a constant.
+fn check_cache_key(batch: &te_batch, name: &str) -> Result<(), TensorError> {
+    if !batch.cache_key.is_null() && batch.is_constant == 0 {
         return Err(TensorError::new(
             ErrorCode::InputMismatch,
-            format!("{name} has an cache_id, but it is not a constant"),
+            format!("{name} has an cache_key, but it is not a constant"),
         ));
     }
     Ok(())
