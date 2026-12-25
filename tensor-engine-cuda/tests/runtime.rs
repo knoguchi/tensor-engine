@@ -84,3 +84,82 @@ fn cached_device_matches_the_cpu_and_reuses_weights() {
         }
     }
 }
+
+/// With a limit for one matrix, alternating two weights evicts and reuploads
+/// them, the results stay the CPU's, and the cache never exceeds the limit.
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
+fn cache_stays_within_its_limit() {
+    use tensor_engine_cuda::CachedDevice;
+
+    let (rows, n, m) = (8usize, 512, 512);
+    let mut builder = GraphBuilder::new();
+    let lhs = builder.input(unknown(), Cardinality::PerRow);
+    let weights = builder.input(unknown(), Cardinality::PerRow);
+    let output = builder.matmul(lhs, weights).unwrap();
+    let graph = builder.finish([output]).unwrap();
+
+    let features: Vec<f32> = (0..rows * n)
+        .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+        .collect();
+    let first: Vec<f32> = (0..n * m)
+        .map(|i| ((i * 53) % 97) as f32 / 48.0 - 1.0)
+        .collect();
+    let second: Vec<f32> = (0..n * m)
+        .map(|i| ((i * 29) % 89) as f32 / 44.0 - 1.0)
+        .collect();
+    let matrix_bytes = n * m * 4;
+    let mut device = CachedDevice::with_limit(0, matrix_bytes + matrix_bytes / 2).unwrap();
+
+    for (round, weights_values) in [&first, &second, &first, &second].into_iter().enumerate() {
+        let inputs = [
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Float32, [n]),
+                data: BufferView::from_slice(&features),
+                rows,
+                is_constant: false,
+            },
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Float32, [n, m]),
+                data: BufferView::from_slice(weights_values),
+                rows,
+                is_constant: true,
+            },
+        ];
+        let types: Vec<_> = inputs.iter().map(|b| b.descriptor.clone()).collect();
+        let resolved = graph.resolve(&types).unwrap();
+        let descriptor = resolved.output_descriptors()[0].clone();
+
+        let mut cpu = vec![0.0f32; rows * m];
+        execute(
+            &resolved,
+            &inputs,
+            &mut [TensorBatchOutput {
+                descriptor: descriptor.clone(),
+                data: MutableBufferView::from_slice(&mut cpu),
+                rows,
+            }],
+        )
+        .unwrap();
+
+        let identity = if round % 2 == 0 { [1u8; 16] } else { [2u8; 16] };
+        let mut gpu = vec![0.0f32; rows * m];
+        execute_with(
+            &resolved,
+            &inputs,
+            &[None, Some(identity)],
+            &mut [TensorBatchOutput {
+                descriptor,
+                data: MutableBufferView::from_slice(&mut gpu),
+                rows,
+            }],
+            Some(&mut device),
+        )
+        .unwrap();
+        for (g, c) in gpu.iter().zip(&cpu) {
+            assert!((g - c).abs() <= 1e-4 * (1.0 + c.abs()), "gpu {g} cpu {c}");
+        }
+        assert!(device.cached_bytes() <= matrix_bytes + matrix_bytes / 2);
+        assert_eq!(device.cached_bytes(), matrix_bytes);
+    }
+}
