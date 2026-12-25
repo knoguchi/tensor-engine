@@ -8,19 +8,6 @@ use tensor_engine_core::{
 use tensor_engine_cpu::matmul as cpu_matmul;
 use tensor_engine_cuda::Device;
 
-/// The first CUDA device, or `None` with a message if there is none. Tests
-/// skip the GPU when there is no device, so the workspace tests pass on
-/// machines without one.
-fn device() -> Option<Device> {
-    match Device::new() {
-        Ok(device) => Some(device),
-        Err(error) => {
-            eprintln!("skipped: no CUDA device: {}", error.message());
-            None
-        }
-    }
-}
-
 /// Unit roundoff of `f32`.
 const U: f64 = 1.0 / (1u64 << 24) as f64;
 
@@ -122,8 +109,9 @@ fn check_against_cpu(
 }
 
 #[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn matches_cpu_for_vectors_and_matrices() {
-    let Some(device) = device() else { return };
+    let device = Device::new().unwrap();
     for rows in [1, 2, 13, 40] {
         for n in [1, 7, 32, 100] {
             for m in [1, 3, 16, 33] {
@@ -137,8 +125,9 @@ fn matches_cpu_for_vectors_and_matrices() {
 }
 
 #[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn exact_for_small_integers() {
-    let Some(device) = device() else { return };
+    let device = Device::new().unwrap();
     let lhs_data = [1.0f32, 2.0, 3.0, 4.0];
     let rhs_data = [1.0f32, 0.0, 1.0, 0.0, 1.0, 1.0];
     let lhs = TensorBatch {
@@ -170,8 +159,9 @@ fn exact_for_small_integers() {
 }
 
 #[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn one_device_matrix_serves_many_calls() {
-    let Some(device) = device() else { return };
+    let device = Device::new().unwrap();
     let rhs_data = values(12, 9);
     let rhs = TensorBatch {
         descriptor: TensorDescriptor::new(DType::Float32, [4, 3]),
@@ -216,8 +206,9 @@ fn one_device_matrix_serves_many_calls() {
 }
 
 #[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn rejects_invalid_uploads_and_calls() {
-    let Some(device) = device() else { return };
+    let device = Device::new().unwrap();
     let data = [1.0f32; 6];
     let rhs = |dtype, shape: &[usize], is_constant| TensorBatch {
         descriptor: TensorDescriptor::new(dtype, shape.to_vec()),
