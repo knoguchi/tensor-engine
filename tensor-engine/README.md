@@ -57,7 +57,7 @@ int main(void) {
     const uint64_t weights_shape[] = {3, 2}, bias_shape[] = {2}, features_shape[] = {3};
     te_error error;
 
-    const te_weight shared[] = {
+    const te_shared shared[] = {
         {{TE_FLOAT32, 2, weights_shape}, weights, sizeof weights},
         {{TE_FLOAT32, 1, bias_shape}, bias, sizeof bias},
     };
@@ -117,6 +117,8 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_resolve` | returns the types and sizes of the outputs |
 | `te_model_execute` | computes the outputs |
 | `te_model_release` | frees the model |
+| `te_gpu_set_device` | selects the CUDA device for products with weights, or the CPU with a negative index |
+| `te_gpu_set_stream` | like `te_gpu_set_device`, but runs those products on a CUDA stream the caller owns |
 
 Load, resolve and execute return `TE_OK` or an error code and accept an optional `te_error`.
 The version, count and dtype accessors return values directly.

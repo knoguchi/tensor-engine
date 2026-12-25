@@ -21,7 +21,7 @@ static void test_model(void) {
     const uint64_t shape[] = {2};
     const float x[] = {0, 0, 0, 0};
     float *w = (float *)malloc(2 * sizeof *w), *y;
-    te_weight weight;
+    te_shared weight;
     te_batch input;
     te_batch_output output;
     te_model_result result;
@@ -52,7 +52,7 @@ static void test_model(void) {
     input.byte_len = sizeof x;
     input.rows = 2;
     input.is_constant = 0;
-    input.weight_uuid = NULL;
+    input.cache_key = NULL;
     CHECK(te_model_resolve(model, &input.descriptor, 1, 2, &result, 1,
                            &error) == TE_OK);
     CHECK(result.dtype == TE_FLOAT32 && result.rank == 1);
@@ -97,7 +97,7 @@ int main(void) {
     lhs.byte_len = sizeof features;
     lhs.rows = 2;
     lhs.is_constant = 0;
-    lhs.weight_uuid = NULL;
+    lhs.cache_key = NULL;
 
     rhs.descriptor.dtype = TE_FLOAT32;
     rhs.descriptor.rank = 2;
@@ -106,7 +106,7 @@ int main(void) {
     rhs.byte_len = sizeof weights;
     rhs.rows = 2;
     rhs.is_constant = 1;
-    rhs.weight_uuid = NULL;
+    rhs.cache_key = NULL;
 
     CHECK(te_matmul_resolve(&lhs.descriptor, &rhs.descriptor, 2, &result,
                             &error) == TE_OK);

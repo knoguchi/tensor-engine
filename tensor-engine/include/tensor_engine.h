@@ -76,7 +76,7 @@ typedef struct {
      * Identity of a constant: 16 bytes, equal only for equal contents, valid
      * for the call. NULL if none. Only a constant may have one.
      */
-    const uint8_t *weight_uuid;
+    const uint8_t *cache_key;
 } te_batch;
 
 /*
@@ -109,7 +109,7 @@ typedef struct {
     te_descriptor descriptor;
     const void *data;
     uint64_t byte_len;
-} te_weight;
+} te_shared;
 
 /* Highest rank of inputs, weights, and outputs of a model. */
 #define TE_MAX_RANK 8
@@ -195,7 +195,7 @@ int32_t te_matmul(const te_batch *lhs,
  */
 int32_t te_model_load(const char *graph,
                       uint64_t graph_len,
-                      const te_weight *weights,
+                      const te_shared *weights,
                       uint64_t weight_count,
                       te_model **model,
                       te_error *error);

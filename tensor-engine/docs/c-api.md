@@ -67,7 +67,7 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 ```
 
 1. **Load.** Call `te_model_load` with the UTF-8 graph bytes, their byte
-   length excluding the terminating NUL, and one `te_weight` per shared
+   length excluding the terminating NUL, and one `te_shared` per shared
    input in declaration order. Here `w` is the only weight. The caller
    can release graph text and shape arrays after loading. Keep the weight
    data alive and immutable until `te_model_release`.
@@ -86,6 +86,20 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
    release the weight data. A failed load leaves the output handle unwritten.
 
 The crate README includes a complete classifier using this lifecycle.
+
+Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
+same value for the same contents. The device may reuse its copy of an input
+whose key it has seen, so equal keys must mean equal contents. The key is read
+only during the call. Pass `NULL` when there is none. The product then runs on
+the CPU and nothing is cached.
+
+## Select a GPU
+
+`te_gpu_set_device` chooses the device for the whole process. Pass a
+negative index to return to the CPU. Without CUDA support, or when the driver
+is missing, the call fails and the device stays as it was, so the CPU path
+keeps working. `te_gpu_set_stream` does the same on a CUDA stream that the
+caller owns. Its stream must outlive the device selection.
 
 ## Memory and errors
 

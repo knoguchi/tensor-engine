@@ -6,9 +6,12 @@ memory. The following experiments have no scheduled release. The
 
 ## GPU execution
 
-[`tensor-engine-cuda`](../tensor-engine-cuda/README.md) runs the same direct
-`Float32` matrix product on an NVIDIA GPU on Linux, with weights kept on the
-device. It does not yet run graphs. Each call still copies inputs and results.
+[`tensor-engine-cuda`](../tensor-engine-cuda/README.md) runs matrix products
+on an NVIDIA GPU on Linux, with weights kept on the device in a
+least-recently-used cache with a byte limit. Graphs run the same products on the
+device when the right operand is a loaded weight. Each call still copies inputs
+and results. The C ABI version is 2 (0.3.0) and selects the device with
+`te_gpu_set_device`.
 
 [`tensor-engine-metal`](../tensor-engine-metal/README.md) runs a direct
 `Float32` matrix product on the default Metal device, with weights kept on
