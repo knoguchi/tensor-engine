@@ -63,14 +63,14 @@ fn cached_device_matches_the_cpu_and_reuses_weights() {
     )
     .unwrap();
 
-    let identity = [42u8; 16];
+    let cache_key = [42u8; 16];
     let mut device = CachedDevice::new().unwrap();
     for _ in 0..3 {
         let mut gpu = vec![0.0f32; rows * m];
         execute_with(
             &resolved,
             &inputs,
-            &[None, Some(identity)],
+            &[None, Some(cache_key)],
             &mut [TensorBatchOutput {
                 descriptor: out_descriptor.clone(),
                 data: MutableBufferView::from_slice(&mut gpu),
@@ -143,12 +143,12 @@ fn cache_stays_within_its_limit() {
         )
         .unwrap();
 
-        let identity = if round % 2 == 0 { [1u8; 16] } else { [2u8; 16] };
+        let cache_key = if round % 2 == 0 { [1u8; 16] } else { [2u8; 16] };
         let mut gpu = vec![0.0f32; rows * m];
         execute_with(
             &resolved,
             &inputs,
-            &[None, Some(identity)],
+            &[None, Some(cache_key)],
             &mut [TensorBatchOutput {
                 descriptor,
                 data: MutableBufferView::from_slice(&mut gpu),
@@ -263,7 +263,7 @@ fn forgotten_constant_is_uploaded_again() {
     let identity = [7u8; 16];
     let mut device = CachedDevice::new().unwrap();
 
-    let mut run = |device: &mut CachedDevice| {
+    let run = |device: &mut CachedDevice| {
         let mut out = vec![0.0f32; rows * m];
         let mut output = TensorBatchOutput {
             descriptor: TensorDescriptor::new(DType::Float32, [m]),

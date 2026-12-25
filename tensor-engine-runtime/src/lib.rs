@@ -24,17 +24,17 @@ pub fn execute(
     execute_with(graph, inputs, &[], outputs, None)
 }
 
-/// Like `execute`, with the identities of constant inputs and an optional
+/// Like `execute`, with the cache_keys of constant inputs and an optional
 /// device for products.
 ///
-/// `identities` follow the inputs, and a missing or `None` entry means the
-/// input has no identity. A product is given to `accelerator` only if its
-/// right operand is a whole constant input with an identity. Otherwise, or
+/// `cache_keys` follow the inputs, and a missing or `None` entry means the
+/// input has no cache_key. A product is given to `accelerator` only if its
+/// right operand is a whole constant input with an cache_key. Otherwise, or
 /// if the device does not handle it, the CPU computes it.
 pub fn execute_with(
     graph: &ResolvedGraph<'_>,
     inputs: &[TensorBatch<'_>],
-    identities: &[Option<[u8; 16]>],
+    cache_keys: &[Option<[u8; 16]>],
     outputs: &mut [TensorBatchOutput<'_>],
     accelerator: Option<&mut dyn MatmulAccelerator>,
 ) -> Result<(), TensorError> {
@@ -51,7 +51,7 @@ pub fn execute_with(
     let mut state = State {
         graph,
         inputs,
-        identities,
+        cache_keys,
         accelerator: RefCell::new(accelerator),
         // Results of operators, by value position.
         results: Vec::new(),
@@ -265,16 +265,16 @@ impl<'g> Plan<'g> {
 struct State<'a, 'd> {
     graph: &'a ResolvedGraph<'a>,
     inputs: &'a [TensorBatch<'a>],
-    identities: &'a [Option<[u8; 16]>],
+    cache_keys: &'a [Option<[u8; 16]>],
     accelerator: RefCell<Option<&'d mut dyn MatmulAccelerator>>,
     results: Vec<Option<Scratch>>,
     rows: usize,
 }
 
 impl State<'_, '_> {
-    /// The identity of `id` if it is a whole constant input, as stored in the
+    /// The cache_key of `id` if it is a whole constant input, as stored in the
     /// graph's input order.
-    fn constant_identity(&self, id: ValueId, plan: &Plan<'_>) -> Option<[u8; 16]> {
+    fn constant_cache_key(&self, id: ValueId, plan: &Plan<'_>) -> Option<[u8; 16]> {
         if plan.start[id.index()].is_some() {
             return None;
         }
@@ -286,7 +286,7 @@ impl State<'_, '_> {
                 if !input.is_constant || input.descriptor != *declared {
                     return None;
                 }
-                self.identities.get(index).copied().flatten()
+                self.cache_keys.get(index).copied().flatten()
             }
             _ => None,
         }
@@ -310,10 +310,10 @@ impl State<'_, '_> {
                 }
                 let (lhs, rhs) = (get(lhs)?, get(rhs_id)?);
                 if lhs.descriptor.rank() <= 2 && rhs.descriptor.rank() == 2 {
-                    if let Some(identity) = self.constant_identity(rhs_id, plan) {
+                    if let Some(cache_key) = self.constant_cache_key(rhs_id, plan) {
                         let mut accelerator = self.accelerator.borrow_mut();
                         if let Some(device) = accelerator.as_deref_mut()
-                            && device.matmul(&identity, &lhs, &rhs, output)?
+                            && device.matmul(&cache_key, &lhs, &rhs, output)?
                         {
                             return Ok(());
                         }

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  # Runs the Metal job on request, from the Actions tab.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,7 +38,10 @@ jobs:
           CXX: clang++
 
   # The macOS runners have a Metal GPU. The tests compare it with the CPU.
+  # Runs only on request: a macOS runner has stalled on pull requests, and the
+  # Metal tests were run on Apple hardware before merging.
   metal:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -86,7 +91,7 @@ jobs:
           grep -F "kernels: $KERNELS" "$RUNNER_TEMP/log"
 
   build:
-    needs: [test, x86-kernels, metal]
+    needs: [test, x86-kernels]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

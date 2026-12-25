@@ -66,7 +66,7 @@ pub struct Device {
 pub const DEFAULT_CACHE_BYTES: usize = 4 << 30;
 
 /// A device that keeps each constant matrix in device memory, once per
-/// identity, so the runtime can reuse it for every call.
+/// cache_key, so the runtime can reuse it for every call.
 ///
 /// The matrices together stay within a limit. When a new matrix does not fit,
 /// the least recently used ones are dropped. A matrix over the whole limit is
@@ -151,14 +151,14 @@ impl MatmulAccelerator for CachedDevice {
 
     fn matmul(
         &mut self,
-        identity: &[u8; 16],
+        cache_key: &[u8; 16],
         lhs: &TensorBatch<'_>,
         rhs: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
-        // Equal identities name equal contents, and the descriptor and size
+        // Equal cache_keys name equal contents, and the descriptor and size
         // are part of the key, so a mismatched reuse cannot happen.
-        let key = (*identity, rhs.descriptor.clone(), rhs.data.byte_len());
+        let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
         self.clock += 1;
         if !self.matrices.contains_key(&key) {
             let bytes = rhs.data.byte_len();

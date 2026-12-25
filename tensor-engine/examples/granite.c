@@ -61,7 +61,7 @@ static const void *map_file(const char *directory, const char *name, size_t *siz
 typedef struct {
     uint64_t layers, embedding, heads, kv_heads;
     double rope_base;
-    te_weight *weights;
+    te_shared *weights;
     uint64_t weight_count;
 } model_info;
 
@@ -94,13 +94,13 @@ static model_info read_info(const char *directory) {
         {
             uint64_t *shape = (uint64_t *)allocate((size_t)rank * sizeof *shape);
             uint64_t count = 1;
-            te_weight *weight;
+            te_shared *weight;
             int i;
             for (i = 0; i < rank; i++)
                 count *= shape[i] = dims[i];
             if ((position + count) * sizeof *data > size)
                 fail(name, "is outside of weights.bin");
-            info.weights = (te_weight *)realloc(
+            info.weights = (te_shared *)realloc(
                 info.weights, (info.weight_count + 1) * sizeof *info.weights);
             if (!info.weights)
                 fail("realloc", "out of memory");
@@ -128,7 +128,7 @@ static te_batch input(uint32_t dtype, uint32_t rank, const uint64_t *shape, cons
         batch.byte_len *= shape[i];
     batch.rows = 1;
     batch.is_constant = 0;
-    batch.weight_uuid = NULL;
+    batch.cache_key = NULL;
     return batch;
 }
 

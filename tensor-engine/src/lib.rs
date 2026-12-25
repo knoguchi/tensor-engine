@@ -7,7 +7,7 @@ mod model;
 pub use model::{
     TE_MAX_RANK, te_model, te_model_execute, te_model_input_count, te_model_input_dtype,
     te_model_load, te_model_output_count, te_model_output_dtype, te_model_release,
-    te_model_resolve, te_model_result, te_weight,
+    te_model_resolve, te_model_result, te_shared,
 };
 
 use std::any::Any;
@@ -103,7 +103,7 @@ pub struct te_batch {
     pub is_constant: u8,
     /// Identity of a constant: 16 bytes that are equal only for equal
     /// contents. NULL if the caller gives none.
-    pub weight_uuid: *const u8,
+    pub cache_key: *const u8,
 }
 
 #[repr(C)]
@@ -132,7 +132,7 @@ pub struct te_error {
 
 /// Uses the CUDA device with the given ordinal, from 0, for products with
 /// constant inputs, or the CPU only if `index` is negative. The previous
-/// device, with its cached weights, is dropped.
+/// device, with its cached shared inputs, is dropped.
 ///
 /// # Safety
 ///
@@ -152,18 +152,6 @@ pub unsafe extern "C" fn te_gpu_set_device(index: i32, error: *mut te_error) -> 
     unsafe { report(&outcome, error) }
 }
 
-/// Like `te_gpu_set_device`, but the products run on `cu_stream`, a `CUstream` of the primary context of the device
-/// `index`, which the caller owns. Work queued on the stream before a product runs before it, in stream order, and
-/// the products are queued on the stream, so the caller can order its own work after them.
-///
-/// The stream must stay valid until the device is replaced by another call to `te_gpu_set_device` or
-/// `te_gpu_set_stream`, or until the process exits. A negative `index` is an error here: use `te_gpu_set_device`
-/// with -1 to return to the CPU. The previous device is dropped, with its cached weights.
-///
-/// # Safety
-///
-/// `cu_stream` is a valid `CUstream` of the device's primary context, and `error` is null or points to writable
-/// memory.
 /// Drops the device copy of the constant with `identity`, which must point to 16 bytes. The copy is dropped only
 /// when the device keeps one; without a device there is nothing to drop.
 ///
@@ -195,6 +183,18 @@ pub unsafe extern "C" fn te_forget_constant(identity: *const u8, error: *mut te_
     unsafe { report(&outcome, error) }
 }
 
+/// Like `te_gpu_set_device`, but the products run on `cu_stream`, a `CUstream` of the primary context of the device
+/// `index`, which the caller owns. Work queued on the stream before a product runs before it, in stream order, and
+/// the products are queued on the stream, so the caller can order its own work after them.
+///
+/// The stream must stay valid until the device is replaced by another call to `te_gpu_set_device` or
+/// `te_gpu_set_stream`, or until the process exits. A negative `index` is an error here: use `te_gpu_set_device`
+/// with -1 to return to the CPU. The previous device is dropped, with its cached shared inputs.
+///
+/// # Safety
+///
+/// `cu_stream` is a valid `CUstream` of the device's primary context, and `error` is null or points to writable
+/// memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn te_gpu_set_stream(
     index: i32,
@@ -303,8 +303,8 @@ pub unsafe extern "C" fn te_matmul(
                 "lhs, rhs, or output is null",
             ));
         };
-        check_identity(rhs, "rhs")?;
-        let identity = rhs.weight_uuid;
+        check_cache_key(rhs, "rhs")?;
+        let identity = rhs.cache_key;
         // SAFETY: the caller guarantees the shape and data pointers.
         let (lhs, rhs, mut output) = unsafe { (input(lhs)?, input(rhs)?, output_batch(output)?) };
         // As in `te_model_execute`: a product with a constant right operand that has an identity may run on the device.
@@ -371,7 +371,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 /// `batch.descriptor.shape` and `batch.data` must be null or as described
 /// for [`te_matmul`], for all of `'a`.
 unsafe fn input<'a>(batch: &te_batch) -> Result<TensorBatch<'a>, TensorError> {
-    check_identity(batch, "input")?;
+    check_cache_key(batch, "input")?;
     Ok(TensorBatch {
         // SAFETY: guaranteed by the caller.
         descriptor: unsafe { descriptor(&batch.descriptor)? },
@@ -382,12 +382,12 @@ unsafe fn input<'a>(batch: &te_batch) -> Result<TensorBatch<'a>, TensorError> {
     })
 }
 
-/// Checks that an identity is given only for a constant.
-fn check_identity(batch: &te_batch, name: &str) -> Result<(), TensorError> {
-    if !batch.weight_uuid.is_null() && batch.is_constant == 0 {
+/// Checks that an cache_key is given only for a constant.
+fn check_cache_key(batch: &te_batch, name: &str) -> Result<(), TensorError> {
+    if !batch.cache_key.is_null() && batch.is_constant == 0 {
         return Err(TensorError::new(
             ErrorCode::InputMismatch,
-            format!("{name} has an identity, but it is not a constant"),
+            format!("{name} has an cache_key, but it is not a constant"),
         ));
     }
     Ok(())

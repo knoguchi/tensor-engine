@@ -67,9 +67,9 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 ```
 
 1. **Load.** Call `te_model_load` with the UTF-8 graph bytes, their byte
-   length excluding the terminating NUL, and one `te_weight` per shared
-   input in declaration order. Here `w` is the only weight. The caller
-   can release graph text and shape arrays after loading. Keep the weight
+   length excluding the terminating NUL, and one `te_shared` per shared
+   input in declaration order. Here `w` is the only shared input. The caller
+   can release graph text and shape arrays after loading. Keep the shared
    data alive and immutable until `te_model_release`.
 2. **Inspect.** `te_model_input_count` counts only per-row inputs. Here it
    returns one for `x`. Use `te_model_output_count` to size the result array.
@@ -83,9 +83,23 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
    arrays to `te_model_execute`. Resolve sizes again when shapes or the row
    count change. The model stores no session state.
 5. **Release.** Wait for all callers, release the model exactly once, then
-   release the weight data. A failed load leaves the output handle unwritten.
+   release the shared-input data. A failed load leaves the output handle unwritten.
 
 The crate README includes a complete classifier using this lifecycle.
+
+Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
+same value for the same contents. The device may reuse its copy of an input
+whose key it has seen, so equal keys must mean equal contents. The key is read
+only during the call. Pass `NULL` when there is none. The product then runs on
+the CPU and nothing is cached.
+
+## Select a GPU
+
+`te_gpu_set_device` chooses the device for the whole process. Pass a
+negative index to return to the CPU. Without CUDA support, or when the driver
+is missing, the call fails and the device stays as it was, so the CPU path
+keeps working. `te_gpu_set_stream` does the same on a CUDA stream that the
+caller owns. Its stream must outlive the device selection.
 
 ## Memory and errors
 
@@ -99,7 +113,7 @@ The crate README includes a complete classifier using this lifecycle.
   order. Q8_0 stores columns of 34-byte blocks, each with a little-endian
   binary16 scale followed by 32 signed bytes.
 - Inputs must be readable and initialized. Outputs must be writable and
-  disjoint from inputs, weights and other outputs. A null data pointer is
+  disjoint from inputs, shared inputs and other outputs. A null data pointer is
   permitted for zero bytes. Keep all argument storage valid through the call.
 - Resolve, load and execute functions return `TE_OK` on success. On error,
   discard all output buffers. A non-null `te_error` receives a NUL-terminated
