@@ -30,6 +30,24 @@ or [C](tensor-engine/examples/granite.c).
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 
+## Compatibility
+
+`matmul` computes a direct product of a `Float32` or `Float64` row and a matrix. The operand types decide which
+backends can run it.
+
+| Left operand | Right operand | Result | [CPU](tensor-engine-cpu/README.md) | [CUDA](tensor-engine-cuda/README.md) (Linux, NVIDIA) | [Metal](tensor-engine-metal/README.md) (macOS) |
+|---|---|---|:---:|:---:|:---:|
+| `Float32` | `Float32` | `Float32` | yes | yes | yes |
+| `Float32` | `Int8` | `Float32` | yes | yes | yes |
+| `Float32` | `Q8_0` | `Float32` | yes | yes | yes |
+| `Float64` | `Float64` | `Float64` | yes | yes | no |
+| `Int8` | `Int8` | | no | no | no |
+
+- **Platforms.** The CPU backend runs everywhere. CUDA needs an NVIDIA driver and runs on Linux. Metal runs on macOS
+  GPUs with Metal support. Apple GPUs have no double precision, so `Float64` is not available on Metal.
+- **Graphs.** Only the CPU backend runs whole graphs. The GPU backends run direct products, with weights kept on the
+  device.
+
 ## Build
 
 Requires Rust 1.92 or later.
