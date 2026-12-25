@@ -1,7 +1,7 @@
 //! Calls the model functions of the C ABI from Rust, so that Miri can check
 //! them.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
@@ -322,9 +322,15 @@ fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
 /// A stream of the device needs a device index and a stream; neither may be missing.
 #[test]
 fn gpu_stream_rejects_a_missing_stream_or_index() {
-    // SAFETY: the error is null, which is allowed. The index is checked before the stream is used, so no stream is read.
-    assert_ne!(unsafe { te_gpu_set_stream(0, null_mut(), null_mut()) }, 0);
-    assert_ne!(unsafe { te_gpu_set_stream(-1, 1 as *mut _, null_mut()) }, 0);
+    // A valid address that is never read: the index is checked first.
+    let mut placeholder = 0u8;
+    let stream = (&mut placeholder as *mut u8).cast::<c_void>();
+    // SAFETY: the error is null, which is allowed, and no stream is read.
+    let missing_stream = unsafe { te_gpu_set_stream(0, null_mut(), null_mut()) };
+    assert_ne!(missing_stream, 0);
+    // SAFETY: the error is null, which is allowed, and the negative index is rejected before `stream` is read.
+    let negative_index = unsafe { te_gpu_set_stream(-1, stream, null_mut()) };
+    assert_ne!(negative_index, 0);
 }
 
 /// The CUDA device gives the CPU's results, also when the weights are reused.
