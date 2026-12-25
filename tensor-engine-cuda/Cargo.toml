@@ -1,0 +1,22 @@
+[package]
+name = "tensor-engine-cuda"
+description = "CUDA GPU backend for matrix multiplication (Linux)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The CUDA driver and NVRTC are loaded at run time, so the crate builds
+# without the CUDA toolkit.
+[target.'cfg(target_os = "linux")'.dependencies]
+cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
+
+[dependencies]
+tensor-engine-core.workspace = true
+
+[dev-dependencies]
+tensor-engine-cpu.workspace = true
+
+[lints]
+workspace = true

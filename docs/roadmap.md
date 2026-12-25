@@ -6,6 +6,10 @@ memory. The following experiments have no scheduled release. The
 
 ## GPU execution
 
+[`tensor-engine-cuda`](../tensor-engine-cuda/README.md) runs the same direct
+`Float32` matrix product on an NVIDIA GPU on Linux, with weights kept on the
+device. It does not yet run graphs. Each call still copies inputs and results.
+
 Start with one graph and one device. Keep weights on the device across calls
 and measure the cost of bringing inputs in and results back to the host.
 
