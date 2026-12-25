@@ -128,6 +128,7 @@ static te_batch input(uint32_t dtype, uint32_t rank, const uint64_t *shape, cons
         batch.byte_len *= shape[i];
     batch.rows = 1;
     batch.is_constant = 0;
+    batch.weight_uuid = NULL;
     return batch;
 }
 

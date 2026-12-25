@@ -79,7 +79,7 @@ int main(void) {
         return 1;
     }
     if (code == TE_OK) {
-        const te_batch input = {input_type, features, sizeof features, 2, 0};
+        const te_batch input = {input_type, features, sizeof features, 2, 0, NULL};
         const te_batch_output output = {{type.dtype, type.rank, type.shape}, result, sizeof result, 2};
         code = te_model_execute(model, &input, 1, &output, 1, &error);
     }

@@ -5,6 +5,8 @@ use std::ffi::{CStr, c_char};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
     te_batch, te_batch_output, te_descriptor, te_error, te_model, te_model_execute,
     te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
@@ -121,6 +123,7 @@ fn check_execution(model: &Model) {
         byte_len: 16,
         rows: 2,
         is_constant: 0,
+        weight_uuid: std::ptr::null(),
     };
     let outputs = [
         te_batch_output {
@@ -261,6 +264,7 @@ fn use_errors_have_the_specified_codes() {
         byte_len: 8,
         rows: 1,
         is_constant: 0,
+        weight_uuid: std::ptr::null(),
     };
     let e = null_mut();
     // SAFETY: pointers are valid or null, and nothing is written on failure.
@@ -273,4 +277,69 @@ fn use_errors_have_the_specified_codes() {
         assert_eq!(te_model_execute(model.0, &input, 1, null(), 2, e), 8);
         assert_eq!(te_model_execute(model.0, &input, 1, null(), 0, e), 5);
     }
+}
+
+/// Executes the valid model on one row and returns its two outputs.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
+    let x = [1.0f32, 0.0];
+    let mut sums = [MaybeUninit::<f32>::uninit(); 6];
+    let mut largest = [MaybeUninit::<u32>::uninit(); 2];
+    let input = te_batch {
+        descriptor: descriptor(1, &[2]),
+        data: x.as_ptr().cast(),
+        byte_len: 8,
+        rows: 1,
+        is_constant: 0,
+        weight_uuid: std::ptr::null(),
+    };
+    let outputs = [
+        te_batch_output {
+            descriptor: descriptor(1, &[3]),
+            data: sums.as_mut_ptr().cast(),
+            byte_len: 12,
+            rows: 1,
+        },
+        te_batch_output {
+            descriptor: descriptor(3, &[1]),
+            data: largest.as_mut_ptr().cast(),
+            byte_len: 4,
+            rows: 1,
+        },
+    ];
+    // SAFETY: all pointers are valid.
+    let code =
+        with_error(|e| unsafe { te_model_execute(model.0, &input, 1, outputs.as_ptr(), 2, e) });
+    assert_eq!(code, 0);
+    // SAFETY: the call succeeded, so the outputs are initialized.
+    let sums = sums.map(|x| unsafe { x.assume_init() });
+    // SAFETY: as above.
+    let largest = largest.map(|x| unsafe { x.assume_init() });
+    (sums, largest)
+}
+
+/// The CUDA device gives the CPU's results, also when the weights are reused.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
+fn cuda_gives_the_cpu_results() {
+    let model = valid();
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+    let (cpu_sums, cpu_largest) = execute_values(&model);
+
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    for _ in 0..3 {
+        let (sums, largest) = execute_values(&model);
+        for (gpu, cpu) in sums.iter().zip(&cpu_sums) {
+            assert!(
+                (gpu - cpu).abs() <= 1e-4 * (1.0 + cpu.abs()),
+                "gpu {gpu} cpu {cpu}"
+            );
+        }
+        assert_eq!(largest, cpu_largest);
+    }
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }

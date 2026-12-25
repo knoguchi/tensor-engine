@@ -11,17 +11,18 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
 repository = "https://github.com/knoguchi/tensor-engine"
 
 [workspace.dependencies]
-tensor-engine-cpu = { path = "tensor-engine-cpu", version = "0.2.0" }
-tensor-engine-core = { path = "tensor-engine-core", version = "0.2.0" }
-tensor-engine-ir = { path = "tensor-engine-ir", version = "0.2.0" }
-tensor-engine-runtime = { path = "tensor-engine-runtime", version = "0.2.0" }
+tensor-engine-cpu = { path = "tensor-engine-cpu", version = "0.3.0" }
+tensor-engine-cuda = { path = "tensor-engine-cuda", version = "0.3.0" }
+tensor-engine-core = { path = "tensor-engine-core", version = "0.3.0" }
+tensor-engine-ir = { path = "tensor-engine-ir", version = "0.3.0" }
+tensor-engine-runtime = { path = "tensor-engine-runtime", version = "0.3.0" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

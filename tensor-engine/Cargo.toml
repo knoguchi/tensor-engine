@@ -11,6 +11,10 @@ repository.workspace = true
 name = "tensor_engine"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# Lets `te_gpu_set_device` use CUDA devices. Needs no CUDA SDK to build.
+cuda = ["dep:tensor-engine-cuda"]
+
 [dependencies]
 tensor-engine-cpu.workspace = true
 tensor-engine-core.workspace = true
@@ -19,3 +23,6 @@ tensor-engine-runtime.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tensor-engine-cuda = { workspace = true, optional = true }

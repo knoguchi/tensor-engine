@@ -14,6 +14,7 @@ use std::any::Any;
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
+use std::sync::Mutex;
 
 use tensor_engine_core::{
     BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
@@ -21,7 +22,45 @@ use tensor_engine_core::{
 };
 use tensor_engine_cpu::matmul;
 
-pub const TE_ABI_VERSION: u32 = 1;
+/// The device for products with constant inputs, set by `te_gpu_set_device`.
+/// `None` means the CPU computes everything.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+static DEVICE: Mutex<Option<tensor_engine_cuda::CachedDevice>> = Mutex::new(None);
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+static DEVICE: Mutex<Option<NoDevice>> = Mutex::new(None);
+
+/// The device of a build without GPU support. It has no values.
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub(crate) enum NoDevice {}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+impl tensor_engine_core::MatmulAccelerator for NoDevice {
+    fn matmul(
+        &mut self,
+        _: &[u8; 16],
+        _: &TensorBatch<'_>,
+        _: &TensorBatch<'_>,
+        _: &mut TensorBatchOutput<'_>,
+    ) -> Result<bool, TensorError> {
+        match *self {}
+    }
+}
+
+/// Opens the device with the given ordinal, from 0.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn open_device(ordinal: usize) -> Result<tensor_engine_cuda::CachedDevice, TensorError> {
+    tensor_engine_cuda::CachedDevice::with_ordinal(ordinal)
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+fn open_device(_: usize) -> Result<NoDevice, TensorError> {
+    Err(TensorError::new(
+        tensor_engine_core::ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
+}
+
+pub const TE_ABI_VERSION: u32 = 2;
 pub const TE_OK: i32 = 0;
 
 #[repr(C)]
@@ -40,6 +79,9 @@ pub struct te_batch {
     pub byte_len: u64,
     pub rows: u64,
     pub is_constant: u8,
+    /// Identity of a constant: 16 bytes that are equal only for equal
+    /// contents. NULL if the caller gives none.
+    pub weight_uuid: *const u8,
 }
 
 #[repr(C)]
@@ -64,6 +106,28 @@ pub struct te_matmul_result {
 #[derive(Clone, Copy, Debug)]
 pub struct te_error {
     pub message: [c_char; 256],
+}
+
+/// Uses the CUDA device with the given ordinal, from 0, for products with
+/// constant inputs, or the CPU only if `index` is negative. The previous
+/// device, with its cached weights, is dropped.
+///
+/// # Safety
+///
+/// `error` is null or points to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_gpu_set_device(index: i32, error: *mut te_error) -> i32 {
+    let outcome = catch(|| {
+        let device = if index < 0 {
+            None
+        } else {
+            Some(open_device(index as usize)?)
+        };
+        *DEVICE.lock().unwrap_or_else(|error| error.into_inner()) = device;
+        Ok(())
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
 }
 
 #[unsafe(no_mangle)]
@@ -198,6 +262,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 /// `batch.descriptor.shape` and `batch.data` must be null or as described
 /// for [`te_matmul`], for all of `'a`.
 unsafe fn input<'a>(batch: &te_batch) -> Result<TensorBatch<'a>, TensorError> {
+    check_identity(batch, "input")?;
     Ok(TensorBatch {
         // SAFETY: guaranteed by the caller.
         descriptor: unsafe { descriptor(&batch.descriptor)? },
@@ -206,6 +271,17 @@ unsafe fn input<'a>(batch: &te_batch) -> Result<TensorBatch<'a>, TensorError> {
         rows: size(batch.rows)?,
         is_constant: batch.is_constant != 0,
     })
+}
+
+/// Checks that an identity is given only for a constant.
+fn check_identity(batch: &te_batch, name: &str) -> Result<(), TensorError> {
+    if !batch.weight_uuid.is_null() && batch.is_constant == 0 {
+        return Err(TensorError::new(
+            ErrorCode::InputMismatch,
+            format!("{name} has an identity, but it is not a constant"),
+        ));
+    }
+    Ok(())
 }
 
 /// # Safety

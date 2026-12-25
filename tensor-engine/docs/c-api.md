@@ -22,8 +22,8 @@ int main(void) {
     if (te_abi_version() != TE_ABI_VERSION) return 1;
     const uint64_t xs[] = {3}, ws[] = {3, 2};
     const float x[] = {1, 2, 3}, w[] = {1, 0, 0, 1, 1, 1};
-    const te_batch a = {{TE_FLOAT32, 1, xs}, x, sizeof x, 1, 0};
-    const te_batch b = {{TE_FLOAT32, 2, ws}, w, sizeof w, 1, 1};
+    const te_batch a = {{TE_FLOAT32, 1, xs}, x, sizeof x, 1, 0, NULL};
+    const te_batch b = {{TE_FLOAT32, 2, ws}, w, sizeof w, 1, 1, NULL};
     te_matmul_result type;
     te_error error;
     if (te_matmul_resolve(&a.descriptor, &b.descriptor, 1, &type, &error) != TE_OK) {

@@ -19,6 +19,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cudarc::driver::{
@@ -27,8 +28,8 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::compile_ptx;
 use tensor_engine_core::{
-    DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor,
-    TensorError, infer_matmul,
+    DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError, infer_matmul,
 };
 
 /// Kernels. Each output element is one thread, except in `quantize`, where
@@ -223,6 +224,114 @@ pub struct Device {
     kernel_q8: CudaFunction,
 }
 
+/// The default limit of the device memory that `CachedDevice` keeps for
+/// constant matrices.
+pub const DEFAULT_CACHE_BYTES: usize = 4 << 30;
+
+/// A device that keeps each constant matrix in device memory, once per
+/// identity, so the runtime can reuse it for every call.
+///
+/// The matrices together stay within a limit. When a new matrix does not fit,
+/// the least recently used ones are dropped. A matrix over the whole limit is
+/// computed without being kept.
+pub struct CachedDevice {
+    device: Device,
+    matrices: HashMap<([u8; 16], TensorDescriptor, usize), CachedMatrix>,
+    /// Device bytes of the matrices in `matrices`.
+    cached_bytes: usize,
+    limit: usize,
+    /// Counts calls, to order uses for eviction.
+    clock: u64,
+}
+
+struct CachedMatrix {
+    matrix: DeviceMatrix,
+    bytes: usize,
+    last_use: u64,
+}
+
+impl CachedDevice {
+    /// Opens the first CUDA device, like `Device::new`, with the default limit.
+    pub fn new() -> Result<Self, TensorError> {
+        Self::with_ordinal(0)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0, with the default
+    /// limit.
+    pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
+        Self::with_limit(ordinal, DEFAULT_CACHE_BYTES)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0, and keeps at most
+    /// `limit` bytes of constant matrices.
+    pub fn with_limit(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        Ok(Self {
+            device: Device::with_ordinal(ordinal)?,
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit,
+            clock: 0,
+        })
+    }
+
+    /// Device bytes of the constant matrices kept now.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+}
+
+impl MatmulAccelerator for CachedDevice {
+    fn matmul(
+        &mut self,
+        identity: &[u8; 16],
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<bool, TensorError> {
+        // Equal identities name equal contents, and the descriptor and size
+        // are part of the key, so a mismatched reuse cannot happen.
+        let key = (*identity, rhs.descriptor.clone(), rhs.data.byte_len());
+        self.clock += 1;
+        if !self.matrices.contains_key(&key) {
+            let bytes = rhs.data.byte_len();
+            if bytes > self.limit {
+                // Too large to keep: compute with a matrix that is dropped.
+                let matrix = self.device.upload(rhs)?;
+                self.device.matmul(lhs, &matrix, output)?;
+                return Ok(true);
+            }
+            while self.cached_bytes + bytes > self.limit {
+                let oldest = self
+                    .matrices
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_use)
+                    .map(|(key, _)| key.clone());
+                let Some(oldest) = oldest else { break };
+                if let Some(entry) = self.matrices.remove(&oldest) {
+                    self.cached_bytes -= entry.bytes;
+                }
+            }
+            let matrix = self.device.upload(rhs)?;
+            self.cached_bytes += bytes;
+            self.matrices.insert(
+                key.clone(),
+                CachedMatrix {
+                    matrix,
+                    bytes,
+                    last_use: 0,
+                },
+            );
+        }
+        let entry = self
+            .matrices
+            .get_mut(&key)
+            .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a matrix"))?;
+        entry.last_use = self.clock;
+        self.device.matmul(lhs, &entry.matrix, output)?;
+        Ok(true)
+    }
+}
+
 /// A constant matrix `[n, m]` that stays in device memory.
 pub struct DeviceMatrix {
     descriptor: TensorDescriptor,
@@ -262,6 +371,11 @@ struct Dims {
 impl Device {
     /// Opens the first CUDA device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
+        Self::with_ordinal(0)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0.
+    pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
         // Without the libraries, cudarc panics instead of returning an error.
         // Check first, so that callers without a GPU get an error.
         // SAFETY: the checks only try to load the libraries.
@@ -275,7 +389,7 @@ impl Device {
         if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
             return Err(error(ErrorCode::ResourceExhausted, "no NVRTC library"));
         }
-        let context = CudaContext::new(0).map_err(|e| driver_error("open the device", &e))?;
+        let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
         let stream = context.default_stream();
         let ptx = compile_ptx(SOURCE).map_err(|e| {
             error(

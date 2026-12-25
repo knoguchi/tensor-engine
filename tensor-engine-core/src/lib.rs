@@ -1,5 +1,6 @@
 #![doc = include_str!("../docs/tensor-semantics.md")]
 
+mod accelerator;
 mod batch;
 mod buffer;
 mod descriptor;
@@ -7,6 +8,7 @@ mod dtype;
 mod error;
 mod matmul;
 
+pub use accelerator::MatmulAccelerator;
 pub use batch::{TensorBatch, TensorBatchOutput};
 pub use buffer::{BufferView, MutableBufferView};
 pub use descriptor::TensorDescriptor;
