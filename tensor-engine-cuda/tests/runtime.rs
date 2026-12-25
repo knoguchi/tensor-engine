@@ -62,14 +62,14 @@ fn cached_device_matches_the_cpu_and_reuses_weights() {
     )
     .unwrap();
 
-    let identity = [42u8; 16];
+    let cache_id = [42u8; 16];
     let mut device = CachedDevice::new().unwrap();
     for _ in 0..3 {
         let mut gpu = vec![0.0f32; rows * m];
         execute_with(
             &resolved,
             &inputs,
-            &[None, Some(identity)],
+            &[None, Some(cache_id)],
             &mut [TensorBatchOutput {
                 descriptor: out_descriptor.clone(),
                 data: MutableBufferView::from_slice(&mut gpu),
@@ -142,12 +142,12 @@ fn cache_stays_within_its_limit() {
         )
         .unwrap();
 
-        let identity = if round % 2 == 0 { [1u8; 16] } else { [2u8; 16] };
+        let cache_id = if round % 2 == 0 { [1u8; 16] } else { [2u8; 16] };
         let mut gpu = vec![0.0f32; rows * m];
         execute_with(
             &resolved,
             &inputs,
-            &[None, Some(identity)],
+            &[None, Some(cache_id)],
             &mut [TensorBatchOutput {
                 descriptor,
                 data: MutableBufferView::from_slice(&mut gpu),

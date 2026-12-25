@@ -12,19 +12,19 @@ use tensor_engine_runtime::execute_with;
 /// Computes on the CPU, and records each product it is given.
 #[derive(Default)]
 struct Recorder {
-    identities: Vec<[u8; 16]>,
+    cache_ids: Vec<[u8; 16]>,
     decline: bool,
 }
 
 impl MatmulAccelerator for Recorder {
     fn matmul(
         &mut self,
-        identity: &[u8; 16],
+        cache_id: &[u8; 16],
         lhs: &TensorBatch<'_>,
         rhs: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
-        self.identities.push(*identity);
+        self.cache_ids.push(*cache_id);
         if self.decline {
             return Ok(false);
         }
@@ -72,7 +72,7 @@ fn float_batch<'a>(
 fn run(
     graph: &Graph,
     inputs: &[TensorBatch<'_>],
-    identities: &[Option<[u8; 16]>],
+    cache_ids: &[Option<[u8; 16]>],
     accelerator: Option<&mut dyn MatmulAccelerator>,
     rows: usize,
 ) -> Result<Vec<f32>, TensorError> {
@@ -84,7 +84,7 @@ fn run(
     execute_with(
         &resolved,
         inputs,
-        identities,
+        cache_ids,
         &mut [TensorBatchOutput {
             descriptor,
             data: MutableBufferView::from_slice(&mut out),
@@ -98,7 +98,7 @@ fn run(
 const UUID: [u8; 16] = [9; 16];
 
 #[test]
-fn whole_constant_with_identity_goes_to_the_device() {
+fn whole_constant_with_cache_id_goes_to_the_device() {
     let graph = product_graph(false);
     let features: Vec<f32> = (0..2 * 3).map(|i| i as f32 * 0.5).collect();
     let weights: Vec<f32> = (0..3 * 2).map(|i| 1.0 - i as f32 * 0.25).collect();
@@ -110,12 +110,12 @@ fn whole_constant_with_identity_goes_to_the_device() {
 
     let mut device = Recorder::default();
     let got = run(&graph, &inputs, &[None, Some(UUID)], Some(&mut device), 2).unwrap();
-    assert_eq!(device.identities, vec![UUID]);
+    assert_eq!(device.cache_ids, vec![UUID]);
     assert_eq!(got, expected);
 }
 
 #[test]
-fn constant_without_identity_stays_on_the_cpu() {
+fn constant_without_cache_id_stays_on_the_cpu() {
     let graph = product_graph(false);
     let features = [1.0f32, 2.0, 3.0];
     let weights = [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0];
@@ -125,12 +125,12 @@ fn constant_without_identity_stays_on_the_cpu() {
     ];
     let mut device = Recorder::default();
     let got = run(&graph, &inputs, &[], Some(&mut device), 1).unwrap();
-    assert!(device.identities.is_empty());
+    assert!(device.cache_ids.is_empty());
     assert_eq!(got, vec![4.0, 5.0]);
 }
 
 #[test]
-fn sliced_constant_never_uses_the_identity_of_the_whole_input() {
+fn sliced_constant_never_uses_the_cache_id_of_the_whole_input() {
     let graph = product_graph(true);
     let features = [1.0f32, 2.0, 3.0];
     // Six rows of two values; the product uses only the first three.
@@ -143,7 +143,7 @@ fn sliced_constant_never_uses_the_identity_of_the_whole_input() {
     ];
     let mut device = Recorder::default();
     let got = run(&graph, &inputs, &[None, Some(UUID)], Some(&mut device), 1).unwrap();
-    assert!(device.identities.is_empty());
+    assert!(device.cache_ids.is_empty());
     assert_eq!(got, vec![4.0, 5.0]);
 }
 
@@ -161,6 +161,6 @@ fn declined_product_falls_back_to_the_cpu() {
         ..Recorder::default()
     };
     let got = run(&graph, &inputs, &[None, Some(UUID)], Some(&mut device), 1).unwrap();
-    assert_eq!(device.identities, vec![UUID]);
+    assert_eq!(device.cache_ids, vec![UUID]);
     assert_eq!(got, vec![4.0, 5.0]);
 }

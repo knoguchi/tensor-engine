@@ -18,7 +18,7 @@ pub const TE_MAX_RANK: usize = MAX_RANK;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct te_weight {
+pub struct te_shared {
     pub descriptor: te_descriptor,
     pub data: *const c_void,
     pub byte_len: u64,
@@ -41,8 +41,8 @@ pub struct te_model {
     /// the model: the caller of `te_model_load` keeps the data until then.
     weights: Vec<TensorBatch<'static>>,
     /// Identity of each weight, generated at load. The weights do not change
-    /// while the model exists, so the identity stays valid.
-    weight_ids: Vec<[u8; 16]>,
+    /// while the model exists, so the cache_id stays valid.
+    cache_ids: Vec<[u8; 16]>,
 }
 
 impl te_model {
@@ -102,7 +102,7 @@ impl te_model {
 pub unsafe extern "C" fn te_model_load(
     graph: *const c_char,
     graph_len: u64,
-    weights: *const te_weight,
+    weights: *const te_shared,
     weight_count: u64,
     model: *mut *mut te_model,
     error: *mut te_error,
@@ -169,11 +169,11 @@ pub unsafe extern "C" fn te_model_load(
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let weight_ids = weights.iter().map(|_| random_identity()).collect();
+        let cache_ids = weights.iter().map(|_| random_cache_id()).collect();
         let value = Box::into_raw(Box::new(te_model {
             graph,
             weights,
-            weight_ids,
+            cache_ids,
         }));
         // SAFETY: not null, and guaranteed by the caller to be writable.
         unsafe { model.write(value) };
@@ -344,10 +344,10 @@ pub unsafe extern "C" fn te_model_execute(
             // SAFETY: guaranteed by the caller.
             .map(|batch| unsafe { input(batch) })
             .collect::<Result<Vec<_>, _>>()?;
-        let call_identities = batches
+        let call_cache_ids = batches
             .iter()
             // SAFETY: guaranteed by the caller.
-            .map(|batch| unsafe { identity(batch) })
+            .map(|batch| unsafe { cache_id(batch) })
             .collect::<Vec<_>>();
         // SAFETY: guaranteed by the caller.
         let mut outputs = unsafe { array(outputs, output_count, "outputs")? }
@@ -365,14 +365,14 @@ pub unsafe extern "C" fn te_model_execute(
             ..weight.clone()
         };
         let bound = model.bind(weight, inputs)?;
-        let identities = model.bind(|index, _| Some(model.weight_ids[index]), call_identities)?;
+        let cache_ids = model.bind(|index, _| Some(model.cache_ids[index]), call_cache_ids)?;
         let mut device = crate::DEVICE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let accelerator = device
             .as_mut()
             .map(|device| device as &mut dyn tensor_engine_core::MatmulAccelerator);
-        execute_with(&resolved, &bound, &identities, &mut outputs, accelerator)
+        execute_with(&resolved, &bound, &cache_ids, &mut outputs, accelerator)
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
@@ -411,22 +411,22 @@ fn null(name: &str) -> TensorError {
     TensorError::new(ErrorCode::InvalidBuffer, format!("{name} is null"))
 }
 
-/// The identity that a caller gave a constant input, if any.
+/// The cache_id that a caller gave a constant input, if any.
 ///
 /// # Safety
 ///
-/// If `batch.weight_uuid` is not null, it points to 16 readable bytes.
-unsafe fn identity(batch: &te_batch) -> Option<[u8; 16]> {
-    if batch.weight_uuid.is_null() {
+/// If `batch.cache_id` is not null, it points to 16 readable bytes.
+unsafe fn cache_id(batch: &te_batch) -> Option<[u8; 16]> {
+    if batch.cache_id.is_null() {
         return None;
     }
     // SAFETY: guaranteed by the caller.
-    Some(unsafe { std::ptr::read_unaligned(batch.weight_uuid.cast::<[u8; 16]>()) })
+    Some(unsafe { std::ptr::read_unaligned(batch.cache_id.cast::<[u8; 16]>()) })
 }
 
-/// A 128-bit identity that is unlikely to repeat in this process. Each half
+/// A 128-bit cache_id that is unlikely to repeat in this process. Each half
 /// hashes a counter with a random key from the operating system.
-fn random_identity() -> [u8; 16] {
+fn random_cache_id() -> [u8; 16] {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -438,8 +438,8 @@ fn random_identity() -> [u8; 16] {
         hasher.write_u8(tag);
         hasher.finish().to_le_bytes()
     };
-    let mut identity = [0u8; 16];
-    identity[..8].copy_from_slice(&half(0));
-    identity[8..].copy_from_slice(&half(1));
-    identity
+    let mut cache_id = [0u8; 16];
+    cache_id[..8].copy_from_slice(&half(0));
+    cache_id[8..].copy_from_slice(&half(1));
+    cache_id
 }

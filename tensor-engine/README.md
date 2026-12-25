@@ -57,7 +57,7 @@ int main(void) {
     const uint64_t weights_shape[] = {3, 2}, bias_shape[] = {2}, features_shape[] = {3};
     te_error error;
 
-    const te_weight shared[] = {
+    const te_shared shared[] = {
         {{TE_FLOAT32, 2, weights_shape}, weights, sizeof weights},
         {{TE_FLOAT32, 1, bias_shape}, bias, sizeof bias},
     };

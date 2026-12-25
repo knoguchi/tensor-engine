@@ -32,7 +32,7 @@ fn batch<T>(dtype: u32, shape: &[u64], data: &[T], rows: u64, is_constant: u8) -
         byte_len: size_of_val(data) as u64,
         rows,
         is_constant,
-        weight_uuid: std::ptr::null(),
+        cache_id: std::ptr::null(),
     }
 }
 
@@ -243,21 +243,21 @@ fn errors_have_the_specified_codes_and_leave_the_output_unwritten() {
 }
 
 #[test]
-fn identity_is_allowed_only_for_constants() {
+fn cache_id_is_allowed_only_for_constants() {
     let uuid = [7u8; 16];
     let ones = [1.0f32; 32];
     let weights = [1.0f32; 32];
     let mut out = [0.0f32; 1];
     let mut lhs = batch(FLOAT32, &[32], &ones, 1, 0);
     let mut rhs = batch(FLOAT32, &[32, 1], &weights, 1, 1);
-    rhs.weight_uuid = uuid.as_ptr();
+    rhs.cache_id = uuid.as_ptr();
     assert_eq!(
         call(&lhs, &rhs, &output(FLOAT32, &[1], &mut out, 1)),
         (0, String::new())
     );
     assert_eq!(out, [32.0]);
 
-    lhs.weight_uuid = uuid.as_ptr();
+    lhs.cache_id = uuid.as_ptr();
     let (code, message) = call(
         &lhs,
         &batch(FLOAT32, &[32, 1], &weights, 1, 1),
