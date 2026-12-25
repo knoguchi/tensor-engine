@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cudarc::driver::sys::CUstream;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError, LaunchConfig,
     PushKernelArg, ValidAsZeroBits,
@@ -262,6 +263,26 @@ impl CachedDevice {
         Self::with_limit(ordinal, DEFAULT_CACHE_BYTES)
     }
 
+    /// Opens the CUDA device with the given ordinal, from 0, like
+    /// `Device::with_external_stream`, with the default limit.
+    ///
+    /// # Safety
+    ///
+    /// See `Device::with_external_stream`.
+    pub unsafe fn with_external_stream(
+        ordinal: usize,
+        stream: CUstream,
+    ) -> Result<Self, TensorError> {
+        Ok(Self {
+            // SAFETY: as the caller of this function guarantees.
+            device: unsafe { Device::with_external_stream(ordinal, stream)? },
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit: DEFAULT_CACHE_BYTES,
+            clock: 0,
+        })
+    }
+
     /// Opens the CUDA device with the given ordinal, from 0, and keeps at most
     /// `limit` bytes of constant matrices.
     pub fn with_limit(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
@@ -376,6 +397,26 @@ impl Device {
 
     /// Opens the CUDA device with the given ordinal, from 0.
     pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
+        Self::open(ordinal, None)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0, and runs the products on `stream`, which the caller
+    /// owns, instead of a stream of its own. The device's primary context is retained, so memory allocated through
+    /// it is the device's default memory pool, the same one other users of the primary context allocate from.
+    ///
+    /// # Safety
+    ///
+    /// `stream` must be a valid stream of the primary context of the device `ordinal`. It must not be destroyed while
+    /// the returned device, or anything holding it, is in use. Work queued on `stream` before a product runs before
+    /// it, in stream order.
+    pub unsafe fn with_external_stream(
+        ordinal: usize,
+        stream: CUstream,
+    ) -> Result<Self, TensorError> {
+        Self::open(ordinal, Some(stream))
+    }
+
+    fn open(ordinal: usize, external_stream: Option<CUstream>) -> Result<Self, TensorError> {
         // Without the libraries, cudarc panics instead of returning an error.
         // Check first, so that callers without a GPU get an error.
         // SAFETY: the checks only try to load the libraries.
@@ -390,7 +431,12 @@ impl Device {
             return Err(error(ErrorCode::ResourceExhausted, "no NVRTC library"));
         }
         let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
-        let stream = context.default_stream();
+        let stream = match external_stream {
+            // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
+            // and outlives the device.
+            Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
+            None => context.default_stream(),
+        };
         let ptx = compile_ptx(SOURCE).map_err(|e| {
             error(
                 ErrorCode::Internal,

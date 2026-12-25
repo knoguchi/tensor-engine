@@ -1,7 +1,7 @@
 //! Calls the model functions of the C ABI from Rust, so that Miri can check
 //! them.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
@@ -10,9 +10,10 @@ use tensor_engine::te_gpu_set_device;
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
-    te_batch, te_batch_output, te_descriptor, te_error, te_model, te_model_execute,
-    te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
-    te_model_output_dtype, te_model_release, te_model_resolve, te_model_result, te_weight,
+    te_batch, te_batch_output, te_descriptor, te_error, te_gpu_set_stream, te_model,
+    te_model_execute, te_model_input_count, te_model_input_dtype, te_model_load,
+    te_model_output_count, te_model_output_dtype, te_model_release, te_model_resolve,
+    te_model_result, te_weight,
 };
 
 /// The weights surround an input, to test the order of binding:
@@ -318,6 +319,20 @@ fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
     // SAFETY: as above.
     let largest = largest.map(|x| unsafe { x.assume_init() });
     (sums, largest)
+}
+
+/// A stream of the device needs a device index and a stream; neither may be missing.
+#[test]
+fn gpu_stream_rejects_a_missing_stream_or_index() {
+    // A valid address that is never read: the index is checked first.
+    let mut placeholder = 0u8;
+    let stream = (&mut placeholder as *mut u8).cast::<c_void>();
+    // SAFETY: the error is null, which is allowed, and no stream is read.
+    let missing_stream = unsafe { te_gpu_set_stream(0, null_mut(), null_mut()) };
+    assert_ne!(missing_stream, 0);
+    // SAFETY: the error is null, which is allowed, and the negative index is rejected before `stream` is read.
+    let negative_index = unsafe { te_gpu_set_stream(-1, stream, null_mut()) };
+    assert_ne!(negative_index, 0);
 }
 
 /// The CUDA device gives the CPU's results, also when the weights are reused.

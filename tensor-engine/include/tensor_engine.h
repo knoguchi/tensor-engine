@@ -141,6 +141,17 @@ uint32_t te_abi_version(void);
 int32_t te_gpu_set_device(int32_t index, te_error *error);
 
 /*
+ * Like te_gpu_set_device, but the products with constant inputs run on
+ * `cu_stream`, a CUstream of the primary context of the device `index`, which
+ * the caller owns. Work queued on the stream before a product runs before it,
+ * in stream order. The stream must stay valid until the device is replaced by
+ * another call to te_gpu_set_device or te_gpu_set_stream, or until the process
+ * exits. A negative `index` is an error here: use te_gpu_set_device with -1 to
+ * return to the CPU. Returns 0 on success.
+ */
+int32_t te_gpu_set_stream(int32_t index, void *cu_stream, te_error *error);
+
+/*
  * Determines the output of te_matmul from the input types, without data.
  *
  * Call it once per combination of input shapes, allocate
