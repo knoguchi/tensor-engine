@@ -7,18 +7,18 @@ memory. The following experiments have no scheduled release. The
 ## GPU execution
 
 [`tensor-engine-cuda`](../tensor-engine-cuda/README.md) runs matrix products
-on an NVIDIA GPU on Linux, with weights kept on the device in a
+on an NVIDIA GPU on Linux, with shared inputs kept on the device in a
 least-recently-used cache with a byte limit. Graphs run the same products on the
-device when the right operand is a loaded weight. Each call still copies inputs
+device when the right operand is a loaded shared input. Each call still copies inputs
 and results. The C ABI version is 2 (0.3.0) and selects the device with
 `te_gpu_set_device`.
 
 [`tensor-engine-metal`](../tensor-engine-metal/README.md) runs a direct
-`Float32` matrix product on the default Metal device, with weights kept on
+`Float32` matrix product on the default Metal device, with shared inputs kept on
 the device. It does not yet run graphs, and each call still copies inputs and
 results. The next steps are below.
 
-Start with one graph and one device. Keep weights on the device across calls
+Start with one graph and one device. Keep shared inputs on the device across calls
 and measure the cost of bringing inputs in and results back to the host.
 
 - Compare a single matrix multiplication, a batch of rows and one token of

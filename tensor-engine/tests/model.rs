@@ -16,7 +16,7 @@ use tensor_engine::{
     te_model_result, te_shared,
 };
 
-/// The weights surround an input, to test the order of binding:
+/// The shared inputs surround an input, to test the order of binding:
 /// `x × w + b`, and the position of the largest element.
 const GRAPH: &str = "(graph
   (shared w Float32 (2 3))
@@ -35,7 +35,7 @@ fn descriptor(dtype: u32, shape: &[u64]) -> te_descriptor {
     }
 }
 
-fn weight(shape: &[u64], data: &[f32]) -> te_shared {
+fn shared_input(shape: &[u64], data: &[f32]) -> te_shared {
     te_shared {
         descriptor: descriptor(1, shape),
         data: data.as_ptr().cast(),
@@ -67,13 +67,13 @@ impl Drop for Model {
     }
 }
 
-fn load(graph: &[u8], weights: &[te_shared]) -> Result<Model, i32> {
+fn load(graph: &[u8], shared_inputs: &[te_shared]) -> Result<Model, i32> {
     let mut model = null_mut();
     let code = with_error(|error| {
         let text = graph.as_ptr().cast::<c_char>();
-        let (len, count) = (graph.len() as u64, weights.len() as u64);
-        // SAFETY: all pointers are valid, and the weights are constants.
-        unsafe { te_model_load(text, len, weights.as_ptr(), count, &mut model, error) }
+        let (len, count) = (graph.len() as u64, shared_inputs.len() as u64);
+        // SAFETY: all pointers are valid, and the shared inputs are constants.
+        unsafe { te_model_load(text, len, shared_inputs.as_ptr(), count, &mut model, error) }
     });
     assert_eq!(code == 0, !model.is_null());
     if code == 0 {
@@ -84,7 +84,11 @@ fn load(graph: &[u8], weights: &[te_shared]) -> Result<Model, i32> {
 }
 
 fn valid() -> Model {
-    load(GRAPH.as_bytes(), &[weight(&[2, 3], &W), weight(&[3], &B)]).unwrap()
+    load(
+        GRAPH.as_bytes(),
+        &[shared_input(&[2, 3], &W), shared_input(&[3], &B)],
+    )
+    .unwrap()
 }
 
 fn resolve(
@@ -210,8 +214,8 @@ fn one_model_in_many_threads() {
 
 #[test]
 fn load_errors_have_the_specified_codes() {
-    let (w, b) = (weight(&[2, 3], &W), weight(&[3], &B));
-    let code = |graph: &[u8], weights: &[te_shared]| load(graph, weights).err();
+    let (w, b) = (shared_input(&[2, 3], &W), shared_input(&[3], &B));
+    let code = |graph: &[u8], shared_inputs: &[te_shared]| load(graph, shared_inputs).err();
     let graph = GRAPH.as_bytes();
     assert_eq!(code(b"", &[w, b]), Some(11));
     assert_eq!(code(b"(graph \xff", &[w, b]), Some(11));
@@ -335,7 +339,7 @@ fn gpu_stream_rejects_a_missing_stream_or_index() {
     assert_ne!(negative_index, 0);
 }
 
-/// The CUDA device gives the CPU's results, also when the weights are reused.
+/// The CUDA device gives the CPU's results, also when the shared inputs are reused.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
