@@ -134,6 +134,13 @@ typedef struct {
 uint32_t te_abi_version(void);
 
 /*
+ * Uses the CUDA device with the given ordinal, from 0, for products with
+ * constant inputs, or the CPU only if `index` is negative. Builds without
+ * CUDA support, and platforms other than Linux, fail. Returns 0 on success.
+ */
+int32_t te_gpu_set_device(int32_t index, te_error *error);
+
+/*
  * Determines the output of te_matmul from the input types, without data.
  *
  * Call it once per combination of input shapes, allocate
