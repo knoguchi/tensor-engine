@@ -70,6 +70,7 @@ kernel void matmul_f32(
     uint lhs_row = p.lhs_period == 0 ? row : row % p.lhs_period;
     device const float *a = lhs + lhs_row * p.n;
     float sum = 0.0f;
+    #pragma unroll 8
     for (uint i = 0; i < p.n; i++) {
         sum = fma(a[i], rhs[i * p.m + col], sum);
     }
@@ -467,7 +468,11 @@ impl Device {
             );
         }
         let (width, height) = grid;
-        let threads_wide = pipeline.threadExecutionWidth().min(width).max(1);
+        // Wide groups keep enough threads busy when there is only one row.
+        let threads_wide = pipeline
+            .maxTotalThreadsPerThreadgroup()
+            .min(width.min(256))
+            .max(1);
         let threads_high = (pipeline.maxTotalThreadsPerThreadgroup() / threads_wide)
             .min(height)
             .max(1);
