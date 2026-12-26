@@ -321,6 +321,216 @@ pub fn reduce_sum(
     dispatch_float!(output.descriptor.dtype, run(input, axis, output))
 }
 
+/// RMS normalization along the last axis: `x / sqrt(mean(x * x) + epsilon) * weight`.
+pub fn rms_norm(
+    input: &TensorBatch<'_>,
+    weight: &TensorBatch<'_>,
+    epsilon: f64,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        input: &TensorBatch<'_>,
+        weight: &TensorBatch<'_>,
+        epsilon: f64,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &input.descriptor.shape);
+        let len = last_dim(&input.descriptor.shape);
+        if weight.descriptor.shape != [len] {
+            return Err(TensorError::new(
+                ErrorCode::ShapeMismatch,
+                "rms_norm needs a weight of the last axis' size",
+            ));
+        }
+        let xs = Rows::<T>::new(input)?;
+        let weight = Rows::<T>::new(weight)?.row(0);
+        let epsilon = T::from_f64(epsilon);
+        let count = T::from_f64(len as f64);
+        for_each_row(output, |row, out| {
+            if len == 0 {
+                return Ok(());
+            }
+            for (xs, ys) in xs.row(row).chunks_exact(len).zip(out.chunks_exact_mut(len)) {
+                let mut sum = T::default();
+                for &x in xs {
+                    sum += x * x;
+                }
+                let scale = T::from_f64(1.0) / (sum / count + epsilon).sqrt();
+                for ((y, &x), &w) in ys.iter_mut().zip(xs).zip(weight) {
+                    y.write(x * scale * w);
+                }
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(input, weight, epsilon, output))
+}
+
+/// Rotary embedding of the adjacent pairs along the last axis, see `Node::Rope`.
+pub fn rope(
+    input: &TensorBatch<'_>,
+    cos: &TensorBatch<'_>,
+    sin: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        input: &TensorBatch<'_>,
+        cos: &TensorBatch<'_>,
+        sin: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &input.descriptor.shape);
+        let shape = &input.descriptor.shape;
+        let head = last_dim(shape);
+        let tokens = shape.len().checked_sub(2).map_or(1, |i| shape[i]);
+        if shape.len() < 2 || head == 0 || head % 2 != 0 {
+            return Err(TensorError::new(
+                ErrorCode::ShapeMismatch,
+                "rope needs pairs along the last axis",
+            ));
+        }
+        let half = head / 2;
+        let xs = Rows::<T>::new(input)?;
+        let cos = Rows::<T>::new(cos)?.row(0);
+        let sin = Rows::<T>::new(sin)?.row(0);
+        for_each_row(output, |row, out| {
+            for (p, (y, x)) in out
+                .chunks_exact_mut(2)
+                .zip(xs.row(row).chunks_exact(2))
+                .enumerate()
+            {
+                let (i, t) = (p % half, (p / half) % tokens);
+                let (c, s) = (cos[t * half + i], sin[t * half + i]);
+                let (a, b) = (x[0], x[1]);
+                y[0].write(a * c + b * (T::default() - s));
+                y[1].write(b * c + a * s);
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(input, cos, sin, output))
+}
+
+/// Attention over blocks, see `Node::Attention`. The scores of a query are kept in
+/// the order of the positions, so the softmax is over all blocks at once.
+pub fn attention(
+    query: &TensorBatch<'_>,
+    mask: &TensorBatch<'_>,
+    blocks: &[(TensorBatch<'_>, TensorBatch<'_>)],
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        query: &TensorBatch<'_>,
+        mask: &TensorBatch<'_>,
+        blocks: &[(TensorBatch<'_>, TensorBatch<'_>)],
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &query.descriptor.shape);
+        let shape = query.descriptor.shape.clone();
+        if shape.len() != 4 || blocks.is_empty() {
+            return Err(TensorError::new(
+                ErrorCode::ShapeMismatch,
+                "attention needs a query of rank 4 and at least one block",
+            ));
+        }
+        let (groups, tokens, head) = (shape[1], shape[2], shape[3]);
+        let lens: Vec<usize> = blocks
+            .iter()
+            .map(|(keys, _)| keys.descriptor.shape[1])
+            .collect();
+        let positions: usize = lens.iter().sum();
+        let queries = Rows::<T>::new(query)?;
+        let masks = Rows::<T>::new(mask)?;
+        let keys = blocks
+            .iter()
+            .map(|(k, _)| Rows::<T>::new(k))
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = blocks
+            .iter()
+            .map(|(_, v)| Rows::<T>::new(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        let lines = shape[0] * groups * tokens;
+        let mut scores = vec![T::default(); positions];
+        for_each_row(output, |row, out| {
+            let (q_row, mask_row) = (queries.row(row), masks.row(row));
+            for line in 0..lines {
+                let (h, t) = (line / (groups * tokens), line % tokens);
+                let q = &q_row[line * head..][..head];
+                let mut largest = T::from_f64(f64::NEG_INFINITY);
+                let mut at = 0;
+                for (b, &len) in lens.iter().enumerate() {
+                    let k_row = keys[b].row(row);
+                    for j in 0..len {
+                        let key = &k_row[(h * len + j) * head..][..head];
+                        let mut dot = T::default();
+                        for (&x, &y) in q.iter().zip(key) {
+                            dot += x * y;
+                        }
+                        let score = dot + mask_row[t * positions + at];
+                        if score > largest {
+                            largest = score;
+                        }
+                        scores[at] = score;
+                        at += 1;
+                    }
+                }
+                let mut sum = T::default();
+                for score in scores.iter_mut() {
+                    *score = (*score - largest).exp();
+                    sum += *score;
+                }
+                let mut acc = vec![T::default(); head];
+                let mut at = 0;
+                for (b, &len) in lens.iter().enumerate() {
+                    let v_row = values[b].row(row);
+                    for j in 0..len {
+                        let value = &v_row[(h * len + j) * head..][..head];
+                        let weight = scores[at] / sum;
+                        for (a, &x) in acc.iter_mut().zip(value) {
+                            *a += weight * x;
+                        }
+                        at += 1;
+                    }
+                }
+                for (y, a) in out[line * head..][..head].iter_mut().zip(acc) {
+                    y.write(a);
+                }
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(query, mask, blocks, output))
+}
+
+/// `silu(gate) * up`, elementwise.
+pub fn silu_mul(
+    gate: &TensorBatch<'_>,
+    up: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        gate: &TensorBatch<'_>,
+        up: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &gate.descriptor.shape);
+        if up.descriptor.shape != gate.descriptor.shape {
+            return Err(TensorError::new(
+                ErrorCode::ShapeMismatch,
+                "silu_mul needs operands of one shape",
+            ));
+        }
+        let (gates, ups) = (Rows::<T>::new(gate)?, Rows::<T>::new(up)?);
+        for_each_row(output, |row, out| {
+            for ((y, &g), &u) in out.iter_mut().zip(gates.row(row)).zip(ups.row(row)) {
+                y.write(g / (T::from_f64(1.0) + (T::default() - g).exp()) * u);
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(gate, up, output))
+}
+
 /// Softmax along the last axis.
 pub fn softmax(
     input: &TensorBatch<'_>,
@@ -736,4 +946,74 @@ pub fn matmul_nd(
         (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, selection, output),
         (_, other) => Err(unsupported(other)),
     }
+}
+
+/// Softmax-weighted sums over blocks, see `Node::SoftmaxWeightedSum`. Block
+/// `i` is the pair `(scores, values)` of shapes `[n]` and `[n, c]`; the output
+/// has shape `[c]`. Each block is reduced on its own, and the results are
+/// combined with log-sum-exp.
+pub fn softmax_weighted_sum(
+    blocks: &[(TensorBatch<'_>, TensorBatch<'_>)],
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        blocks: &[(TensorBatch<'_>, TensorBatch<'_>)],
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let c = last_dim(&output.descriptor.shape);
+        let inputs = blocks
+            .iter()
+            .map(|(scores, values)| {
+                let n = scores.descriptor.shape.first().copied().unwrap_or(0);
+                Ok((Rows::<T>::new(scores)?, Rows::<T>::new(values)?, n))
+            })
+            .collect::<Result<Vec<_>, TensorError>>()?;
+        if inputs.iter().all(|(_, _, n)| *n == 0) {
+            return Err(TensorError::new(
+                ErrorCode::ShapeMismatch,
+                "softmax_weighted_sum over no rows",
+            ));
+        }
+        for_each_row(output, |row, out| {
+            // Per block: the largest score, the sum of the exponentials, and the
+            // weighted sums of the values.
+            let mut parts: Vec<(T, T, Vec<T>)> = Vec::new();
+            for (scores, values, n) in &inputs {
+                if *n == 0 {
+                    continue;
+                }
+                let xs = scores.row(row);
+                let vs = values.row(row);
+                let largest = xs.iter().fold(xs[0], |a, &b| if b > a { b } else { a });
+                let mut sum = T::default();
+                let mut weighted = vec![T::default(); c];
+                for (i, &x) in xs.iter().enumerate() {
+                    let e = (x - largest).exp();
+                    sum += e;
+                    for (acc, &v) in weighted.iter_mut().zip(&vs[i * c..(i + 1) * c]) {
+                        *acc += e * v;
+                    }
+                }
+                parts.push((largest, sum, weighted));
+            }
+            let big = parts
+                .iter()
+                .map(|part| part.0)
+                .fold(parts[0].0, |a, b| if b > a { b } else { a });
+            let mut total = T::default();
+            let mut acc = vec![T::default(); c];
+            for (largest, sum, weighted) in &parts {
+                let w = (*largest - big).exp();
+                total += w * *sum;
+                for (a, &x) in acc.iter_mut().zip(weighted) {
+                    *a += w * x;
+                }
+            }
+            for (y, a) in out.iter_mut().zip(acc) {
+                y.write(a / total);
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(blocks, output))
 }

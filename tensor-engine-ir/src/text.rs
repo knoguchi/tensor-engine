@@ -62,6 +62,7 @@ fn write_parameters(f: &mut fmt::Formatter<'_>, node: &Node) -> fmt::Result {
     match node {
         // `{:?}` gives the digits that identify the value.
         Node::Scalar { dtype, value } => write!(f, " {dtype:?} {value:?}"),
+        Node::RmsNorm { epsilon, .. } => write!(f, " {epsilon:?}"),
         Node::ReduceSum { axis, .. } | Node::Concat { axis, .. } | Node::Gather { axis, .. } => {
             write!(f, " {axis}")
         }
@@ -82,6 +83,10 @@ fn write_parameters(f: &mut fmt::Formatter<'_>, node: &Node) -> fmt::Result {
         | Node::Unary { .. }
         | Node::Binary { .. }
         | Node::Softmax { .. }
+        | Node::SiluMul { .. }
+        | Node::Rope { .. }
+        | Node::Attention { .. }
+        | Node::SoftmaxWeightedSum { .. }
         | Node::Dequantize { .. } => Ok(()),
     }
 }
@@ -102,6 +107,10 @@ fn name(node: &Node) -> &'static str {
         },
         Node::ReduceSum { .. } => "reduce_sum",
         Node::Softmax { .. } => "softmax",
+        Node::RmsNorm { .. } => "rms_norm",
+        Node::SiluMul { .. } => "silu_mul",
+        Node::Rope { .. } => "rope",
+        Node::Attention { .. } => "attention",
         Node::Concat { .. } => "concat",
         Node::Slice { .. } => "slice",
         Node::Reshape { .. } => "reshape",
@@ -110,6 +119,7 @@ fn name(node: &Node) -> &'static str {
         Node::Dequantize { .. } => "dequantize",
         Node::TopKValues { .. } => "top_k_values",
         Node::TopKIndices { .. } => "top_k_indices",
+        Node::SoftmaxWeightedSum { .. } => "softmax_weighted_sum",
     }
 }
 
@@ -329,6 +339,20 @@ impl<'a> Parser<'a> {
             "softmax" => Node::Softmax {
                 input: self.value(depth)?,
             },
+            "rms_norm" => Node::RmsNorm {
+                input: self.value(depth)?,
+                weight: self.value(depth)?,
+                epsilon: self.number()?,
+            },
+            "rope" => Node::Rope {
+                input: self.value(depth)?,
+                cos: self.value(depth)?,
+                sin: self.value(depth)?,
+            },
+            "silu_mul" => Node::SiluMul {
+                gate: self.value(depth)?,
+                up: self.value(depth)?,
+            },
             "concat" => Node::Concat {
                 lhs: self.value(depth)?,
                 rhs: self.value(depth)?,
@@ -366,6 +390,43 @@ impl<'a> Parser<'a> {
                 input: self.value(depth)?,
                 k: self.number()?,
             },
+            "softmax_weighted_sum" => {
+                // Pairs of scores and values, one pair per block.
+                let flat = self.rest(|parser| parser.value(depth))?;
+                if flat.is_empty() || flat.len() % 2 != 0 {
+                    return Err(invalid(
+                        "softmax_weighted_sum takes pairs of scores and values".to_string(),
+                    ));
+                }
+                let blocks = flat
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0], pair[1]))
+                    .collect();
+                return self.build(Node::SoftmaxWeightedSum { blocks }, line);
+            }
+            "attention" => {
+                // The query and the mask, then pairs of keys and values, one pair per block.
+                let query = self.value(depth)?;
+                let mask = self.value(depth)?;
+                let flat = self.rest(|parser| parser.value(depth))?;
+                if flat.is_empty() || flat.len() % 2 != 0 {
+                    return Err(invalid(
+                        "attention takes pairs of keys and values".to_string(),
+                    ));
+                }
+                let blocks = flat
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0], pair[1]))
+                    .collect();
+                return self.build(
+                    Node::Attention {
+                        query,
+                        mask,
+                        blocks,
+                    },
+                    line,
+                );
+            }
             other => return Err(invalid(format!("unknown operator {other}"))),
         };
         self.expect(")")?;

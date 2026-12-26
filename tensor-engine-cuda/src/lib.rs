@@ -19,8 +19,29 @@
 
 #![cfg(target_os = "linux")]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use dev::DevValue;
+
+mod elementwise;
+
+pub use elementwise::Elementwise;
+mod unary;
+
+pub use unary::Unary;
+mod batched;
+mod blocks;
+mod dev;
+mod execute;
+mod reduce;
+mod replay;
+pub use replay::Step;
+mod topk;
+mod view;
+
+pub use topk::MAX_TOP_K;
 
 use cudarc::driver::sys::CUstream;
 use cudarc::driver::{
@@ -54,37 +75,88 @@ impl Scalar for f64 {}
 /// A CUDA device with a stream and the compiled kernels.
 pub struct Device {
     stream: Arc<CudaStream>,
+    /// Set while a CUDA graph is being captured: values are then not pooled.
+    capturing: std::cell::Cell<bool>,
+    /// Buffers of values that are no longer used, for the next values of a similar size.
+    pool: RefCell<Vec<CudaSlice<u8>>>,
     kernel_f32: CudaFunction,
     kernel_f64: CudaFunction,
     quantize: CudaFunction,
+    quantize_group: CudaFunction,
     kernel_i8: CudaFunction,
     kernel_q8: CudaFunction,
+    binary_f32: CudaFunction,
+    unary_f32: CudaFunction,
+    fill_f32: CudaFunction,
+    reduce_sum_f32: CudaFunction,
+    softmax_f32: CudaFunction,
+    rms_norm_f32: CudaFunction,
+    silu_mul_f32: CudaFunction,
+    rope_f32: CudaFunction,
+    attention_f32: CudaFunction,
+    softmax_partial_f32: CudaFunction,
+    softmax_merge_f32: CudaFunction,
+    slice_bytes: CudaFunction,
+    transpose_bytes: CudaFunction,
+    concat_bytes: CudaFunction,
+    gather_bytes: CudaFunction,
+    dequantize_i8: CudaFunction,
+    top_k_f32: CudaFunction,
+    top1_f32: CudaFunction,
+    top_k_small: CudaFunction,
+    matmul_nd_f32: CudaFunction,
+    matmul_nd_quant: CudaFunction,
+    dequantize_q8: CudaFunction,
+    copy_rows_f32: CudaFunction,
 }
 
 /// The default limit of the device memory that `CachedDevice` keeps for
 /// constant matrices.
 pub const DEFAULT_CACHE_BYTES: usize = 4 << 30;
 
-/// A device that keeps each constant matrix in device memory, once per
-/// cache_key, so the runtime can reuse it for every call.
+/// A device that keeps constants in device memory, once per cache_key, so the
+/// runtime can reuse them for every call. A constant is a matrix of
+/// `MatmulAccelerator::matmul`, or an input of `CachedDevice::execute`.
 ///
-/// The matrices together stay within a limit. When a new matrix does not fit,
-/// the least recently used ones are dropped. A matrix over the whole limit is
-/// computed without being kept.
+/// The constants together stay within a limit. When a new one does not fit,
+/// the least recently used ones are dropped. A constant over the whole limit
+/// is used without being kept.
 pub struct CachedDevice {
     device: Device,
-    matrices: HashMap<([u8; 16], TensorDescriptor, usize), CachedMatrix>,
-    /// Device bytes of the matrices in `matrices`.
+    entries: HashMap<(Kind, CacheKey), CachedEntry>,
+    /// Device state of each session: the value that a graph keeps for an input.
+    sessions: HashMap<u64, HashMap<usize, DevValue>>,
+    /// Inputs that keep their device copy at one address, by key. See `replay`.
+    pinned: HashMap<[u8; 16], DevValue>,
+    /// The scalars of graphs, by value and shape: a constant is made once.
+    scalars: HashMap<(u64, Vec<usize>, usize, bool), DevValue>,
+    /// Device bytes of the constants in `entries`.
     cached_bytes: usize,
     limit: usize,
     /// Counts calls, to order uses for eviction.
     clock: u64,
 }
 
-struct CachedMatrix {
-    matrix: DeviceMatrix,
+/// A constant is named by its cache_key, its type and its size.
+type CacheKey = ([u8; 16], TensorDescriptor, usize);
+
+/// What a cache entry holds, so that one constant can be kept both as a
+/// matrix and as a value.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Matrix,
+    Value,
+}
+
+struct CachedEntry {
+    buffer: Cached,
     bytes: usize,
     last_use: u64,
+}
+
+enum Cached {
+    Matrix(DeviceMatrix),
+    Value(DevValue),
 }
 
 impl CachedDevice {
@@ -112,7 +184,10 @@ impl CachedDevice {
         Ok(Self {
             // SAFETY: as the caller of this function guarantees.
             device: unsafe { Device::with_external_stream(ordinal, stream)? },
-            matrices: HashMap::new(),
+            entries: HashMap::new(),
+            sessions: HashMap::new(),
+            pinned: HashMap::new(),
+            scalars: HashMap::new(),
             cached_bytes: 0,
             limit: DEFAULT_CACHE_BYTES,
             clock: 0,
@@ -120,27 +195,93 @@ impl CachedDevice {
     }
 
     /// Opens the CUDA device with the given ordinal, from 0, and keeps at most
-    /// `limit` bytes of constant matrices.
+    /// `limit` bytes of constants.
     pub fn with_limit(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
         Ok(Self {
             device: Device::with_ordinal(ordinal)?,
-            matrices: HashMap::new(),
+            entries: HashMap::new(),
+            sessions: HashMap::new(),
+            pinned: HashMap::new(),
+            scalars: HashMap::new(),
             cached_bytes: 0,
             limit,
             clock: 0,
         })
     }
 
-    /// Device bytes of the constant matrices kept now.
+    /// Device bytes of the constants kept now.
     pub fn cached_bytes(&self) -> usize {
         self.cached_bytes
+    }
+
+    /// Drops the least recently used constants until `bytes` more fit in the limit.
+    fn make_room(&mut self, bytes: usize) {
+        while self.cached_bytes + bytes > self.limit {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else { break };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.cached_bytes -= entry.bytes;
+            }
+        }
+    }
+
+    /// Keeps `buffer` as the constant `key`, which must not be kept yet.
+    fn insert(&mut self, key: (Kind, CacheKey), buffer: Cached, bytes: usize) {
+        self.cached_bytes += bytes;
+        self.entries.insert(
+            key,
+            CachedEntry {
+                buffer,
+                bytes,
+                last_use: self.clock,
+            },
+        );
+    }
+
+    /// The value of a constant input, uploaded once per cache_key.
+    pub(crate) fn cached_value(
+        &mut self,
+        cache_key: &[u8; 16],
+        batch: &TensorBatch<'_>,
+    ) -> Result<DevValue, TensorError> {
+        let key = (
+            Kind::Value,
+            (*cache_key, batch.descriptor.clone(), batch.data.byte_len()),
+        );
+        self.clock += 1;
+        if !self.entries.contains_key(&key) {
+            let value = self.device.upload_batch(batch)?;
+            let bytes = value.byte_len()?;
+            if bytes > self.limit {
+                // Too large to keep: the value is used once and dropped.
+                return Ok(value);
+            }
+            self.make_room(bytes);
+            self.insert(key.clone(), Cached::Value(value), bytes);
+        }
+        let entry = self
+            .entries
+            .get_mut(&key)
+            .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a value"))?;
+        entry.last_use = self.clock;
+        match &entry.buffer {
+            Cached::Value(value) => Ok(value.clone()),
+            Cached::Matrix(_) => Err(error(
+                ErrorCode::Internal,
+                "the cache holds a matrix, not a value",
+            )),
+        }
     }
 }
 
 impl MatmulAccelerator for CachedDevice {
     fn forget(&mut self, identity: &[u8; 16]) {
         let cached_bytes = &mut self.cached_bytes;
-        self.matrices.retain(|(id, _, _), entry| {
+        self.entries.retain(|(_, (id, _, _)), entry| {
             if id != identity {
                 return true;
             }
@@ -158,9 +299,12 @@ impl MatmulAccelerator for CachedDevice {
     ) -> Result<bool, TensorError> {
         // Equal cache_keys name equal contents, and the descriptor and size
         // are part of the key, so a mismatched reuse cannot happen.
-        let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
+        let key = (
+            Kind::Matrix,
+            (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len()),
+        );
         self.clock += 1;
-        if !self.matrices.contains_key(&key) {
+        if !self.entries.contains_key(&key) {
             let bytes = rhs.data.byte_len();
             if bytes > self.limit {
                 // Too large to keep: compute with a matrix that is dropped.
@@ -168,34 +312,22 @@ impl MatmulAccelerator for CachedDevice {
                 self.device.matmul(lhs, &matrix, output)?;
                 return Ok(true);
             }
-            while self.cached_bytes + bytes > self.limit {
-                let oldest = self
-                    .matrices
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_use)
-                    .map(|(key, _)| key.clone());
-                let Some(oldest) = oldest else { break };
-                if let Some(entry) = self.matrices.remove(&oldest) {
-                    self.cached_bytes -= entry.bytes;
-                }
-            }
+            self.make_room(bytes);
             let matrix = self.device.upload(rhs)?;
-            self.cached_bytes += bytes;
-            self.matrices.insert(
-                key.clone(),
-                CachedMatrix {
-                    matrix,
-                    bytes,
-                    last_use: 0,
-                },
-            );
+            self.insert(key.clone(), Cached::Matrix(matrix), bytes);
         }
         let entry = self
-            .matrices
+            .entries
             .get_mut(&key)
             .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a matrix"))?;
         entry.last_use = self.clock;
-        self.device.matmul(lhs, &entry.matrix, output)?;
+        let Cached::Matrix(matrix) = &entry.buffer else {
+            return Err(error(
+                ErrorCode::Internal,
+                "the cache holds a value, not a matrix",
+            ));
+        };
+        self.device.matmul(lhs, matrix, output)?;
         Ok(true)
     }
 }
@@ -274,11 +406,17 @@ impl Device {
             ));
         }
         let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
+        // SAFETY: every operation of the device is on this one stream, so the
+        // values need no events to order them against other streams.
+        unsafe { context.disable_event_tracking() };
         let stream = match external_stream {
             // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
             // and outlives the device.
             Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
-            None => context.default_stream(),
+            // Not the default stream, which cannot be captured in a graph.
+            None => context
+                .new_stream()
+                .map_err(|e| driver_error("create a stream", &e))?,
         };
         if PTX.is_empty() {
             return Err(error(
@@ -296,11 +434,37 @@ impl Device {
         };
         Ok(Self {
             stream,
+            pool: RefCell::new(Vec::new()),
+            capturing: std::cell::Cell::new(false),
             kernel_f32: function("matmul_f32")?,
             kernel_f64: function("matmul_f64")?,
             quantize: function("quantize")?,
+            quantize_group: function("quantize_group")?,
             kernel_i8: function("matmul_i8")?,
             kernel_q8: function("matmul_q8")?,
+            binary_f32: function("binary_f32")?,
+            unary_f32: function("unary_f32")?,
+            fill_f32: function("fill_f32")?,
+            reduce_sum_f32: function("reduce_sum_f32")?,
+            softmax_f32: function("softmax_f32")?,
+            rms_norm_f32: function("rms_norm_f32")?,
+            silu_mul_f32: function("silu_mul_f32")?,
+            rope_f32: function("rope_f32")?,
+            attention_f32: function("attention_f32")?,
+            softmax_partial_f32: function("softmax_partial_f32")?,
+            softmax_merge_f32: function("softmax_merge_f32")?,
+            slice_bytes: function("slice_bytes")?,
+            transpose_bytes: function("transpose_bytes")?,
+            concat_bytes: function("concat_bytes")?,
+            gather_bytes: function("gather_bytes")?,
+            dequantize_i8: function("dequantize_i8")?,
+            top_k_f32: function("top_k_f32")?,
+            top1_f32: function("top1_f32")?,
+            top_k_small: function("top_k_small")?,
+            matmul_nd_f32: function("matmul_nd_f32")?,
+            matmul_nd_quant: function("matmul_nd_quant")?,
+            dequantize_q8: function("dequantize_q8")?,
+            copy_rows_f32: function("copy_rows_f32")?,
         })
     }
 

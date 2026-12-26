@@ -18,8 +18,8 @@ use std::fs;
 use std::time::Instant;
 
 use tensor_engine_core::{
-    BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
-    TensorError,
+    BufferView, DType, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{
     BinaryOp::{Add, Mul},
@@ -33,7 +33,9 @@ type Result<T, E = TensorError> = std::result::Result<T, E>;
 
 struct Weight {
     name: String,
+    /// In blocks of `Q8Block` if `q8`, else in `f32` values.
     position: usize,
+    q8: bool,
     shape: Vec<usize>,
 }
 
@@ -41,6 +43,7 @@ struct Model {
     parameters: HashMap<String, f64>,
     weights: Vec<Weight>,
     data: Vec<f32>,
+    blocks: Vec<Q8Block>,
 }
 
 impl Model {
@@ -55,7 +58,8 @@ impl Model {
                 weights.push(Weight {
                     name: words[1].to_owned(),
                     position: words[2].parse()?,
-                    shape: words[3..]
+                    q8: words[3] == "q8",
+                    shape: words[4..]
                         .iter()
                         .map(|dim| dim.parse())
                         .collect::<Result<_, _>>()?,
@@ -69,10 +73,18 @@ impl Model {
             .iter()
             .map(|&x| f32::from_le_bytes(x))
             .collect();
+        let blocks = fs::read(format!("{directory}/weights_q8.bin"))?
+            .chunks_exact(34)
+            .map(|c| Q8Block {
+                scale: [c[0], c[1]],
+                values: std::array::from_fn(|i| c[2 + i] as i8),
+            })
+            .collect();
         Ok(Self {
             parameters,
             weights,
             data,
+            blocks,
         })
     }
 
@@ -263,7 +275,11 @@ fn build(model: &Model) -> Result<Graph> {
         .iter()
         .map(|weight| {
             let ty = TensorType {
-                dtype: DType::Float32,
+                dtype: if weight.q8 {
+                    DType::Q8_0
+                } else {
+                    DType::Float32
+                },
                 shape: ShapeConstraint::Fixed(weight.shape.clone()),
             };
             (weight.name.as_str(), graph.input(ty, Cardinality::Shared))
@@ -373,8 +389,13 @@ fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(
         .iter()
         .map(|weight| {
             let len = weight.shape.iter().product::<usize>();
-            let data = &model.data[weight.position..][..len];
-            input(&weight.shape, DType::Float32, BufferView::from_slice(data))
+            if weight.q8 {
+                let blocks = &model.blocks[weight.position..][..len / 32];
+                input(&weight.shape, DType::Q8_0, BufferView::from_slice(blocks))
+            } else {
+                let data = &model.data[weight.position..][..len];
+                input(&weight.shape, DType::Float32, BufferView::from_slice(data))
+            }
         })
         .collect();
     inputs.extend([

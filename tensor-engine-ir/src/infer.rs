@@ -99,6 +99,33 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
         | Node::Softmax { .. }
         | Node::TopKValues { .. } => float(operands[0]),
         Node::TopKIndices { .. } => float(operands[0]).map(|_| DType::UInt32),
+        Node::SoftmaxWeightedSum { .. } | Node::Attention { .. } => {
+            if operands.is_empty() || operands.iter().any(|dtype| *dtype != operands[0]) {
+                return Err(TensorError::new(
+                    ErrorCode::DTypeMismatch,
+                    format!("{node:?} of {operands:?}"),
+                ));
+            }
+            float(operands[0])
+        }
+        Node::Rope { .. } => {
+            if operands[1] != DType::Float32 || operands[2] != DType::Float32 {
+                return Err(TensorError::new(
+                    ErrorCode::DTypeMismatch,
+                    format!("{node:?} of {operands:?}"),
+                ));
+            }
+            float(operands[0])
+        }
+        Node::RmsNorm { .. } | Node::SiluMul { .. } => {
+            if operands.len() != 2 || operands[0] != operands[1] {
+                return Err(TensorError::new(
+                    ErrorCode::DTypeMismatch,
+                    format!("{node:?} of {operands:?}"),
+                ));
+            }
+            float(operands[0])
+        }
         Node::Slice { .. } | Node::Reshape { .. } | Node::Transpose { .. } => plain(operands[0]),
         Node::Dequantize { .. } => match operands[0] {
             DType::Int8 | DType::Q8_0 => Ok(DType::Float32),
@@ -156,6 +183,83 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
             [] => Err(mismatch()),
             shape => Ok(shape.to_vec()),
         },
+        Node::RmsNorm { .. } => {
+            let (x, w) = (operands[0], operands[1]);
+            match (x.last(), w) {
+                (Some(last), [w]) if last == w => Ok(x.to_vec()),
+                _ => Err(mismatch()),
+            }
+        }
+        Node::Rope { .. } => {
+            let x = operands[0];
+            let angles = [x.len().checked_sub(2).map(|i| x[i]), x.last().copied()];
+            match (angles, operands[1], operands[2]) {
+                ([Some(tokens), Some(head)], [t, h, 1], [t2, h2, 1])
+                    if head > 0
+                        && head % 2 == 0
+                        && *t == tokens
+                        && *h == head / 2
+                        && t2 == t
+                        && h2 == h =>
+                {
+                    Ok(x.to_vec())
+                }
+                _ => Err(mismatch()),
+            }
+        }
+        Node::SiluMul { .. } => {
+            if operands[0] == operands[1] && !operands[0].is_empty() {
+                Ok(operands[0].to_vec())
+            } else {
+                Err(mismatch())
+            }
+        }
+        Node::Attention { .. } => {
+            let query = operands[0];
+            if query.len() != 4 || operands.len() < 4 || operands.len() % 2 != 0 {
+                return Err(mismatch());
+            }
+            let (kv_heads, groups, tokens, head) = (query[0], query[1], query[2], query[3]);
+            let mut positions = 0usize;
+            for pair in operands[2..].chunks_exact(2) {
+                match (pair[0], pair[1]) {
+                    (&[k0, len, k2], &[v0, vlen, v2])
+                        if k0 == kv_heads
+                            && v0 == kv_heads
+                            && k2 == head
+                            && v2 == head
+                            && vlen == len =>
+                    {
+                        positions += len;
+                    }
+                    _ => return Err(mismatch()),
+                }
+            }
+            match operands[1] {
+                [t, p] if *t == tokens && *p == positions && groups > 0 => Ok(query.to_vec()),
+                _ => Err(mismatch()),
+            }
+        }
+        Node::SoftmaxWeightedSum { .. } => {
+            if operands.is_empty() {
+                return Err(mismatch());
+            }
+            let mut width = None;
+            for pair in operands.chunks_exact(2) {
+                let n = match pair[0] {
+                    [n] => *n,
+                    _ => return Err(mismatch()),
+                };
+                let c = match pair[1] {
+                    [rows, c] if *rows == n => *c,
+                    _ => return Err(mismatch()),
+                };
+                if *width.get_or_insert(c) != c {
+                    return Err(mismatch());
+                }
+            }
+            Ok(vec![width.ok_or_else(mismatch)?])
+        }
         Node::Concat { axis, .. } => {
             let (lhs, rhs) = (operands[0], operands[1]);
             let same = lhs.len() == rhs.len()

@@ -65,6 +65,37 @@ pub enum Node {
     Softmax {
         input: ValueId,
     },
+    /// RMS normalization along the last axis, times `weight` of shape `[last]`:
+    /// `input / sqrt(mean(input * input) + epsilon) * weight`.
+    RmsNorm {
+        input: ValueId,
+        weight: ValueId,
+        epsilon: f64,
+    },
+    /// `silu(gate) * up`, elementwise: `gate / (1 + exp(-gate)) * up`.
+    SiluMul {
+        gate: ValueId,
+        up: ValueId,
+    },
+    /// Attention of `query`, `[kv_heads, groups, tokens, head]`, to the keys and values
+    /// of blocks, each `[kv_heads, len, head]`, taken in order over the positions. The
+    /// scores are the dot products of the query with the keys plus `mask`, of shape
+    /// `[tokens, positions]`; the output is their softmax-weighted sum of the values,
+    /// of the shape of `query`. The query is not scaled.
+    Attention {
+        query: ValueId,
+        mask: ValueId,
+        blocks: Vec<(ValueId, ValueId)>,
+    },
+    /// Rotary embedding of adjacent pairs along the last axis. The input is
+    /// `[..., tokens, head]`, and `cos` and `sin` are `[tokens, head / 2, 1]`,
+    /// shared by all rows. Pair `i` of token `t` becomes
+    /// `(a * cos - b * sin, b * cos + a * sin)` for `(a, b)` the pair.
+    Rope {
+        input: ValueId,
+        cos: ValueId,
+        sin: ValueId,
+    },
     Concat {
         lhs: ValueId,
         rhs: ValueId,
@@ -106,16 +137,24 @@ pub enum Node {
         input: ValueId,
         k: usize,
     },
+    /// Softmax-weighted sums over blocks of rows, as one row of shape `[c]`.
+    /// Block `i` is the pair `(scores, values)`: scores of shape `[n]` and
+    /// values of shape `[n, c]`. Each block is reduced on its own, and the
+    /// results are combined with log-sum-exp, so the order of the blocks does
+    /// not matter.
+    SoftmaxWeightedSum {
+        blocks: Vec<(ValueId, ValueId)>,
+    },
 }
 
 impl Node {
     pub fn operands(&self) -> impl Iterator<Item = ValueId> {
-        let (first, second) = match *self {
-            Node::Input { .. } | Node::Scalar { .. } => (None, None),
+        let operands: Vec<ValueId> = match self {
+            Node::Input { .. } | Node::Scalar { .. } => Vec::new(),
             Node::MatMul { lhs, rhs }
             | Node::Binary { lhs, rhs, .. }
-            | Node::Concat { lhs, rhs, .. } => (Some(lhs), Some(rhs)),
-            Node::Gather { input, indices, .. } => (Some(input), Some(indices)),
+            | Node::Concat { lhs, rhs, .. } => vec![*lhs, *rhs],
+            Node::Gather { input, indices, .. } => vec![*input, *indices],
             Node::Unary { input, .. }
             | Node::ReduceSum { input, .. }
             | Node::Softmax { input }
@@ -124,8 +163,24 @@ impl Node {
             | Node::Transpose { input, .. }
             | Node::Dequantize { input }
             | Node::TopKValues { input, .. }
-            | Node::TopKIndices { input, .. } => (Some(input), None),
+            | Node::TopKIndices { input, .. } => vec![*input],
+            Node::RmsNorm { input, weight, .. } => vec![*input, *weight],
+            Node::SiluMul { gate, up } => vec![*gate, *up],
+            Node::Rope { input, cos, sin } => vec![*input, *cos, *sin],
+            Node::Attention {
+                query,
+                mask,
+                blocks,
+            } => {
+                let mut operands = vec![*query, *mask];
+                operands.extend(blocks.iter().flat_map(|&(keys, values)| [keys, values]));
+                operands
+            }
+            Node::SoftmaxWeightedSum { blocks } => blocks
+                .iter()
+                .flat_map(|&(scores, values)| [scores, values])
+                .collect(),
         };
-        first.into_iter().chain(second)
+        operands.into_iter()
     }
 }

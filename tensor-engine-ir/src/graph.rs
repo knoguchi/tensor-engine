@@ -26,6 +26,7 @@ struct Value {
 pub struct GraphBuilder {
     values: Vec<Value>,
     inputs: Vec<ValueId>,
+    states: Vec<(ValueId, ValueId)>,
 }
 
 impl GraphBuilder {
@@ -71,6 +72,49 @@ impl GraphBuilder {
 
     pub fn softmax(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
         self.operator(Node::Softmax { input })
+    }
+
+    /// RMS normalization along the last axis, see [`Node::RmsNorm`].
+    pub fn rms_norm(
+        &mut self,
+        input: ValueId,
+        weight: ValueId,
+        epsilon: f64,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::RmsNorm {
+            input,
+            weight,
+            epsilon,
+        })
+    }
+
+    /// Attention over blocks, see [`Node::Attention`].
+    pub fn attention(
+        &mut self,
+        query: ValueId,
+        mask: ValueId,
+        blocks: impl Into<Vec<(ValueId, ValueId)>>,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Attention {
+            query,
+            mask,
+            blocks: blocks.into(),
+        })
+    }
+
+    /// Rotary embedding, see [`Node::Rope`].
+    pub fn rope(
+        &mut self,
+        input: ValueId,
+        cos: ValueId,
+        sin: ValueId,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Rope { input, cos, sin })
+    }
+
+    /// `silu(gate) * up`, see [`Node::SiluMul`].
+    pub fn silu_mul(&mut self, gate: ValueId, up: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::SiluMul { gate, up })
     }
 
     pub fn concat(
@@ -140,6 +184,45 @@ impl GraphBuilder {
         self.operator(Node::TopKIndices { input, k })
     }
 
+    /// Softmax-weighted sums over blocks, see [`Node::SoftmaxWeightedSum`].
+    pub fn softmax_weighted_sum(
+        &mut self,
+        blocks: impl Into<Vec<(ValueId, ValueId)>>,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::SoftmaxWeightedSum {
+            blocks: blocks.into(),
+        })
+    }
+
+    /// Declares that, after each run, the state of input `input` becomes the
+    /// value `value`. The device keeps that state between runs of one session,
+    /// so it is not copied to the host. `input` must be an input, and `value`
+    /// an operator result of the same element type and rank.
+    pub fn state(&mut self, input: ValueId, value: ValueId) -> Result<(), TensorError> {
+        let input_ty = &self.get(input)?.ty;
+        let value_ty = &self.get(value)?.ty;
+        if !self.inputs.contains(&input) {
+            return Err(TensorError::new(
+                ErrorCode::InvalidGraph,
+                "a state must update an input",
+            ));
+        }
+        if matches!(self.get(value)?.node, Node::Input { .. }) {
+            return Err(TensorError::new(
+                ErrorCode::InvalidGraph,
+                "a state must be an operator result",
+            ));
+        }
+        if input_ty.dtype != value_ty.dtype {
+            return Err(TensorError::new(
+                ErrorCode::InvalidGraph,
+                "a state keeps the element type of its input",
+            ));
+        }
+        self.states.push((input, value));
+        Ok(())
+    }
+
     /// Completes the graph. Outputs must be operator results.
     pub fn finish(self, outputs: impl Into<Vec<ValueId>>) -> Result<Graph, TensorError> {
         let outputs = outputs.into();
@@ -164,6 +247,9 @@ impl GraphBuilder {
             }
         }
         let mut required = vec![false; self.values.len()];
+        for &(_, value) in &self.states {
+            required[value.0] = true;
+        }
         for &output in &outputs {
             if let Node::Input { index } = self.get(output)?.node {
                 return Err(TensorError::new(
@@ -188,6 +274,7 @@ impl GraphBuilder {
             inputs: self.inputs,
             required,
             outputs,
+            states: self.states,
         })
     }
 
@@ -242,6 +329,7 @@ pub struct Graph {
     inputs: Vec<ValueId>,
     required: Vec<bool>,
     outputs: Vec<ValueId>,
+    states: Vec<(ValueId, ValueId)>,
 }
 
 impl Graph {
@@ -256,6 +344,11 @@ impl Graph {
     /// Input values in binding order.
     pub fn inputs(&self) -> &[ValueId] {
         &self.inputs
+    }
+
+    /// The state updates: input, then the value that replaces its state.
+    pub fn states(&self) -> &[(ValueId, ValueId)] {
+        &self.states
     }
 
     pub fn outputs(&self) -> &[ValueId] {

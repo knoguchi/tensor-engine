@@ -343,6 +343,26 @@ impl State<'_, '_> {
             }
             Node::ReduceSum { input, axis } => ops::reduce_sum(&get(input)?, axis, output),
             Node::Softmax { input } => ops::softmax(&get(input)?, output),
+            Node::RmsNorm {
+                input,
+                weight,
+                epsilon,
+            } => ops::rms_norm(&get(input)?, &get(weight)?, epsilon, output),
+            Node::SiluMul { gate, up } => ops::silu_mul(&get(gate)?, &get(up)?, output),
+            Node::Rope { input, cos, sin } => {
+                ops::rope(&get(input)?, &get(cos)?, &get(sin)?, output)
+            }
+            Node::Attention {
+                query,
+                mask,
+                ref blocks,
+            } => {
+                let pairs = blocks
+                    .iter()
+                    .map(|&(keys, values)| Ok((get(keys)?, get(values)?)))
+                    .collect::<Result<Vec<_>, TensorError>>()?;
+                ops::attention(&get(query)?, &get(mask)?, &pairs, output)
+            }
             Node::Concat { lhs, rhs, axis } => ops::concat(&get(lhs)?, &get(rhs)?, axis, output),
             Node::Slice {
                 input, axis, start, ..
@@ -359,6 +379,13 @@ impl State<'_, '_> {
             Node::Dequantize { input } => ops::dequantize(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
+            Node::SoftmaxWeightedSum { ref blocks } => {
+                let pairs = blocks
+                    .iter()
+                    .map(|&(scores, values)| Ok((get(scores)?, get(values)?)))
+                    .collect::<Result<Vec<_>, TensorError>>()?;
+                ops::softmax_weighted_sum(&pairs, output)
+            }
             _ => Err(internal(id, "is not computed by the backend")),
         }
     }
@@ -402,7 +429,7 @@ impl State<'_, '_> {
 }
 
 /// Returns the row count.
-fn check_outputs(
+pub fn check_outputs(
     graph: &ResolvedGraph<'_>,
     outputs: &[TensorBatchOutput<'_>],
 ) -> Result<usize, TensorError> {
@@ -442,7 +469,7 @@ fn check_outputs(
     Ok(rows)
 }
 
-fn check_inputs(
+pub fn check_inputs(
     graph: &ResolvedGraph<'_>,
     inputs: &[TensorBatch<'_>],
     rows: usize,

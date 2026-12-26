@@ -373,10 +373,18 @@ pub unsafe extern "C" fn te_model_execute(
         let mut device = crate::DEVICE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let accelerator = device
-            .as_mut()
-            .map(|device| device as &mut dyn tensor_engine_core::MatmulAccelerator);
-        execute_with(&resolved, &bound, &cache_keys, &mut outputs, accelerator)
+        // With a device, the whole graph runs on it. Without one, the CPU does.
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let result = match device.as_mut() {
+            Some(device) => device.execute(&resolved, &bound, &cache_keys, &mut outputs),
+            None => execute_with(&resolved, &bound, &cache_keys, &mut outputs, None),
+        };
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let result = {
+            let _ = &mut device;
+            execute_with(&resolved, &bound, &cache_keys, &mut outputs, None)
+        };
+        result
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
