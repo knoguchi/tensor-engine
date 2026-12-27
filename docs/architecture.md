@@ -24,17 +24,31 @@ intermediate results, multiple outputs, or matrix products with leading dimensio
 Consider a classifier with two input rows. Each row has three features. Both
 rows use the same weight matrix and bias.
 
-```text
-features [3]    weights [3, 2]
-         \       /
-          matmul      bias [2]
-               \      /
-               add → scores [2]
-                   /       \
-             softmax       top_k_indices(1)
-                |                 |
-          Float32 [2]         UInt32 [1]
-```
+```mermaid
+flowchart TD
+    features["features [3]"]
+    weights["weights [3, 2]"]
+    bias["bias [2]"]
+
+    matmul("matmul")
+    add("add")
+    softmax("softmax")
+    topk("top_k_indices 1")
+
+    scores["scores [2]"]
+    out_prob["Float32 [2]"]
+    out_idx["UInt32 [1]"]
+
+    features --> matmul
+    weights --> matmul
+    matmul --> add
+    bias --> add
+    add --> scores
+    scores --> softmax
+    scores --> topk
+    softmax --> out_prob
+    topk --> out_idx
+```    
 
 1. **Describe one row.** The host declares `features` as a per-row input and
    `weights` and `bias` as shared. The graph has no database row count.
