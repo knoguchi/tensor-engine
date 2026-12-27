@@ -91,7 +91,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         book = Path(directory)
         for name in ("book.toml", "mermaid.min.js", "mermaid-init.js"):
-            shutil.copy2(DOCS_DIR / name, book / name)
+            shutil.copy2(DOCS / name, book / name)
         stage(book / "src")
         subprocess.run(["mdbook", "build", book, "--dest-dir", OUTPUT], check=True)
     check()
