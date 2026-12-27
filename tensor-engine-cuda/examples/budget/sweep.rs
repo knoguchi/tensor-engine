@@ -8,54 +8,15 @@ use tensor_engine_ir::{
     BinaryOp::{Add, Mul},
     Cardinality, GraphBuilder, ShapeConstraint, TensorType,
 };
-use tensor_engine_runtime::{Device, DeviceOp, execute, execute_on};
+use tensor_engine_runtime::{execute, execute_on};
+
+#[path = "../common/meter.rs"]
+mod meter;
+use meter::{Counts, Meter};
 
 const WIDTH: usize = 1024;
 const WARMUP: usize = 5;
 const SAMPLES: usize = 31;
-
-#[derive(Default)]
-struct Counts {
-    uploads: usize,
-    downloads: usize,
-    h2d: usize,
-    d2h: usize,
-    kernels: usize,
-}
-
-struct Meter {
-    gpu: Cuda,
-    counts: Counts,
-}
-
-impl Device for Meter {
-    type Buffer = <Cuda as Device>::Buffer;
-
-    fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        self.gpu.workspace(op)
-    }
-
-    fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError> {
-        self.counts.uploads += 1;
-        self.counts.h2d += data.byte_len();
-        Device::upload(&mut self.gpu, data)
-    }
-
-    fn download(&mut self, buffer: &Self::Buffer, data: &mut [u8]) -> Result<(), TensorError> {
-        self.counts.downloads += 1;
-        self.counts.d2h += data.len();
-        self.gpu.download(buffer, data)
-    }
-
-    fn compute(
-        &mut self,
-        op: &DeviceOp<'_>,
-        inputs: &[&Self::Buffer],
-    ) -> Result<Self::Buffer, TensorError> {
-        self.counts.kernels += 1;
-        self.gpu.compute(op, inputs)
-    }
-}
 
 pub fn run() -> Result<(), TensorError> {
     let mut meter = Meter {
