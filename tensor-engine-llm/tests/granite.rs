@@ -1,0 +1,60 @@
+use tensor_engine_ir::Graph;
+use tensor_engine_llm::Granite;
+
+// Two layers, two query heads sharing one KV head, two experts and eight tokens.
+const MODEL: &str = include_str!("tiny.txt");
+
+fn weights() -> Vec<u8> {
+    let mut state = 8u32;
+    (0..452)
+        .flat_map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 24) as f32 / 128.0 - 1.0).to_le_bytes()
+        })
+        .collect()
+}
+
+#[test]
+fn portable_graph_and_independent_sequences_match_the_original_example() {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let text = model.graph().to_string();
+    assert_eq!(text.parse::<Graph>().unwrap().to_string(), text);
+
+    // Predictions from the pre-split Granite example at 5b1ffef.
+    let mut a = model.session();
+    let mut b = model.session();
+    let mut x = a.step(&[0, 2, 6]).unwrap();
+    let mut y = b.step(&[2, 1]).unwrap();
+    assert_eq!((x, y), (3, 6));
+    for pair in [(6, 4), (3, 6), (6, 4), (4, 6), (6, 4)] {
+        x = a.step(&[x]).unwrap();
+        y = b.step(&[y]).unwrap();
+        assert_eq!((x, y), pair);
+    }
+    assert_eq!((a.tokens(), b.tokens()), (8, 7));
+}
+
+#[test]
+fn failed_steps_leave_the_sequence_unchanged() {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let mut session = model.session();
+    session.step(&[0, 2]).unwrap();
+    assert!(session.step(&[]).is_err());
+    assert!(session.step(&[8]).is_err());
+    assert_eq!(session.tokens(), 2);
+    assert_eq!(session.step(&[6]).unwrap(), 3);
+}
+
+#[test]
+fn reject_missing_or_inconsistent_weights_before_execution() {
+    let data = weights();
+    assert!(Granite::read(MODEL, &data[..data.len() - 1]).is_err());
+    for bad in [
+        MODEL.replace("heads 2", "heads 0"),
+        MODEL.replace("blk.0.attn_q", "blk.0.missing"),
+        MODEL.replace("weight 32 4", "weight 31 4"),
+        MODEL.replace("weight 40 4 4", "weight 40 2 8"),
+    ] {
+        assert!(Granite::read(&bad, data.as_slice()).is_err());
+    }
+}

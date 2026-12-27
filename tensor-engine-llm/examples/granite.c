@@ -1,11 +1,11 @@
 /*
  * Runs a Granite MoE language model through the C ABI.
  *
- * The directory is the one that tensor-engine-runtime/examples/granite/export.py
+ * The directory is the one that tensor-engine-llm/examples/granite/export.py
  * wrote and to which the Rust example of the same name added `graph.txt`:
  *
  *   cargo build --release
- *   cc -O2 -I tensor-engine/include tensor-engine/examples/granite.c \
+ *   cc -O2 -I tensor-engine/include tensor-engine-llm/examples/granite.c \
  *      target/release/libtensor_engine.a -lpthread -ldl -lm -o granite
  *   ./granite model 40 1318 18926 432 971
  *

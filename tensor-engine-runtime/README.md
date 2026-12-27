@@ -92,8 +92,6 @@ If execution fails, discard all outputs.
 - The memory of intermediate results is reused.
 - Scratch storage is released after each call. State such as a KV cache is an input and an output.
 
-The [Granite example](https://github.com/knoguchi/tensor-engine/blob/main/tensor-engine-runtime/examples/granite/main.rs) runs a complete language model.
-
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)

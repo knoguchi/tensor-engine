@@ -1,0 +1,33 @@
+parameter layers 2
+parameter embedding 4
+parameter heads 2
+parameter kv_heads 1
+parameter experts_used 2
+parameter rope_base 10000
+parameter rms_epsilon 1e-05
+parameter attention_scale 0.7
+parameter embedding_scale 1
+parameter residual_scale 0.8
+parameter logit_scale 1
+tensor token_embd.weight 0 4 8
+tensor output_norm.weight 32 4
+tensor blk.0.attn_norm.weight 36 4
+tensor blk.0.attn_q.weight 40 4 4
+tensor blk.0.attn_k.weight 56 4 2
+tensor blk.0.attn_v.weight 64 4 2
+tensor blk.0.attn_output.weight 72 4 4
+tensor blk.0.ffn_norm.weight 88 4
+tensor blk.0.ffn_gate_inp.weight 92 4 2
+tensor blk.0.ffn_gate_exps.weight 100 2 4 6
+tensor blk.0.ffn_up_exps.weight 148 2 4 6
+tensor blk.0.ffn_down_exps.weight 196 2 6 4
+tensor blk.1.attn_norm.weight 244 4
+tensor blk.1.attn_q.weight 248 4 4
+tensor blk.1.attn_k.weight 264 4 2
+tensor blk.1.attn_v.weight 272 4 2
+tensor blk.1.attn_output.weight 280 4 4
+tensor blk.1.ffn_norm.weight 296 4
+tensor blk.1.ffn_gate_inp.weight 300 4 2
+tensor blk.1.ffn_gate_exps.weight 308 2 4 6
+tensor blk.1.ffn_up_exps.weight 356 2 4 6
+tensor blk.1.ffn_down_exps.weight 404 2 6 4

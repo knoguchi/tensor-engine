@@ -6,6 +6,7 @@ members = [
     "tensor-engine-cpu",
     "tensor-engine-metal",
     "tensor-engine-runtime",
+    "tensor-engine-llm",
     "tensor-engine-cuda",
     "tensor-engine",
 ]
