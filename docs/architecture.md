@@ -26,28 +26,18 @@ rows use the same weight matrix and bias.
 
 ```mermaid
 flowchart TD
-    features["features [3]"]
-    weights["weights [3, 2]"]
-    bias["bias [2]"]
+    features["features [3]"] --> matmul["matmul"]
+    weights["weights [3, 2]"] --> matmul
 
-    matmul("matmul")
-    add("add")
-    softmax("softmax")
-    topk("top_k_indices 1")
+    matmul --> add["add"]
+    bias["bias [2]"] --> add
 
-    scores["scores [2]"]
-    out_prob["Float32 [2]"]
-    out_idx["UInt32 [1]"]
+    add --> scores["scores [2]"]
+    scores --> softmax["softmax"]
+    scores --> topk["top_k_indices 1"]
 
-    features --> matmul
-    weights --> matmul
-    matmul --> add
-    bias --> add
-    add --> scores
-    scores --> softmax
-    scores --> topk
-    softmax --> out_prob
-    topk --> out_idx
+    softmax --> out_prob["Float32 [2]"]
+    topk --> out_idx["UInt32 [1]"]
 ```    
 
 1. **Describe one row.** The host declares `features` as a per-row input and
