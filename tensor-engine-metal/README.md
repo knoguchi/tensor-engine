@@ -3,10 +3,8 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine-metal.svg)](https://crates.io/crates/tensor-engine-metal)
 [![docs.rs](https://docs.rs/tensor-engine-metal/badge.svg)](https://docs.rs/tensor-engine-metal)
 
-Multiply batches of vectors and matrices on the GPU with Metal: `Float32`, `Int8` or `Q8_0` weights. Only macOS
-has this backend. On other systems the crate compiles to nothing.
-
-Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
+Run matrix products and graph operations on a Metal device on macOS.
+This crate exposes its device API only on that platform.
 
 Read the [crate documentation](https://docs.rs/tensor-engine-metal/) for the API.
 
@@ -53,28 +51,21 @@ fn main() -> Result<(), TensorError> {
 }
 ```
 
-## Behavior
+## Device memory
 
-- The weight matrix stays in device memory until the `DeviceMatrix` is dropped.
-  Each call copies the left operand to the device, waits for the GPU and copies the result back.
-- Results match `tensor_engine_cpu::matmul` up to the rounding error of the sum. The GPU may
-  combine operations differently, so the results are not bit-identical.
-- Supported operands: `Float32` times `Float32`, `Int8` or `Q8_0`. Apple GPUs have no double precision,
-  so `Float64` is not supported. Other operators run on the CPU.
+Keep the `DeviceMatrix` alive to reuse its weights. Each `Device::matmul`
+call uploads the left operand, waits for the GPU and returns the result to
+host memory. Floating-point sums can differ slightly from CPU results.
 
-## License
-
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+Use `Float32` with `Float32`, `Int8` or `Q8_0` weights. Metal does not
+support `Float64` matrix products.
 
 ## Graph execution
 
-Pass a mutable `Device` and a byte budget to `tensor_engine_runtime::execute_on`.
-Supported dense Float32 operations include vector or matrix products with a
-constant right matrix, scalar constants, Add, Mul, Exp, Sqrt and Reciprocal.
-Elementwise inputs may repeat a contiguous suffix of the output shape,
-including a scalar or bias vector. Unsupported layouts run on the CPU.
-The graph path uses separate per-call buffers and waits for each operation.
-Intermediate results stay on the device until a host reader or eviction needs them.
+Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
+manages separate buffers for each call. See the [backend guide](https://knoguchi.github.io/tensor-engine/docs/backends.html)
+for supported graph operations and hardware tests.
 
-Run the hardware comparison from the workspace root with
-`cargo test --locked -p tensor-engine --test gpu_graph`.
+## License
+
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

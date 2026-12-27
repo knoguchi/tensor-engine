@@ -1,7 +1,7 @@
 # Memory management
 
 The caller owns all input and output buffers. The runtime borrows them for
-one synchronous call to `execute`. It allocates temporary storage for
+one synchronous call to `execute`, `execute_with` or `execute_on`. It allocates temporary storage for
 intermediate results and releases it before returning.
 
 ## Allocate for a batch

@@ -39,7 +39,7 @@ fn main() -> Result<(), TensorError> {
 }
 ```
 
-## Where the two scales go
+## Quantization scales
 
 For `Float32 × Int8` and `Float32 × Q8_0` the public result is `Float32`.
 Inside the kernel, both factors in each product are 8-bit integers.

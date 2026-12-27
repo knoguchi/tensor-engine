@@ -1,18 +1,18 @@
 //! Matrix multiplication on an NVIDIA GPU with CUDA. Only Linux has this
 //! backend; on other systems the crate is empty.
 //!
-//! A [`Device`] owns a CUDA context, a stream and the kernels, which nvcc
-//! compiles to PTX when the crate is built. [`Device::upload`] copies a constant right operand into device
-//! memory once. Each [`Device::matmul`] call copies the left operand to the
+//! A `Device` owns a CUDA context, a stream and the kernels, which nvcc
+//! compiles to PTX when the crate is built. `Device::upload` copies a constant right operand into device
+//! memory once. Each `Device::matmul` call copies the left operand to the
 //! device, runs the kernels, waits for the stream and copies the result back.
-//! The same [`DeviceMatrix`] can serve any number of calls.
+//! The same `DeviceMatrix` can serve any number of calls.
 //!
 //! The supported operands are the same as for `tensor_engine_cpu::matmul`:
 //! `Float32` times `Float32`, `Int8` or `Q8_0`, and `Float64` times `Float64`.
 //! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
 //!
-//! The CUDA driver is loaded when [`Device::new`] runs. Building the crate
+//! The CUDA driver is loaded when `Device::new` runs. Building the crate
 //! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
 //! from the CPU, so floating-point results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.

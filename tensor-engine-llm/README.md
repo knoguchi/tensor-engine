@@ -1,7 +1,7 @@
-# Tensor Engine LLM
+# tensor-engine-llm
 
-This workspace crate owns language model operations, Granite MoE graph
-construction and per-sequence KV caches. It depends on the core types, IR
+Build a Granite mixture-of-experts graph and manage a separate key-value
+(KV) cache for each sequence. The crate depends on the core types, IR
 and runtime. The generic crates do not depend on this crate.
 
 `Op::lower` expands RMS normalization, SiLU times up, rotary position
@@ -26,7 +26,7 @@ token IDs. The Rust example writes `model/graph.txt`. To run that graph in C
 with the same weights and prompt, follow the build instructions in
 [granite.c](examples/granite.c).
 
-## Use the library
+## Example
 
 ```rust
 use tensor_engine_llm::Granite;
@@ -47,3 +47,7 @@ sequence. An unsuccessful step leaves its previous state intact.
 Run `cargo test --locked -p tensor-engine-llm` for the small model tests.
 The [llama.cpp comparison](../benchmarks/granite/README.md) streams weights
 into memory and replays fixed tokens.
+
+## License
+
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

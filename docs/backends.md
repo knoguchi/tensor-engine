@@ -1,0 +1,66 @@
+# Choosing a backend
+
+Choose the execution API first. A device can support more operand types for
+a single matrix product than for a graph.
+
+| Task | Entry point | What stays on the GPU |
+| --- | --- | --- |
+| Run a CPU graph | `execute` | Nothing |
+| Run consecutive operations on one GPU | `execute_on` | Live tensors within this call, subject to the byte budget |
+| Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
+| Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
+
+## Direct matrix products
+
+| Left operand | Right operand | Result | [CPU](../tensor-engine-cpu/README.md) | [CUDA](../tensor-engine-cuda/README.md) (Linux, NVIDIA) | [Metal](../tensor-engine-metal/README.md) (macOS) |
+|---|---|---|:---:|:---:|:---:|
+| `Float32` | `Float32` | `Float32` | yes | yes | yes |
+| `Float32` | `Int8` | `Float32` | yes | yes | yes |
+| `Float32` | `Q8_0` | `Float32` | yes | yes | yes |
+| `Float64` | `Float64` | `Float64` | yes | yes | no |
+| `Int8` | `Int8` | | no | no | no |
+
+| Backend | Operating systems | Hardware | Tested on |
+|---|---|---|---|
+| CPU | Linux, macOS | x86-64 (AVX2, AVX-512, AVX-VNNI) and ARM64 (NEON), others portable | Linux x86-64 and ARM64 in CI, macOS locally |
+| CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda`; compile kernels with nvcc | Linux x86-64, GeForce RTX 4070 Ti SUPER |
+| Metal | macOS | GPU with Metal support | Apple M4 Pro |
+
+## Graph execution
+
+Start with the [Rust classifier](../tensor-engine-runtime/README.md#example).
+Pass a mutable CUDA or Metal device and a byte budget to `execute_on`.
+Both devices accept dense `Float32` scalar constants, vector or matrix
+products with a constant right matrix, and the elementwise operators
+`add`, `mul`, `exp`, `sqrt` and `reciprocal`. An elementwise input may
+repeat a contiguous suffix of the output shape, such as a bias vector.
+
+For example, the classifier can keep the product on the GPU for the bias
+addition. The CPU needs the scores for softmax, so the runtime copies them
+back. Empty tensors, nonzero view offsets and unsupported broadcasts also
+use the CPU. Each operation completes synchronously.
+
+When memory runs low, the runtime can evict a live tensor and upload it
+again on demand. If an operation cannot fit, the CPU runs it. A failed
+transfer or kernel ends the call. See the [placement rules](../tensor-engine-runtime/docs/memory-management.md#placement-on-one-device)
+for budget accounting and eviction order.
+
+## C and C++ callers
+
+Build with `cargo build --release -p tensor-engine --features cuda` on Linux.
+The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) selects the CUDA
+matrix accelerator. Other operations stay on the CPU. Use Rust for
+whole-graph placement or Metal.
+
+## Check a device
+
+The [hardware test](../tensor-engine/tests/gpu_graph.rs) compares results
+with the CPU and counts transfers. Run the command for your platform.
+
+```bash
+# Linux with CUDA
+cargo test --locked -p tensor-engine --features cuda --test gpu_graph -- --ignored
+
+# macOS with Metal
+cargo test --locked -p tensor-engine --test gpu_graph
+```

@@ -1,4 +1,4 @@
-# Granite CPU comparison
+# Comparing Granite with llama.cpp on CPU
 
 Run the Tensor Engine Granite example and libllama on one sequence with the
 same prompt and continuation. This measures the cost of evaluating the graph,
@@ -7,7 +7,7 @@ tokenization, model loading, weight conversion, graph construction and output
 printing. Tensor Engine resolves shapes and constructs its execution plan on
 each step, as in the example.
 
-## Running it
+## Run the benchmark
 
 Use a trusted, single-file **Granite 3.1 1B A400M Instruct Q8_0** GGUF with
 tied embeddings. The reference loader accepts F32 and Q8_0 tensors. Allow
@@ -29,7 +29,7 @@ model hash, toolchain, per-step nanoseconds, predictions and summary statistics.
 Run the summary tests without a model using
 `python3 -B -m unittest discover -s benchmarks/granite`.
 
-## Reading the numbers
+## Interpret the results
 
 - Use one CPU thread, F32 KV and no GPU offload. Flash attention is disabled
   in libllama. The two F32 paths expand the **same** quantized weights before

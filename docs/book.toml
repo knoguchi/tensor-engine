@@ -1,0 +1,15 @@
+[book]
+title = "Tensor Engine"
+description = "A guide to batched tensor computation in Rust, C and C++ on CPU, CUDA and Metal."
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/knoguchi/tensor-engine"
+site-url = "/tensor-engine/"
+
+[output.html.playground]
+runnable = false

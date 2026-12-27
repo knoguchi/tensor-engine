@@ -5,7 +5,7 @@ provides the SQL type and functions. This repository supplies the engine and
 its [C API](../tensor-engine/docs/c-api.md). Building the Rust workspace alone
 does not install SQL functions in a running server.
 
-## Check the integration
+## Verify the installation
 
 Use a build of the fork with Tensor Engine enabled. In a fresh ClickHouse
 session, try a product small enough to check by hand.
@@ -64,7 +64,7 @@ at one, so `data[1]` reads the first index. The graph numbers classes from zero.
 See the [graph language](../tensor-engine-ir/docs/graph-language.md) for the
 shape and type rules.
 
-## From rows to batches
+## Batch compatible rows
 
 A host adapter groups compatible input shapes into a batch, resolves output
 sizes, and passes column buffers to the engine. A constant input can be stored

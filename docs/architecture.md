@@ -2,7 +2,8 @@
 
 Tensor Engine runs dense tensor computations over batches of rows. A host such as
 ClickHouse decides which rows to read, how to schedule the work, and where to store
-the result. A call executes synchronously on one CPU thread.
+the result. Calls are synchronous. CPU kernels use one thread per call. Rust
+callers can also [place operations on a GPU](backends.md).
 
 ## Choose an entry point
 
@@ -60,10 +61,13 @@ the probabilities.
 | [ir](../tensor-engine-ir/docs/graph-language.md) | Graph syntax, types, dependencies, shape inference | core |
 | [cpu](../tensor-engine-cpu/docs/cpu-execution.md) | Numeric kernels and CPU dispatch | core |
 | [runtime](../tensor-engine-runtime/docs/memory-management.md) | Input binding, storage planning, operator execution | core, ir, cpu |
-| [C ABI](../tensor-engine/docs/c-api.md) | Host pointers, model handles and status codes | core, ir, cpu, runtime |
+| [cuda](../tensor-engine-cuda/README.md) | NVIDIA kernels and matrix cache | core, runtime on Linux |
+| [metal](../tensor-engine-metal/README.md) | Apple GPU kernels | core, runtime on macOS |
+| [llm](../tensor-engine-llm/README.md) | Model operations, Granite graphs and sequence state | core, ir, runtime |
+| [C ABI](../tensor-engine/docs/c-api.md) | Host pointers, model handles and status codes | core, ir, cpu, runtime, optional cuda on Linux |
 
-The IR has no dependency on a device or a database. The runtime calls the CPU
-backend directly. The C wrapper binds weights when loading a model. Rust callers
+The IR has no dependency on a device or a database. The runtime calls CPU
+kernels directly and accepts GPU implementations through its `Device` trait. The C wrapper binds weights when loading a model. Rust callers
 supply all the inputs on each execution.
 
 ## What survives a call?
