@@ -15,7 +15,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-EXAMPLE = ROOT / "tensor-engine-runtime/examples/granite"
+EXAMPLE = ROOT / "tensor-engine-llm/examples/granite"
 EXPORT = EXAMPLE / "export.py"
 
 
@@ -139,7 +139,7 @@ def main():
                              capture_output=True, text=True)
         if cpu.returncode == 0:
             meta["cpu"] = cpu.stdout.strip()
-    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "tensor-engine-runtime",
+    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "tensor-engine-llm",
                     "--example", "granite"], cwd=ROOT, check=True)
     workspace = json.loads(capture("cargo", "metadata", "--no-deps", "--format-version", "1"))
     target = Path(workspace["target_directory"])

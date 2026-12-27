@@ -1,0 +1,17 @@
+[package]
+name = "tensor-engine-llm"
+description = "Language model graphs and inference on Tensor Engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tensor-engine-core.workspace = true
+tensor-engine-ir.workspace = true
+tensor-engine-runtime.workspace = true
+
+[lints]
+workspace = true
