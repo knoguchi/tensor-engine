@@ -1,7 +1,12 @@
 #![doc = include_str!("../docs/memory-management.md")]
 
+mod device;
+mod placement;
+mod plan;
 mod scratch;
 
+pub use device::{Device, DeviceOp, Operand, execute_on};
+use plan::Plan;
 use scratch::{Pool, Scratch};
 use std::cell::RefCell;
 
@@ -46,220 +51,21 @@ pub fn execute_with(
     }
 
     let ir = graph.graph();
-    let plan = Plan::new(graph, rows)?;
+    let plan = Plan::new(graph, rows, inputs)?;
     let mut pool = Pool::default();
-    let mut state = State {
-        graph,
-        inputs,
-        cache_keys,
-        accelerator: RefCell::new(accelerator),
-        // Results of operators, by value position.
-        results: Vec::new(),
-        rows,
-    };
-    state.results.resize_with(ir.nodes().count(), || None);
-
+    let mut state = State::new(graph, inputs, cache_keys, accelerator, rows);
     for (id, node) in ir.nodes() {
         if !ir.is_required(id) || plan.skip[id.index()] {
             continue;
         }
-        match plan.direct_output[id.index()] {
-            Some(position) => state.compute(id, &plan, rows, &mut outputs[position])?,
-            None => {
-                // A shared intermediate is computed once. Its operands are
-                // shared too, so they are valid as one-row batches.
-                let rows = match ir.cardinality(id) {
-                    Cardinality::PerRow => rows,
-                    Cardinality::Shared => 1,
-                };
-                let descriptor = graph
-                    .descriptor(id)
-                    .ok_or_else(|| internal(id, "has no type"))?;
-                let result = Scratch::compute(&mut pool, plan.byte_len[id.index()], |data| {
-                    state.compute(
-                        id,
-                        &plan,
-                        rows,
-                        &mut TensorBatchOutput {
-                            descriptor: descriptor.clone(),
-                            data,
-                            rows,
-                        },
-                    )
-                })?;
-                state.results[id.index()] = Some(result);
-            }
-        }
+        state.compute_host(id, &plan, &mut pool, outputs)?;
         for operand in plan.reads(node) {
-            if plan.last_use[operand.index()] == id.index()
-                && let Some(result) = state.results[operand.index()].take()
-            {
-                pool.put(result);
+            if plan.last_use[operand.index()] == id.index() {
+                state.release(operand, &mut pool);
             }
         }
     }
-
-    for (position, (&id, output)) in ir.outputs().iter().zip(outputs).enumerate() {
-        if plan.direct_output[id.index()] != Some(position) {
-            // The value is also used elsewhere, or a part of another value.
-            ops::copy_all(&state.operand(id, &plan, rows)?, output)?;
-        }
-    }
-    Ok(())
-}
-
-/// How the operators of a graph map to calls of the backend.
-struct Plan<'g> {
-    graph: &'g ResolvedGraph<'g>,
-    /// The value that holds the elements. A reshaped value and a slice that
-    /// is contiguous in its operand have none themselves.
-    storage: Vec<ValueId>,
-    /// Checked size of a materialized value. Shared intermediates use one row.
-    byte_len: Vec<usize>,
-    /// Where a value starts in its storage, in bytes, if it is a part of it.
-    start: Vec<Option<usize>>,
-    /// Values that are never computed on their own.
-    skip: Vec<bool>,
-    /// The output that a value is computed into, if nothing else reads it.
-    direct_output: Vec<Option<usize>>,
-    /// Position of the last operator that reads a stored value.
-    last_use: Vec<usize>,
-}
-
-impl<'g> Plan<'g> {
-    fn new(graph: &'g ResolvedGraph<'g>, rows: usize) -> Result<Self, TensorError> {
-        let ir = graph.graph();
-        let mut plan = Plan {
-            graph,
-            storage: Vec::new(),
-            byte_len: Vec::with_capacity(ir.nodes().count()),
-            start: Vec::new(),
-            skip: Vec::new(),
-            direct_output: Vec::new(),
-            last_use: Vec::new(),
-        };
-        for (id, node) in ir.nodes() {
-            let one_row = rows == 1 || ir.cardinality(id) == Cardinality::Shared;
-            // Check before planning dependent slice offsets or writing any output.
-            // Reducing an empty axis can give a nonempty, oversized result.
-            let bytes = if ir.is_required(id) && !matches!(node, Node::Input { .. }) {
-                graph
-                    .descriptor(id)
-                    .ok_or_else(|| internal(id, "has no type"))?
-                    .byte_size(if one_row { 1 } else { rows })?
-            } else {
-                0
-            };
-            plan.byte_len.push(bytes);
-            let part = match *node {
-                Node::Reshape { input, .. } => Some((input, plan.start[input.index()])),
-                Node::Slice {
-                    input, axis, start, ..
-                } if one_row => plan
-                    .start_of_slice(input, axis, start)
-                    .map(|start| (input, Some(start))),
-                _ => None,
-            };
-            plan.skip
-                .push(part.is_some() || matches!(node, Node::Input { .. }));
-            let (storage, start) = match part {
-                Some((input, start)) => (plan.storage[input.index()], start),
-                None => (id, None),
-            };
-            plan.storage.push(storage);
-            plan.start.push(start);
-        }
-
-        // `matmul` can use selected matrices in place. Do that if it makes
-        // the copy that `gather` would produce unnecessary.
-        let mut selects = vec![false; plan.skip.len()];
-        for (id, node) in ir.nodes() {
-            if let Node::Gather { input, axis: 0, .. } = *node {
-                selects[id.index()] = plan.rank(input) == 3;
-            }
-        }
-        for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
-            let selected = match *node {
-                Node::MatMul { lhs, rhs } if lhs != rhs && plan.rank(lhs) >= 2 => Some(rhs),
-                _ => None,
-            };
-            for operand in node.operands().filter(|&operand| Some(operand) != selected) {
-                selects[operand.index()] = false;
-            }
-            if ir.outputs().contains(&id) {
-                selects[id.index()] = false;
-            }
-        }
-        for (skip, selects) in plan.skip.iter_mut().zip(selects) {
-            *skip |= selects;
-        }
-
-        plan.last_use = vec![0; plan.skip.len()];
-        for (id, node) in ir.nodes() {
-            if ir.is_required(id) && !plan.skip[id.index()] {
-                for operand in plan.reads(node) {
-                    plan.last_use[operand.index()] = id.index();
-                }
-            }
-        }
-        plan.direct_output = vec![None; plan.skip.len()];
-        for (position, &output) in ir.outputs().iter().enumerate() {
-            let storage = plan.storage[output.index()].index();
-            let is_free = storage == output.index() && plan.last_use[storage] == 0;
-            let is_only = ir
-                .outputs()
-                .iter()
-                .filter(|other| plan.storage[other.index()].index() == storage)
-                .count()
-                == 1;
-            if is_free && is_only {
-                plan.direct_output[storage] = Some(position);
-            }
-            // Never reached, so the value is kept until the end.
-            plan.last_use[storage] = usize::MAX;
-        }
-        Ok(plan)
-    }
-
-    /// Where a slice of `input` starts in the storage of `input`, in bytes, if
-    /// it is contiguous.
-    fn start_of_slice(&self, input: ValueId, axis: usize, start: usize) -> Option<usize> {
-        let ty = self.graph.descriptor(input)?;
-        // An empty tensor can have dimensions whose product overflows.
-        if ty.shape.contains(&0) || ty.shape[..axis].iter().any(|&dim| dim != 1) {
-            return None;
-        }
-        let (elements, bytes) = ty.dtype.block();
-        let offset = start * ty.shape[axis + 1..].iter().product::<usize>() / elements * bytes;
-        Some(self.start[input.index()].unwrap_or(0) + offset)
-    }
-
-    fn rank(&self, id: ValueId) -> usize {
-        self.graph.descriptor(id).map_or(0, |ty| ty.rank())
-    }
-
-    /// The matrices and indices of a right operand that is used in place.
-    fn selection(&self, rhs: ValueId) -> Option<(ValueId, ValueId)> {
-        match *self.graph.graph().node(rhs) {
-            Node::Gather { input, indices, .. } if self.skip[rhs.index()] => Some((input, indices)),
-            _ => None,
-        }
-    }
-
-    /// The stored values that the call for `node` reads.
-    fn reads(&self, node: &Node) -> Vec<ValueId> {
-        let mut reads = Vec::with_capacity(3);
-        for operand in node.operands() {
-            match self.selection(operand) {
-                Some((matrices, indices)) => reads.extend([matrices, indices]),
-                None => reads.push(operand),
-            }
-        }
-        for id in &mut reads {
-            *id = self.storage[id.index()];
-        }
-        reads
-    }
+    state.finish(&plan, outputs)
 }
 
 struct State<'a, 'd> {
@@ -271,7 +77,87 @@ struct State<'a, 'd> {
     rows: usize,
 }
 
-impl State<'_, '_> {
+impl<'a, 'd> State<'a, 'd> {
+    fn new(
+        graph: &'a ResolvedGraph<'a>,
+        inputs: &'a [TensorBatch<'a>],
+        cache_keys: &'a [Option<[u8; 16]>],
+        accelerator: Option<&'d mut dyn MatmulAccelerator>,
+        rows: usize,
+    ) -> Self {
+        Self {
+            graph,
+            inputs,
+            cache_keys,
+            accelerator: RefCell::new(accelerator),
+            results: (0..graph.graph().nodes().count()).map(|_| None).collect(),
+            rows,
+        }
+    }
+
+    fn release(&mut self, id: ValueId, pool: &mut Pool) {
+        if let Some(result) = self.results[id.index()].take() {
+            pool.put(result);
+        }
+    }
+
+    fn compute_host(
+        &mut self,
+        id: ValueId,
+        plan: &Plan<'_>,
+        pool: &mut Pool,
+        outputs: &mut [TensorBatchOutput<'_>],
+    ) -> Result<(), TensorError> {
+        let rows = self.rows;
+        match plan.direct_output[id.index()] {
+            Some(position) => self.compute(id, plan, rows, &mut outputs[position])?,
+            None => {
+                // A shared intermediate is computed once. Its operands are
+                // shared too, so they are valid as one-row batches.
+                let rows = match self.graph.graph().cardinality(id) {
+                    Cardinality::PerRow => rows,
+                    Cardinality::Shared => 1,
+                };
+                let descriptor = self
+                    .graph
+                    .descriptor(id)
+                    .ok_or_else(|| internal(id, "has no type"))?;
+                let result = Scratch::compute(pool, plan.byte_len[id.index()], |data| {
+                    self.compute(
+                        id,
+                        plan,
+                        rows,
+                        &mut TensorBatchOutput {
+                            descriptor: descriptor.clone(),
+                            data,
+                            rows,
+                        },
+                    )
+                })?;
+                self.results[id.index()] = Some(result);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        plan: &Plan<'_>,
+        outputs: &mut [TensorBatchOutput<'_>],
+    ) -> Result<(), TensorError> {
+        for (position, (&id, output)) in
+            self.graph.graph().outputs().iter().zip(outputs).enumerate()
+        {
+            if plan.direct_output[id.index()] != Some(position)
+                || self.results[id.index()].is_some()
+            {
+                // Views, reused values and downloaded results need a final copy.
+                ops::copy_all(&self.operand(id, plan, self.rows)?, output)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The cache_key of `id` if it is a whole constant input, as stored in the
     /// graph's input order.
     fn constant_cache_key(&self, id: ValueId, plan: &Plan<'_>) -> Option<[u8; 16]> {

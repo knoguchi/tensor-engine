@@ -80,3 +80,35 @@ Use distinct output buffers for concurrent calls. For a stateful algorithm,
 pass state in and return its successor. For example, keep the previous KV
 cache alive until the call succeeds, then hand the new cache to the next call.
 If a tensor shape changes, resolve again before allocating the next outputs.
+
+## Placement on one device
+
+[`execute_on`] accepts a synchronous [`Device`] and a byte budget. It uses
+the same validated storage plan as [`execute`]. The existing [`execute_with`]
+path continues to handle cached matrix products independently.
+
+For each operation the device reports the workspace it needs, or declines
+the operation. To run on the device, all distinct operand allocations, the
+result and the workspace must fit together. A view can pin a larger parent
+allocation. Repeated operands and views of the same storage count only once.
+A constant input occupies a single stored row. The budget covers logical
+bytes within this call, excluding host memory, allocator overhead, other
+calls and any backend-specific caches.
+
+The runtime releases buffers at their final use. Under pressure it first
+drops device copies that still have a host copy. It then copies live
+device-only values to host scratch before releasing their device buffers.
+Within each group the value needed farthest in the future goes first.
+An evicted value returns to the device only when an operation needs it.
+
+For example, adding a scalar F32 value to itself needs eight device bytes
+for the input and output, assuming no workspace. Adding two distinct F32
+scalars needs twelve. With an eight-byte budget the CPU handles the second
+operation and a later operation may run on the device again.
+
+A zero budget selects the CPU for the entire call. The CPU also handles
+operations that the device declines, operations too large for the budget
+and matrix products with implicit gather selections. A transfer or kernel
+failure ends the call. The runtime never retries a failed kernel on the CPU.
+The caller receives host outputs, and all per-call device buffers are
+released on return.

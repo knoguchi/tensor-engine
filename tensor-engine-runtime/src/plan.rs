@@ -1,0 +1,169 @@
+use super::internal;
+use tensor_engine_core::{TensorBatch, TensorError};
+use tensor_engine_ir::{Cardinality, Node, ResolvedGraph, ValueId};
+
+/// How the operators of a graph map to calls of the backend.
+pub(super) struct Plan<'g> {
+    graph: &'g ResolvedGraph<'g>,
+    /// The value that holds the elements. A reshaped value and a slice that
+    /// is contiguous in its operand have none themselves.
+    pub(super) storage: Vec<ValueId>,
+    /// Checked size of a materialized value. Shared intermediates use one row.
+    pub(super) byte_len: Vec<usize>,
+    /// Where a value starts in its storage, in bytes, if it is a part of it.
+    pub(super) start: Vec<Option<usize>>,
+    /// Values that are never computed on their own.
+    pub(super) skip: Vec<bool>,
+    /// The output that a value is computed into, if nothing else reads it.
+    pub(super) direct_output: Vec<Option<usize>>,
+    /// Position of the last operator that reads a stored value.
+    pub(super) last_use: Vec<usize>,
+}
+
+impl<'g> Plan<'g> {
+    pub(super) fn new(
+        graph: &'g ResolvedGraph<'g>,
+        rows: usize,
+        inputs: &[TensorBatch<'_>],
+    ) -> Result<Self, TensorError> {
+        let ir = graph.graph();
+        let mut plan = Plan {
+            graph,
+            storage: Vec::new(),
+            byte_len: Vec::with_capacity(ir.nodes().count()),
+            start: Vec::new(),
+            skip: Vec::new(),
+            direct_output: Vec::new(),
+            last_use: Vec::new(),
+        };
+        for (id, node) in ir.nodes() {
+            let one_row = rows == 1 || ir.cardinality(id) == Cardinality::Shared;
+            // Check before planning dependent slice offsets or writing any output.
+            // Reducing an empty axis can give a nonempty, oversized result.
+            let bytes = if let Node::Input { index } = *node {
+                inputs[index].data.byte_len()
+            } else if ir.is_required(id) {
+                graph
+                    .descriptor(id)
+                    .ok_or_else(|| internal(id, "has no type"))?
+                    .byte_size(if one_row { 1 } else { rows })?
+            } else {
+                0
+            };
+            plan.byte_len.push(bytes);
+            let part = match *node {
+                Node::Reshape { input, .. } => Some((input, plan.start[input.index()])),
+                Node::Slice {
+                    input, axis, start, ..
+                } if one_row => plan
+                    .start_of_slice(input, axis, start)
+                    .map(|start| (input, Some(start))),
+                _ => None,
+            };
+            plan.skip
+                .push(part.is_some() || matches!(node, Node::Input { .. }));
+            let (storage, start) = match part {
+                Some((input, start)) => (plan.storage[input.index()], start),
+                None => (id, None),
+            };
+            plan.storage.push(storage);
+            plan.start.push(start);
+        }
+
+        // `matmul` can use selected matrices in place. Do that if it makes
+        // the copy that `gather` would produce unnecessary.
+        let mut selects = vec![false; plan.skip.len()];
+        for (id, node) in ir.nodes() {
+            if let Node::Gather { input, axis: 0, .. } = *node {
+                selects[id.index()] = plan.rank(input) == 3;
+            }
+        }
+        for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
+            let selected = match *node {
+                Node::MatMul { lhs, rhs } if lhs != rhs && plan.rank(lhs) >= 2 => Some(rhs),
+                _ => None,
+            };
+            for operand in node.operands().filter(|&operand| Some(operand) != selected) {
+                selects[operand.index()] = false;
+            }
+            if ir.outputs().contains(&id) {
+                selects[id.index()] = false;
+            }
+        }
+        for (skip, selects) in plan.skip.iter_mut().zip(selects) {
+            *skip |= selects;
+        }
+
+        plan.last_use = vec![0; plan.skip.len()];
+        for (id, node) in ir.nodes() {
+            if ir.is_required(id) && !plan.skip[id.index()] {
+                for operand in plan.reads(node) {
+                    plan.last_use[operand.index()] = id.index();
+                }
+            }
+        }
+        plan.direct_output = vec![None; plan.skip.len()];
+        for (position, &output) in ir.outputs().iter().enumerate() {
+            let storage = plan.storage[output.index()].index();
+            let is_free = storage == output.index() && plan.last_use[storage] == 0;
+            let is_only = ir
+                .outputs()
+                .iter()
+                .filter(|other| plan.storage[other.index()].index() == storage)
+                .count()
+                == 1;
+            if is_free && is_only {
+                plan.direct_output[storage] = Some(position);
+            }
+            // Never reached, so the value is kept until the end.
+            plan.last_use[storage] = usize::MAX;
+        }
+        Ok(plan)
+    }
+
+    /// Where a slice of `input` starts in the storage of `input`, in bytes, if
+    /// it is contiguous.
+    fn start_of_slice(&self, input: ValueId, axis: usize, start: usize) -> Option<usize> {
+        let ty = self.graph.descriptor(input)?;
+        // An empty tensor can have dimensions whose product overflows.
+        if ty.shape.contains(&0) || ty.shape[..axis].iter().any(|&dim| dim != 1) {
+            return None;
+        }
+        let (elements, bytes) = ty.dtype.block();
+        let offset = start * ty.shape[axis + 1..].iter().product::<usize>() / elements * bytes;
+        Some(self.start[input.index()].unwrap_or(0) + offset)
+    }
+
+    fn rank(&self, id: ValueId) -> usize {
+        self.graph.descriptor(id).map_or(0, |ty| ty.rank())
+    }
+
+    /// The matrices and indices of a right operand that is used in place.
+    pub(super) fn selection(&self, rhs: ValueId) -> Option<(ValueId, ValueId)> {
+        match *self.graph.graph().node(rhs) {
+            Node::Gather { input, indices, .. } if self.skip[rhs.index()] => Some((input, indices)),
+            _ => None,
+        }
+    }
+
+    /// Unique storage owners read by the call, in first operand order.
+    pub(super) fn reads(&self, node: &Node) -> Vec<ValueId> {
+        let mut reads = Vec::with_capacity(3);
+        let mut add = |value: ValueId| {
+            let owner = self.storage[value.index()];
+            if !reads.contains(&owner) {
+                reads.push(owner);
+            }
+        };
+        for operand in node.operands() {
+            match self.selection(operand) {
+                Some((matrices, indices)) => {
+                    add(matrices);
+                    add(indices);
+                }
+                None => add(operand),
+            }
+        }
+        reads
+    }
+}
