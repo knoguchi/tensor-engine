@@ -92,6 +92,15 @@ If execution fails, discard all outputs.
 - The memory of intermediate results is reused.
 - Scratch storage is released after each call. State such as a KV cache is an input and an output.
 
+## Device placement
+
+Use `execute_on` with a synchronous `Device` implementation and a device
+memory budget in bytes. The runtime can keep intermediate results on the
+device across consecutive operations and run unsupported operations on
+the CPU. See [memory management](docs/memory-management.md#placement-on-one-device)
+for the placement rules. The existing CUDA `MatmulAccelerator` still uses
+`execute_with`. Neither CUDA nor Metal implements this new interface yet.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
