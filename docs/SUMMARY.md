@@ -7,7 +7,6 @@
 - [Getting started](getting-started.md)
 - [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
-- [CUDA memory budget](../benchmarks/cuda-budget/README.md)
 
 # Embedding
 
@@ -30,6 +29,11 @@
 - [CPU](../tensor-engine-cpu/README.md)
 - [CUDA](../tensor-engine-cuda/README.md)
 - [Metal](../tensor-engine-metal/README.md)
+
+# Performance
+
+- [Evaluation plan](../benchmarks/performance/README.md)
+- [CUDA memory budget](../benchmarks/cuda-budget/README.md)
 
 # Language models
 
