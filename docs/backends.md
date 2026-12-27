@@ -43,7 +43,8 @@ use the CPU. Each operation completes synchronously.
 When memory runs low, the runtime can evict a live tensor and upload it
 again on demand. If an operation cannot fit, the CPU runs it. A failed
 transfer or kernel ends the call. See the [placement rules](../tensor-engine-runtime/docs/memory-management.md#placement-on-one-device)
-for budget accounting and eviction order.
+for budget accounting and eviction order. The [CUDA benchmark](../benchmarks/cuda-budget/README.md)
+measures the transfer cost of evicting a live tensor.
 
 ## C and C++ callers
 

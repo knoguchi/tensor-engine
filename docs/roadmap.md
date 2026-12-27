@@ -6,7 +6,9 @@ have no scheduled release.
 ## Measure device placement
 
 The runtime already moves live tensors between host memory and one GPU.
-Measure when those transfers cost more than the computation they enable.
+The [CUDA budget sweep](../benchmarks/cuda-budget/README.md) measures
+when those transfers cost more than the computation they enable. Extend
+that baseline to additional graphs and backends.
 
 - Run the same graph with a zero budget, a budget that forces eviction and
   a budget large enough to keep every intermediate on the GPU.

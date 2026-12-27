@@ -7,6 +7,7 @@
 - [Getting started](getting-started.md)
 - [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
+- [CUDA memory budget](../benchmarks/cuda-budget/README.md)
 
 # Embedding
 
