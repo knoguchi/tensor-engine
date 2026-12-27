@@ -1,6 +1,6 @@
 # Tensor semantics
 
-A `TensorDescriptor` describes one value. A `TensorBatch` adds the logical
+Use a `TensorDescriptor` to specify the element type and shape of one row. A `TensorBatch` adds the logical
 row count, a borrowed buffer, and a flag indicating whether all rows use
 one stored value. Keeping the row count separate lets a planner infer a type
 before it knows how many rows a query will return.

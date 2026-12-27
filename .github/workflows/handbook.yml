@@ -1,0 +1,42 @@
+name: Handbook
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  handbook:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install mdBook
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o mdbook.tar.gz https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz
+          echo "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7  mdbook.tar.gz" | sha256sum --check
+          tar xzf mdbook.tar.gz mdbook
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: python3 docs/build.py
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name == 'push'
+        with:
+          path: target/handbook
+
+  deploy:
+    if: github.event_name == 'push'
+    needs: handbook
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    concurrency: github-pages
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v4

@@ -4,7 +4,7 @@ A graph describes a computation for one row. It is a UTF-8 S-expression.
 Parse it into a `Graph`, resolve the input descriptors, then use the result
 to size the output buffers. Parsing and resolution require no tensor data.
 
-## A complete example
+## Example
 
 ```rust
 use tensor_engine_core::{DType, TensorDescriptor, TensorError};

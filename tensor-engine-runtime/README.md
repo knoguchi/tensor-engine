@@ -4,10 +4,8 @@
 [![docs.rs](https://docs.rs/tensor-engine-runtime/badge.svg)](https://docs.rs/tensor-engine-runtime)
 
 Execute a [resolved graph](https://crates.io/crates/tensor-engine-ir) on a batch
-of rows. The runtime plans temporary storage and calls the
-[CPU kernels](https://crates.io/crates/tensor-engine-cpu).
-
-Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
+of rows. The runtime plans temporary storage and runs operations on the
+CPU or a device supplied by the caller.
 
 Read the [Memory management guide](docs/memory-management.md) or open the [crate documentation](https://docs.rs/tensor-engine-runtime/).
 
@@ -98,14 +96,9 @@ Use `execute_on` with a synchronous `Device` implementation and a device
 memory budget in bytes. The runtime can keep intermediate results on the
 device across consecutive operations and run unsupported operations on
 the CPU. See [memory management](docs/memory-management.md#placement-on-one-device)
-for the placement rules. The existing CUDA `MatmulAccelerator` still uses
-`execute_with`. For graph execution, pass `tensor_engine_cuda::Device` on Linux
-or `tensor_engine_metal::Device` on macOS. Both support dense Float32 products
-with a shared right matrix, scalar constants, Add, Mul, Exp, Sqrt and Reciprocal.
-Consecutive supported operations can keep intermediates on the GPU. Each
-operation completes synchronously. Nonzero view offsets, empty tensors,
-unsupported broadcasts and other operations use the CPU.
+for the placement rules. Use `execute_with` for a matrix accelerator such
+as the CUDA weight cache.
 
 ## License
 
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

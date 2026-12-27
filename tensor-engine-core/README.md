@@ -6,13 +6,11 @@
 Define tensor shapes, validate buffers and infer matrix product types without
 running a kernel. This crate has no dependencies.
 
-Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
-
 Read the [Tensor semantics guide](docs/tensor-semantics.md) or open the [crate documentation](https://docs.rs/tensor-engine-core/).
 
 ## Types
 
-| type | what it is |
+| Type | Purpose |
 |---|---|
 | `DType` | an element type |
 | `TensorDescriptor` | the element type and shape of one row |
@@ -26,13 +24,13 @@ With `is_constant`, it holds one tensor shared by all rows, such as a weight mat
 
 ## Element types
 
-| `DType` | Rust type | use |
+| `DType` | Rust type | Use |
 |---|---|---|
 | `Float32` | `f32` | arithmetic |
 | `Float64` | `f64` | arithmetic |
 | `UInt32` | `u32` | positions, for `gather` and `top_k_indices` |
 | `Int8` | `i8` | matrices that a `Float32` tensor is multiplied by |
-| `Q8_0` | `Q8Block` | the same, in the block format of GGUF files; experimental |
+| `Q8_0` | `Q8Block` | block-quantized GGUF weights (experimental) |
 
 ## Example
 
@@ -61,4 +59,4 @@ To multiply, use [`tensor-engine-cpu`](https://crates.io/crates/tensor-engine-cp
 
 ## License
 
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

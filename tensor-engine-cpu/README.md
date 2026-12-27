@@ -6,13 +6,11 @@
 Multiply a batch of vectors or matrices on one CPU thread. The kernel reads
 borrowed inputs and writes into memory allocated by the caller.
 
-Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
-
 Read the [CPU execution guide](docs/cpu-execution.md) or open the [crate documentation](https://docs.rs/tensor-engine-cpu/).
 
 ## Example
 
-Two rows of features multiplied by one weight matrix:
+Multiply two rows by a shared 2 × 3 matrix. The output holds three values per row.
 
 ```rust
 use tensor_engine_core::{
@@ -53,17 +51,17 @@ fn main() -> Result<(), TensorError> {
 
 ## Matrix multiplication
 
-| left | right | result |
+| Left | Right | Result |
 |---|---|---|
 | `Float32` | `Float32`, `Int8` or `Q8_0` | `Float32` |
 | `Float64` | `Float64` | `Float64` |
 
 With an 8-bit matrix, `matmul` rounds the left operand to 8 bits too, with a scale for every 32 elements, and multiplies
-integers. llama.cpp does the same.
+integers.
 
 `matmul` detects the instructions of the CPU at run time and uses the best ones. Each call uses one thread.
 
-| | floating point | 8-bit matrices |
+| Architecture | Floating point | 8-bit matrices |
 |---|---|---|
 | x86-64 | AVX-512, or AVX2 with FMA | AVX-512 VNNI, AVX-VNNI, or AVX2 with FMA and F16C |
 | ARM64 | NEON | NEON with dot products |
@@ -79,4 +77,4 @@ dimensions. [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir) desc
 
 ## License
 
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

@@ -95,6 +95,9 @@ the CPU and nothing is cached.
 
 ## Select a GPU
 
+On Linux, build the library with `--features cuda` to accelerate eligible
+matrix products. Other graph operations run on the CPU.
+
 `te_gpu_set_device` chooses the device for the whole process. Pass a
 negative index to return to the CPU. Without CUDA support, or when the driver
 is missing, the call fails and the device stays as it was, so the CPU path
