@@ -44,7 +44,7 @@ struct Model {
 }
 
 impl Model {
-    fn load(directory: &str) -> Result<Self, Box<dyn Error>> {
+    fn load(directory: &str, stream: bool) -> Result<Self, Box<dyn Error>> {
         let mut parameters = HashMap::new();
         let mut weights = Vec::new();
         for line in fs::read_to_string(format!("{directory}/model.txt"))?.lines() {
@@ -62,7 +62,18 @@ impl Model {
                 });
             }
         }
-        let bytes = fs::read(format!("{directory}/weights.bin"))?;
+        let bytes = if stream {
+            use std::io::Read;
+            let n = weights
+                .iter()
+                .map(|w| w.shape.iter().product::<usize>())
+                .sum::<usize>();
+            let mut bytes = vec![0; n * 4];
+            std::io::stdin().lock().read_exact(&mut bytes)?;
+            bytes
+        } else {
+            fs::read(format!("{directory}/weights.bin"))?
+        };
         let data = bytes
             .as_chunks::<4>()
             .0
@@ -423,15 +434,58 @@ fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(
     Ok((next[0], Cache { tokens: all, data }))
 }
 
+// Replay fixed tokens so differences in predictions cannot change later inputs.
+// The first pass warms the model. Every pass starts with an empty KV cache.
+fn benchmark(
+    directory: &str,
+    repeats: usize,
+    prompt: usize,
+    tokens: &[String],
+) -> Result<(), Box<dyn Error>> {
+    let tokens = tokens
+        .iter()
+        .map(|x| x.parse())
+        .collect::<Result<Vec<u32>, _>>()?;
+    if repeats == 0 || prompt == 0 || prompt >= tokens.len() {
+        return Err("expected repetitions, prompt and decode tokens".into());
+    }
+    let model = Model::load(directory, true)?;
+    let graph = build(&model)?;
+    for run in 0..=repeats {
+        let mut cache = Cache {
+            tokens: 0,
+            data: Vec::new(),
+        };
+        let mut samples = Vec::new();
+        for batch in std::iter::once(&tokens[..prompt]).chain(tokens[prompt..].chunks(1)) {
+            let start = Instant::now();
+            let (next, new) = step(&model, &graph, batch, &cache)?;
+            cache = new;
+            samples.push((start.elapsed().as_nanos(), next));
+        }
+        if run != 0 {
+            for (ns, id) in samples {
+                println!("{ns} {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, directory, repeats, prompt, tokens @ ..] = arguments.as_slice()
+        && mode == "--benchmark"
+    {
+        return benchmark(directory, repeats.parse()?, prompt.parse()?, tokens);
+    }
     let [directory, count, prompt @ ..] = arguments.as_slice() else {
         return Err("usage: granite <directory> <count> <token>...".into());
     };
     let count: usize = count.parse()?;
     let mut tokens: Vec<u32> = prompt.iter().map(|x| x.parse()).collect::<Result<_, _>>()?;
 
-    let model = Model::load(directory)?;
+    let model = Model::load(directory, false)?;
     let graph = build(&model)?;
     fs::write(format!("{directory}/graph.txt"), graph.to_string())?;
     let mut cache = Cache {
