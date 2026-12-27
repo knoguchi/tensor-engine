@@ -161,3 +161,23 @@ extern "C" __global__ void matmul_q8(
     }
     out[(size_t)row * m + col] = acc;
 }
+
+// Codes and strides match tensor_engine_runtime::dense. Unary operations
+// reuse the first input binding and never read the second.
+extern "C" __global__ void elementwise_f32(
+    const float *a, const float *b, float *out, unsigned int count,
+    unsigned int op, unsigned int width, unsigned int aw, unsigned int as,
+    unsigned int bw, unsigned int bs)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned int row = i / width, col = i % width;
+    float x = a[row * as + col % aw];
+    switch (op) {
+        case 0: out[i] = x + b[row * bs + col % bw]; break;
+        case 1: out[i] = x * b[row * bs + col % bw]; break;
+        case 2: out[i] = expf(x); break;
+        case 3: out[i] = sqrtf(x); break;
+        case 4: out[i] = 1.0f / x; break;
+    }
+}

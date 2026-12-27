@@ -99,7 +99,12 @@ memory budget in bytes. The runtime can keep intermediate results on the
 device across consecutive operations and run unsupported operations on
 the CPU. See [memory management](docs/memory-management.md#placement-on-one-device)
 for the placement rules. The existing CUDA `MatmulAccelerator` still uses
-`execute_with`. Neither CUDA nor Metal implements this new interface yet.
+`execute_with`. For graph execution, pass `tensor_engine_cuda::Device` on Linux
+or `tensor_engine_metal::Device` on macOS. Both support dense Float32 products
+with a shared right matrix, scalar constants, Add, Mul, Exp, Sqrt and Reciprocal.
+Consecutive supported operations can keep intermediates on the GPU. Each
+operation completes synchronously. Nonzero view offsets, empty tensors,
+unsupported broadcasts and other operations use the CPU.
 
 ## License
 

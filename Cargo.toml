@@ -23,6 +23,7 @@ tensor-engine-cpu = { path = "tensor-engine-cpu", version = "0.3.0" }
 tensor-engine-cuda = { path = "tensor-engine-cuda", version = "0.3.0" }
 tensor-engine-core = { path = "tensor-engine-core", version = "0.3.0" }
 tensor-engine-ir = { path = "tensor-engine-ir", version = "0.3.0" }
+tensor-engine-metal = { path = "tensor-engine-metal", version = "0.3.0" }
 tensor-engine-runtime = { path = "tensor-engine-runtime", version = "0.3.0" }
 
 [workspace.lints.rust]

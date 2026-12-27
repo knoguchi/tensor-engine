@@ -1,5 +1,6 @@
 #![doc = include_str!("../docs/memory-management.md")]
 
+pub mod dense;
 mod device;
 mod placement;
 mod plan;

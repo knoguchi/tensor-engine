@@ -12,9 +12,8 @@ runs synchronously on one CPU thread. Use Rust directly or link the C library.
 - **Embed in C or C++** with the [C API](tensor-engine/docs/c-api.md).
 - **Try SQL** in the separate [ClickHouse integration](docs/clickhouse-integration.md).
 
-The API is under development. A Metal backend for matrix products exists on macOS.
-Graph execution on GPU and distributed execution are
-[planned experiments](docs/roadmap.md). For a complete inference example,
+The API is under development. Rust callers can [run Float32 graphs](tensor-engine-runtime/README.md#device-placement)
+on CUDA or Metal with CPU fallback. See the [roadmap](docs/roadmap.md). For a complete inference example,
 see Granite in [Rust](tensor-engine-llm/examples/granite/main.rs)
 or [C](tensor-engine-llm/examples/granite.c). The [Granite CPU benchmark](benchmarks/granite/README.md)
 compares the same graph workload with llama.cpp.
@@ -26,8 +25,8 @@ compares the same graph workload with llama.cpp.
 | [`tensor-engine-core`](tensor-engine-core/README.md) | Data types, descriptors, batches, and the `matmul` contract |
 | [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
 | [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations |
-| [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for matrix products (Linux) |
-| [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for matrix products (macOS) |
+| [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for matrix products and graphs (Linux) |
+| [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for matrix products and graphs (macOS) |
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
 | [`tensor-engine-llm`](tensor-engine-llm/README.md) | Optional language model operations and Granite inference |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |

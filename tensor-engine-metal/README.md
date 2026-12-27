@@ -65,3 +65,16 @@ fn main() -> Result<(), TensorError> {
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+
+## Graph execution
+
+Pass a mutable `Device` and a byte budget to `tensor_engine_runtime::execute_on`.
+Supported dense Float32 operations include vector or matrix products with a
+constant right matrix, scalar constants, Add, Mul, Exp, Sqrt and Reciprocal.
+Elementwise inputs may repeat a contiguous suffix of the output shape,
+including a scalar or bias vector. Unsupported layouts run on the CPU.
+The graph path uses separate per-call buffers and waits for each operation.
+Intermediate results stay on the device until a host reader or eviction needs them.
+
+Run the hardware comparison from the workspace root with
+`cargo test --locked -p tensor-engine --test gpu_graph`.

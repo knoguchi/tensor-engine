@@ -26,3 +26,6 @@ workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tensor-engine-cuda = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensor-engine-metal.workspace = true

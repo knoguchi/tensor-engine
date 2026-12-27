@@ -1,6 +1,6 @@
 [package]
 name = "tensor-engine-cuda"
-description = "CUDA GPU backend for matrix multiplication (Linux)"
+description = "CUDA GPU backend for matrix multiplication and graphs (Linux)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ repository.workspace = true
 # NVRTC itself is never called, so libnvrtc is not loaded.
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
+tensor-engine-runtime.workspace = true
 
 [dependencies]
 tensor-engine-core.workspace = true
@@ -19,7 +20,6 @@ tensor-engine-core.workspace = true
 [dev-dependencies]
 tensor-engine-cpu.workspace = true
 tensor-engine-ir.workspace = true
-tensor-engine-runtime.workspace = true
 
 [lints]
 workspace = true

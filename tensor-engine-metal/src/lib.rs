@@ -16,6 +16,9 @@
 
 #![cfg(target_os = "macos")]
 
+mod graph;
+pub use graph::GraphBuffer;
+
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, size_of_val};
@@ -54,6 +57,29 @@ struct Params {
     uint blocks;
     uint stored_rows;
 };
+
+// Codes match tensor_engine_runtime::dense::Elementwise.
+struct Elementwise {
+    uint op, width, aw, a_stride, bw, b_stride;
+};
+
+kernel void elementwise_f32(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant Elementwise &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    uint row = i / p.width, col = i % p.width;
+    float x = a[row * p.a_stride + col % p.aw];
+    switch (p.op) {
+        case 0: out[i] = x + b[row * p.b_stride + col % p.bw]; break;
+        case 1: out[i] = x * b[row * p.b_stride + col % p.bw]; break;
+        case 2: out[i] = exp(x); break;
+        case 3: out[i] = sqrt(x); break;
+        case 4: out[i] = 1.0f / x; break;
+    }
+}
 
 kernel void matmul_f32(
     device const float *lhs [[buffer(0)]],
@@ -219,6 +245,7 @@ struct Params {
 pub struct Device {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     quantize: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_i8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -275,6 +302,7 @@ impl Device {
                 .map_err(|e| ns_error("create a pipeline", &e))
         };
         Ok(Self {
+            elementwise: pipeline("elementwise_f32")?,
             matmul_f32: pipeline("matmul_f32")?,
             quantize: pipeline("quantize")?,
             matmul_i8: pipeline("matmul_i8")?,
@@ -424,18 +452,7 @@ impl Device {
             }
         }
         encoder.endEncoding();
-        command.commit();
-        command.waitUntilCompleted();
-        if command.status() != MTLCommandBufferStatus::Completed {
-            let detail = command
-                .error()
-                .map(|e| ns_error_text(&e))
-                .unwrap_or_default();
-            return Err(error(
-                ErrorCode::Internal,
-                format!("GPU command failed: {detail}"),
-            ));
-        }
+        Self::complete(&command)?;
 
         // SAFETY: the command has completed, so the GPU no longer writes the
         // buffer, and it holds `out_elements` floats as the kernel wrote them.
@@ -451,14 +468,31 @@ impl Device {
         Ok(())
     }
 
+    fn complete(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), TensorError> {
+        command.commit();
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let detail = command
+                .error()
+                .map(|e| ns_error_text(&e))
+                .unwrap_or_default();
+            return Err(error(
+                ErrorCode::Internal,
+                format!("GPU command failed: {detail}"),
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Encodes one kernel with its buffers, then the arguments in `params`
     /// after them. `grid` is the number of threads in each dimension.
-    fn step(
+    fn step<P: Copy>(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
         buffers: &[&ProtocolObject<dyn MTLBuffer>],
-        params: &Params,
+        params: &P,
         grid: (usize, usize),
     ) {
         encoder.setComputePipelineState(pipeline);
@@ -467,12 +501,12 @@ impl Device {
             // kernel reads it with the type declared in `SOURCE`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), 0, index) };
         }
-        // SAFETY: `Params` has the layout that the kernels declare, and the
+        // SAFETY: callers supply Params or six u32 fields matching SOURCE. The
         // argument is copied when it is set.
         unsafe {
             encoder.setBytes_length_atIndex(
                 NonNull::from(params).cast::<c_void>(),
-                size_of::<Params>(),
+                size_of::<P>(),
                 buffers.len(),
             );
         }

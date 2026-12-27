@@ -15,11 +15,13 @@ and results. The C ABI version is 2 (0.3.0) and selects the device with
 
 [`tensor-engine-metal`](../tensor-engine-metal/README.md) runs a direct
 `Float32` matrix product on the default Metal device, with shared inputs kept on
-the device. It does not yet run graphs, and each call still copies inputs and
-results. The next steps are below.
+the device. The direct matrix API copies inputs and results on each call.
 
-Start with one graph and one device. Keep shared inputs on the device across calls
-and measure the cost of bringing inputs in and results back to the host.
+The Rust runtime can also place consecutive Float32 operations on one CUDA
+or Metal device through [execute_on](../tensor-engine-runtime/README.md#device-placement).
+Graph buffers last for one call. The C ABI still uses the existing matrix
+accelerator. Next, measure the cost of synchronization and retaining shared
+inputs across calls.
 
 - Compare a single matrix multiplication, a batch of rows and one token of
   autoregressive decoding. Report transfer and synchronization time separately.

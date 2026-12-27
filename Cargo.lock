@@ -119,6 +119,7 @@ dependencies = [
  "tensor-engine-cpu",
  "tensor-engine-cuda",
  "tensor-engine-ir",
+ "tensor-engine-metal",
  "tensor-engine-runtime",
 ]
 
@@ -169,6 +170,7 @@ dependencies = [
  "objc2-metal",
  "tensor-engine-core",
  "tensor-engine-cpu",
+ "tensor-engine-runtime",
 ]
 
 [[package]]
