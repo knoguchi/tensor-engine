@@ -16,7 +16,8 @@ The API is under development. A Metal backend for matrix products exists on macO
 Graph execution on GPU and distributed execution are
 [planned experiments](docs/roadmap.md). For a complete inference example,
 see Granite in [Rust](tensor-engine-runtime/examples/granite/main.rs)
-or [C](tensor-engine/examples/granite.c).
+or [C](tensor-engine/examples/granite.c). The [Granite CPU benchmark](benchmarks/granite/README.md)
+compares the same graph workload with llama.cpp.
 
 ## Crates
 

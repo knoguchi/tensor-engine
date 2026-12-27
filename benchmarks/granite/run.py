@@ -1,0 +1,165 @@
+"""Compare the Granite example with CPU libllama on the same token stream."""
+import argparse
+import hashlib
+import json
+from importlib.metadata import version
+import math
+import os
+from pathlib import Path
+import platform
+import shlex
+from statistics import median
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+EXAMPLE = ROOT / "tensor-engine-runtime/examples/granite"
+EXPORT = EXAMPLE / "export.py"
+
+
+def capture(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def summarize(text, prompt, decode, repeats):
+    rows = [tuple(map(int, line.split())) for line in text.splitlines()]
+    width = decode + 1
+    if len(rows) != repeats * width or any(ns <= 0 or token < 0 for ns, token in rows):
+        raise ValueError("invalid or incomplete benchmark output")
+    runs = [rows[i:i + width] for i in range(0, len(rows), width)]
+    predictions = [[token for _, token in run] for run in runs]
+    if any(ids != predictions[0] for ids in predictions):
+        raise ValueError("non-deterministic top-1 predictions across repetitions")
+    prefill = [run[0][0] for run in runs]
+    steps = [[ns for ns, _ in run[1:]] for run in runs]
+    latencies = sorted(ns / 1e6 for run in steps for ns in run)
+    return {
+        "prefill_tok_s": median(prompt * 1e9 / ns for ns in prefill),
+        "decode_tok_s": median(decode * 1e9 / sum(run) for run in steps),
+        "first_token_ms": median(prefill) / 1e6,
+        "decode_p50_ms": median(latencies),
+        "decode_p95_ms": latencies[math.ceil(len(latencies) * 0.95) - 1],
+        "top1": predictions[0],
+        "prefill_ns": prefill,
+        "decode_ns": steps,
+    }
+
+
+def compare(results):
+    engine = results["engine"]
+    for name in ("f32", "native"):
+        ref = results[name]
+        ref["top1_mismatches"] = [
+            i for i, (a, b) in enumerate(zip(engine["top1"], ref["top1"], strict=True))
+            if a != b
+        ]
+    return {key: engine[key] / results["f32"][key]
+            for key in ("prefill_tok_s", "decode_tok_s")}
+
+
+def measure(model, ids, prompt, repeats, work, binary):
+    args = list(map(str, [repeats, prompt, *ids]))
+    export = [sys.executable, EXPORT, model, work]
+    subprocess.run([*export, "--metadata-only"], check=True)
+    print("Measuring Tensor Engine F32", file=sys.stderr)
+    with subprocess.Popen([*export, "--stdout"], stdout=subprocess.PIPE) as weights:
+        try:
+            output = subprocess.check_output(
+                [binary, "--benchmark", work, *args], stdin=weights.stdout, text=True
+            )
+        finally:
+            weights.stdout.close()
+        if weights.wait():
+            raise RuntimeError("weight export failed")
+    decode = len(ids) - prompt
+    results = {"engine": summarize(output, prompt, decode, repeats)}
+    for mode in ("f32", "native"):
+        print("Measuring llama.cpp", mode, file=sys.stderr)
+        proc = subprocess.run([work / "llama", model, mode, *args], capture_output=True, text=True)
+        if proc.returncode:
+            raise RuntimeError(proc.stderr[-2000:])
+        results[mode] = summarize(proc.stdout, prompt, decode, repeats)
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("--prompt", type=int, default=128)
+    parser.add_argument("--decode", type=int, default=128)
+    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--tokens", type=Path, default=HERE / "tokens.txt")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if min(args.prompt, args.decode, args.repeats) < 1:
+        parser.error("lengths and repeats must be positive")
+    if args.output.exists() or not args.output.parent.is_dir():
+        parser.error("choose a new report path in an existing directory")
+    ids = list(map(int, args.tokens.read_text().split()))[:args.prompt + args.decode]
+    if len(ids) != args.prompt + args.decode or min(ids) < 0:
+        parser.error("supply enough non-negative token IDs")
+    os.environ.update(VECLIB_MAXIMUM_THREADS="1", OMP_NUM_THREADS="1")
+    from gguf import GGUFReader, GGMLQuantizationType
+
+    reader = GGUFReader(args.model)
+    arch = reader.get_field("general.architecture")
+    if not arch or arch.contents() != "granitemoe":
+        parser.error("expected a Granite MoE GGUF")
+    if any(t.name == "output.weight" for t in reader.tensors):
+        parser.error("the example requires tied embeddings")
+    types = {t.tensor_type for t in reader.tensors}
+    if not types <= {GGMLQuantizationType.F32, GGMLQuantizationType.Q8_0}:
+        parser.error("only F32 and Q8_0 tensors are supported")
+    if len(ids) > reader.get_field("granitemoe.context_length").contents():
+        parser.error("input exceeds the model context length")
+    if max(ids) >= reader.get_field("granitemoe.vocab_size").contents():
+        parser.error("input token outside vocabulary")
+    meta = {
+        "model": args.model.name, "sha256": digest(args.model),
+        "source_types": sorted(t.name for t in types),
+        "revision": capture("git", "rev-parse", "HEAD"),
+        "dirty": bool(capture("git", "status", "--porcelain")),
+        "platform": platform.platform(), "cpu": platform.processor() or platform.machine(),
+        "python": platform.python_version(), "gguf": version("gguf"), "numpy": version("numpy"),
+        "rustc": capture("rustc", "-V"), "cxx": capture("c++", "--version").splitlines()[0],
+        "llama": capture("pkg-config", "--modversion", "llama"),
+        "ggml": capture("pkg-config", "--modversion", "ggml"),
+        "prompt": args.prompt, "decode": args.decode, "repeats": args.repeats,
+        "tokens": ids, "threads": 1, "kv": "f32", "warmups": 1,
+    }
+    if sys.platform == "darwin":
+        cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                             capture_output=True, text=True)
+        if cpu.returncode == 0:
+            meta["cpu"] = cpu.stdout.strip()
+    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "tensor-engine-runtime",
+                    "--example", "granite"], cwd=ROOT, check=True)
+    workspace = json.loads(capture("cargo", "metadata", "--no-deps", "--format-version", "1"))
+    target = Path(workspace["target_directory"])
+    with tempfile.TemporaryDirectory(dir=target) as directory:
+        work = Path(directory)
+        flags = shlex.split(capture("pkg-config", "--cflags", "--libs", "llama", "ggml"))
+        subprocess.run(["c++", "-std=c++17", "-O3", HERE / "llama.cpp", *flags,
+                        "-o", work / "llama"], check=True)
+        results = measure(args.model, ids, args.prompt, args.repeats, work,
+                          target / "release/examples/granite")
+    report = {"metadata": meta, "engine_over_llama_f32": compare(results), "results": results}
+    with args.output.open("x") as output:
+        json.dump(report, output, indent=2)
+        output.write("\n")
+    for name, result in results.items():
+        print(f"{name:8} prefill {result['prefill_tok_s']:7.2f} tok/s  "
+              f"decode {result['decode_tok_s']:7.2f} tok/s  "
+              f"p95 {result['decode_p95_ms']:6.2f} ms  "
+              f"top-1 differences {len(result.get('top1_mismatches', []))}")
+
+
+if __name__ == "__main__":
+    main()
