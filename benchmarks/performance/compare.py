@@ -2,10 +2,17 @@
 
 import argparse
 from collections import defaultdict
+import gzip
 import json
 import math
 from pathlib import Path
 from statistics import median
+
+
+def load(path):
+    reader = gzip.open if path.suffix == ".gz" else open
+    with reader(path, "rt") as source:
+        return json.load(source)
 
 
 def summarize(report):
@@ -78,6 +85,6 @@ if __name__ == "__main__":
     parser.add_argument("reports", nargs="+", type=Path)
     args = parser.parse_args()
     try:
-        compare([json.loads(path.read_text()) for path in args.reports])
+        compare([load(path) for path in args.reports])
     except ValueError as error:
         parser.error(str(error))

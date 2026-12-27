@@ -1,0 +1,158 @@
+# Performance evaluation plan
+
+Track the cost of the same computation across releases. First find the best
+placement for each shape, then compare each placement with its own history.
+Keep the small cases even when they favor the CPU. They show the cost of
+launching work and transferring weights.
+
+## Test matrix
+
+| Level | Case | Timed work | Placement |
+| --- | --- | --- | --- |
+| Single operation | `direct` | Float32 matrix product | Four row splits |
+| Pipeline | `pipeline` | Graph computing a product, bias addition and elementwise square | Four row splits |
+| Specialized kernel | `int8` | Float32 inputs, Int8 weights, block quantization and integer products | Four row splits |
+| Application model | `regression` | Two-layer inference with a squared hidden layer and eight outputs | Four row splits |
+| Oversized matrix | `stream` | Independent column tiles of a wider Float32 product | Four row splits |
+| Runtime placement | `budget` | Two products, two squares and a sum with live intermediates | Automatic, including CPU fallback |
+| Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | One CPU thread today |
+
+The [fixed-split harness](../../tensor-engine-cuda/examples/performance/cases.rs)
+assigns the first rows to one CPU worker and the remainder to CUDA.
+CPU/GPU fractions are 1/0, 0/1, 1/3–2/3 and 2/3–1/3. These describe
+**input rows**. Both partitions have the same number of operations per row.
+Mixed runs execute concurrently and include worker creation and joining.
+The host supplies the buffers in every case. GPU-only graph runs check
+that every graph operation reached the device.
+
+The regression workload is synthetic. For a real model use the Granite
+runner below. Add GPU and mixed Granite runs once the model supports them.
+Keep each sequence and its KV cache together when distributing requests.
+For future fused LLM kernels, compare the fused and generic graphs on the
+same inputs, record numerical error, then rerun the application benchmark.
+
+## Shapes and memory
+
+For `X[M,K] × W[K,N]`, M is the batch size. In the regression case N
+is the hidden width. The output projection has shape `[N,8]`.
+
+| M | K | N | Question |
+| ---: | ---: | ---: | --- |
+| 3 | 128 | 128 | How much does dispatch cost? |
+| 96 | 1024 | 1024 | How much work amortizes the uploads? |
+| 768 | 1024 | 1024 | What changes with a larger batch? |
+| 96 | 4096 | 1024 | What does a longer reduction cost? |
+| 96 | 1024 | 4096 | What does a wider output cost? |
+| 96 | 2048 | 2048 | How does a square product compare at the same weight size? |
+
+The standard suite adds a four-tile smoke case to these 24 cases.
+The separate `large` profile multiplies three rows by a logical
+`[16384,278528]` matrix (17 GiB). It generates 272 distinct 64 MiB
+weight tiles on demand. Each tile covers 1,024 adjacent output columns.
+All columns are computed and checked. A sample sums the timed calls for
+all tiles, including repeated input uploads. It excludes tile generation,
+disk I/O and assembly of a contiguous output. The working set stays bounded
+even when the full matrix exceeds VRAM. This measures explicit application
+tiling. The runtime's [budget sweep](../cuda-budget/README.md) separately
+tests eviction, reloading and fallback within a graph.
+
+## Run a release
+
+Use a clean checkout on the same Linux host, with Python 3.10 or later,
+Rust, nvcc, an NVIDIA driver and an idle GPU. Keep power settings and
+background load stable. Run the profiles sequentially. Give each report
+a fresh path outside the checkout so it survives branch changes.
+
+```bash
+suite=benchmarks/performance
+out="$HOME/tensor-results/$(git rev-parse --short HEAD)"
+python3 "$suite/run.py" smoke "$out/smoke.json"
+python3 "$suite/run.py" release "$out/release.json.gz"
+python3 "$suite/run.py" budget "$out/budget.json.gz"
+python3 "$suite/run.py" large "$out/large.json.gz"
+python3 "$suite/compare.py" "$out/release.json.gz"
+```
+
+Use `--cpu-only` for Linux hosts without a GPU, except for `budget`.
+The smoke profile runs one warmup and three samples per condition.
+Release and budget use five warmups and 31 samples. Large uses one warmup
+and five samples per tile. Use `--warmup` and `--repeats` for exploratory
+runs outside the fixed budget sweep. Keep the defaults for release history.
+
+For Granite, follow the [model requirements](../granite/README.md) and set
+`MODEL` to the same GGUF file for every revision. Run prompts of 128 and
+512 tokens with 128 decode steps. Keep each prompt length in a separate report.
+
+```bash
+for prompt in 128 512; do
+    python3 benchmarks/granite/run.py "$MODEL" --prompt "$prompt" --decode 128 \
+        --repeats 5 --output "$out/granite-$prompt.json"
+done
+```
+
+## Compare versions
+
+[run.py](run.py) records the Cargo version, Git revision, dirty flag,
+toolchain, CPU, GPU, driver and raw samples. Archive each clean run with
+the release tag. Store repeated runs in separate directories. For example,
+set `old` and `new` to the result directories for v0.3.0 and v0.4.0.
+
+```bash
+python3 benchmarks/performance/compare.py "$old/release.json.gz" "$new/release.json.gz"
+python3 benchmarks/performance/compare.py "$old/granite-128.json" "$new/granite-128.json"
+```
+
+[compare.py](compare.py) accepts any number of reports in chronological
+order. It reports median latency, nearest-rank p95, payload bytes in both
+directions and percentage change from the first median. Negative means
+faster. It rejects different workload sets, sampling settings and hardware
+identities recorded in the reports. Review toolchain changes and dirty
+flags before interpreting a trend. Keep the benchmark protocol stable.
+When changing the workload or timing boundary, start a new series and
+rerun the previous revision with the new harness.
+
+For Granite the table separates prompt latency from pooled single-token
+latency. Also inspect tokens per second and top-1 disagreements in the
+original JSON. A faster run with changed predictions needs review.
+
+## Timing and release decisions
+
+- Resolve graphs and generate deterministic inputs before timing. Check
+  every output against the single-threaded CPU result outside the timer.
+  Fail if an error exceeds `1e-5 × max(1, abs(reference))`.
+- Time synchronous calls including allocation, weight upload, transfers
+  and completion. Rotate the split order. The benchmark reuses the device
+  and uploads weights on each call. Graph traffic comes from device calls.
+  Direct product traffic uses the supplied input, weight and output sizes.
+- Inspect traffic changes alongside latency. At fixed shapes, a smaller
+  payload can explain a speedup. Review extra round trips even if compute
+  time masks them. Short runs give noisy p95 estimates.
+- As an initial review rule, investigate a median slowdown above 5% or
+  a p95 increase above 10%. Repeat both revisions three times on the same
+  host, alternating their order. Treat persistent changes as candidates
+  for profiling. Shared CI runners check correctness only.
+
+## Development baseline
+
+The first snapshot uses commit `9c8ff86` with Cargo version 0.3.0 on an
+Intel Core i7-14700KF and GeForce RTX 4070 Ti SUPER. This is a development
+build. The following medians are milliseconds for M=768, K=N=1024.
+
+| Case | CPU | GPU | CPU ⅓ + GPU ⅔ | CPU ⅔ + GPU ⅓ |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 9.675 | 1.536 | 5.224 | 10.291 |
+| Pipeline | 10.140 | 1.748 | 8.975 | 9.045 |
+| Int8 | 5.390 | 1.615 | 3.276 | 4.881 |
+| Regression | 11.273 | 1.210 | 6.052 | 9.053 |
+
+The GPU won all four cases at this shape. For the three-row 128 × 128
+direct product, the CPU took 0.0018 ms and CUDA took 0.0198 ms.
+Mixed placement adds scheduling overhead and still uploads the full weights.
+Use the [release samples](history/0.3.0-dev-release.json.gz),
+[budget samples](history/0.3.0-dev-budget.json.gz) and
+[large samples](history/0.3.0-dev-large.json.gz) with the comparison script.
+
+For the 17 GiB case, the median sum across 272 tiles was 1,318 ms on CPU,
+1,330 ms on CUDA, 1,382 ms with one CPU row and 2,047 ms with two CPU
+rows. Each CUDA placement still had to upload 17 GiB of weights. With
+only three input rows the GPU had little work per transferred byte.

@@ -1,0 +1,56 @@
+import io
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+
+from compare import compare, summarize
+from run import cases, read_samples
+
+
+class Reports(unittest.TestCase):
+    def setUp(self):
+        rows = read_samples(
+            "cpu_rows,gpu_rows,elapsed_ns,h2d_bytes,d2h_bytes,max_abs_error\n"
+            "1,2,1000000,12,4,0\n1,2,3000000,12,4,0\n1,2,2000000,12,4,0\n"
+        )
+        self.report = {
+            "schema": 1,
+            "metadata": {"profile": "smoke", "version": "0.3.0", "revision": "abc",
+                         "cpu": "A", "dirty": False, "repeats": 3},
+            "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
+        }
+
+    def test_matrix(self):
+        self.assertEqual(len(list(cases("release"))), 25)
+        for _, rows, k, width, tiles in cases("large"):
+            self.assertEqual(rows % 3, 0)
+            self.assertEqual(k * width * tiles * 4, 17 * 1024**3)
+
+    def test_latency_change(self):
+        new = deepcopy(self.report)
+        new["metadata"]["version"] = "0.4.0"
+        for row in new["samples"]:
+            row["elapsed_ns"] //= 2
+        with redirect_stdout(io.StringIO()) as output:
+            compare([self.report, new])
+        self.assertIn("2.0000 | 3.0000 | 12 | 4", output.getvalue())
+        self.assertIn("-50.0%", output.getvalue())
+
+    def test_mismatch(self):
+        new = deepcopy(self.report)
+        new["metadata"]["cpu"] = "B"
+        with self.assertRaisesRegex(ValueError, "different cpu"):
+            compare([self.report, new])
+        self.report["samples"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            summarize(self.report)
+
+    def test_granite(self):
+        report = {"metadata": {"sha256": "abc"}, "results": {
+            "engine": {"prefill_ns": [1, 2], "decode_ns": [[3, 4], [5, 6]]}}}
+        self.assertEqual(summarize(report)["engine decode"], ([3, 4, 5, 6], None))
+
+    def test_budget(self):
+        for row in self.report["samples"]:
+            row.update(kind="budget", budget_bytes=1024)
+        self.assertEqual(summarize(self.report)["budget rows=3 bytes=1024"][1], (12, 4))

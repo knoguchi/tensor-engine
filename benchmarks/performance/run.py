@@ -3,6 +3,7 @@
 import argparse
 import csv
 import datetime
+import gzip
 import io
 import json
 import os
@@ -43,7 +44,7 @@ def environment(mode):
                if line.startswith("model name")) if platform.machine() == "x86_64" else platform.machine()
     gpu = None
     if mode == "all":
-        gpu = capture("nvidia-smi", "--query-gpu=name,uuid,memory.total,driver_version",
+        gpu = capture("nvidia-smi", "--query-gpu=name,memory.total,driver_version",
                       "--format=csv,noheader")
     workspace = json.loads(capture("cargo", "metadata", "--no-deps", "--format-version", "1"))
     version = next(p["version"] for p in workspace["packages"] if p["name"] == "tensor-engine")
@@ -109,7 +110,8 @@ def main():
                 sample.update(kind=kind, rows=rows, k=k, width=width, tiles=tiles)
             report["samples"].extend(samples)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("x") as out:
+    writer = gzip.open if args.output.suffix == ".gz" else open
+    with writer(args.output, "xt") as out:
         json.dump(report, out, indent=2)
         out.write("\n")
 
