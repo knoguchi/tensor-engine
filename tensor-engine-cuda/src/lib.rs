@@ -19,6 +19,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod graph;
+pub use graph::GraphBuffer;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -55,6 +58,7 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     kernel_f32: CudaFunction,
+    elementwise: CudaFunction,
     kernel_f64: CudaFunction,
     quantize: CudaFunction,
     kernel_i8: CudaFunction,
@@ -297,6 +301,7 @@ impl Device {
         Ok(Self {
             stream,
             kernel_f32: function("matmul_f32")?,
+            elementwise: function("elementwise_f32")?,
             kernel_f64: function("matmul_f64")?,
             quantize: function("quantize")?,
             kernel_i8: function("matmul_i8")?,
