@@ -286,3 +286,59 @@ updates remove concatenations, so this comparison cannot isolate their
 individual speedups. Ordinary CUDA matrix products now account for 36.8%
 of profiled decode time, selected products for 20.6% and CPU transposes
 for 12.2%.
+
+## Dense CUDA products
+
+We compared [12fd6b8](../performance/history/granite-before-gemv.json.gz)
+with [9e53dae](../performance/history/granite-after-gemv.json.gz) on the
+same RTX 4070 Ti SUPER and Core i7-14700KF. The [CUDA setup](#cuda-budget-sweep)
+uses CUDA 13. Make cuBLAS visible to the dynamic loader. Run the following
+on each revision with a different `TAG` and the same Granite 3.1 1B A400M
+Instruct Q8_0 GGUF.
+
+```bash
+TAG=$(git rev-parse --short HEAD)
+python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
+    --cuda-mib 6144 --prompt 128 --decode 128 --repeats 5 \
+    --profile "$TAG.csv" --output "$TAG.json"
+python3 benchmarks/granite/ops.py "$TAG.csv"
+```
+
+The table shows medians of five fixed-token passes after one warmup.
+Tensor Engine used a 6 GiB logical device budget. llama.cpp `d3178706c`
+offloaded 25/25 layers with F32 KV and flash attention disabled. The F32
+runs expanded the same GGUF weights. Native Q8_0 kept the quantized weights.
+
+| Implementation | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Tensor Engine CPU F32 | 36.26 | 36.13 | 17.94 | 17.92 |
+| Tensor Engine mixed F32 | 869.84 | 902.32 | 64.30 | 83.63 |
+| llama.cpp CUDA F32 | 9220.59 | 9217.11 | 281.11 | 281.07 |
+| llama.cpp CUDA Q8_0 | 18608.85 | 18450.99 | 616.12 | 615.51 |
+
+Mixed throughput rose **3.7% for prefill** and **30.1% for decode**.
+Decode p95 fell from 16.55 to 12.95 ms. Across the five passes, mixed
+decode ranged from 64.13 to 64.47 tok/s before and 83.47 to 84.02 after.
+All F32 runs agreed on all 129 top-1 predictions. Native Q8_0 differed at
+positions 11 and 110. At F32, llama.cpp remained 10.2× faster for prefill
+and 3.4× faster for decode.
+
+### Where the time went
+
+The [before profile](../performance/history/granite-before-gemv.csv.gz)
+and [after profile](../performance/history/granite-after-gemv.csv.gz)
+each cover a separate warm pass. Times include runtime placement, transfers
+and synchronization. Compare the old CUDA MatMul total with the sum of
+GEMV and cuBLAS_SGEMM. Selected expert products are a separate series.
+
+| Phase | Dense CUDA products | Before (ms) | After (ms) |
+| --- | --- | ---: | ---: |
+| Prefill | 120 SGEMMs and one last-token GEMV | 11.257 | 4.783 |
+| Decode | 15,488 GEMVs | 709.824 | 254.359 |
+
+Dense products took 7.8% of profiled prefill time and 36.7% of decode
+time before this change. That difference helps explain the larger gain
+in decode. Selected expert products still read a different matrix for
+each token and choice. They accounted for 38.4% of prefill time and
+27.0% of decode time after the change. CPU transposes accounted for
+another 15.8% of decode time.

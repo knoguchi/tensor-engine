@@ -63,6 +63,28 @@ if nvcc is outside `PATH` and `/usr/local/cuda/bin`. A build without nvcc
 can run CPU tests, but opening a device requires embedded PTX and a working
 CUDA driver.
 
+## Dense F32 products
+
+Direct calls and graph execution share the same dispatch for a left
+operand with K features and a shared K × N weight matrix.
+
+- One output row uses `GEMV`. Each block produces up to 32 adjacent
+  columns, splitting the reduction across eight warps.
+- Multiple rows use `cuBLAS_SGEMM` when every row is stored and the
+  dimensions fit the cuBLAS integer interface. The device reuses one
+  handle on its stream with pedantic F32 math and zero workspace.
+  Swapping the operand order gives the column-major product of the
+  transposed views without copying the matrices.
+- Repeated left rows and unsupported dimensions use the original
+  `MatMul` kernel. The same fallback applies if cuBLAS is unavailable
+  during initialization. An error during SGEMM propagates to the caller.
+
+Make `libcublas.so` discoverable by the dynamic loader before opening
+the device. Check `Device::has_cublas()` to confirm initialization.
+A graph profile reports the implementation in `OpProfile::kernel`.
+The logical device budget excludes CUDA context and library overhead.
+Selected matrix banks, quantized weights and F64 keep separate paths.
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime

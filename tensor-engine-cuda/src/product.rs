@@ -127,3 +127,42 @@ impl Device {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_major_gemm_layout_and_fallbacks() {
+        let shape = Shape {
+            rows: 5,
+            k: 17,
+            n: 23,
+            period: 0,
+        };
+        for period in [0, 5] {
+            let cfg = Shape { period, ..shape }.gemm().unwrap();
+            assert_eq!((cfg.m, cfg.n, cfg.k), (23, 5, 17));
+            assert_eq!((cfg.lda, cfg.ldb, cfg.ldc), (23, 17, 23));
+        }
+        for invalid in [
+            Shape { rows: 1, ..shape },
+            Shape { k: 0, ..shape },
+            Shape { period: 1, ..shape },
+            Shape {
+                n: u32::MAX,
+                ..shape
+            },
+            Shape {
+                rows: u32::MAX,
+                ..shape
+            },
+            Shape {
+                k: u32::MAX,
+                ..shape
+            },
+        ] {
+            assert!(invalid.gemm().is_none());
+        }
+    }
+}

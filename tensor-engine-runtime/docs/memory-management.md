@@ -181,6 +181,9 @@ Call `session.set_profiling(true)` before `DeviceSession::execute`. Read
 node, whether it ran on the device, whether it consumed an implicit matrix
 selection, elapsed time and transfer bytes. A selected product includes its
 gather. A view that borrows storage has no separate event.
+A backend can report the implementation of a regular device operation
+through `Device::last_kernel`. The runtime records it in `OpProfile::kernel`
+only when profiling. Fused replacements use `OpProfile::fused`.
 
 Times use the host clock around placement, transfers, synchronous execution
 and release. Upload and download counts cover runtime payload bytes charged

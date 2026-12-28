@@ -280,3 +280,71 @@ fn forgotten_constant_is_uploaded_again() {
     assert_eq!(first, second);
     assert_eq!(first, third);
 }
+
+#[test]
+#[ignore = "requires CUDA and cuBLAS"]
+fn dense_graph_dispatch_respects_shape_and_budget() {
+    use tensor_engine_runtime::DeviceSession;
+    let mut graph = GraphBuilder::new();
+    let x = graph.input(unknown(), Cardinality::PerRow);
+    let w = graph.input(unknown(), Cardinality::Shared);
+    let y = graph.matmul(x, w).unwrap();
+    let graph = graph.finish([y]).unwrap();
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    assert!(gpu.has_cublas());
+    let mut session = DeviceSession::new(&mut gpu);
+    session.set_profiling(true);
+    // Non-square products with incomplete column tiles and an odd reduction.
+    let (k, n) = (257, 67);
+    let weights: Vec<f32> = (0..k * n).map(|i| (i % 11) as f32 - 5.).collect();
+    for (rows, constant, kernel) in [
+        (1, false, "GEMV"),
+        (13, false, "cuBLAS_SGEMM"),
+        (13, true, "MatMul"),
+    ] {
+        let stored = if constant { 1 } else { rows };
+        let features: Vec<f32> = (0..k * stored).map(|i| (i % 7) as f32 - 3.).collect();
+        let types = [
+            TensorDescriptor::new(DType::Float32, [k]),
+            TensorDescriptor::new(DType::Float32, [k, n]),
+        ];
+        let inputs = [
+            TensorBatch {
+                descriptor: types[0].clone(),
+                rows,
+                is_constant: constant,
+                data: BufferView::from_slice(&features),
+            },
+            TensorBatch {
+                descriptor: types[1].clone(),
+                rows,
+                is_constant: true,
+                data: BufferView::from_slice(&weights),
+            },
+        ];
+        let resolved = graph.resolve(&types).unwrap();
+        let expected: Vec<f32> = (0..rows * n)
+            .map(|i| {
+                let offset = (i / n % stored) * k;
+                (0..k)
+                    .map(|j| features[offset + j] * weights[j * n + i % n])
+                    .sum()
+            })
+            .collect();
+        let bytes = 4 * (features.len() + weights.len() + expected.len());
+        for (budget, name) in [(bytes, Some(kernel)), (bytes - 1, None)] {
+            let mut result = vec![f32::NAN; expected.len()];
+            let mut outputs = [TensorBatchOutput {
+                descriptor: resolved.output_descriptors()[0].clone(),
+                rows,
+                data: MutableBufferView::from_slice(&mut result),
+            }];
+            session
+                .execute(&resolved, &inputs, &[], &mut outputs, budget)
+                .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(session.profile()[0].kernel, name);
+            assert_eq!(session.profile()[0].on_device, name.is_some());
+        }
+    }
+}
