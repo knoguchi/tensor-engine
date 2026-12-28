@@ -790,8 +790,8 @@ python3 benchmarks/granite/q8_profile.py trace.sqlite > kernels.csv
 
 ## Q8_1 activations
 
-[PR 18](../performance/history/granite-after-q81.json.gz) (`832d767`)
-improved prefill by **8.4%** and decode by **5.7%** over
+[PR 18](../performance/history/granite-after-q81-tiles.json.gz) (`dfc51ba`)
+improved prefill by **18.7%** and decode by **5.7%** over
 [PR 17](../performance/history/granite-after-q8-mma.json.gz). Only the
 new path was timed on black. The [llama.cpp controls](../performance/history/granite-after-grouped.json.gz)
 use revision `d3178706c` with 25/25 CUDA layers, flash attention disabled
@@ -802,16 +802,18 @@ of five passes after one warmup. Tensor Engine had a 6 GiB budget.
 | Implementation | Prefill tok/s | Decode tok/s |
 | --- | ---: | ---: |
 | PR 17 Q8_0 (saved) | 12895.17 | 477.58 |
-| PR 18 Q8_0 × Q8_1 | 13978.47 | 504.99 |
+| PR 18 before tile reuse | 13978.47 | 504.99 |
+| PR 18 Q8_0 × Q8_1 with tile reuse | 15311.44 | 504.71 |
 | llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
 | llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
 
-The new path reached 75.6% of native llama.cpp Q8_0 prefill and 82.0%
-of its decode rate. First-token latency fell from 9.93 to 9.16 ms and
+The new path reached 82.8% of native llama.cpp Q8_0 prefill and 82.0%
+of its decode rate. First-token latency fell from 9.93 to 8.36 ms and
 decode p95 from 2.25 to 2.13 ms. Each measured pass captured one graph
 and launched it 128 times. Cached weights remained at 1,420,500,160 bytes.
 The additional reusable activation workspace takes 576 KiB for this
-prompt and 4.5 KiB for one decode step. These figures exclude the KV
+prompt and 4.5 KiB for one decode step. The prompt also needs 8.5 KiB
+for routing tiles. These figures exclude the KV
 cache, other scratch and driver allocations.
 
 Predictions were stable across all five passes. At position 11 PR 18
@@ -820,14 +822,22 @@ predicted 31 and native llama.cpp predicted 4253. Each comparison matched
 128 of 129 predictions. Fixed-input agreement does not measure perplexity
 or free-running generation quality.
 
-The [PR 18 kernel trace](../performance/history/granite-q81.csv.gz)
-shows 0.830 ms for dense attention projections and 5.420 ms for expert
-products per prompt. [PR 17](../performance/history/granite-q8-mma.csv.gz)
-took 1.572 and 5.834 ms respectively. Standalone activation packing took
-0.151 ms. RMSNorm now packs its own output. Expert products still account
-for 64% of the 8.411 ms summed kernel time. As above, these are means of
-two profiled prompts after warmup. The end-to-end results include both
-new arithmetic and kernel fusion.
+Following the [ggml CUDA row mapping approach](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/mmid.cu#L74-L88),
+PR 18 builds a compact list of rows for each expert once per layer.
+Gate, up and down share 32-row tile descriptors within each chunk of
+1,024 routes. This is an independent implementation inside
+`tensor-engine-llm`. It has no ggml dependency. Compared with the
+[initial PR 18 run](../performance/history/granite-after-q81.json.gz),
+tile reuse improved prefill by 9.5% with identical predictions.
+
+The [revised kernel trace](../performance/history/granite-q81-tiles.csv.gz)
+shows 0.872 ms for dense projections, 4.586 ms for expert products
+and 0.053 ms for route preparation. The [initial trace](../performance/history/granite-q81.csv.gz)
+recorded 5.420 ms for expert products including repeated route scans.
+[PR 17](../performance/history/granite-q8-mma.csv.gz) took 5.834 ms.
+These are means of two profiled prompts after warmup. The remaining
+gap to llama.cpp cannot be attributed to one kernel from end-to-end
+controls alone.
 
 Use the same packed weights as PR 17. The runner selects the
 [integer session](../../tensor-engine-llm/README.md#integer-matrix-products)
