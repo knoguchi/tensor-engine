@@ -464,7 +464,17 @@ impl<D: Backend> Decoder<'_, D> {
                 &count,
                 &scale
             );
-            normalize!(ffn, &*residual, w("ffn_norm"), rows);
+            // After the final KV append only the last token reaches the
+            // vocabulary projection. Its FFN can use the single-row path.
+            let rows = if layer + 1 == m.size("layers") {
+                1
+            } else {
+                rows
+            };
+            let offset = (count - rows * e) as usize;
+            let count = rows * e;
+            let residual = residual.slice(offset..);
+            normalize!(ffn, &residual, w("ffn_norm"), rows);
             let (experts, h) = if let Some(ops) = q8 {
                 ops.dims[layer]
             } else {
@@ -533,45 +543,47 @@ impl<D: Backend> Decoder<'_, D> {
                 };
                 let routes = rows * used;
                 let chunks = routes.div_ceil(1024);
-                if let Some(q) = quantized {
-                    launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
-                }
                 let cfg = |cols: u32| {
                     if quantized.is_some() {
-                        tile(cols / 64, 32 + experts, chunks)
+                        q8::expert_tiles(cols, experts, chunks)
                     } else {
                         tile(cols / 64 * 4, experts, chunks)
                     }
                 };
-                launch!(
-                    ops.matrix,
-                    cfg(h),
-                    ffn,
-                    w("ffn_gate_exps"),
-                    &*ids,
-                    &mut *gate,
-                    &routes,
-                    &used,
-                    &e,
-                    &h
-                );
-                launch!(
-                    ops.matrix,
-                    cfg(h),
-                    ffn,
-                    w("ffn_up_exps"),
-                    &*ids,
-                    &mut *up,
-                    &routes,
-                    &used,
-                    &e,
-                    &h
-                );
                 let len = routes * h;
                 let activated = if let Some(q) = quantized {
+                    launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
+                    launch!(
+                        q.pair,
+                        cfg(h * 2),
+                        ffn,
+                        w("ffn_gate_exps"),
+                        w("ffn_up_exps"),
+                        &*ids,
+                        &mut *gate,
+                        &mut *up,
+                        &routes,
+                        &used,
+                        &e,
+                        &h
+                    );
                     launch!(q.swiglu, flat(len), &*gate, &*up, &mut packed[0], &len, &h);
                     &packed[0]
                 } else {
+                    for (name, out) in [("ffn_gate_exps", &mut *gate), ("ffn_up_exps", &mut *up)] {
+                        launch!(
+                            ops.matrix,
+                            cfg(h),
+                            ffn,
+                            w(name),
+                            &*ids,
+                            out,
+                            &routes,
+                            &used,
+                            &e,
+                            &h
+                        );
+                    }
                     launch!(f.silu, flat(len), &*gate, &*up, &mut rest[0], &len);
                     &rest[0]
                 };
@@ -615,13 +627,14 @@ impl<D: Backend> Decoder<'_, D> {
                     &e
                 );
             }
+            let mut result = x.slice_mut(offset..);
             launch!(
                 f.expert_residual,
                 flat(count),
-                &*residual,
+                &residual,
                 &*down,
                 &*shares,
-                &mut *x,
+                &mut result,
                 &count,
                 &e,
                 &used,
