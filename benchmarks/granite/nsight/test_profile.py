@@ -11,7 +11,7 @@ PROFILE = Path(__file__).resolve().parents[2] / "performance/history/granite-pr1
 
 class ProfileTest(unittest.TestCase):
     def test_assignments(self):
-        for name in ("attention_split", "attention_merge"):
+        for name in ("attention_split", "attention_merge", "prefill_attention"):
             self.assertEqual(group(name, 16, 16, None), "attention")
         for name in ("router_partial", "router_select"):
             self.assertEqual(group(name, 32, 1, None), "router")
@@ -90,3 +90,20 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(calls[name], 1)
         for step in range(1, 129):
             self.assertEqual(data["engine", step]["calls"], 365)
+
+    def test_prefill_attention(self):
+        profile = PROFILE.parent / "granite-pr23"
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", i) for i in range(129)})
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = [r for r in csv.DictReader(f) if r["group"] == "attention"]
+        prompt = [r for r in rows if r["step"] == "0"]
+        self.assertEqual({r["kernel"] for r in prompt},
+                         {"rotary_table", "append_kv", "prefill_attention"})
+        tiled = [r for r in rows if r["kernel"] == "prefill_attention"]
+        self.assertEqual(len(tiled), 1)
+        self.assertEqual([int(tiled[0][k]) for k in ("step", "gx", "bx", "calls")],
+                         [0, 512, 128, 24])
+        for name in ("attention_split", "attention_merge"):
+            self.assertEqual(sum(int(r["calls"]) for r in rows if r["kernel"] == name),
+                             128 * 24)

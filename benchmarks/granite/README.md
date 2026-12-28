@@ -1255,3 +1255,83 @@ python3 benchmarks/granite/nsight/report.py "$history/granite-pr22" \
 [Metadata](../performance/history/granite-pr22/metadata.json) includes
 checksums for the exported data and raw reports archived on black in
 `~/.local/share/tensor-engine/profiles/granite-pr22-3d75138/`.
+
+## PR 23 prefill attention
+
+[PR 23 at 6f2b13b](../performance/history/granite-after-prefill-attention.json.gz)
+ran on black with the RTX 4070 Ti SUPER, Granite 3.1 1B A400M, Q8_0
+weights, Q8_1 activations, F32 KV and 6144 MiB. Rates are medians of
+five uninstrumented passes after one warmup on the same 128 prompt and
+128 decode tokens. Both [PR 22](../performance/history/granite-after-expert-pair.json.gz)
+and native llama.cpp CUDA use saved data. The llama.cpp run used F32
+KV and disabled flash attention.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| PR 22 | 18257.39 | 746.48 |
+| PR 23 | 20325.03 | 746.39 |
+| llama.cpp native Q8_0 | 18490.71 | 615.64 |
+
+Prefill gained 11.3% over PR 22. First-token latency fell from 7.01 to
+6.30 ms. Decode changed by −0.01% with p95 at 1.34 ms. Relative to the
+saved llama.cpp configuration, prefill was 9.9% faster and decode was
+21.2% faster. These numbers apply to this workload and attention setting.
+
+Four consecutive queries for one head share each key and value load.
+A 128-thread block handles four rows and applies online softmax in
+64-key tiles. The kernel keeps F32 KV and accumulators and uses no
+additional global scratch. Single-token decode keeps its existing path.
+
+### Numerical checks
+
+Top-1 changed at indices 78 and 110 versus PR 22 and at 11 and 78 versus
+native llama.cpp. Index 0 is the prompt prediction. Replaying fixed
+tokens keeps later inputs independent of those predictions. The new
+kernel changes the order of F32 reductions. These comparisons do not
+measure free-generation quality.
+
+The CUDA reference test covers partial query groups, cached prefixes,
+causal masking with NaNs in future values and the original fallback.
+Finite results agreed with the reference within an absolute tolerance
+of 0.00001. Compute Sanitizer memcheck and racecheck reported no errors
+or hazards for that test.
+
+### Nsight comparison with PR 22
+
+The [Systems trace](../performance/history/granite-pr23/timeline.csv.gz)
+covers one instrumented pass. Times below are microseconds per prompt.
+
+| Component | PR 22 | PR 23 |
+| --- | ---: | ---: |
+| Causal attention kernel | 1064.13 | 378.56 |
+| Attention including rotary table and KV append | 1117.31 | 432.06 |
+| Expert family | 3570.73 | 3553.38 |
+| Time covered by kernels | 6189.84 | 5484.71 |
+| Time outside kernels | 1700.31 | 1158.86 |
+| Total marked time | 7890.14 | 6643.57 |
+
+Attention including RoPE and KV saved 685.25 µs (61.3%), accounting
+for most of the 705.12 µs reduction in kernel coverage. The prompt still
+launched 435 kernels. Decode kernel coverage stayed nearly constant at
+1349.81 versus 1350.19 µs per token. Time outside decode kernels fell
+from 405.02 to 167.22 µs. The previous trace also showed substantial
+variation outside kernels. Use the uninstrumented rates for throughput.
+
+The first prompt attention launch in the cache-flushed [Compute samples](../performance/history/granite-pr23/counters.csv.gz)
+used 512 blocks of 128 threads versus 2048 blocks of 256 threads.
+Sampled duration fell from 47.36 to 17.95 µs while occupancy declined
+from 88.67% to 42.83%. The measured DRAM reads were similar at roughly
+1.1 MB per launch. Reuse occurs within the block and does not imply a
+fourfold reduction in physical DRAM traffic.
+
+Compare the profiles from the repository root with
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr23" \
+    --baseline "$history/granite-pr22" --counters all
+```
+
+[Metadata](../performance/history/granite-pr23/metadata.json) includes
+checksums for the exports and raw reports archived on black in
+`~/.local/share/tensor-engine/profiles/granite-pr23-6f2b13b/`.
