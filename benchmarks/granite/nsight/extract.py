@@ -34,7 +34,8 @@ def group(name, x, y, following):
                 "append_kv", "rope_norm", "k_set_rows", "soft_max_f32",
                 "cpy_scalar", "k_compute_batched_ptrs", "rotary_table"):
         return "attention"
-    if name in ("router_product", "splitKreduce_kernel", "route_topk", "route_weights", "topk_moe_cuda"):
+    if name in ("router_product", "router_partial", "router_select",
+                "splitKreduce_kernel", "route_topk", "route_weights", "topk_moe_cuda"):
         return "router"
     if name.startswith(("quantize_", "rms_")):
         return "norm_pack"
