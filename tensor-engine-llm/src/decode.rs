@@ -478,7 +478,17 @@ impl<D: Backend> Decoder<'_, D> {
                 let ops = q8.expect("multi-row Q8");
                 let [gate, up] = extra else { unreachable!() };
                 let routes = rows * used;
-                let cfg = |cols: u32| tile(cols.div_ceil(64) * 4, experts, routes.div_ceil(1024));
+                let chunks = routes.div_ceil(1024);
+                if let Some(q) = quantized {
+                    launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
+                }
+                let cfg = |cols: u32| {
+                    if quantized.is_some() {
+                        tile(cols / 64, 32 + experts, chunks)
+                    } else {
+                        tile(cols / 64 * 4, experts, chunks)
+                    }
+                };
                 launch!(
                     ops.matrix,
                     cfg(h),

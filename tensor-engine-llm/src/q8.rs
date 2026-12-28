@@ -17,6 +17,7 @@ pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
     pub qkv: CudaFunction,
+    pub routes: CudaFunction,
 }
 
 pub(super) struct Q8Ops {
@@ -151,6 +152,7 @@ impl GraniteQ8 {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
                     qkv: kernel("q81_qkv")?,
+                    routes: kernel("q81_routes")?,
                 })
             } else {
                 None
@@ -177,6 +179,12 @@ impl GraniteQ8 {
             bytes: self.bytes,
         })
     }
+}
+
+// Append the tile map to the ID buffer. Each 1024-route chunk owns
+// 32 full tiles and at most one extra per expert, each with 34 words.
+fn route_words(pairs: usize, experts: usize) -> usize {
+    pairs + pairs.div_ceil(1024) * (32 + experts) * 34
 }
 
 impl Q8Session<'_> {
@@ -222,6 +230,14 @@ impl Q8Session<'_> {
         {
             return Err(exhausted());
         }
+        let id_words = if t > 1 && self.ops.quantize.is_some() {
+            route_words(
+                t * used,
+                self.ops.dims.iter().map(|d| d.0 as usize).max().unwrap(),
+            )
+        } else {
+            t * used
+        };
         let mut sizes = vec![
             t * e,
             t * e,
@@ -232,7 +248,7 @@ impl Q8Session<'_> {
             t * e,
             t * e,
             t * 32,
-            t * used,
+            id_words,
             t * used,
             t * used * h,
             t * used * e,
@@ -305,9 +321,24 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
 
     let (pairs, k, n, experts) = (1026usize, 128usize, 64usize, 3usize);
     let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
-    let routes = stream
-        .clone_htod(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>())
-        .unwrap();
+    let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
+    // Poison tail slots to catch stale descriptors after a partial chunk.
+    words.resize(route_words(pairs, experts), u32::MAX);
+    let mut routes = stream.clone_htod(&words).unwrap();
+    let prepare = module.load_function("q81_routes").unwrap();
+    let len = pairs as u32;
+    let mut prepare_call = stream.launch_builder(&prepare);
+    prepare_call.arg(&mut routes).arg(&len);
+    // SAFETY: one block per expert per 1024-route chunk, including
+    // descriptor storage for inactive experts and a partial last chunk.
+    unsafe {
+        prepare_call.launch(LaunchConfig {
+            grid_dim: (1, experts as u32, 2),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .unwrap();
     let size = experts * n * k;
     let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
     for i in 0..size / 32 {
@@ -365,7 +396,11 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
             // Both divisors divide pairs and all IDs are within the packed bank.
             unsafe {
                 call.launch(LaunchConfig {
-                    grid_dim: (4, 3, 2),
+                    grid_dim: if integer {
+                        (1, 32 + experts as u32, 2)
+                    } else {
+                        (4, experts as u32, 2)
+                    },
                     block_dim: (32, 4, 1),
                     shared_mem_bytes: 0,
                 })
