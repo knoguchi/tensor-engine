@@ -109,13 +109,6 @@ such a graph one by one. A query can be cancelled between steps.
 In SQL alone, a recursive CTE does the same with one call of `tensor_run` per
 step. Each step then copies the state to a column and back, which is slower.
 
-## Use a GPU
-
-Build the `tensor-engine-gpu` branch of the fork with CUDA support and set
-`enable_tensor_engine_gpu` to `true` in the server configuration. The SQL and the
-graphs stay the same. `tensor_run` then runs whole models on the device. See the
-[C API](../tensor-engine/docs/c-api.md#select-a-gpu) for what still uses the CPU.
-
 ## Batch compatible rows
 
 A host adapter groups compatible input shapes into a batch, resolves output
