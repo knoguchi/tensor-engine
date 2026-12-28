@@ -103,7 +103,7 @@ The runner loads the expanded weights once for Tensor Engine. It times
 CPU execution first, then a fresh [device session](../../tensor-engine-llm/README.md#run-with-a-device-budget)
 for each budget in order. Each pass resets the KV cache. Device weights
 survive the reset, so measured prompt ingestion starts after one complete
-warmup. The report records logical bytes retained after every step. The
+warmup. The report records logical weight bytes retained after every step. The
 budget includes workspace and intermediate tensors. It excludes driver
 allocations and host memory.
 
@@ -626,3 +626,53 @@ state download and one vocabulary download. The final four-byte prediction
 transfer per step falls outside the node profile. The remaining profiled
 uploads carry input embeddings and rotary tables. The profile excludes
 backend-internal copies and does not count synchronization calls.
+
+## CUDA Graphs and device inputs
+
+We measured only [PR 16](../performance/history/granite-after-cuda-graphs.json.gz)
+(`4bafd78`) on black with an RTX 4070 Ti SUPER, Core i7-14700KF and
+a 6 GiB Tensor Engine budget. We reused [PR 15](../performance/history/granite-after-routing.json.gz)
+(`0e2c16c`) and the [saved llama.cpp controls](../performance/history/granite-after-grouped.json.gz)
+from `2220f95`. The workload used the same Granite 3.1 1B A400M prompt
+and continuation of 128 tokens each. Rates are medians of five passes
+after one warmup. llama.cpp `d3178706c` used CUDA on 25/25 layers with
+F32 KV and flash attention disabled.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Tensor Engine PR 15 F32 (saved) | 7794.51 | 200.48 |
+| Tensor Engine PR 16 F32 | 8524.96 | 246.40 |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
+
+Prefill improved by 9.4% and decode by 22.9%. Median first-token latency
+fell from 16.42 to 15.01 ms and decode p95 from 5.14 to 4.21 ms.
+Decode ranged from 246.39 to 246.48 tok/s across the five PR 16 passes.
+All 129 predictions matched PR 15 and both F32 references. The saved
+Q8_0 run differed in two positions. The runs took place at different times.
+
+### Replay and transfers
+
+The measured GPU series records five `graph_captures` and 640
+`graph_launches`, excluding warmup. Each sequence reset released the
+previous graph. The first decode step grew KV from 128 to 256 slots
+and captured the graph. That step took 4.45 ms at the median, including
+growth, capture and launch. The other 127 steps per pass reused the graph
+and took 4.06 ms at the pooled median. Prefill uses ordinary submission.
+These runs measure the combined change and cannot isolate the speedup
+from graph replay alone.
+
+| Host input payload per phase | PR 15 | PR 16 |
+| --- | ---: | ---: |
+| Prefill, 128 IDs | 557,056 bytes | 512 bytes |
+| Decode, 128 steps | 557,056 bytes | 1,024 bytes |
+
+The [PR 15 profile](../performance/history/granite-after-routing.csv.gz)
+attributes 524,288 bytes per phase to embeddings and 32,768 to rotary
+tables. The [PR 16 profile](../performance/history/granite-after-cuda-graphs.csv.gz)
+shows only 512 bytes of token IDs in each phase. Per-node profiling disables
+replay, so the position is a kernel argument in that trace. For timed
+[graph execution](../../tensor-engine-llm/README.md#cuda-graphs-for-decode)
+the decode payload above is calculated from the two UInt32 inputs per
+launch, including the position. Both paths return one four-byte prediction
+per step. These figures exclude driver traffic and device-local copies.

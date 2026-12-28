@@ -79,6 +79,9 @@ residual addition, [attention with a resident KV cache](../tensor-engine-llm/REA
 [grouped expert products](../tensor-engine-llm/README.md#grouped-expert-products)
 and [expert weighting](../tensor-engine-llm/README.md#expert-weighting-and-residual-addition). The [runtime](../tensor-engine-runtime/docs/memory-management.md#register-fused-device-kernels)
 checks replacement storage and schedules any remaining operations.
+A fully resident Granite session can reuse a
+[CUDA Graph for single-token decode](../tensor-engine-llm/README.md#cuda-graphs-for-decode).
+The portable IR and serialized model stay unchanged.
 
 ## C and C++ callers
 
