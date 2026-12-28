@@ -13,11 +13,12 @@ Use Linux and run each program alone on an idle machine:
 cd benchmarks/scaling
 cargo run --release --bin c_api
 cargo run --release --bin affinity
+cargo run --release --bin rows_per_call
 cargo run --release --features cuda --bin gpu_export
 ```
 
-`affinity` pins its threads to the CPUs of an i7-14700KF. List the CPUs of
-another machine in `CPUS`, for example `CPUS=0,1,2,3`. `gpu_export` needs an
+`affinity` and `rows_per_call` pin their threads to the CPUs of an i7-14700KF.
+List the CPUs of another machine in `CPUS`, for example `CPUS=0,1,2,3`. `gpu_export` needs an
 NVIDIA GPU, the CUDA driver and nvcc. If nvcc is not on the path, set `NVCC` to
 its location, for example `NVCC=/usr/local/cuda/bin/nvcc`. Add the CUDA
 libraries to `LD_LIBRARY_PATH` if the program cannot find them.
@@ -83,3 +84,25 @@ batches.
 
 Do both: neither helps much alone. The rounds with kept and pinned threads
 ranged from 1,324 to 1,580 GFLOPS.
+
+## Choose the rows of each call
+
+`rows_per_call` runs graphs of 1, 4 and 16 layers on 28 kept and pinned threads.
+It divides a batch of 8,192 rows into calls of 16 to 128 rows. Before, every
+call copied each weight matrix into panels, so calls with few rows were slow.
+Now the threads share one `PackedInputs`, which keeps these copies. The table
+shows median milliseconds per batch.
+
+| Rows per call | 1 layer, before | After | 4 layers, before | After | 16 layers, before | After |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 20.8 | 9.3 | 102.1 | 44.3 | 473.9 | 255.3 |
+| 32 | 17.5 | 8.6 | 75.1 | 45.4 | 324.4 | 211.4 |
+| 64 | 16.0 | 12.7 | 65.8 | 49.9 | 261.2 | 216.0 |
+| 128 | 12.8 | 12.8 | 62.4 | 52.1 | 270.6 | 224.2 |
+
+With kept copies, 32 rows per call are a good choice for all three graphs.
+The times for one layer varied by up to about 3 ms between runs of the program.
+
+`te_model_execute` keeps the copies in the model. In Rust, pass a `PackedInputs`
+to `execute_packed`. The [memory guide](../../tensor-engine-runtime/docs/memory-management.md#keep-packed-weights-on-the-cpu)
+describes the memory that the copies take.
