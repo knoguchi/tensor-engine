@@ -87,7 +87,8 @@ int main(int argc, char **argv) try {
     cp.n_batch = cp.n_ubatch = prompt;
     cp.type_k = cp.type_v = GGML_TYPE_F32;
     cp.offload_kqv = cp.op_offload = cuda;
-    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    const bool flash = std::strcmp(argv[2], "cuda-native-flash") == 0;
+    cp.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     auto *ctx = llama_init_from_model(model, cp);
     if (!ctx) throw std::runtime_error("context creation failed");
     auto *batch = llama_batch_ext_init(ctx);

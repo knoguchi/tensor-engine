@@ -1335,3 +1335,69 @@ python3 benchmarks/granite/nsight/report.py "$history/granite-pr23" \
 [Metadata](../performance/history/granite-pr23/metadata.json) includes
 checksums for the exports and raw reports archived on black in
 `~/.local/share/tensor-engine/profiles/granite-pr23-6f2b13b/`.
+
+## PR 24 prompt length comparison
+
+On black, Tensor Engine led prefill at 128 tokens and decode at all
+five lengths. Native llama.cpp CUDA with Flash Attention led prefill
+from 512 through 4096 tokens. At 4096, its prompt took 91.18 ms versus
+273.03 ms for Tensor Engine. With Flash Attention off, llama.cpp took
+293.22 ms. The relative ranking depends on prompt length and phase.
+
+### Prefill throughput in tokens per second
+
+| Prompt tokens | Tensor Engine | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: |
+| 128 | 20325.03 | 18490.71 | 18792.73 |
+| 512 | 28411.44 | 37736.87 | 46509.82 |
+| 1024 | 26095.91 | 30896.55 | 56950.15 |
+| 2048 | 20915.66 | 24369.32 | 54400.72 |
+| 4096 | 15002.12 | 13969.28 | 44922.89 |
+
+### Decode throughput in tokens per second
+
+| Prompt tokens | Tensor Engine | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: |
+| 128 | 746.39 | 615.64 | 596.42 |
+| 512 | 680.22 | 556.15 | 529.25 |
+| 1024 | 618.15 | 518.09 | 477.64 |
+| 2048 | 528.84 | 454.99 | 402.26 |
+| 4096 | 411.22 | 363.97 | 303.51 |
+
+### Conditions and reuse
+
+The [saved sweep](../performance/history/granite-pr24.json.gz) includes
+per-step nanoseconds, predictions and input IDs. Each cell reports
+the median rate over five passes after one warmup. Each pass clears KV,
+processes the full prompt in one batch and replays 128 single-token
+inputs. The fixed sequence cycles through the 640 IDs in `tokens.txt`
+to supply up to 4224 IDs. Repetition can affect expert routing. The
+results describe this sequence and do not establish a ranking on
+unrelated workloads.
+
+- Black used an RTX 4070 Ti SUPER and driver 595.112.07. Both engines
+  read Granite 3.1 1B A400M Instruct Q8_0 and used F32 KV.
+- Tensor Engine at `6f2b13b` used Q8_1 activations and a 6144 MiB budget.
+  Its 128 and 512 measurements were reused. Each pass captured one
+  CUDA graph and launched it 128 times.
+- llama.cpp at `d3178706c` offloaded all 25 layers. Its 128-token
+  Flash Attention off result comes from the [PR 23 report](../performance/history/granite-after-prefill-attention.json.gz).
+  The other nine runs checked the logged Flash Attention mode, graph
+  operation, batch sizes, KV types and offload. All five enabled runs
+  contained `FLASH_ATTN_EXT`.
+- The three reused samples carry `reused_from`. The raw output and
+  logs for the twelve new runs are archived on black under
+  `~/.local/share/tensor-engine/profiles/granite-pr24/`.
+
+### Reproduce the sweep
+
+Display the saved tables without a GPU or run a new comparison with
+the model and CUDA build paths from the PR 19 setup. Use a fresh output
+file. Omit `--reuse-llama` to measure both llama.cpp configurations again.
+
+```bash
+saved=benchmarks/performance/history/granite-pr24.json.gz
+python3 benchmarks/granite/prompt_sweep.py --show "$saved"
+python3 benchmarks/granite/prompt_sweep.py --model "$M" --llama-build "$B" \
+    --reuse-llama "$saved" --output /tmp/granite-lengths.json.gz
+```
