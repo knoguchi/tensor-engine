@@ -472,12 +472,12 @@ impl<D: Backend> Decoder<'_, D> {
                 let h = (w("ffn_gate_exps").len() / experts as usize / e as usize) as u32;
                 (experts, h)
             };
-            // The previous projection consumed mixed. One complete tile
-            // leaves room for all eight rows of 32 partial sums.
-            if let Some(ops) = q8.filter(|_| rows == 1 && e.is_multiple_of(1024)) {
+            // The previous projection consumed mixed. Reuse that storage
+            // when it fits all 32 rows of 32 partial sums.
+            if let Some(ops) = q8.filter(|_| rows == 1 && e >= 1024) {
                 launch!(
                     ops.router_partial,
-                    block(8, 1, 32, 8),
+                    block(32, 1, 32, 8),
                     &*norm,
                     w("ffn_gate_inp"),
                     &mut *mixed,

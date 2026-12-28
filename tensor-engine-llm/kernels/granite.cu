@@ -415,7 +415,7 @@ extern "C" __global__ void token_top1(const float *logits, float *out, unsigned 
 }
 
 // Finish the product, rank experts and normalize the selected scores in
-// one block. The reduction and softmax both follow the original order.
+// one block. Keep the softmax sum in rank order.
 extern "C" __global__ void router_select(const float *partial, float *ids,
                                          float *weights, unsigned experts, unsigned choices)
 {
@@ -424,7 +424,7 @@ extern "C" __global__ void router_select(const float *partial, float *ids,
     if (lane < experts) {
         value = partial[lane];
         #pragma unroll
-        for (unsigned i = 1; i < 8; ++i) value += partial[i*32+lane];
+        for (unsigned i = 1; i < 32; ++i) value += partial[i*32+lane];
     }
     // Each warp ranks one candidate using one vote across the experts.
     const unsigned candidate = threadIdx.y;

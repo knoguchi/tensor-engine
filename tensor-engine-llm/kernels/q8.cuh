@@ -172,27 +172,23 @@ extern "C" __global__ void q8_matrix(const float *x, const signed char *w,
         q8_tile<4>(x,w,out,rows,first,count,col,divisor,k,n);
 }
 
-// Decode only, k a multiple of 1024. Eight blocks compute the same
-// interleaved FMA chains as router_product. Stage 128 rows in parallel
-// so the warp consuming them in order does not wait on global loads.
+// Split K over 32 blocks of eight warps. Lanes load adjacent expert
+// weights, then warp zero writes one partial row per block.
 extern "C" __global__ void router_partial(const float *x, const float *w,
                                           float *partial, unsigned k, unsigned n) {
     const unsigned lane = threadIdx.x, warp = threadIdx.y;
-    __shared__ float a[128], b[128][32];
+    __shared__ float sums[8][32];
     float v = 0.f;
-    for (unsigned base = blockIdx.x; base < k; base += 1024) {
-        const unsigned t = warp*32+lane;
-        if (t < 128) a[t] = x[base+8*t];
-        #pragma unroll
-        for (unsigned j = warp; j < 128; j += 8)
-            if (lane < n) b[j][lane] = w[(size_t)(base+8*j)*n+lane];
-        __syncthreads();
-        if (!warp && lane < n) {
-            #pragma unroll
-            for (unsigned j = 0; j < 128; ++j)
-                v = fmaf(a[j], b[j][lane], v);
-        }
-        __syncthreads();
+    if (lane < n) {
+        #pragma unroll 4
+        for (unsigned j = blockIdx.x*8 + warp; j < k; j += 256)
+            v = fmaf(x[j], w[(size_t)j*n+lane], v);
     }
-    if (!warp && lane < n) partial[blockIdx.x*32+lane] = v;
+    sums[warp][lane] = v;
+    __syncthreads();
+    if (!warp && lane < n) {
+        #pragma unroll
+        for (unsigned j = 1; j < 8; ++j) v += sums[j][lane];
+        partial[blockIdx.x*32+lane] = v;
+    }
 }

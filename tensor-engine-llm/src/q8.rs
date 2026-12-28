@@ -719,6 +719,8 @@ fn split_router_matches_original_ids_and_weights() {
     };
     for (k, n, used) in [
         (1024u32, 1u32, 1u32),
+        (1088, 7, 3),
+        (1536, 13, 5),
         (2048, 13, 5),
         (1024, 32, 8),
         (1024, 32, 32),
@@ -736,11 +738,11 @@ fn split_router_matches_original_ids_and_weights() {
                 .collect();
             let w = stream.clone_htod(&w).unwrap();
             let run = |split| {
-                let mut scratch = stream.alloc_zeros::<f32>(256).unwrap();
+                let mut scratch = stream.alloc_zeros::<f32>(1024).unwrap();
                 let mut ids = stream.alloc_zeros::<u32>(used as usize).unwrap();
                 let mut shares = stream.alloc_zeros::<f32>(used as usize).unwrap();
                 // SAFETY: k is tiled, used <= n <= 32. The split stage
-                // writes eight 32-value records and select uses n warps.
+                // writes a 32 by 32 matrix and select uses n warps.
                 unsafe {
                     if split {
                         stream
@@ -750,7 +752,7 @@ fn split_router_matches_original_ids_and_weights() {
                             .arg(&mut scratch)
                             .arg(&k)
                             .arg(&n)
-                            .launch(cfg(8, 8))
+                            .launch(cfg(32, 8))
                             .unwrap();
                         stream
                             .launch_builder(&select)
@@ -799,7 +801,7 @@ fn split_router_matches_original_ids_and_weights() {
             let (actual, probs) = run(true);
             assert_eq!(actual, ids);
             for (a, b) in probs.into_iter().zip(shares) {
-                assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+                assert!((a - b).abs() <= 2e-6 || (a.is_nan() && b.is_nan()));
             }
         }
     }
