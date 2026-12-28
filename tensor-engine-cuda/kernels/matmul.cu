@@ -181,3 +181,34 @@ extern "C" __global__ void elementwise_f32(
         case 4: out[i] = 1.0f / x; break;
     }
 }
+
+// Each block computes 32 adjacent output columns for one (token, choice).
+// Eight warps split the reduction, keeping consecutive matrix loads coalesced.
+extern "C" __global__ void selected_matmul_f32(
+    const float *lhs, const float *bank, const float *index_bits, float *out,
+    unsigned int *invalid, unsigned int matrices, unsigned int choices,
+    unsigned int k, unsigned int n, unsigned int broadcast)
+{
+    const unsigned int pair = blockIdx.y;
+    const unsigned int matrix = __float_as_uint(index_bits[pair]);
+    if (matrix >= matrices) {
+        if (threadIdx.x == 0 && threadIdx.y == 0) atomicExch(invalid, 1u);
+        return;
+    }
+    const unsigned int col = blockIdx.x * 32 + threadIdx.x;
+    const float *x = lhs + (size_t)(broadcast ? pair / choices : pair) * k;
+    const float *w = bank + (size_t)matrix * k * n;
+    float sum = 0.0f;
+    if (col < n) {
+        for (size_t i = threadIdx.y; i < k; i += 8)
+            sum = fmaf(x[i], w[i * n + col], sum);
+    }
+    __shared__ float sums[8][32];
+    sums[threadIdx.y][threadIdx.x] = sum;
+    __syncthreads();
+    if (threadIdx.y == 0 && col < n) {
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) sum += sums[i][threadIdx.x];
+        out[(size_t)pair * n + col] = sum;
+    }
+}

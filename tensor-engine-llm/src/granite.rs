@@ -115,6 +115,15 @@ impl<D: Device> DeviceGranite<'_, D> {
         self.sequence.tokens()
     }
 
+    /// Enable per-node wall-clock timing. Disabled by default.
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.device.set_profiling(enabled);
+    }
+
+    pub fn profile(&self) -> &[tensor_engine_runtime::OpProfile] {
+        self.device.profile()
+    }
+
     /// Logical bytes of weights held between steps.
     pub fn cached_bytes(&self) -> usize {
         self.device.cached_bytes()

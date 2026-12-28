@@ -15,6 +15,9 @@
 use std::{error::Error, fs, time::Instant};
 use tensor_engine_llm::Granite;
 
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+mod profile;
+
 // Replay fixed tokens so differences in predictions cannot change later inputs.
 // The first pass warms the model. Every pass starts with an empty KV cache.
 fn benchmark(
@@ -44,11 +47,13 @@ fn benchmark(
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     if let Ok(budgets) = std::env::var("GRANITE_CUDA_MIB") {
         let mut device = tensor_engine_cuda::Device::new()?;
+        let mut sizes = Vec::new();
         for mib in budgets.split(',') {
             let budget = mib
                 .parse::<usize>()?
                 .checked_mul(1024 * 1024)
                 .ok_or("budget overflow")?;
+            sizes.push(budget);
             let mut session = model.device_session(&mut device);
             replay(repeats, prompt, &tokens, |reset, batch| {
                 if reset {
@@ -58,6 +63,10 @@ fn benchmark(
                 let id = session.step(batch, budget)?;
                 Ok((start.elapsed().as_nanos(), id, session.cached_bytes()))
             })?;
+        }
+        if let Some(path) = std::env::var_os("GRANITE_PROFILE") {
+            let file = fs::File::create_new(path)?;
+            profile::write(file, &model, &mut device, &sizes, prompt, &tokens)?;
         }
     }
     Ok(())

@@ -58,6 +58,7 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     kernel_f32: CudaFunction,
+    selected_f32: CudaFunction,
     elementwise: CudaFunction,
     kernel_f64: CudaFunction,
     quantize: CudaFunction,
@@ -301,6 +302,7 @@ impl Device {
         Ok(Self {
             stream,
             kernel_f32: function("matmul_f32")?,
+            selected_f32: function("selected_matmul_f32")?,
             elementwise: function("elementwise_f32")?,
             kernel_f64: function("matmul_f64")?,
             quantize: function("quantize")?,
