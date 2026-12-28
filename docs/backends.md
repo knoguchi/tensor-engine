@@ -74,7 +74,8 @@ CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selecte
 
 The [LLM crate](../tensor-engine-llm/README.md#run-with-a-device-budget)
 registers its own kernels for normalization, rotation, activation,
-residual addition, [grouped expert products](../tensor-engine-llm/README.md#grouped-expert-products)
+residual addition, [attention with a resident KV cache](../tensor-engine-llm/README.md#resident-kv-and-cuda-attention),
+[grouped expert products](../tensor-engine-llm/README.md#grouped-expert-products)
 and [expert weighting](../tensor-engine-llm/README.md#expert-weighting-and-residual-addition). The [runtime](../tensor-engine-runtime/docs/memory-management.md#register-fused-device-kernels)
 checks replacement storage and schedules any remaining operations.
 
