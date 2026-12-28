@@ -278,8 +278,8 @@ impl<D: Backend> Decoder<'_, D> {
             block_dim: (32, 4, 1),
             shared_mem_bytes: 0,
         };
-        let (extra, packed) = extra.split_at_mut(if rows > 1 { 2 } else { 0 });
         let quantized = q8.and_then(|ops| ops.quantize.as_ref());
+        let (extra, packed) = extra.split_at_mut(extra.len() - usize::from(quantized.is_some()));
         // Reuse one packed activation across projections with identical inputs.
         macro_rules! activation {
             ($dst:ident,$src:ident,$count:expr,$width:expr) => {
@@ -476,7 +476,10 @@ impl<D: Backend> Decoder<'_, D> {
 
             if rows > 1 {
                 let ops = q8.expect("multi-row Q8");
-                let [gate, up] = extra else { unreachable!() };
+                let gate = &mut *hidden;
+                let [up, rest @ ..] = extra else {
+                    unreachable!()
+                };
                 let routes = rows * used;
                 let chunks = routes.div_ceil(1024);
                 if let Some(q) = quantized {
@@ -514,8 +517,13 @@ impl<D: Backend> Decoder<'_, D> {
                     &h
                 );
                 let len = routes * h;
-                launch!(f.silu, flat(len), &*gate, &*up, &mut *hidden, &len);
-                activation!(activated, hidden, len, h);
+                let activated = if let Some(q) = quantized {
+                    launch!(q.swiglu, flat(len), &*gate, &*up, &mut packed[0], &len, &h);
+                    &packed[0]
+                } else {
+                    launch!(f.silu, flat(len), &*gate, &*up, &mut rest[0], &len);
+                    &rest[0]
+                };
                 launch!(
                     ops.matrix,
                     cfg(e),

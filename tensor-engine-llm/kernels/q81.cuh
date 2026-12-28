@@ -1,51 +1,3 @@
-// Q8_1 scratch: each row holds K signed bytes followed by K/32 pairs
-// of binary16 (scale, sum). Symmetric Q8_0 weights only need the scale.
-__device__ __forceinline__ float activation_scale(const signed char *x, unsigned k, unsigned i) {
-    const unsigned short h = reinterpret_cast<const unsigned short *>(x+k)[2*(i/32)];
-    float s;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(s) : "h"(h));
-    return s;
-}
-
-__device__ __forceinline__ void pack_warp(float v, signed char *row, unsigned j, unsigned k) {
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int d = 16; d; d >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff,amax,d));
-    }
-    const float scale = amax / 127.f;
-    const int code = scale > 0.f ? (int)roundf(v/scale) : 0;
-    row[j] = code;
-    int sum = code;
-    #pragma unroll
-    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff,sum,d);
-    if (!(j%32)) reinterpret_cast<unsigned *>(row+k)[j/32] = half_pair(scale,scale*sum);
-}
-
-extern "C" __global__ void quantize_q81(const float *input, signed char *out,
-                                        unsigned count, unsigned k) {
-    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= count) return; // complete warps only
-    const float v = input[i];
-    const unsigned j = i%k;
-    signed char *row = out + (size_t)(i/k)*(k/32*36);
-    pack_warp(v,row,j,k);
-}
-
-// The F32 output also feeds the router. Reuse the normalized values in
-// registers for the packed projections without a second kernel launch.
-extern "C" __global__ void rms_q81(const float *x, const float *weight, float *out,
-                                   unsigned width, float epsilon, signed char *packed) {
-    const float factor = rms_factor(x,width,epsilon);
-    const size_t offset = (size_t)blockIdx.x * width;
-    signed char *row = packed + (size_t)blockIdx.x*(width/32*36);
-    for (unsigned j = threadIdx.x; j < width; j += blockDim.x) {
-        const float v = x[offset+j] * factor * weight[j];
-        out[offset+j] = v;
-        pack_warp(v,row,j,width);
-    }
-}
-
 __device__ __forceinline__ float q81_dot(const signed char *x, const signed char *w,
                                          size_t size, size_t start, unsigned k) {
     float sum = 0.f;
@@ -99,7 +51,7 @@ extern "C" __global__ void q81_gate_up(const signed char *x, const signed char *
     const size_t start = ((size_t)expert*n+col)*k, size = (size_t)experts*n*k;
     const float g = q81_dot(x,gate,size,start,k);
     const float u = q81_dot(x,up,size,start,k);
-    if (!threadIdx.x) out[(size_t)pair*n+col] = g * (1.f/(1.f+expf(-g))) * u;
+    if (!threadIdx.x) out[(size_t)pair*n+col] = swiglu(g,u);
 }
 
 // One warp owns 16 rows. Two signed m8n8k16 instructions per 8x8

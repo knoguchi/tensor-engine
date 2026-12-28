@@ -16,6 +16,7 @@ pub struct GraniteQ8 {
 pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
+    pub swiglu: CudaFunction,
     pub qkv: CudaFunction,
     pub routes: CudaFunction,
 }
@@ -151,6 +152,7 @@ impl GraniteQ8 {
                 Some(ActivationKernels {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
+                    swiglu: kernel("swiglu_q81")?,
                     qkv: kernel("q81_qkv")?,
                     routes: kernel("q81_routes")?,
                 })
@@ -256,7 +258,11 @@ impl Q8Session<'_> {
             t * kv.width + 1,
         ];
         if t > 1 {
-            sizes.extend([t * used * h; 2]);
+            // The fused path reuses hidden for gate, with only up separate.
+            sizes.push(t * used * h);
+            if self.ops.quantize.is_none() {
+                sizes.push(t * used * h);
+            }
         }
         if self.ops.quantize.is_some() {
             // One shared scratch bank, nine 32-bit words per block of 32 inputs.
@@ -613,5 +619,75 @@ fn q81_codes_scales_sums_and_integer_products() {
         }
         .unwrap();
         assert_eq!(&stream.clone_dtoh(&out).unwrap()[..n], &result[..n]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn swiglu_q81_matches_separate_kernels_byte_for_byte() {
+    let device = Device::new().unwrap();
+    let stream = device.graph_stream();
+    let module = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
+        .unwrap();
+    let silu = module.load_function("silu_mul").unwrap();
+    let pack = module.load_function("quantize_q81").unwrap();
+    let fused = module.load_function("swiglu_q81").unwrap();
+    for (rows, width) in [(1u32, 32u32), (7, 96), (35, 512), (128, 1024)] {
+        let count = rows * width;
+        let gate: Vec<_> = (0..count).map(|i| (i % 53) as f32 / 3. - 8.).collect();
+        let up: Vec<_> = (0..count)
+            .map(|i| {
+                if i / 32 == 1 {
+                    0.
+                } else {
+                    (i % 37) as f32 - 19.
+                }
+            })
+            .collect();
+        let a = stream.clone_htod(&gate).unwrap();
+        let b = stream.clone_htod(&up).unwrap();
+        let mut tmp = stream.alloc_zeros::<f32>(count as usize).unwrap();
+        let mut expected = stream.alloc_zeros::<u8>(count as usize / 32 * 36).unwrap();
+        let mut actual = stream.alloc_zeros::<u8>(expected.len()).unwrap();
+        let cfg = LaunchConfig {
+            grid_dim: (count.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: contiguous full warps, with 36 bytes per block and
+        // disjoint source and destination allocations on a single stream.
+        unsafe {
+            stream
+                .launch_builder(&silu)
+                .arg(&a)
+                .arg(&b)
+                .arg(&mut tmp)
+                .arg(&count)
+                .launch(cfg)
+                .unwrap();
+            stream
+                .launch_builder(&pack)
+                .arg(&tmp)
+                .arg(&mut expected)
+                .arg(&count)
+                .arg(&width)
+                .launch(cfg)
+                .unwrap();
+            stream
+                .launch_builder(&fused)
+                .arg(&a)
+                .arg(&b)
+                .arg(&mut actual)
+                .arg(&count)
+                .arg(&width)
+                .launch(cfg)
+                .unwrap();
+        }
+        let expected = stream.clone_dtoh(&expected).unwrap();
+        let actual = stream.clone_dtoh(&actual).unwrap();
+        assert!(actual == expected, "shape {rows} x {width}");
     }
 }

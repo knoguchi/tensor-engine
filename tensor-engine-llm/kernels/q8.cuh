@@ -68,7 +68,7 @@ extern "C" __global__ void q8_gate_up(const float *x, const signed char *gate,
     const size_t start = ((size_t)expert*n+col)*k, size = (size_t)experts*n*k;
     const float g = q8_dot(x,gate,size,start,k);
     const float u = q8_dot(x,up,size,start,k);
-    if (!threadIdx.x) out[(size_t)pair*n+col] = g * (1.f/(1.f+expf(-g))) * u;
+    if (!threadIdx.x) out[(size_t)pair*n+col] = swiglu(g,u);
 }
 
 // Router weights in the original GGUF are F32.
@@ -88,15 +88,6 @@ extern "C" __global__ void router_product(const float *x, const float *w, float 
         for (unsigned i = 1; i < 8; ++i) v += sums[i][col];
         out[(size_t)row*n+col] = v;
     }
-}
-
-// Pack two values in the operand layout of mma.m16n8k8 on SM 75+.
-__device__ __forceinline__ unsigned half_pair(float a, float b) {
-    unsigned result;
-    asm("{ .reg .f16 lo, hi;\n"
-        "cvt.rn.f16.f32 lo, %1; cvt.rn.f16.f32 hi, %2;\n"
-        "mov.b32 %0, {lo, hi}; }" : "=r"(result) : "f"(a), "f"(b));
-    return result;
 }
 
 // Each warp owns 16 rows. A group of four lanes handles a row of A
