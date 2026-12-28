@@ -539,3 +539,46 @@ shares work on busy experts across more blocks. It still accounts for
 50.1% of profiled prefill. The specialized decode kernel unrolls loads
 and avoids a host index status check per projection. Selected products
 and dense GEMV account for 39.2% and 28.8% of profiled decode.
+
+## Ordered CUDA execution and decode fusion
+
+We measured only [PR 14](../performance/history/granite-after-decode-stream.json.gz)
+(`f4d78b5`) on black with an RTX 4070 Ti SUPER, Core i7-14700KF and
+a 6 GiB Tensor Engine budget. We reused [PR 13](../performance/history/granite-after-fast-experts.json.gz)
+(`d2f57e7`) and the [saved controls](../performance/history/granite-after-grouped.json.gz)
+from `2220f95`. The Granite 3.1 1B A400M workload used the same 128 prompt
+and 128 continuation tokens, one warmup and five measured passes. The
+table gives median rates. llama.cpp `d3178706c` used CUDA on 25/25 layers,
+F32 KV and flash attention disabled.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Tensor Engine PR 13 F32 (saved) | 6215.56 | 146.76 |
+| Tensor Engine PR 14 F32 | 6764.64 | 183.27 |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
+
+Prefill improved by 8.8% and decode by 24.9%. Median first-token latency
+fell from 20.59 to 18.92 ms and decode p95 from 6.96 to 5.59 ms.
+Decode ranged from 146.54 to 147.02 tok/s in PR 13 and 183.09 to
+183.40 tok/s in PR 14. The runs took place at different times.
+All 129 top-1 predictions matched PR 13 and both F32 references.
+The saved Q8_0 run differed in two positions.
+
+The [PR 13 profile](../performance/history/granite-after-fast-experts.csv.gz)
+and [PR 14 profile](../performance/history/granite-after-decode-stream.csv.gz)
+cover separate warm decode passes. The expert comparison includes gate,
+up, activation and down in both versions.
+
+| Decode operations | Calls, PR 13 → PR 14 | Time, PR 13 → PR 14 |
+| --- | ---: | ---: |
+| Expert projections and activation | 12288 → 6144 | 347.327 → 303.843 ms |
+| Dense GEMV | 15488 → 15488 | 237.705 → 225.747 ms |
+
+[ExpertGateUp](../../tensor-engine-llm/README.md#grouped-expert-products)
+replaces three launches with one in each of 24 layers, saving 48 launches
+per token. Dense GEMV issues independent weight loads ahead of arithmetic.
+The profile includes synchronization per operation. Throughput runs use
+[ordered execution](../../tensor-engine-runtime/docs/memory-management.md#ordered-device-execution)
+and can submit consecutive kernels without a host wait. These profiles
+cannot isolate the savings from queueing or measure physical DRAM bandwidth.

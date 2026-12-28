@@ -83,7 +83,7 @@ If a tensor shape changes, resolve again before allocating the next outputs.
 
 ## Placement on one device
 
-[`execute_on`] accepts a synchronous [`Device`] and a byte budget. It uses
+[`execute_on`] accepts a [`Device`] and a byte budget. It uses
 the same validated storage plan as [`execute`]. The existing [`execute_with`]
 path continues to handle cached matrix products independently.
 
@@ -159,14 +159,30 @@ Operations that read their storage run on the CPU. Later operations that
 read the resulting tensors can still use the device. Passing `[]` restores
 automatic placement.
 
+## Ordered device execution
+
+A session returns only after the graph finishes. Within a call,
+`Device::enqueue` can submit consecutive computations in order. Its
+default implementation calls synchronous `compute`. A queued backend
+must keep storage valid through its last use, even if the runtime drops
+the buffer earlier. Uploads and downloads complete before returning.
+
+With profiling disabled and a positive budget, the session calls
+`Device::finish` on success and error. A deferred failure invalidates
+the outputs and clears cached weights. A zero budget skips the queue.
+Profiling uses synchronous `compute` so one node cannot inherit the
+execution time of earlier submissions.
+
 ## Register fused device kernels
 
 `DeviceSession::set_fusion` accepts a graph-specific `Fusion` implementation.
 For a single logical row, `select` can offer an equivalent implementation
 of a materialized output. Its `Replacement` lists earlier storage owners
 in kernel argument order. Check graph identity, shapes and types before
-offering a kernel. It must complete synchronously with no extra device
-workspace. Its output must match the original descriptor.
+offering a kernel. It must use no extra device workspace and produce the
+original output descriptor. The default `Fusion::enqueue` waits for queued
+producers before calling `compute`. A fusion on the same ordered queue can
+override this method to submit directly.
 
 The planner checks the budget and host restrictions before accepting a
 replacement. It walks back from all outputs, preserving shared dependencies
