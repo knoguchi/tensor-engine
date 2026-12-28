@@ -463,7 +463,19 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         for &id in ir.outputs() {
             let owner = plan.storage[id.index()];
-            if placement.get(owner).is_some() {
+            let Some(buffer) = placement.get(owner) else {
+                continue;
+            };
+            // Without a copy on the host, a result can go straight to its only
+            // destination. A shared result is stored once, but its output has
+            // a copy for every row.
+            if let Some(position) = plan.direct_output[owner.index()]
+                && !host.available(owner)
+                && plan.byte_len[owner.index()] == outputs[position].data.byte_len()
+            {
+                // A device can leave bytes unwritten, so initialize them.
+                device.download(buffer, outputs[position].data.zeroed_bytes()?)?;
+            } else {
                 host.ensure(owner, &plan, &mut pool, device, &placement)?;
             }
         }

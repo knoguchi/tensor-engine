@@ -65,7 +65,9 @@ the selected matrices in place. Other operators may materialize an intermediate.
 The planner tracks the final reader of each underlying buffer, including
 readers through views. A result with a single destination and no other
 readers can be computed directly into that destination. Otherwise it may
-need a final copy. Freed scratch buffers can be reused during this call.
+need a final copy. The same holds for a result on a device: it is downloaded
+directly into its output, unless the output repeats a shared result for
+several rows. Freed scratch buffers can be reused during this call.
 The pool limits retained free capacity to 32 MiB. Live intermediates and
 kernel workspaces are additional memory.
 
