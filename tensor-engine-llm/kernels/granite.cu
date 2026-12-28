@@ -307,3 +307,85 @@ extern "C" __global__ void expert_gate_up(
         out[(size_t)pair*n + col] = g * (1.f / (1.f + expf(-g))) * u;
     }
 }
+
+// Match CPU TopK for ties, signed zero and NaNs. Invalid lanes lose even
+// to NaNs, so an all-NaN row still selects its lowest positions.
+__device__ __forceinline__ bool precedes(float a, unsigned i, float b, unsigned j)
+{
+    if (i == ~0u) return false;
+    if (j == ~0u) return true;
+    if (isnan(a) != isnan(b)) return isnan(b);
+    return a > b || (!(b > a) && i < j);
+}
+
+// One warp ranks a router row. Every valid lane has a unique rank.
+extern "C" __global__ void route_topk(const float *logits, float *ids,
+                                      unsigned experts, unsigned choices)
+{
+    const unsigned lane = threadIdx.x;
+    const float value = lane < experts ? logits[(size_t)blockIdx.x*experts+lane] : 0.f;
+    unsigned rank = 0;
+    for (unsigned j = 0; j < experts; ++j) {
+        const float other = __shfl_sync(0xffffffff, value, j);
+        rank += precedes(other, j, value, lane);
+    }
+    if (lane < experts && rank < choices)
+        ids[(size_t)blockIdx.x*choices+rank] = __uint_as_float(lane);
+}
+
+// Reuse the ranked indices. Sum in choice order like the host softmax.
+extern "C" __global__ void route_weights(const float *logits, const float *ids,
+                                        float *weights, unsigned experts, unsigned choices)
+{
+    const unsigned lane = threadIdx.x;
+    const size_t offset = (size_t)blockIdx.x * choices;
+    const unsigned id = lane < choices ? __float_as_uint(ids[offset+lane]) : 0;
+    const float value = id < experts ? logits[(size_t)blockIdx.x*experts+id] : 0.f;
+    const float largest = __shfl_sync(0xffffffff, value, 0);
+    const float e = expf(value - largest);
+    float sum = 0.f;
+    for (unsigned j = 0; j < choices; ++j)
+        sum += __shfl_sync(0xffffffff, e, j);
+    if (lane < choices) weights[offset+lane] = e / sum;
+}
+
+__device__ __forceinline__ void warp_best(float &best, unsigned &index)
+{
+    for (unsigned d = 16; d; d >>= 1) {
+        const unsigned i = __shfl_down_sync(0xffffffff, index, d);
+        const float v = __shfl_down_sync(0xffffffff, best, d);
+        if (precedes(v, i, best, index)) {
+            best = v;
+            index = i;
+        }
+    }
+}
+
+// One vocabulary row, with no global scratch or intermediate host read.
+extern "C" __global__ void token_top1(const float *logits, float *out, unsigned vocab)
+{
+    const unsigned t = threadIdx.x;
+    float best = 0.f;
+    unsigned index = ~0u;
+    for (size_t i = t; i < vocab; i += blockDim.x) {
+        const float v = logits[i];
+        if (precedes(v, (unsigned)i, best, index)) {
+            best = v;
+            index = (unsigned)i;
+        }
+    }
+    warp_best(best, index);
+    __shared__ unsigned indices[32];
+    __shared__ float scores[32];
+    if (t % 32 == 0) {
+        indices[t/32] = index;
+        scores[t/32] = best;
+    }
+    __syncthreads();
+    if (t < 32) {
+        best = scores[t];
+        index = indices[t];
+        warp_best(best, index);
+        if (t == 0) out[0] = __uint_as_float(index);
+    }
+}

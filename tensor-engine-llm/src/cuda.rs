@@ -31,6 +31,9 @@ pub(super) struct Kernels<'a> {
     grouped: CudaFunction,
     selected: CudaFunction,
     gate_up: CudaFunction,
+    route_topk: CudaFunction,
+    route_weights: CudaFunction,
+    token_top1: CudaFunction,
 }
 
 impl<'a> Kernels<'a> {
@@ -46,6 +49,10 @@ impl<'a> Kernels<'a> {
         let mut operations = HashMap::new();
         for &(id, kernel) in &model.kernels {
             let (name, inputs) = match kernel {
+                Kernel::RouteTopK(logits) => ("RouteTopK", vec![logits]),
+                Kernel::RouteWeights(logits, ids) => ("RouteWeights", vec![logits, ids]),
+                Kernel::LastRow(hidden) => ("LastRow", vec![hidden]),
+                Kernel::TokenTop1(logits) => ("TokenTop1", vec![logits]),
                 Kernel::Attention { inputs, .. } => ("CudaAttention", inputs.to_vec()),
                 Kernel::Composite(Op::RmsNorm { x, weight, .. }) => ("RmsNorm", vec![x, weight]),
                 Kernel::Composite(Op::SiluMul { gate, up }) => ("SiluMul", vec![gate, up]),
@@ -90,6 +97,9 @@ impl<'a> Kernels<'a> {
             silu: module.load_function("silu_mul").map_err(error)?,
             expert_residual: module.load_function("expert_residual").map_err(error)?,
             residual: module.load_function("residual").map_err(error)?,
+            route_topk: module.load_function("route_topk").map_err(error)?,
+            route_weights: module.load_function("route_weights").map_err(error)?,
+            token_top1: module.load_function("token_top1").map_err(error)?,
             gate_up: module.load_function("expert_gate_up").map_err(error)?,
             selected: module
                 .load_function("selected_expert_gemv")
@@ -115,6 +125,23 @@ impl Fusion<Device> for Kernels<'_> {
             || matches!(kernel,Kernel::Composite(Op::RmsNorm{width,..}) if n as usize/width>i32::MAX as usize)
         {
             return None;
+        }
+        match *kernel {
+            Kernel::RouteTopK(logits) | Kernel::RouteWeights(logits, _) => {
+                let &[rows, experts] = graph.descriptor(logits)?.shape.as_slice() else {
+                    return None;
+                };
+                if experts > 32 || rows > i32::MAX as usize {
+                    return None;
+                }
+            }
+            Kernel::TokenTop1(logits) => {
+                let &[1, vocab] = graph.descriptor(logits)?.shape.as_slice() else {
+                    return None;
+                };
+                u32::try_from(vocab).ok()?;
+            }
+            _ => {}
         }
         // Only fuse the two projections from the same TopK and token.
         // The stored replacement inputs already point to storage owners.
@@ -219,6 +246,62 @@ impl Fusion<Device> for Kernels<'_> {
         let kernel = self.operations[&op.id].0;
         let len = |b: &&GraphBuffer| b.values().len();
         match (kernel, inputs) {
+            (Kernel::RouteTopK(_), [logits]) | (Kernel::RouteWeights(..), [logits, _]) => {
+                let &[rows, experts] = op.operands[0].descriptor.shape.as_slice() else {
+                    return Err(bad());
+                };
+                let &[tokens, choices] = op.output.shape.as_slice() else {
+                    return Err(bad());
+                };
+                if tokens != rows
+                    || rows == 0
+                    || rows > i32::MAX as usize
+                    || experts > 32
+                    || choices == 0
+                    || choices > experts
+                    || len(logits) != rows * experts
+                    || rows * choices != n as usize
+                    || inputs.get(1).is_some_and(|ids| len(ids) != n as usize)
+                {
+                    return Err(bad());
+                }
+                let (experts, choices) = (experts as u32, choices as u32);
+                cfg.grid_dim = (rows as u32, 1, 1);
+                cfg.block_dim = (32, 1, 1);
+                let function = if inputs.len() == 2 {
+                    &self.route_weights
+                } else {
+                    &self.route_topk
+                };
+                let mut launch = stream.launch_builder(function);
+                launch.arg(logits.values());
+                if let Some(ids) = inputs.get(1) {
+                    launch.arg(ids.values());
+                }
+                launch.arg(&mut output).arg(&experts).arg(&choices);
+                // SAFETY: one full warp per checked row. Each rank has a unique
+                // writer and the weights kernel bounds the selected IDs.
+                unsafe { launch.launch(cfg) }.map_err(error)?;
+            }
+            (Kernel::LastRow(_), [hidden])
+                if n != 0
+                    && len(hidden) >= n as usize
+                    && len(hidden).is_multiple_of(n as usize) =>
+            {
+                // The private session always supplies n_tokens - 1 as "last".
+                let start = len(hidden) - n as usize;
+                stream
+                    .memcpy_dtod(&hidden.values().slice(start..), &mut output)
+                    .map_err(error)?;
+            }
+            (Kernel::TokenTop1(_), [logits]) if n == 1 && len(logits) > 0 => {
+                let vocab = u32::try_from(len(logits)).map_err(|_| bad())?;
+                cfg.block_dim = (1024, 1, 1);
+                let mut launch = stream.launch_builder(&self.token_top1);
+                launch.arg(logits.values()).arg(&mut output).arg(&vocab);
+                // SAFETY: exactly 32 warps share 32 partials and write one ID.
+                unsafe { launch.launch(cfg) }.map_err(error)?;
+            }
             (Kernel::Attention { layer, .. }, [q, k, v, cos, sin]) => {
                 let kv = &self.kv;
                 let mut state = kv.state.borrow_mut();
@@ -481,6 +564,109 @@ mod tests {
     use super::*;
     use tensor_engine_core::{DType, TensorDescriptor};
     use tensor_engine_runtime::Operand;
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn router_ranks_ties_and_reuses_indices_for_softmax() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let mut device = Device::new().unwrap();
+        let kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        let rows = 3;
+        let mut data = vec![-1000.; rows * 32];
+        data[..8].copy_from_slice(&[f32::NAN, -0., 0., -1., -2., -3., -4., -5.]);
+        data[31] = 1.;
+        data[32..64].fill(f32::NAN);
+        data[64..].fill(1000.);
+        let logits = GraphBuffer::from_values(stream.clone_htod(&data).unwrap());
+        let types = [
+            TensorDescriptor::new(DType::Float32, [rows, 32]),
+            TensorDescriptor::new(DType::UInt32, [rows, 8]),
+        ];
+        let operands = types.each_ref().map(|descriptor| Operand {
+            descriptor,
+            offset: 0,
+            is_constant: true,
+        });
+        let mut run = |name, inputs: &[&GraphBuffer], dtype| {
+            let id = *kernels
+                .operations
+                .iter()
+                .find(|(_, (_, r))| r.name == name)
+                .unwrap()
+                .0;
+            let op = DeviceOp {
+                id,
+                node: model.session_graph().node(id),
+                operands: &operands[..inputs.len()],
+                output: &TensorDescriptor::new(dtype, [rows, 8]),
+                rows: 1,
+            };
+            kernels.compute(&mut device, &op, inputs).unwrap()
+        };
+        let ids = run("RouteTopK", &[&logits], DType::UInt32);
+        let got: Vec<_> = stream
+            .clone_dtoh(ids.values())
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(&got[..8], &[31, 1, 2, 3, 4, 5, 6, 7]);
+        for row in got[8..].as_chunks::<8>().0 {
+            assert_eq!(row, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        }
+        let weights = run("RouteWeights", &[&logits, &ids], DType::Float32);
+        let probs = stream.clone_dtoh(weights.values()).unwrap();
+        let exp: Vec<_> = got[..8]
+            .iter()
+            .map(|&id| (data[id as usize] - 1.).exp())
+            .collect();
+        let sum = exp.iter().sum::<f32>();
+        for (p, e) in probs.iter().zip(exp) {
+            assert!((p - e / sum).abs() < 1e-6);
+        }
+        assert!(probs[8..16].iter().all(|p| p.is_nan()));
+        assert_eq!(&probs[16..], &[0.125; 8]);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn vocabulary_top1_orders_across_warps_and_strides() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let mut device = Device::new().unwrap();
+        let kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        let id = model
+            .kernels
+            .iter()
+            .find_map(|&(id, k)| matches!(k, Kernel::TokenTop1(_)).then_some(id))
+            .unwrap();
+        let op = DeviceOp {
+            id,
+            node: model.session_graph().node(id),
+            operands: &[],
+            output: &TensorDescriptor::new(DType::UInt32, [1, 1]),
+            rows: 1,
+        };
+        let mut scores = vec![f32::NAN; 49157];
+        for (i, v, expected) in [
+            (0, f32::NAN, 0),
+            (49156, f32::NEG_INFINITY, 49156),
+            (2048, 2., 2048),
+            (63, 2., 63),
+            (1024, f32::INFINITY, 1024),
+        ] {
+            scores[i] = v;
+            let logits = GraphBuffer::from_values(stream.clone_htod(&scores).unwrap());
+            let result = kernels.compute(&mut device, &op, &[&logits]).unwrap();
+            assert_eq!(
+                stream.clone_dtoh(result.values()).unwrap()[0].to_bits(),
+                expected
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires a CUDA GPU"]
