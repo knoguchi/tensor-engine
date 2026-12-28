@@ -262,7 +262,12 @@ session for mixed CPU and GPU placement or portable graph export.
 
 The packed path supports up to 32 experts per layer, a head width up to
 256 and multiples of 64 for embedding, combined KV width and expert
-hidden size. Prefill uses tiled dense and grouped matrix products.
+hidden size. Prefill uses Tensor Cores for dense and grouped products.
+Each warp converts activation pairs to FP16 in registers and represents
+the signed codes exactly in FP16. Four K=8 products accumulate into an
+F32 partial sum before applying the original scale for each block of 32.
+Activations must fit the FP16 range. Rounding can affect routing and
+predictions. The activation buffers and KV cache remain F32.
 Decode uses one warp per output feature, combines gate and up projections
 and replays a CUDA Graph while KV addresses stay stable. Both read the
 packed bank directly and accumulate in F32. Only the current tile or

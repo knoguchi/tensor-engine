@@ -1,10 +1,19 @@
 import unittest
 
 from ops import aggregate
+from q8_profile import prefill
 from run import compare, engine_results, offloaded_layers, references, summarize
 
 
 class SummaryTest(unittest.TestCase):
+    def test_prefill_trace_ignores_decode_and_rejects_truncation(self):
+        prompt = [("q8_embed",), ("q8_matrix",), ("token_top1",)]
+        decode = [("q8_embed",), ("q8_vector",), ("token_top1",)]
+        self.assertEqual(list(prefill(prompt + decode + prompt)), [prompt, prompt])
+        with self.assertRaises(ValueError):
+            list(prefill(prompt[:-1]))
+
+
     def test_warmup_excluded_by_drivers_first_row_is_prefill(self):
         rows = "1000000000 3\n100000000 2\n400000000 5\n"
         result = summarize(rows * 2, 128, 2, 2)

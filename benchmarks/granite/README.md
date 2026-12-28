@@ -679,18 +679,20 @@ per step. These figures exclude driver traffic and device-local copies.
 
 ## Resident Q8_0 weights
 
-On black, [PR 17](../performance/history/granite-after-q8.json.gz)
-(`279f36e`) reduced cached weights by **73.4%** and nearly doubled
-decode throughput. Prefill slowed by **27.8%**. Only the PR 17 row
-was measured in this run. The [PR 16 report](../performance/history/granite-after-cuda-graphs.json.gz)
-and [llama.cpp controls](../performance/history/granite-after-grouped.json.gz)
-come from earlier runs. PR 17 includes changes through `develop` at
-`939a074`, so these measurements cannot isolate quantization alone.
+On black, [PR 17 with Tensor Cores](../performance/history/granite-after-q8-mma.json.gz)
+(`6a6662c`) improved prefill by **51.3%** and decode by **93.8%** over
+[PR 16](../performance/history/granite-after-cuda-graphs.json.gz).
+It retained the **73.4%** weight reduction of the
+[initial Q8 implementation](../performance/history/granite-after-q8.json.gz)
+(`279f36e`). Only the revised PR 17 path was timed again. PR 17 includes
+changes through `develop` at `939a074`. Both PR 17 versions use the
+[saved llama.cpp controls](../performance/history/granite-after-grouped.json.gz).
 
 | Implementation | Prefill tok/s | Decode tok/s | Cached weights |
 | --- | ---: | ---: | ---: |
 | Tensor Engine PR 16 F32 (saved) | 8524.96 | 246.40 | 4.97 GiB |
-| Tensor Engine PR 17 Q8_0 | 6157.61 | 477.62 | 1.32 GiB |
+| Tensor Engine PR 17 initial Q8_0 (saved) | 6157.61 | 477.62 | 1.32 GiB |
+| Tensor Engine PR 17 revised Q8_0 | 12895.17 | 477.58 | 1.32 GiB |
 | llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 | — |
 | llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 | — |
 
@@ -700,18 +702,64 @@ and 128 fixed decode inputs. Rates are medians of five passes after one
 warmup. All runs used F32 KV. llama.cpp `d3178706c` offloaded all 25
 layers with flash attention disabled.
 
-Median first-token latency rose from 15.01 to 20.79 ms. Decode p95 fell
-from 4.21 to 2.25 ms. The five measured sequences captured five graphs
-and launched them 640 times. Cached model weights stayed at 1,420,500,160
-bytes throughout, down from 5,338,513,408 bytes. This excludes KV,
-scratch and driver allocations. All 129 top-1 predictions matched PR 16
-and both F32 controls. Native llama.cpp Q8_0 differed at positions 11 and 110.
+First-token latency fell from 20.79 ms in the initial Q8 path to 9.93 ms
+in the revision. Decode p95 stayed at 2.25 ms. The five measured sequences
+captured five graphs and launched them 640 times. Cached weights stayed at
+1,420,500,160 bytes throughout, down from 5,338,513,408 bytes in PR 16.
+This excludes KV, scratch and driver allocations. All 129 top-1 predictions
+matched both earlier engine runs and both F32 controls. Native llama.cpp
+Q8_0 differed at positions 11 and 110.
 
-PR 17 reached 33.3% of native llama.cpp Q8_0 prefill and 77.6% of its
-decode rate. The [packed kernels](../../tensor-engine-llm/README.md#resident-q8_0-weights)
-read fewer bytes per weight in decode. During prefill each row tile
-applies the scales again and accumulates in F32. A kernel profile would
-be needed to quantify the cost of that work versus other differences.
+### Prefill kernel profile
+
+Nsight Systems 2025.5.2 recorded both Q8 implementations in separate
+profiling runs. Each entry sums CUDA kernel durations per prompt and
+averages two prompts after warmup. These times exclude gaps between
+kernels and differ from the end-to-end measurements above.
+
+| Operation | Calls | [Initial ms](../performance/history/granite-q8-base.csv.gz) | [Revised ms](../performance/history/granite-q8-mma.csv.gz) |
+| --- | ---: | ---: | ---: |
+| Expert gate, up and down | 72 | 12.815 | 5.834 |
+| Dense attention projections | 96 | 6.466 | 1.572 |
+| Causal attention | 24 | 1.159 | 1.149 |
+| Router product | 24 | 0.294 | 0.293 |
+| All kernels | 413 | 21.330 | 9.441 |
+
+The initial Q8 matrix kernel consumed 90.4% of kernel time. It unpacked
+weight tiles into shared memory and performed scalar F32 multiply-adds.
+For context, the [PR 16 operator profile](../performance/history/granite-after-cuda-graphs.csv.gz)
+recorded 9.921 ms for grouped products and 2.931 ms for cuBLAS SGEMM
+including routers. That profile includes per-operation synchronization,
+so the two profiling methods are not directly comparable.
+
+The [revised kernel](../../tensor-engine-llm/README.md#resident-q8_0-weights)
+uses register fragments and FP16 Tensor Core inputs with F32 accumulation.
+Dense tiles shrink from 32 × 64 to 32 × 32 to double the number of blocks.
+Expert tiles remain 32 × 64. Together these changes saved 11.87 ms in the
+two matrix groups. The trace cannot separate their individual effects.
+Decode still uses the original Q8 vector kernels.
+
+### Comparison with llama.cpp CUDA
+
+The revised path reached 69.7% of the native llama.cpp Q8_0 prefill rate
+and 77.6% of its decode rate. The following comparison uses the source at
+the recorded revision. The saved controls contain no kernel trace, so
+individual fusion decisions and their contributions to the gap are unknown.
+
+- **Prefill.** llama.cpp [quantizes activations to Q8_1](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/mmq.cu#L294-L299)
+  and supports [integer Tensor Core products](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/mmq.cuh#L810-L815).
+  PR 17 converts the original codes and activations to FP16 in registers.
+- **Experts.** llama.cpp [builds tile and row maps](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/mmq.cu#L327-L378)
+  and can quantize a broadcast input once per token within a product.
+  It [checks whether gate, up and GLU fusion is efficient](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/fusion.cu#L291-L307).
+  PR 17 recomputes row lists per block and launches gate, up and SiLU
+  separately during prefill. These products remain the largest cost.
+- **Decode.** llama.cpp's [quantized vector path](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/mmvq.cu#L1688)
+  uses [four-way integer dot products](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/vecdotq.cuh#L246-L258)
+  and both block scales. PR 17 multiplies scaled codes by F32 activations
+  and combines gate, up and SiLU during decode.
+
+### Reproduce the measurements
 
 Use a matching full reference report for the CUDA-only benchmark. The
 runner checks the model, inputs, hardware, budgets and llama.cpp version.
@@ -724,4 +772,18 @@ python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
     --output granite-q8.json
 python3 benchmarks/performance/compare.py \
     benchmarks/performance/history/granite-after-cuda-graphs.json.gz granite-q8.json
+```
+
+For a separate kernel trace, build the CUDA example and prepare a packed
+model in `$PACKED` as described in the [LLM guide](../../tensor-engine-llm/README.md#resident-q8_0-weights).
+Run the following for each binary with a fresh trace name. The extractor
+selects multi-token calls between embedding and top-1 and skips warmup.
+Group `q8_matrix` by `grid_y` (1 for dense and 32 for experts on this model).
+
+```bash
+IDS=$(python3 -c 'print(*open("benchmarks/granite/tokens.txt").read().split()[:129])')
+GRANITE_CUDA_MIB=6144 GRANITE_CUDA_ONLY=1 nsys profile --sample=none \
+    --cpuctxsw=none --trace=cuda --export=sqlite -o trace \
+    target/release/examples/granite --benchmark "$PACKED" 2 128 $IDS < "$PACKED/weights.bin"
+python3 benchmarks/granite/q8_profile.py trace.sqlite > kernels.csv
 ```
