@@ -140,3 +140,21 @@ class ProfileTest(unittest.TestCase):
                             == (backend, "prefill", cache)]
                 self.assertEqual(len(selected), count)
                 self.assertTrue(all(int(r["gpu__time_duration.sum"]) > 0 for r in selected))
+
+    def test_flash_prefill(self):
+        profile = PROFILE.parent / "granite-pr26"
+        self.assertEqual(group("flash_prefill", 1024, 1, None, True), "attention")
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", 0)})
+        self.assertEqual(data["engine", 0]["calls"], 435)
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = [r for r in csv.DictReader(f) if r["group"] == "attention"]
+        self.assertEqual({r["kernel"] for r in rows}, {"rotary_table", "append_kv", "flash_prefill"})
+        flash = next(r for r in rows if r["kernel"] == "flash_prefill")
+        self.assertEqual([int(flash[k]) for k in ("gx", "bx", "calls")], [1024, 128, 24])
+        with gzip.open(profile / "counters.csv.gz", "rt") as f:
+            metric = "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"
+            active = {r["cache"]: float(r[metric]) for r in csv.DictReader(f)
+                      if r["Kernel Name"] == "flash_prefill"}
+        self.assertEqual(set(active), {"all", "none"})
+        self.assertGreater(min(active.values()), 0)
