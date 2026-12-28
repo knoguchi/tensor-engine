@@ -1,4 +1,4 @@
-"""Compare the Granite example with CPU libllama on the same token stream."""
+"""Compare the Granite example with CPU or CUDA libllama on the same token stream."""
 import argparse
 import hashlib
 import json
@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 from statistics import median
 import subprocess
@@ -54,8 +55,9 @@ def summarize(text, prompt, decode, repeats):
 
 def compare(results):
     engine = results["engine"]
-    for name in ("f32", "native"):
-        ref = results[name]
+    for name, ref in results.items():
+        if name == "engine":
+            continue
         ref["top1_mismatches"] = [
             i for i, (a, b) in enumerate(zip(engine["top1"], ref["top1"], strict=True))
             if a != b
@@ -64,40 +66,85 @@ def compare(results):
             for key in ("prefill_tok_s", "decode_tok_s")}
 
 
-def measure(model, ids, prompt, repeats, work, binary):
+def engine_results(text, budgets, prompt, decode, repeats):
+    rows = text.splitlines()
+    count = repeats * (decode + 1)
+    if len(rows) != count * (1 + len(budgets)):
+        raise ValueError("unexpected sample count")
+    results = {}
+    for i, mib in enumerate([0, *budgets]):
+        samples = [row.split() for row in rows[i * count:(i + 1) * count]]
+        result = summarize("\n".join(f"{ns} {token}" for ns, token, _ in samples),
+                           prompt, decode, repeats)
+        cached = [int(row[2]) for row in samples]
+        if min(cached) < 0 or max(cached) > mib * 1024**2:
+            raise ValueError("resident bytes outside budget")
+        result["cached_bytes"] = cached
+        results[f"gpu-{mib}MiB" if mib else "engine"] = result
+    return results
+
+
+def measure(model, ids, prompt, repeats, work, binary, budgets):
     args = list(map(str, [repeats, prompt, *ids]))
     export = [sys.executable, EXPORT, model, work]
     subprocess.run([*export, "--metadata-only"], check=True)
     print("Measuring Tensor Engine F32", file=sys.stderr)
+    env = os.environ.copy()
+    env.pop("GRANITE_CUDA_MIB", None)
+    if budgets:
+        env["GRANITE_CUDA_MIB"] = ",".join(map(str, budgets))
     with subprocess.Popen([*export, "--stdout"], stdout=subprocess.PIPE) as weights:
         try:
             output = subprocess.check_output(
-                [binary, "--benchmark", work, *args], stdin=weights.stdout, text=True
+                [binary, "--benchmark", work, *args], stdin=weights.stdout, text=True, env=env
             )
         finally:
             weights.stdout.close()
         if weights.wait():
             raise RuntimeError("weight export failed")
     decode = len(ids) - prompt
-    results = {"engine": summarize(output, prompt, decode, repeats)}
+    results = engine_results(output, budgets, prompt, decode, repeats)
     for mode in ("f32", "native"):
         print("Measuring llama.cpp", mode, file=sys.stderr)
-        proc = subprocess.run([work / "llama", model, mode, *args], capture_output=True, text=True)
+        backend = "cuda-" + mode if budgets else mode
+        proc = subprocess.run([work / "llama", model, backend, *args], capture_output=True, text=True)
         if proc.returncode:
             raise RuntimeError(proc.stderr[-2000:])
         results[mode] = summarize(proc.stdout, prompt, decode, repeats)
+        if budgets:
+            match = re.search(r"offloaded (\d+)/(\d+) layers to GPU", proc.stderr)
+            if not match or match[1] != match[2] or int(match[1]) == 0:
+                raise RuntimeError("could not verify full CUDA offload")
+            results[mode]["offloaded_layers"] = int(match[1])
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--cuda-mib", nargs="+", type=int, default=[],
+                        help="run these device budgets plus CPU and full CUDA llama.cpp")
+    parser.add_argument("--llama-build", type=Path, help="local llama.cpp CMake build directory")
     parser.add_argument("--prompt", type=int, default=128)
     parser.add_argument("--decode", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--tokens", type=Path, default=HERE / "tokens.txt")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.cuda_mib and (sys.platform != "linux" or min(args.cuda_mib) <= 0 or
+                          len(set(args.cuda_mib)) != len(args.cuda_mib)):
+        parser.error("CUDA requires Linux and distinct positive MiB budgets")
+    if args.llama_build:
+        build = args.llama_build.resolve()
+        source = Path(next(line.split("=", 1)[1] for line in (build / "CMakeCache.txt").read_text().splitlines()
+                           if line.startswith("CMAKE_HOME_DIRECTORY:")))
+        flags = [f"-I{source}/include", f"-I{source}/ggml/include", f"-L{build}/bin",
+                 f"-Wl,-rpath,{build}/bin", "-lllama", "-lggml", "-lggml-base"]
+        versions = {"llama": capture("git", "-C", source, "rev-parse", "HEAD"),
+                    "ggml": (build / "bin/libggml.so").resolve().name}
+    else:
+        flags = shlex.split(capture("pkg-config", "--cflags", "--libs", "llama", "ggml"))
+        versions = {name: capture("pkg-config", "--modversion", name) for name in ("llama", "ggml")}
     if min(args.prompt, args.decode, args.repeats) < 1:
         parser.error("lengths and repeats must be positive")
     if args.output.exists() or not args.output.parent.is_dir():
@@ -129,27 +176,34 @@ def main():
         "platform": platform.platform(), "cpu": platform.processor() or platform.machine(),
         "python": platform.python_version(), "gguf": version("gguf"), "numpy": version("numpy"),
         "rustc": capture("rustc", "-V"), "cxx": capture("c++", "--version").splitlines()[0],
-        "llama": capture("pkg-config", "--modversion", "llama"),
-        "ggml": capture("pkg-config", "--modversion", "ggml"),
+        **versions,
         "prompt": args.prompt, "decode": args.decode, "repeats": args.repeats,
         "tokens": ids, "threads": 1, "kv": "f32", "warmups": 1,
     }
+    features = []
+    if args.cuda_mib:
+        features = ["--features", "cuda"]
+        meta.update(cuda_mib=args.cuda_mib, llama_backend="cuda",
+                    gpu=capture("nvidia-smi", "--query-gpu=name,memory.total,driver_version",
+                                "--format=csv,noheader"))
+    if sys.platform == "linux":
+        meta["cpu"] = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                            if line.startswith("model name")), meta["cpu"])
     if sys.platform == "darwin":
         cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
                              capture_output=True, text=True)
         if cpu.returncode == 0:
             meta["cpu"] = cpu.stdout.strip()
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "tensor-engine-llm",
-                    "--example", "granite"], cwd=ROOT, check=True)
+                    "--example", "granite", *features], cwd=ROOT, check=True)
     workspace = json.loads(capture("cargo", "metadata", "--no-deps", "--format-version", "1"))
     target = Path(workspace["target_directory"])
     with tempfile.TemporaryDirectory(dir=target) as directory:
         work = Path(directory)
-        flags = shlex.split(capture("pkg-config", "--cflags", "--libs", "llama", "ggml"))
         subprocess.run(["c++", "-std=c++17", "-O3", HERE / "llama.cpp", *flags,
                         "-o", work / "llama"], check=True)
         results = measure(args.model, ids, args.prompt, args.repeats, work,
-                          target / "release/examples/granite")
+                          target / "release/examples/granite", args.cuda_mib)
     report = {"metadata": meta, "engine_over_llama_f32": compare(results), "results": results}
     with args.output.open("x") as output:
         json.dump(report, output, indent=2)

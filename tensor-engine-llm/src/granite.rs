@@ -14,7 +14,7 @@ use tensor_engine_ir::{
     BinaryOp::{Add, Mul},
     Cardinality, Dim, Graph, GraphBuilder, ShapeConstraint, TensorType, ValueId,
 };
-use tensor_engine_runtime::execute;
+use tensor_engine_runtime::{Device, DeviceSession, execute};
 
 type Result<T, E = TensorError> = std::result::Result<T, E>;
 
@@ -38,6 +38,21 @@ impl Granite {
         &self.graph
     }
 
+    /// Bind immutable weights to one device. Reset the sequence to reuse
+    /// resident weights for another prompt on this model.
+    pub fn device_session<'a, D: Device>(&'a self, device: &'a mut D) -> DeviceGranite<'a, D> {
+        DeviceGranite {
+            sequence: self.session(),
+            device: DeviceSession::new(device),
+            // This private session never changes models. A slot identifies
+            // immutable contents for its full lifetime. Dynamic inputs follow
+            // the weight prefix and have no keys.
+            keys: (0..self.model.weights.len())
+                .map(|i| Some((i as u128).to_le_bytes()))
+                .collect(),
+        }
+    }
+
     /// Start an independent sequence with an empty KV cache.
     pub fn session(&self) -> Session<'_> {
         Session {
@@ -57,18 +72,7 @@ impl Session<'_> {
     /// Append a nonempty prompt or continuation and predict the next token.
     /// A failed step leaves the previous cache intact.
     pub fn step(&mut self, tokens: &[u32]) -> Result<u32> {
-        if tokens.is_empty() {
-            return Err(TensorError::new(
-                tensor_engine_core::ErrorCode::InvalidBuffer,
-                "empty token sequence",
-            ));
-        }
-        let (id, cache) = step(
-            &self.granite.model,
-            &self.granite.graph,
-            tokens,
-            &self.cache,
-        )?;
+        let (id, cache) = step(self.granite, tokens, &self.cache, execute)?;
         self.cache = cache;
         Ok(id)
     }
@@ -76,6 +80,44 @@ impl Session<'_> {
     /// Number of tokens processed by successful steps.
     pub fn tokens(&self) -> usize {
         self.cache.tokens
+    }
+}
+
+/// A sequence with a device cache scoped to one immutable model.
+pub struct DeviceGranite<'a, D: Device> {
+    sequence: Session<'a>,
+    device: DeviceSession<'a, D>,
+    keys: Vec<Option<[u8; 16]>>,
+}
+
+impl<D: Device> DeviceGranite<'_, D> {
+    /// Run one step with the given byte budget. Zero selects CPU execution.
+    pub fn step(&mut self, tokens: &[u32], budget: usize) -> Result<u32> {
+        let (id, cache) = step(
+            self.sequence.granite,
+            tokens,
+            &self.sequence.cache,
+            |graph, inputs, outputs| {
+                self.device
+                    .execute(graph, inputs, &self.keys, outputs, budget)
+            },
+        )?;
+        self.sequence.cache = cache;
+        Ok(id)
+    }
+
+    /// Forget the sequence while keeping the weight cache.
+    pub fn reset(&mut self) {
+        self.sequence.cache = Cache::default();
+    }
+
+    pub fn tokens(&self) -> usize {
+        self.sequence.tokens()
+    }
+
+    /// Logical bytes of weights held between steps.
+    pub fn cached_bytes(&self) -> usize {
+        self.device.cached_bytes()
     }
 }
 
@@ -303,7 +345,23 @@ struct Cache {
     data: Vec<f32>,
 }
 
-fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(u32, Cache)> {
+fn step(
+    granite: &Granite,
+    tokens: &[u32],
+    cache: &Cache,
+    run: impl FnOnce(
+        &tensor_engine_ir::ResolvedGraph<'_>,
+        &[TensorBatch<'_>],
+        &mut [TensorBatchOutput<'_>],
+    ) -> Result<()>,
+) -> Result<(u32, Cache)> {
+    if tokens.is_empty() {
+        return Err(TensorError::new(
+            tensor_engine_core::ErrorCode::InvalidBuffer,
+            "empty token sequence",
+        ));
+    }
+    let Granite { model, graph } = granite;
     let kv_heads = model.size("kv_heads");
     let head = model.size("embedding") / model.size("heads");
     let (n, old) = (tokens.len(), cache.tokens);
@@ -378,7 +436,7 @@ fn step(model: &Model, graph: &Graph, tokens: &[u32], cache: &Cache) -> Result<(
             rows: 1,
         })
         .collect();
-    execute(&resolved, &inputs, &mut outputs)?;
+    run(&resolved, &inputs, &mut outputs)?;
     drop(outputs);
     Ok((next[0], Cache { tokens: all, data }))
 }

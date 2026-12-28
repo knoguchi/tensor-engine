@@ -1,4 +1,4 @@
-// CPU reference for the Granite example. Requires libllama and ggml.
+// CPU and CUDA reference for the Granite example. Requires libllama and ggml.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -60,10 +60,15 @@ int main(int argc, char **argv) try {
         throw std::runtime_error("expected GGUF, format, repeats, prompt length and tokens");
     llama_backend_init();
     auto mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
-    ggml_backend_dev_t devices[] = {nullptr};
+    const bool cuda = std::string(argv[2]).rfind("cuda-", 0) == 0;
+    ggml_backend_dev_t devices[] = {nullptr, nullptr};
+    if (cuda) {
+        devices[0] = ggml_backend_dev_by_name("CUDA0");
+        if (!devices[0]) throw std::runtime_error("CUDA0 unavailable");
+    }
+    mp.n_gpu_layers = cuda ? 999 : 0;
     mp.devices = devices;
-    auto *model = std::strcmp(argv[2], "f32") == 0 ? expanded(argv[1], mp)
+    auto *model = std::strcmp(argv[2] + (cuda ? 5 : 0), "f32") == 0 ? expanded(argv[1], mp)
                                                    : llama_model_load_from_file(argv[1], mp);
     if (!model) throw std::runtime_error("model load failed");
     const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -81,7 +86,7 @@ int main(int argc, char **argv) try {
     cp.n_ctx = tokens.size();
     cp.n_batch = cp.n_ubatch = prompt;
     cp.type_k = cp.type_v = GGML_TYPE_F32;
-    cp.offload_kqv = cp.op_offload = false;
+    cp.offload_kqv = cp.op_offload = cuda;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     auto *ctx = llama_init_from_model(model, cp);
     if (!ctx) throw std::runtime_error("context creation failed");

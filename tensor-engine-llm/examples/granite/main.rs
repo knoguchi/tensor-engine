@@ -32,18 +32,55 @@ fn benchmark(
     }
     let metadata = fs::read_to_string(format!("{directory}/model.txt"))?;
     let model = Granite::read(&metadata, std::io::stdin().lock())?;
-    for run in 0..=repeats {
-        let mut session = model.session();
-        let mut samples = Vec::new();
-        for batch in std::iter::once(&tokens[..prompt]).chain(tokens[prompt..].chunks(1)) {
-            let start = Instant::now();
-            let next = session.step(batch)?;
+    let mut cpu = model.session();
+    replay(repeats, prompt, &tokens, |reset, batch| {
+        if reset {
+            cpu = model.session();
+        }
+        let start = Instant::now();
+        let id = cpu.step(batch)?;
+        Ok((start.elapsed().as_nanos(), id, 0))
+    })?;
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    if let Ok(budgets) = std::env::var("GRANITE_CUDA_MIB") {
+        let mut device = tensor_engine_cuda::Device::new()?;
+        for mib in budgets.split(',') {
+            let budget = mib
+                .parse::<usize>()?
+                .checked_mul(1024 * 1024)
+                .ok_or("budget overflow")?;
+            let mut session = model.device_session(&mut device);
+            replay(repeats, prompt, &tokens, |reset, batch| {
+                if reset {
+                    session.reset();
+                }
+                let start = Instant::now();
+                let id = session.step(batch, budget)?;
+                Ok((start.elapsed().as_nanos(), id, session.cached_bytes()))
+            })?;
+        }
+    }
+    Ok(())
+}
 
-            samples.push((start.elapsed().as_nanos(), next));
+fn replay(
+    repeats: usize,
+    prompt: usize,
+    tokens: &[u32],
+    mut step: impl FnMut(bool, &[u32]) -> Result<(u128, u32, usize), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    for run in 0..=repeats {
+        let mut samples = Vec::new();
+        for (i, batch) in std::iter::once(&tokens[..prompt])
+            .chain(tokens[prompt..].chunks(1))
+            .enumerate()
+        {
+            let (ns, next, cached) = step(i == 0, batch)?;
+            samples.push((ns, next, cached));
         }
         if run != 0 {
-            for (ns, id) in samples {
-                println!("{ns} {id}");
+            for (ns, id, cached) in samples {
+                println!("{ns} {id} {cached}");
             }
         }
     }
