@@ -159,7 +159,13 @@ fn fused_session_switches_budgets_and_preserves_history() {
             session.step(tokens, budget).unwrap(),
             cpu.step(tokens).unwrap()
         );
-        for (name, count) in [("RmsNorm", 5), ("RoPE", 4), ("SiluMul", 2), ("Residual", 4)] {
+        for (name, count) in [
+            ("RmsNorm", 5),
+            ("RoPE", 4),
+            ("SiluMul", 2),
+            ("Residual", 2),
+            ("ExpertResidual", 2),
+        ] {
             let calls = session
                 .profile()
                 .iter()
@@ -253,5 +259,41 @@ fn grouped_prefill_respects_routing_threshold_and_budget() {
             .count();
         assert_eq!((groups, selected), if grouped { (6, 0) } else { (0, 6) });
         assert!(session.cached_bytes() <= budget);
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn expert_residual_obeys_the_exact_budget_and_avoids_down_downloads() {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = model.cuda_session(&mut gpu).unwrap();
+    session.set_profiling(true);
+    // One token, two choices, four features. Count residual, down, shares and result.
+    let bytes = 4 * (4 + 2 * 4 + 2 + 4);
+    for (budget, tokens) in [
+        (bytes - 1, &[1][..]),
+        (bytes, &[1]),
+        (65536, &[0, 1, 2, 3, 4, 5, 6, 7]),
+        (65536, &[3]),
+    ] {
+        session.reset();
+        assert_eq!(
+            session.step(tokens, budget).unwrap(),
+            model.session().step(tokens).unwrap()
+        );
+        let events: Vec<_> = session
+            .profile()
+            .iter()
+            .filter(|e| e.fused == Some("ExpertResidual"))
+            .collect();
+        assert_eq!(events.len(), if budget < bytes { 0 } else { 2 });
+        if budget == 65536 {
+            for event in events {
+                assert_eq!(event.downloaded, 0);
+                assert_eq!(event.uploaded, tokens.len() * 2 * 4);
+            }
+        }
     }
 }
