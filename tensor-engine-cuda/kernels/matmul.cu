@@ -73,18 +73,16 @@ extern "C" __global__ void quantize(
         return;
     }
     float s = maxabs / 127.0f;
-    float inv = 1.0f / s;
-    for (unsigned int i = start; i < end; i++) {
-        float v;
-        if (isfinite(inv)) {
-            v = rintf(xs[i] * inv);
-        } else {
-            // The scale is subnormal, so the reciprocal does not fit in a float.
-            v = (float)rint((double)xs[i] / ((double)maxabs / 127.0));
-        }
-        v = fminf(fmaxf(v, -127.0f), 127.0f);
-        qs[i] = (signed char)v;
+    // The same expression as on the CPU, or ties round differently.
+    const float inv = 127.0f / maxabs;
+    const bool small = !isfinite(inv);
+    if (small) {
+        // The scale is subnormal, so the reciprocal does not fit in a float.
+        s = fmaxf(s, __int_as_float(1));
+        if (rintf(maxabs / s) > 127.0f) s = __int_as_float(__float_as_int(s) + 1);
     }
+    for (unsigned int i = start; i < end; i++)
+        qs[i] = (signed char)rintf(small ? xs[i] / s : xs[i] * inv);
     scales[idx] = s;
 }
 
@@ -237,4 +235,391 @@ extern "C" __global__ void selected_matmul_f32(
     const float *x = lhs + (size_t)(broadcast ? pair / choices : pair) * k;
     const float *w = bank + (size_t)matrix * k * n;
     vector_product(x, w, out + (size_t)pair * n, k, n);
+}
+
+// Kernels for tensors of any layout. The Rust side is in src/strided.rs.
+
+#define AXES 8
+
+/// An iteration space, outermost axis first, with the step of each operand
+/// along each axis. Offsets and steps count elements.
+struct Strided {
+    unsigned long long a_start, b_start, out_start;
+    unsigned int count, axes, op;
+    unsigned int dims[AXES], a[AXES], b[AXES], out[AXES];
+};
+
+__device__ __forceinline__ void locate(
+    const Strided &s, unsigned int i, size_t &a, size_t &b, size_t &out)
+{
+    a = s.a_start;
+    b = s.b_start;
+    out = s.out_start;
+    for (int axis = (int)s.axes - 1; axis >= 0; axis--) {
+        const unsigned int position = i % s.dims[axis];
+        i /= s.dims[axis];
+        a += (size_t)position * s.a[axis];
+        b += (size_t)position * s.b[axis];
+        out += (size_t)position * s.out[axis];
+    }
+}
+
+// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and
+// 6 converts Int8 to Float32.
+extern "C" __global__ void strided_map(
+    const float *a, const float *b, float *out, Strided s)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.count) return;
+    size_t x, y, z;
+    locate(s, i, x, y, z);
+    switch (s.op) {
+        case 0: out[z] = a[x] + b[y]; break;
+        case 1: out[z] = a[x] * b[y]; break;
+        case 2: out[z] = expf(a[x]); break;
+        case 3: out[z] = sqrtf(a[x]); break;
+        case 4: out[z] = 1.0f / a[x]; break;
+        case 5: ((unsigned int *)out)[z] = ((const unsigned int *)a)[x]; break;
+        case 6: out[z] = (float)((const signed char *)a)[x]; break;
+    }
+}
+
+/// Products of the matrices that `s` visits, `[rows, k] x [k, m]` each.
+extern "C" __global__ void strided_matmul(
+    const float *a, const float *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.count * rows * m) return;
+    size_t x, y, z;
+    locate(s, i / (rows * m), x, y, z);
+    x += (size_t)(i / m % rows) * k;
+    y += i % m;
+    float sum = 0.0f;
+    for (unsigned int j = 0; j < k; j++) sum = fmaf(a[x + j], b[y + (size_t)j * m], sum);
+    out[i] = sum;
+}
+
+template <typename T>
+__device__ __forceinline__ void gather_positions(
+    const T *x, const unsigned int *indices, T *out, unsigned int *invalid,
+    unsigned int count, unsigned int outer, unsigned int len, unsigned int inner,
+    unsigned int selected, unsigned int x_step, unsigned int index_step)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned int position = i / inner, group = position / selected;
+    const unsigned int row = group / outer;
+    const unsigned int index = indices[(size_t)row * index_step + position % selected];
+    if (index >= len) {
+        atomicExch(invalid, 1u);
+        return;
+    }
+    out[i] = x[(size_t)row * x_step + ((size_t)(group % outer) * len + index) * inner + i % inner];
+}
+
+extern "C" __global__ void gather_32(
+    const unsigned int *x, const unsigned int *indices, unsigned int *out, unsigned int *invalid,
+    unsigned int count, unsigned int outer, unsigned int len, unsigned int inner,
+    unsigned int selected, unsigned int x_step, unsigned int index_step)
+{
+    gather_positions(x, indices, out, invalid, count, outer, len, inner, selected, x_step, index_step);
+}
+
+extern "C" __global__ void gather_8(
+    const unsigned char *x, const unsigned int *indices, unsigned char *out, unsigned int *invalid,
+    unsigned int count, unsigned int outer, unsigned int len, unsigned int inner,
+    unsigned int selected, unsigned int x_step, unsigned int index_step)
+{
+    gather_positions(x, indices, out, invalid, count, outer, len, inner, selected, x_step, index_step);
+}
+
+/// Adds along one axis in order, like the CPU.
+extern "C" __global__ void reduce_sum(
+    const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    x += (size_t)(i / inner) * len * inner + i % inner;
+    float sum = 0.0f;
+    for (unsigned int j = 0; j < len; j++) sum += x[(size_t)j * inner];
+    out[i] = sum;
+}
+
+/// One block for each line of `len` elements.
+extern "C" __global__ void softmax(const float *x, float *out, unsigned int len)
+{
+    __shared__ float shared[256];
+    const unsigned int t = threadIdx.x;
+    x += (size_t)blockIdx.x * len;
+    out += (size_t)blockIdx.x * len;
+    float value = -INFINITY;
+    for (unsigned int i = t; i < len; i += 256) value = fmaxf(value, x[i]);
+    shared[t] = value;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) shared[t] = fmaxf(shared[t], shared[t + half]);
+        __syncthreads();
+    }
+    const float largest = shared[0];
+    __syncthreads();
+    value = 0.0f;
+    for (unsigned int i = t; i < len; i += 256) value += expf(x[i] - largest);
+    shared[t] = value;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) shared[t] += shared[t + half];
+        __syncthreads();
+    }
+    for (unsigned int i = t; i < len; i += 256) out[i] = expf(x[i] - largest) / shared[0];
+}
+
+/// Whether element `i` comes before `j`: larger first, then in order of
+/// position. NaN comes last.
+__device__ __forceinline__ bool comes_before(float x, unsigned int i, float y, unsigned int j)
+{
+    if (x > y) return true;
+    if (x < y) return false;
+    if (isnan(x) != isnan(y)) return isnan(y);
+    return i < j;
+}
+
+/// One block for each line. Every round finds the first element after the one
+/// that the previous round found.
+extern "C" __global__ void top_k(
+    const float *x, float *out, unsigned int len, unsigned int k, unsigned int want_indices)
+{
+    __shared__ float values[256];
+    __shared__ unsigned int positions[256];
+    const unsigned int t = threadIdx.x, none = 0xffffffffu;
+    x += (size_t)blockIdx.x * len;
+    out += (size_t)blockIdx.x * k;
+    float last_value = 0.0f;
+    unsigned int last = none;
+    for (unsigned int round = 0; round < k; round++) {
+        float value = 0.0f;
+        unsigned int best = none;
+        for (unsigned int i = t; i < len; i += 256) {
+            const float v = x[i];
+            if (last != none && !comes_before(last_value, last, v, i)) continue;
+            if (best == none || comes_before(v, i, value, best)) {
+                value = v;
+                best = i;
+            }
+        }
+        values[t] = value;
+        positions[t] = best;
+        __syncthreads();
+        for (unsigned int half = 128; half > 0; half /= 2) {
+            if (t < half && positions[t + half] != none
+                && (positions[t] == none
+                    || comes_before(values[t + half], positions[t + half], values[t], positions[t]))) {
+                values[t] = values[t + half];
+                positions[t] = positions[t + half];
+            }
+            __syncthreads();
+        }
+        last_value = values[0];
+        last = positions[0];
+        if (t == 0) out[round] = want_indices ? __uint_as_float(last) : last_value;
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ int group_product(const signed char *q, const signed char *w, size_t step)
+{
+    // Issue all loads before the first use.
+    int weights[GROUP], sum = 0;
+    #pragma unroll
+    for (unsigned int i = 0; i < GROUP; i++) weights[i] = w[i * step];
+    #pragma unroll
+    for (unsigned int i = 0; i < GROUP; i++) sum += (int)q[i] * weights[i];
+    return sum;
+}
+
+/// Like matmul_i8 and matmul_q8, with 32 columns of one output row in a block,
+/// for a matrix that `indices` selects from a bank if `matrices` is not 0.
+/// Eight warps take a group each, and one adds the groups in order, so the
+/// result is the same.
+template <bool is_q8>
+__device__ __forceinline__ void rows_8bit(
+    const signed char *q, const float *scales, const signed char *bank,
+    const unsigned int *indices, float *out, unsigned int *invalid,
+    unsigned int k, unsigned int m, unsigned int groups, unsigned int matrices,
+    unsigned int repeat, unsigned int period, unsigned int first_row)
+{
+    __shared__ float sums[8][32];
+    const unsigned int row = first_row + blockIdx.y, lane = threadIdx.x, warp = threadIdx.y;
+    const unsigned int col = blockIdx.x * 32 + lane;
+    if (matrices != 0) {
+        const unsigned int matrix = indices[row];
+        if (matrix >= matrices) {
+            if (lane == 0 && warp == 0) atomicExch(invalid, 1u);
+            return;
+        }
+        bank += (size_t)matrix * m * (is_q8 ? groups * 34 : k);
+    }
+    const unsigned int stored = period == 0 ? row / repeat : row % period;
+    q += (size_t)stored * k;
+    scales += (size_t)stored * groups;
+    float acc = 0.0f;
+    for (unsigned int first = 0; first < groups; first += 8) {
+        const unsigned int group = first + warp;
+        float product = 0.0f;
+        if (group < groups && col < m) {
+            const unsigned int start = group * GROUP;
+            if (is_q8) {
+                const signed char *block = bank + ((size_t)col * groups + group) * 34;
+                const unsigned int half = *(const unsigned short *)block;
+                product = (float)group_product(q + start, block + 2, 1) * half_to_float(half);
+            } else if (start + GROUP <= k) {
+                product = (float)group_product(q + start, bank + (size_t)start * m + col, m);
+            } else {
+                int sum = 0;
+                for (unsigned int i = start; i < k; i++)
+                    sum += (int)q[i] * (int)bank[(size_t)i * m + col];
+                product = (float)sum;
+            }
+        }
+        sums[warp][lane] = product;
+        __syncthreads();
+        if (warp == 0) {
+            #pragma unroll
+            for (unsigned int i = 0; i < 8; i++)
+                if (first + i < groups) acc = fmaf(sums[i][lane], scales[first + i], acc);
+        }
+        __syncthreads();
+    }
+    if (warp == 0 && col < m) out[(size_t)row * m + col] = acc;
+}
+
+extern "C" __global__ void rows_i8(
+    const signed char *q, const float *scales, const signed char *bank,
+    const unsigned int *indices, float *out, unsigned int *invalid,
+    unsigned int k, unsigned int m, unsigned int groups, unsigned int matrices,
+    unsigned int repeat, unsigned int period, unsigned int first_row)
+{
+    rows_8bit<false>(q, scales, bank, indices, out, invalid, k, m, groups, matrices, repeat, period, first_row);
+}
+
+extern "C" __global__ void rows_q8(
+    const signed char *q, const float *scales, const signed char *bank,
+    const unsigned int *indices, float *out, unsigned int *invalid,
+    unsigned int k, unsigned int m, unsigned int groups, unsigned int matrices,
+    unsigned int repeat, unsigned int period, unsigned int first_row)
+{
+    rows_8bit<true>(q, scales, bank, indices, out, invalid, k, m, groups, matrices, repeat, period, first_row);
+}
+
+// Expressions: chains of elementwise operations, evaluated in one launch.
+// The Rust side is in src/expression.rs.
+
+#define LEAVES 8
+#define STEPS 32
+
+struct Leaf {
+    unsigned long long data;
+    long long start;
+    unsigned int steps[AXES];
+    /// Along the axis that is added up.
+    unsigned int reduce_step;
+    unsigned int is_int8;
+};
+
+/// Every step writes the register with its own number. Codes 0 to 4 match
+/// elementwise_f32. 5 loads leaf `a`, and 6 is the constant.
+struct Step {
+    unsigned char op, a, b, unused;
+    float constant;
+};
+
+struct Expression {
+    unsigned long long out;
+    long long out_start;
+    unsigned int count, axes, leaves, steps, reduce_len;
+    unsigned int dims[AXES], out_steps[AXES];
+    Leaf leaf[LEAVES];
+    Step step[STEPS];
+};
+
+__device__ __forceinline__ size_t locate_leaves(
+    const Expression &e, unsigned int i, long long *at)
+{
+    long long out = e.out_start;
+    for (unsigned int l = 0; l < e.leaves; l++) at[l] = e.leaf[l].start;
+    for (int axis = (int)e.axes - 1; axis >= 0; axis--) {
+        const unsigned int position = i % e.dims[axis];
+        i /= e.dims[axis];
+        out += (long long)position * e.out_steps[axis];
+        for (unsigned int l = 0; l < e.leaves; l++)
+            at[l] += (long long)position * e.leaf[l].steps[axis];
+    }
+    return out;
+}
+
+__device__ __forceinline__ float load(const Leaf &leaf, long long at)
+{
+    return leaf.is_int8 ? (float)((const signed char *)leaf.data)[at] : ((const float *)leaf.data)[at];
+}
+
+/// `j` is the position along the axis that is added up.
+__device__ __forceinline__ float evaluate(const Expression &e, const long long *at, unsigned int j)
+{
+    float r[STEPS];
+    for (unsigned int s = 0; s < e.steps; s++) {
+        const Step step = e.step[s];
+        float value = 0.0f;
+        switch (step.op) {
+            case 0: value = r[step.a] + r[step.b]; break;
+            case 1: value = r[step.a] * r[step.b]; break;
+            case 2: value = expf(r[step.a]); break;
+            case 3: value = sqrtf(r[step.a]); break;
+            case 4: value = 1.0f / r[step.a]; break;
+            case 5: value = load(e.leaf[step.a], at[step.a] + (long long)j * e.leaf[step.a].reduce_step); break;
+            case 6: value = step.constant; break;
+        }
+        r[s] = value;
+    }
+    return r[e.steps - 1];
+}
+
+extern "C" __global__ void expression_map(Expression e)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, i, at);
+    // A copy keeps the bits of any type.
+    ((float *)e.out)[out] = e.steps == 1 && !e.leaf[0].is_int8
+        ? ((const float *)e.leaf[0].data)[at[0]] : evaluate(e, at, 0);
+}
+
+/// Adds in order, like the CPU, in one thread for each result.
+extern "C" __global__ void expression_sum(Expression e)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, i, at);
+    float sum = 0.0f;
+    for (unsigned int j = 0; j < e.reduce_len; j++) sum += evaluate(e, at, j);
+    ((float *)e.out)[out] = sum;
+}
+
+/// Adds in a tree, with a block for each result. Faster for long sums.
+extern "C" __global__ void expression_long_sum(Expression e)
+{
+    __shared__ float sums[256];
+    const unsigned int t = threadIdx.x;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, blockIdx.x, at);
+    float sum = 0.0f;
+    for (unsigned int j = t; j < e.reduce_len; j += 256) sum += evaluate(e, at, j);
+    sums[t] = sum;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) sums[t] += sums[t + half];
+        __syncthreads();
+    }
+    if (t == 0) ((float *)e.out)[out] = sums[0];
 }

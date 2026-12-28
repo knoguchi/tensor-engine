@@ -36,13 +36,16 @@ probabilities are approximately `[0.731, 0.269]` and the winning index is `[0]`.
 ## Syntax and binding
 
 ```text
-graph       = "(" "graph" input* body ")"
+graph       = "(" "graph" input* (body | loop) ")"
 input       = "(" ("shared" | "per_row") name dtype shape? ")"
 shape       = "(" dimension* ")"
 body        = output | "(" "let*" "(" binding* ")" output ")"
 binding     = "(" name value ")"
 output      = "(" "output" value+ ")"
 value       = name | operation
+loop        = "(" "loop" limit "(" ("(" name value ")")* ")" steps ")"
+steps       = step | "(" "let*" "(" binding* ")" step ")"
+step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value+ ")"
 ```
 
 - A semicolon starts a comment through the end of the line. Names begin with
@@ -74,12 +77,13 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `(reduce_sum x axis)` | Sum a floating tensor along an axis and keep that dimension at size one. |
 | `(softmax x)` | Normalize each slice along the last axis of a floating tensor. An all-negative-infinity slice yields NaNs. |
 | `(concat a b axis)` | Join two plain tensors of equal dtype. All other dimensions must match. |
-| `(slice x axis start length)` | Select the half-open range starting at `start` with the given length. The range must fit the axis. Plain types only. |
+| `(slice x axis start length)` | Select the half-open range starting at `start` with the given length. The range must fit the axis. Both can be [sizes of inputs](#sizes-of-inputs). Plain types only. |
 | `(reshape x dim ...)` | Preserve element count and order. Each dimension is a size, `(size axis)` from the input, or one inferred `_`. Plain types only. |
 | `(transpose x axis ...)` | List every input axis once in output order. Plain types only. |
 | `(gather x indices axis)` | Replace the selected axis with the shape of the `UInt32` indices. Indices must be in range. |
 | `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. |
 | `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
+| `(contains set x)` | For each `UInt32` element of `x`, one if `set` has it and zero otherwise, as `UInt32`. |
 | `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. |
 
 ## Shape rules
@@ -102,6 +106,51 @@ A `Q8_0` tensor has at least two axes. Its penultimate dimension is a multiple
 of 32. Gather whole matrices along a leading axis or select columns along
 the last axis with a rank-one index tensor. To operate on individual rows,
 dequantize first.
+
+### Sizes of inputs
+
+The start and length of a `slice` are integers, or depend on the shapes of
+inputs: `(size x 0)` is the size of an axis of the input `x`, and `(add a b)`
+and `(sub a b)` combine two sizes. A negative result is an error.
+
+## Loops
+
+A loop runs one graph many times, for example once per generated token. This
+one multiplies `x` by a matrix until the position of the largest element is in
+`stop`:
+
+```text
+(graph
+  (shared w Float32 (2 2))
+  (per_row x Float32)
+  (per_row none Float32)            ; shape (0 2)
+  (per_row stop UInt32)
+  (loop 100 ((state x) (history none))
+    (let* ((new (matmul state w))
+           (largest (reshape (top_k_indices new 1) _)))
+      (next new (concat history new 0))
+      (until (contains stop largest))
+      (collect largest))))
+```
+
+- **Limit.** The highest number of steps, an integer or a `per_row` input of
+  type `UInt32` with one element.
+- **States.** Each has a name and the `per_row` input that it starts with. In a
+  step, a state is an input, so `(size history 0)` is allowed. Its shape
+  can change from step to step.
+- **`next`.** The states of the next step, in order. The types must match. A
+  `per_row` input or a state is allowed here too.
+- **`until`.** Optional. A `UInt32` value with one element. If it is not zero, the
+  loop ends, and this step collects nothing.
+- **`collect`.** The outputs of the graph. Each joins the results of all steps
+  along the first axis, so a result needs at least one axis. The other
+  dimensions must stay the same. Without any step, the first one is zero.
+
+The loop is the last part of a graph, and there can be only one. Rust callers parse
+it as a `Program`, whose `Graph` is a single step. The
+[C API](../../tensor-engine/docs/c-api.md#keep-results-between-calls) runs it
+with `te_model_run`. On a CUDA device, inputs and states stay in its memory. After each
+step, the value of `until` and the collected ones are read.
 
 ## When checks happen
 

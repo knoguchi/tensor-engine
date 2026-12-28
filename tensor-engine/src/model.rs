@@ -2,17 +2,20 @@
 
 use std::ffi::{c_char, c_void};
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensor_engine_core::{
-    BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+    BufferView, DType, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
-use tensor_engine_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph, ValueId};
+use tensor_engine_ir::{Cardinality, Graph, Loop, MAX_RANK, Program, ResolvedGraph, ValueId};
 use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
-    SharedDevice, catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output,
-    te_descriptor, te_error,
+    SharedDevice, catch, descriptor, execute_on_device, input, output_batch, release_on_device,
+    report, size, te_batch, te_batch_output, te_descriptor, te_error,
 };
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub const TE_MAX_RANK: usize = MAX_RANK;
 
@@ -36,24 +39,67 @@ pub struct te_model_result {
 /// A graph with its shared inputs.
 #[derive(Debug)]
 pub struct te_model {
-    graph: Graph,
+    /// Names the model on the device.
+    pub(crate) id: u64,
+    pub(crate) graph: Graph,
+    /// If set, `graph` is one step of it.
+    pub(crate) repeat: Option<Loop>,
     /// Bound to the shared inputs, in order. The lifetime is really that of
     /// the model: the caller of `te_model_load` keeps the data until then.
     shared_inputs: Vec<TensorBatch<'static>>,
     /// Identity of each shared input, generated at load. The shared inputs do not change
     /// while the model exists, so the cache_key stays valid.
-    cache_keys: Vec<[u8; 16]>,
+    pub(crate) cache_keys: Vec<[u8; 16]>,
     /// Copies of the shared inputs for products on the CPU, made on first use.
-    packed: PackedInputs,
+    pub(crate) packed: PackedInputs,
+}
+
+impl Drop for te_model {
+    fn drop(&mut self) {
+        release_on_device(self.id);
+    }
 }
 
 impl te_model {
+    /// Whether a device should run the whole graph. Without shared inputs, only
+    /// products with constants are worth the transfer, and the kernels for
+    /// graphs do not support `Float64`.
+    pub(crate) fn runs_on_device(&self) -> bool {
+        !self.shared_inputs.is_empty()
+            && (self.shared_inputs.iter()).all(|input| input.descriptor.dtype != DType::Float64)
+    }
+
     fn input_count(&self) -> usize {
         self.graph.inputs().len() - self.shared_inputs.len()
     }
 
+    /// The graph values that the caller gets, which are the collected ones of a
+    /// loop.
+    fn outputs(&self) -> Vec<ValueId> {
+        let outputs = self.graph.outputs();
+        match &self.repeat {
+            None => outputs.to_vec(),
+            Some(repeat) => repeat.collect.iter().map(|&i| outputs[i]).collect(),
+        }
+    }
+
+    /// Without the states of a loop.
+    pub(crate) fn bound_input_count(&self) -> usize {
+        self.input_count() - self.repeat.as_ref().map_or(0, |repeat| repeat.states.len())
+    }
+
+    fn check_no_loop(&self) -> Result<(), TensorError> {
+        match self.repeat {
+            None => Ok(()),
+            Some(_) => Err(TensorError::new(
+                ErrorCode::InvalidGraph,
+                "the outputs of a loop have no size before it ends, use te_model_run",
+            )),
+        }
+    }
+
     /// Merges shared inputs and inputs into the order of the graph inputs.
-    fn bind<T>(
+    pub(crate) fn bind<T>(
         &self,
         shared_input: impl Fn(usize, &TensorBatch<'static>) -> T,
         inputs: Vec<T>,
@@ -83,7 +129,10 @@ impl te_model {
         Ok(bound.collect())
     }
 
-    fn resolve(&self, inputs: Vec<TensorDescriptor>) -> Result<ResolvedGraph<'_>, TensorError> {
+    pub(crate) fn resolve(
+        &self,
+        inputs: Vec<TensorDescriptor>,
+    ) -> Result<ResolvedGraph<'_>, TensorError> {
         self.graph
             .resolve(&self.bind(|_, shared_input| shared_input.descriptor.clone(), inputs)?)
     }
@@ -124,7 +173,7 @@ pub unsafe extern "C" fn te_model_load(
         let text = str::from_utf8(text).map_err(|error| {
             TensorError::new(ErrorCode::InvalidGraph, format!("graph text: {error}"))
         })?;
-        let graph: Graph = text.parse()?;
+        let Program { graph, repeat } = text.parse()?;
 
         let declared: Vec<_> = graph
             .inputs()
@@ -178,7 +227,9 @@ pub unsafe extern "C" fn te_model_load(
         let cache_keys = shared_inputs.iter().map(|_| random_cache_key()).collect();
         let packed = PackedInputs::new(&graph);
         let value = Box::into_raw(Box::new(te_model {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             graph,
+            repeat,
             shared_inputs,
             cache_keys,
             packed,
@@ -199,7 +250,7 @@ pub unsafe extern "C" fn te_model_load(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn te_model_input_count(model: *const te_model) -> u64 {
     // SAFETY: guaranteed by the caller.
-    unsafe { model.as_ref() }.map_or(0, |model| model.input_count() as u64)
+    unsafe { model.as_ref() }.map_or(0, |model| model.bound_input_count() as u64)
 }
 
 /// Returns the number of outputs, or 0 for null.
@@ -210,7 +261,18 @@ pub unsafe extern "C" fn te_model_input_count(model: *const te_model) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn te_model_output_count(model: *const te_model) -> u64 {
     // SAFETY: guaranteed by the caller.
-    unsafe { model.as_ref() }.map_or(0, |model| model.graph.outputs().len() as u64)
+    unsafe { model.as_ref() }.map_or(0, |model| model.outputs().len() as u64)
+}
+
+/// Returns 1 if the graph has a loop, and 0 otherwise or for null.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_has_loop(model: *const te_model) -> u8 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { model.as_ref() }.map_or(0, |model| model.repeat.is_some().into())
 }
 
 /// Returns the element type of an input, or 0 if there is none.
@@ -225,7 +287,9 @@ pub unsafe extern "C" fn te_model_input_dtype(model: *const te_model, index: u64
         return 0;
     };
     let inputs = model.graph.inputs().iter();
-    let mut inputs = inputs.filter(|&&id| model.graph.cardinality(id) == Cardinality::PerRow);
+    let mut inputs = inputs
+        .filter(|&&id| model.graph.cardinality(id) == Cardinality::PerRow)
+        .take(model.bound_input_count());
     dtype(
         model,
         usize::try_from(index).ok().and_then(|i| inputs.nth(i)),
@@ -243,7 +307,7 @@ pub unsafe extern "C" fn te_model_output_dtype(model: *const te_model, index: u6
     let Some(model) = (unsafe { model.as_ref() }) else {
         return 0;
     };
-    let outputs = model.graph.outputs();
+    let outputs = model.outputs();
     dtype(
         model,
         usize::try_from(index).ok().and_then(|i| outputs.get(i)),
@@ -279,6 +343,7 @@ pub unsafe extern "C" fn te_model_resolve(
     let outcome = catch(|| {
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
+        model.check_no_loop()?;
         // SAFETY: guaranteed by the caller.
         let inputs = unsafe { array(inputs, input_count, "inputs")? }
             .iter()
@@ -345,6 +410,7 @@ pub unsafe extern "C" fn te_model_execute(
     let outcome = catch(|| {
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
+        model.check_no_loop()?;
         // SAFETY: guaranteed by the caller.
         let batches = unsafe { array(inputs, input_count, "inputs")? };
         let inputs = batches
@@ -374,6 +440,11 @@ pub unsafe extern "C" fn te_model_execute(
         };
         let bound = model.bind(shared_input, inputs)?;
         let cache_keys = model.bind(|index, _| Some(model.cache_keys[index]), call_cache_keys)?;
+        if model.runs_on_device()
+            && execute_on_device(model.id, &resolved, &bound, &cache_keys, &mut outputs)?
+        {
+            return Ok(());
+        }
         execute_packed(
             &resolved,
             &bound,
@@ -405,7 +476,11 @@ pub unsafe extern "C" fn te_model_release(model: *mut te_model) {
 /// # Safety
 ///
 /// `data` must be null or point to `len` readable values for all of `'a`.
-unsafe fn array<'a, T>(data: *const T, len: u64, name: &str) -> Result<&'a [T], TensorError> {
+pub(crate) unsafe fn array<'a, T>(
+    data: *const T,
+    len: u64,
+    name: &str,
+) -> Result<&'a [T], TensorError> {
     if len == 0 {
         Ok(&[])
     } else if data.is_null() {
@@ -416,7 +491,7 @@ unsafe fn array<'a, T>(data: *const T, len: u64, name: &str) -> Result<&'a [T], 
     }
 }
 
-fn null(name: &str) -> TensorError {
+pub(crate) fn null(name: &str) -> TensorError {
     TensorError::new(ErrorCode::InvalidBuffer, format!("{name} is null"))
 }
 
