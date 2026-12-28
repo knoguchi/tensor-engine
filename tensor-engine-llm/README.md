@@ -345,7 +345,22 @@ required.
 
 The parallel F32 sums can change close scores. Ties still prefer lower
 expert indices, and NaNs rank after numbers. Smaller embeddings, F32
-models and multi-token prompts keep the original routing path.
+models and multi-row FFN batches keep the original routing path.
+
+## CUDA prefill expert products
+
+With Q8_1 activations, each warp computes 16 routed rows by 64 output
+columns. The two halves of a 32-row route descriptor run independently.
+Gate and up use one grid with alternating banks of weights. They write
+separate outputs for the existing fused SwiGLU and Q8_1 packing kernel.
+A fixed inner width of 1024 has a specialized loop. Other widths use the
+existing vector or scalar scale loads. Dense projections keep their
+original tile shape.
+
+The packed session returns a prediction for the last row. Once every
+prompt row has updated the last layer's KV cache, the last FFN only needs
+that row. It uses the single-token router and expert kernels, leaving
+the complete KV history available for subsequent steps.
 
 ## License
 

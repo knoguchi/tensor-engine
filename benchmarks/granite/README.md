@@ -1173,3 +1173,85 @@ For a fresh engine-only replay, follow the PR 19 setup and set
 [Metadata](../performance/history/granite-pr21/metadata.json) includes
 checksums for the exports and raw reports archived on black in
 `~/.local/share/tensor-engine/profiles/granite-pr21-be7db8b/`.
+
+## PR 22 prefill expert GEMM
+
+[PR 22 at 3d75138](../performance/history/granite-after-expert-pair.json.gz)
+ran on black with the RTX 4070 Ti SUPER, a 6144 MiB budget, Granite 3.1
+1B A400M, Q8_0 weights, Q8_1 activations and F32 KV. Rates are medians
+of five passes after one warmup on 128 prompt and 128 decode tokens.
+[PR 21](../performance/history/granite-after-router.json.gz) and native
+llama.cpp CUDA (flash attention disabled) use saved measurements.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| PR 21 | 15662.25 | 745.51 |
+| PR 22 | 18257.39 | 746.48 |
+| llama.cpp native Q8_0 | 18490.71 | 615.64 |
+
+Prefill improved by 16.6% over PR 21 and finished 1.26% behind the saved
+llama.cpp run. First-token latency fell from 8.17 to 7.01 ms. Decode
+changed by +0.13% versus PR 21 and remained 21.3% above llama.cpp.
+Each pass captured one graph and launched it 128 times. All 129
+predictions matched PR 21 and the CPU on the fixed sequence.
+
+### Scheduling expert products
+
+Each warp now computes 16 rows by 64 columns, doubling the number of
+output columns that reuse each activation fragment. Blocks for gate
+and up alternate in one grid and still write separate results for
+SwiGLU packing. A constant inner dimension lets the compiler optimize
+the 1024-wide product. Other widths retain the dynamic loop. On this
+workload, specializing the 512-wide down product as well reduced throughput
+in exploratory runs, so only the 1024-wide specialization ships.
+
+The last layer only needs the final prompt row for its FFN. All rows
+still update KV. This removes one full grouped expert batch and leaves
+one vector gate/up and one vector down operation. Tests compare both
+banks and the down product against integer dot products across tile and
+route chunk boundaries, including widths 64, 128, 512 and 1024.
+
+### Nsight comparison with PR 21
+
+The [Systems trace](../performance/history/granite-pr22/timeline.csv.gz)
+covers one instrumented pass. Times are microseconds per 128-token prompt.
+
+| Component | PR 21 | PR 22 |
+| --- | ---: | ---: |
+| Gate and up, including final vector product | 3328.01 | 2421.80 |
+| Down, including final vector product | 1120.86 | 979.91 |
+| Expert family including route preparation and packing | 4624.88 | 3570.73 |
+| Time covered by kernels | 7364.91 | 6189.84 |
+| Time outside kernels | 1253.13 | 1700.31 |
+| Total marked time | 8618.04 | 7890.14 |
+| Kernel launches per prompt | 461 | 435 |
+
+The expert family saved 1054.15 µs (22.8%). Gate and up went from 48
+matrix launches to 23 paired launches and a final vector launch. The
+paired grids alone took 2406.12 µs. These totals include the benefit of
+skipping earlier rows in the final FFN.
+
+[Compute samples](../performance/history/granite-pr22/counters.csv.gz)
+with cache flushing show tensor pipe activity rising from 6.98% for one
+gate or up product to 8.33% for the pair. DRAM throughput rose from 43.96%
+to 57.63% of peak despite occupancy falling from 31.84% to 13.11%.
+One paired launch computes twice the projections of one previous launch.
+
+Decode retained 365 launches per token. Kernel coverage changed from
+1352.30 to 1350.19 µs, while time outside kernels rose from 175.06 to
+405.02 µs. Marked decode time therefore rose from 1527.36 to 1755.20 µs.
+The extra time outside kernels persisted beyond the first graph capture.
+Its cause is unresolved. The five uninstrumented passes above show no
+corresponding throughput loss.
+
+Compare the saved profiles from the repository root with
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr22" \
+    --baseline "$history/granite-pr21" --counters all
+```
+
+[Metadata](../performance/history/granite-pr22/metadata.json) includes
+checksums for the exported data and raw reports archived on black in
+`~/.local/share/tensor-engine/profiles/granite-pr22-3d75138/`.

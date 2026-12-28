@@ -15,6 +15,7 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(group(name, 16, 16, None), "attention")
         for name in ("router_partial", "router_select"):
             self.assertEqual(group(name, 32, 1, None), "router")
+        self.assertEqual(group("q81_expert_pair", 32, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 8, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 16, 1, None), "dense")
         self.assertEqual(group("Kernel2", 2, 1, ("splitKreduce_kernel",)), "router")
@@ -75,3 +76,17 @@ class ProfileTest(unittest.TestCase):
                         else ["router_product", "route_topk", "route_weights"])
             self.assertEqual({r["kernel"]: int(r["calls"]) for r in rows
                               if int(r["step"]) == step}, dict.fromkeys(expected, 24))
+
+    def test_prefill_experts(self):
+        profile = PROFILE.parent / "granite-pr22"
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", i) for i in range(129)})
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            calls = {r["kernel"]: int(r["calls"]) for r in csv.DictReader(f)
+                     if r["step"] == "0" and r["group"] == "expert"}
+        for name in ("q81_routes", "q81_expert_pair", "swiglu_q81", "q81_matrix"):
+            self.assertEqual(calls[name], 23)
+        for name in ("q81_gate_up", "q81_selected", "quantize_q81"):
+            self.assertEqual(calls[name], 1)
+        for step in range(1, 129):
+            self.assertEqual(data["engine", step]["calls"], 365)
