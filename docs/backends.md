@@ -7,6 +7,7 @@ a single matrix product than for a graph.
 | --- | --- | --- |
 | Run a CPU graph | `execute` | Nothing |
 | Run consecutive operations on one GPU | `execute_on` | Live tensors within this call, subject to the byte budget |
+| Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
 | Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
 | Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
 

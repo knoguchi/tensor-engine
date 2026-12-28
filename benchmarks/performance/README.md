@@ -69,15 +69,18 @@ out="$HOME/tensor-results/$(git rev-parse --short HEAD)"
 python3 "$suite/run.py" smoke "$out/smoke.json"
 python3 "$suite/run.py" release "$out/release.json.gz"
 python3 "$suite/run.py" budget "$out/budget.json.gz"
+python3 "$suite/run.py" residency "$out/residency.json.gz"
 python3 "$suite/run.py" large "$out/large.json.gz"
 python3 "$suite/compare.py" "$out/release.json.gz"
 ```
 
-Use `--cpu-only` for Linux hosts without a GPU, except for `budget`.
+Use `--cpu-only` for Linux hosts without a GPU, except for `budget` and `residency`.
+The [residency profile](../cuda-budget/README.md#weight-residency) separates
+uncached calls, cold starts and cache reuse. Compare each phase across versions.
 The smoke profile runs one warmup and three samples per condition.
-Release and budget use five warmups and 31 samples. Large uses one warmup
+Release, budget and residency use five warmups and 31 samples. Large uses one warmup
 and five samples per tile. Use `--warmup` and `--repeats` for exploratory
-runs outside the fixed budget sweep. Keep the defaults for release history.
+runs outside the fixed budget and residency sweeps. Keep the defaults for release history.
 
 For Granite, follow the [model requirements](../granite/README.md) and set
 `MODEL` to the same GGUF file for every revision. Run prompts of 128 and
