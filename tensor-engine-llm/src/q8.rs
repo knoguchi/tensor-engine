@@ -316,3 +316,70 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn dense_q8_fractional_inputs_match_f32_within_half_rounding_error() {
+    let device = Device::new().unwrap();
+    let stream = device.graph_stream();
+    let module = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
+        .unwrap();
+    let product = module.load_function("q8_matrix").unwrap();
+    const M: usize = 37;
+    const K: usize = 128;
+    const N: usize = 64;
+    let data: Vec<_> = (0..M * K)
+        .map(|i| ((i * 71 % 197) as f32 - 98.) / 37.)
+        .collect();
+    let mut packed: Vec<_> = (0..K * N).map(|i| (i * 17 + i / 19) as u8).collect();
+    for i in 0..K * N / 32 {
+        packed.extend(if i % 3 == 0 { 0x3800u16 } else { 0xb400u16 }.to_le_bytes());
+    }
+    let x = stream.clone_htod(&data).unwrap();
+    let bank = stream.clone_htod(&packed).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(M * N).unwrap();
+    let mut call = stream.launch_builder(&product);
+    call.arg(&x)
+        .arg(&bank)
+        .arg(&0u64)
+        .arg(&mut out)
+        .arg(&(M as u32))
+        .arg(&1u32)
+        .arg(&(K as u32))
+        .arg(&(N as u32));
+    // SAFETY: null route pointer selects dense 32x32 tiles over M rows,
+    // K is block aligned and N is a multiple of 64.
+    unsafe {
+        call.launch(LaunchConfig {
+            grid_dim: (2, 1, 2),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .unwrap();
+    let mut squared = 0.;
+    let mut norm = 0.;
+    for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
+        let mut reference = 0.;
+        let mut magnitude = 0.;
+        for j in 0..K {
+            let p = i % N * K + j;
+            let scale = if (p / 32).is_multiple_of(3) {
+                0.5
+            } else {
+                -0.25
+            };
+            let v = data[i / N * K + j] as f64 * packed[p] as i8 as f64 * scale;
+            reference += v;
+            magnitude += v.abs();
+        }
+        let delta = y as f64 - reference;
+        assert!(delta.abs() <= 0.00051 * magnitude, "output {i}");
+        squared += delta * delta;
+        norm += reference * reference;
+    }
+    assert!((squared / norm).sqrt() < 0.0005);
+}

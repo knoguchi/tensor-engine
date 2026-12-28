@@ -294,7 +294,7 @@ impl<D: Backend> Decoder<'_, D> {
                     } else {
                         launch!(
                             ops.matrix,
-                            tile($n.div_ceil(64), 1, rows.div_ceil(32)),
+                            tile($n.div_ceil(32), 1, rows.div_ceil(32)),
                             &*$a,
                             $b,
                             &0u64,

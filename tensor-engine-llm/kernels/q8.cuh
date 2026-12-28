@@ -90,71 +90,93 @@ extern "C" __global__ void router_product(const float *x, const float *w, float 
     }
 }
 
-// Dense and grouped products share a 32 x 64 output tile. The block
-// unpacks only its current 32-feature strip in shared memory.
+// Pack two values in the operand layout of mma.m16n8k8 on SM 75+.
+__device__ __forceinline__ unsigned half_pair(float a, float b) {
+    unsigned result;
+    asm("{ .reg .f16 lo, hi;\n"
+        "cvt.rn.f16.f32 lo, %1; cvt.rn.f16.f32 hi, %2;\n"
+        "mov.b32 %0, {lo, hi}; }" : "=r"(result) : "f"(a), "f"(b));
+    return result;
+}
+
+// Each warp owns 16 rows. A group of four lanes handles a row of A
+// and a column of B. One Q8 block spans four K=8 instructions. Apply
+// its scale to the F32 partial sum, keeping the signed codes exact.
+template<unsigned strips>
+__device__ __forceinline__ void q8_tile(
+    const float *x, const signed char *w, float *out, const unsigned *rows,
+    unsigned first, unsigned count, unsigned col, unsigned divisor,
+    unsigned k, unsigned n) {
+    const unsigned lane = threadIdx.x, group = lane / 4, pair = lane % 4 * 2;
+    const unsigned row = first + group;
+    unsigned dst[2], src[2];
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned r = row + 8*i;
+        dst[i] = r < count ? (rows ? rows[r] : r) : 0;
+        src[i] = dst[i] / divisor;
+    }
+    const size_t size = (size_t)gridDim.y*n*k;
+    const size_t offset = ((size_t)blockIdx.y*n + col)*k;
+    float sum[strips][4] = {};
+    for (unsigned base = 0; base < k; base += 32) {
+        float dot[strips][4] = {};
+        #pragma unroll
+        for (unsigned z = 0; z < 32; z += 8) {
+            unsigned a[2];
+            #pragma unroll
+            for (unsigned i = 0; i < 2; ++i) {
+                const float2 v = *reinterpret_cast<const float2 *>(
+                    x + (size_t)src[i]*k + base + z + pair);
+                a[i] = half_pair(v.x, v.y);
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < strips; ++j) {
+                const char2 q = *reinterpret_cast<const char2 *>(
+                    w + offset + (j*8+group)*k + base + z + pair);
+                const unsigned b = half_pair(q.x, q.y);
+                asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                    : "+f"(dot[j][0]), "+f"(dot[j][1]),
+                      "+f"(dot[j][2]), "+f"(dot[j][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(b));
+            }
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < strips; ++j) {
+            #pragma unroll
+            for (unsigned i = 0; i < 2; ++i) {
+                const float s = q8_scale(w, size, offset + (j*8+pair+i)*k + base);
+                sum[j][i] = fmaf(s, dot[j][i], sum[j][i]);
+                sum[j][i+2] = fmaf(s, dot[j][i+2], sum[j][i+2]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        if (row + i*8 >= count) continue;
+        #pragma unroll
+        for (unsigned j = 0; j < strips; ++j) {
+            float *p = out + (size_t)dst[i]*n + col + j*8 + pair;
+            *reinterpret_cast<float2 *>(p) = make_float2(sum[j][2*i], sum[j][2*i+1]);
+        }
+    }
+}
+
+// Widths are multiples of 64. Dense projections use smaller tiles to
+// expose more parallelism across a short prompt.
 extern "C" __global__ void q8_matrix(const float *x, const signed char *w,
                                      const float *ids, float *out, unsigned pairs,
                                      unsigned divisor, unsigned k, unsigned n) {
-    const unsigned lane = threadIdx.x, warp = threadIdx.y, tid = warp*32+lane;
-    const unsigned expert = blockIdx.y;
+    const unsigned warp = threadIdx.y;
+    if (!ids) {
+        q8_tile<2>(x,w,out,nullptr,blockIdx.z*32 + warp/2*16,pairs,
+                   blockIdx.x*32 + warp%2*16,1,k,n);
+        return;
+    }
     __shared__ unsigned rows[1024], masks[32];
-    __shared__ float a[32][32], b[64][33];
-    unsigned count, tile, col0;
-    if (ids) {
-        count = route_rows(ids,pairs,rows,masks);
-        tile = blockIdx.x%4*32;
-        col0 = blockIdx.x/4*64;
-    } else {
-        count = pairs;
-        tile = blockIdx.z*32;
-        col0 = blockIdx.x*64;
-    }
-    for (unsigned first=tile; first<count; first+=128) {
-        float sum[8][2] = {};
-        const size_t size = (size_t)gridDim.y*n*k;
-        const unsigned r = first + tid/8;
-        const unsigned src = r<count ? (ids ? rows[r]/divisor : r) : 0;
-        const unsigned c = (tid%8)*4;
-        for (unsigned base=0; base<k; base+=32) {
-            #pragma unroll
-            for (unsigned p=0;p<2;++p) {
-                const unsigned ar = tid/8+p*16;
-                const unsigned row = first+ar;
-                unsigned xr = p ? (row<count ? (ids ? rows[row]/divisor : row) : 0) : src;
-                const float4 v = *reinterpret_cast<const float4 *>(x+(size_t)xr*k+base+c);
-                a[ar][c]=v.x; a[ar][c+1]=v.y; a[ar][c+2]=v.z; a[ar][c+3]=v.w;
-            }
-            #pragma unroll
-            for (unsigned p=0;p<4;++p) {
-                const unsigned j = tid/8+p*16;
-                if (col0+j<n) {
-                    const size_t off = ((size_t)expert*n+col0+j)*k+base+c;
-                    const char4 v = *reinterpret_cast<const char4 *>(w+off);
-                    const float s = q8_scale(w,size,off);
-                    b[j][c]=s*v.x; b[j][c+1]=s*v.y; b[j][c+2]=s*v.z; b[j][c+3]=s*v.w;
-                }
-            }
-            __syncthreads();
-            #pragma unroll
-            for (unsigned z=0;z<32;++z) {
-                #pragma unroll
-                for (unsigned i=0;i<8;++i) {
-                    const float v = a[warp+4*i][z];
-                    sum[i][0]=fmaf(v,b[lane][z],sum[i][0]);
-                    sum[i][1]=fmaf(v,b[lane+32][z],sum[i][1]);
-                }
-            }
-            __syncthreads();
-        }
-        #pragma unroll
-        for (unsigned i=0;i<8;++i) {
-            unsigned row=first+warp+4*i;
-            if (row<count) {
-                const size_t dst=(size_t)(ids ? rows[row] : row)*n+col0+lane;
-                if (col0+lane<n) out[dst]=sum[i][0];
-                if (col0+lane+32<n) out[dst+32]=sum[i][1];
-            }
-        }
-        if (!ids) break;
-    }
+    const unsigned count = route_rows(ids,pairs,rows,masks);
+    const unsigned col = blockIdx.x/4*64 + warp%2*32;
+    for (unsigned first = blockIdx.x%4*32 + warp/2*16; first < count; first += 128)
+        q8_tile<4>(x,w,out,rows,first,count,col,divisor,k,n);
 }
