@@ -224,6 +224,27 @@ enum Buffer {
     Q8(CudaSlice<u8>),
 }
 
+impl Drop for DeviceMatrix {
+    fn drop(&mut self) {
+        prepare_to_free(match &self.buffer {
+            Buffer::F32(values) => values.stream(),
+            Buffer::F64(values) => values.stream(),
+            Buffer::I8(values) => values.stream(),
+            Buffer::Q8(values) => values.stream(),
+        });
+    }
+}
+
+/// Makes the context of a buffer current on this thread, which may not have
+/// used it yet. `CudaSlice` does not do so when it frees its memory. The free
+/// then fails, and the next operation on the device reports the error.
+pub(crate) fn prepare_to_free(stream: &CudaStream) {
+    let context = stream.context();
+    // `bind_to_thread` would first return an error from before, and not bind.
+    // SAFETY: the buffer keeps its context alive.
+    context.record_err(unsafe { cudarc::driver::result::ctx::set_current(context.cu_ctx()) });
+}
+
 impl DeviceMatrix {
     /// Descriptor of one matrix, with shape `[n, m]`.
     pub fn descriptor(&self) -> &TensorDescriptor {
