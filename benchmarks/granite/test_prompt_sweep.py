@@ -1,0 +1,48 @@
+import unittest
+from copy import deepcopy
+from statistics import median
+
+from prompt_sweep import DECODE, HERE, LENGTHS, MODES, REPEATS, parse_sample, read, tokens, validate_controls
+
+
+class PromptSweepTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report = read(HERE.parent / "performance/history/granite-pr24.json.gz")
+
+    def test_saved_rates_and_fixture(self):
+        meta = self.report["metadata"]
+        validate_controls(self.report, meta)
+        self.assertEqual(tokens(512), tokens(4096)[:640])
+        self.assertEqual(meta["tokens"], tokens(4096))
+        self.assertEqual(meta["tokens"][:640], meta["tokens"][640:1280])
+        reused = set()
+        for n in LENGTHS:
+            for mode in MODES:
+                sample = self.report["samples"][str(n)][mode]
+                if "reused_from" in sample:
+                    reused.add((n, mode))
+                self.assertEqual(len(sample["top1"]), DECODE + 1)
+                self.assertEqual(len(sample["prefill_ns"]), REPEATS)
+                self.assertEqual(sample["prefill_tok_s"], median(n * 1e9 / t for t in sample["prefill_ns"]))
+                self.assertEqual(sample["decode_tok_s"],
+                                 median(DECODE * 1e9 / sum(ts) for ts in sample["decode_ns"]))
+        self.assertEqual(reused, {(128, "engine"), (128, "native"), (512, "engine")})
+
+    def test_reject_mismatched_controls(self):
+        meta = self.report["metadata"]
+        with self.assertRaisesRegex(ValueError, "gpu"):
+            validate_controls(self.report, dict(meta, gpu="another device"))
+        swapped = deepcopy(self.report)
+        swapped["samples"]["512"]["flash"]["flash_attention"] = False
+        with self.assertRaisesRegex(ValueError, "512 flash"):
+            validate_controls(swapped, meta)
+
+    def test_verify_flash_graph_and_precision(self):
+        log = ("offloaded 25/25 layers to GPU\nflash_attn = enabled\nFLASH_ATTN_EXT\n"
+               "n_batch = 512\nn_ubatch = 512\nK (f32) V (f32)")
+        text = "10 1\n" * (REPEATS * (DECODE + 1))
+        self.assertTrue(parse_sample(512, "flash", text, log)["flash_attention"])
+        for marker in ("FLASH_ATTN_EXT", "K (f32)", "n_ubatch", "enabled"):
+            with self.assertRaises(ValueError):
+                parse_sample(512, "flash", text, log.replace(marker, ""))
