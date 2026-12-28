@@ -179,3 +179,43 @@ fn fused_session_switches_budgets_and_preserves_history() {
     session.reset();
     assert_eq!(session.step(&[0, 2, 6], 4096).unwrap(), 3);
 }
+
+#[test]
+fn incremental_kv_matches_full_prompt_with_two_kv_heads() {
+    // Widen both K and V projections to use distinct heads.
+    let mut metadata = String::new();
+    let mut offset = 0;
+    for line in MODEL.lines() {
+        let mut words: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+        if words[0] == "tensor" {
+            words[2] = offset.to_string();
+            if words[1].contains("attn_k.") || words[1].contains("attn_v.") {
+                words[4] = "4".into();
+            }
+            offset += words[3..]
+                .iter()
+                .map(|v| v.parse::<usize>().unwrap())
+                .product::<usize>();
+        }
+        metadata.push_str(&words.join(" "));
+        metadata.push('\n');
+    }
+    let data: Vec<_> = weights().into_iter().cycle().take(offset * 4).collect();
+    let model = Granite::read(
+        &metadata.replace("kv_heads 1", "kv_heads 2"),
+        data.as_slice(),
+    )
+    .unwrap();
+    assert_eq!(model.graph().outputs().len(), 2);
+    assert_eq!(model.session_graph().outputs().len(), 5);
+    let mut seq = model.session();
+    let mut prompt = Vec::new();
+    for tokens in [&[1, 5, 3][..], &[2, 0], &[6], &[1, 1, 2, 7], &[3]] {
+        prompt.extend_from_slice(tokens);
+        assert_eq!(
+            seq.step(tokens).unwrap(),
+            model.session().step(&prompt).unwrap()
+        );
+        assert_eq!(seq.tokens(), prompt.len());
+    }
+}

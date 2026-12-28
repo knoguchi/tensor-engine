@@ -159,6 +159,21 @@ Operations that read their storage run on the CPU. Later operations that
 read the resulting tensors can still use the device. Passing `[]` restores
 automatic placement.
 
+## Register fused device kernels
+
+`DeviceSession::set_fusion` accepts a graph-specific `Fusion` implementation.
+For a single logical row, `select` can offer an equivalent implementation
+of a materialized output. Its `Replacement` lists earlier storage owners
+in kernel argument order. Check graph identity, shapes and types before
+offering a kernel. It must complete synchronously with no extra device
+workspace. Its output must match the original descriptor.
+
+The planner checks the budget and host restrictions before accepting a
+replacement. It walks back from all outputs, preserving shared dependencies
+and omitting operations whose results are no longer read. The original
+graph remains available for smaller budgets and CPU execution. An accepted
+kernel that fails ends the call. `OpProfile::fused` records its name.
+
 ## Profile graph operations
 
 Call `session.set_profiling(true)` before `DeviceSession::execute`. Read
