@@ -8,14 +8,23 @@ repo=$(git -C "$here" rev-parse --show-toplevel)
 backends=(engine llama)
 extract_args=()
 report_args=()
+default_revision=ee0e6b2888d2f32fe2ba48d807984f9ac0be5216
+phases=(prefill decode64)
+if [[ ${LONG_PREFILL:-0} == 1 ]]; then
+    export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+    phases=(prefill)
+    extract_args+=(--long-prefill)
+    default_revision=4c02aadbf4140a67e86fdf47acedd486afa7e6e8
+    BASELINE=${BASELINE:-$repo/benchmarks/performance/history/granite-pr25}
+fi
 if [[ ${ENGINE_ONLY:-0} == 1 ]]; then
     backends=(engine)
-    extract_args=(--engine-only)
+    extract_args+=(--engine-only)
     report_args=(--baseline "${BASELINE:-$repo/benchmarks/performance/history/granite-pr19}")
-    REVISION=${REVISION:-$(git -C "$repo" rev-parse HEAD)}
+    default_revision=$(git -C "$repo" rev-parse HEAD)
 fi
 git clone --quiet --no-hardlinks "$repo" work
-git -C work checkout -q --detach "${REVISION:-ee0e6b2888d2f32fe2ba48d807984f9ac0be5216}"
+git -C work checkout -q --detach "${REVISION:-$default_revision}"
 cp "$here"/{ranges.cpp,instrument.py} .
 bash "$here/build.sh"
 python3 work/tensor-engine-llm/examples/granite/export.py "$M" packed --q8
@@ -24,7 +33,7 @@ for backend in "${backends[@]}"; do
 done
 for CACHE in none all; do
     export CACHE
-    for phase in prefill decode64; do
+    for phase in "${phases[@]}"; do
         for backend in "${backends[@]}"; do
             name=$backend-$phase-$CACHE
             bash "$here/capture.sh" "$backend" "$phase" >"$name.log" 2>&1

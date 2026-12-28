@@ -16,14 +16,20 @@ def steps(path):
             sample["busy"] = int(row["busy_ns"])
             sample["outside"] = sample["wall"] - sample["busy"]
             sample[row["group"]] += int(row["kernel_ns"])
+            if row["group"] == "expert" and row["kernel"] in (
+                    "q81_expert_pair", "q81_matrix", "mul_mat_q"):
+                sample["gemm"] += int(row["kernel_ns"])
             sample["calls"] += int(row["calls"])
     return dict(result)
 
 
 def compare(data, indices, reference):
-    for name in ("expert", "attention", "router", "dense", "norm_pack", "other",
-                 "busy", "outside", "wall", "calls"):
-        a, b = (statistics.mean(samples[backend, i][name] for i in indices)
+    names = ["expert", "attention", "router", "dense", "norm_pack", "other",
+             "busy", "outside", "wall", "calls"]
+    if ("engine", 1) not in data:
+        names.insert(1, "  gemm")
+    for name in names:
+        a, b = (statistics.mean(samples[backend, i][name.strip()] for i in indices)
                 / (1 if name == "calls" else 1000) for samples, backend in ((data, "engine"), reference))
         print(f"{name:12} {a:10.2f} {b:10.2f} {a-b:+10.2f}")
 
@@ -56,6 +62,8 @@ if __name__ == "__main__":
     label = "baseline" if args.baseline else "llama"
     for title, indices in [("prefill", [0]), ("decode", range(1, 129)), ("decode64", [64]),
                            ("first32", range(1, 33)), ("last32", range(97, 129))]:
+        if title != "prefill" and ("engine", 1) not in samples:
+            continue
         print(f"{title:12}     engine {label:>10}      delta")
         compare(samples, indices, reference)
     if args.counters:
