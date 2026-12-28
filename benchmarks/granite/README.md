@@ -152,17 +152,83 @@ as many prompt tokens and 16.7 times as many decode tokens per second as
 the 1,024 MiB session. Native Q8_0 changed top-1 at positions 11 and 110.
 The next inputs were fixed, so those differences did not change the workload.
 
-### What remains on the CPU
+## Selected expert products
 
-Granite selects eight of 32 experts for each token in each of 24 layers.
-The three expert matrices per layer account for 4,608 MiB of F32 weights
-(24 × 3 × 32 × 1,024 × 512 elements). The graph passes gathered matrices
-to the CPU product path. Those weights never enter the device cache.
-The CPU also handles reductions and softmax, and each step writes a full
-updated KV cache in host memory.
+Granite selects eight of 32 experts per token in each of 24 layers.
+At `8f31280`, the CPU performed all three expert products per layer.
+At `fd8f92a`, a CUDA kernel reads the chosen matrices directly using
+their indices. It avoids constructing a separate tensor of selected
+weights. Each projection still needs a 64 MiB bank of 32 F32 matrices
+on the device. All 72 banks together occupy 4,608 MiB.
 
-The measurements establish a residency limit for this graph. They do not
-separate time in expert kernels, transfers, synchronization or KV copies.
-Profile these costs before attributing the 256 MiB slowdown to eviction.
-A useful next test is a selected-expert CUDA product that can read the
-chosen blocks without materializing the gathered tensor.
+Use the CUDA environment above. Omit `--profile profile.csv` on the
+earlier revision and save its report as `before.json`.
+
+```sh
+python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
+    --cuda-mib 6144 --prompt 128 --decode 128 --repeats 5 \
+    --profile profile.csv --output after.json
+python3 benchmarks/granite/ops.py profile.csv
+python3 benchmarks/performance/compare.py before.json after.json
+```
+
+We ran [before](../performance/history/granite-before-selected.json.gz)
+and [after](../performance/history/granite-after-selected.json.gz) on the
+same RTX 4070 Ti SUPER and i7-14700KF with one CPU thread, F32 KV and
+the same fixed tokens. Each run used one warmup and five timed passes.
+Both llama.cpp CUDA cases used `d3178706c` with 25/25 layers offloaded.
+Only Tensor Engine had a 6 GiB device budget. CPU and llama.cpp rows
+below come from the second run.
+
+| Implementation | Prefill tok/s | Decode tok/s | Decode p95 ms | Top-1 matches vs CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Tensor Engine CPU F32 | 36.24 | 17.28 | 59.23 | reference |
+| Tensor Engine mixed F32 before | 37.91 | 16.88 | 60.94 | 129/129 |
+| Tensor Engine mixed F32 after | 702.44 | 41.89 | 25.34 | 129/129 |
+| llama.cpp CUDA F32 | 9197.36 | 281.20 | 3.56 | 129/129 |
+| llama.cpp CUDA Q8_0 | 18444.62 | 617.04 | 1.62 | 127/129 |
+
+Retained weights grew from 483.20 to 5,091.20 MiB. Prefill throughput
+rose 18.53× and decode rose 2.48×. At matched F32 storage llama.cpp
+still ran 13.1× faster for prefill and 6.7× faster for decode.
+
+### Operation times
+
+The [node profile](../performance/history/granite-selected-ops.csv.gz)
+comes from a separate pass after warming each session with the prompt.
+Budget zero selects CPU execution. Run `ops.py` directly on the compressed
+CSV to group nodes by operation and execution device. Shares divide by
+total measured node time for the same phase and budget. Times include
+placement, runtime transfers, synchronization and release. They exclude
+graph setup and final output export. Byte counts omit backend bookkeeping
+such as the four-byte index error flag.
+
+| Phase | Selected products | Calls | Total ms | Share | Host to device |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Prefill | CPU | 72 | 3180.75 | 91.7% | 0 |
+| Prefill | CUDA | 72 | 53.33 | 30.4% | 96 KiB |
+| Decode | CPU | 9216 | 4784.96 | 65.6% | 0 |
+| Decode | CUDA | 9216 | 401.81 | 13.7% | 96 KiB |
+
+Every selected product ran on CUDA at 6 GiB. The uploads here fit the
+indices alone. In decode, ordinary CUDA matrix products (24.4%) and
+elementwise multiplication (18.9%) each took more time than selected
+products. CPU concatenation accounted for another 12.9%.
+
+### Constrained decode
+
+A separate 512 MiB diagnostic used 128 prompt tokens, eight decode steps
+and one timed pass. The [initial kernel](../performance/history/granite-streaming.json.gz)
+streamed weights on every step. The [profile](../performance/history/granite-streaming.csv.gz)
+recorded 34 GiB of uploads for selected products over eight steps.
+Decode reached only 2.75 tok/s.
+
+The [revised policy](../performance/history/granite-constrained.json.gz)
+keeps multi-token prefill eligible for streaming and assigns only whole
+expert groups that fit alongside dense weights to single-token CUDA work.
+At 512 MiB the [profile](../performance/history/granite-constrained.csv.gz)
+shows 72 CUDA products in prefill and all 576 decode products on the CPU,
+with zero uploads for those decode products. Throughput reached 244.68
+tok/s for prefill and 16.22 tok/s for decode. Use this short run to
+diagnose repeated transfers. It has a different decode length from the
+five-pass comparison.

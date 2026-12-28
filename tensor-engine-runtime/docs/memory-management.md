@@ -59,8 +59,8 @@ input and output checks.
 
 A reshape borrows its operand's storage. A contiguous slice of one stored
 row can borrow a subrange. For a gather of whole matrices used only as the
-right operand of eligible matrix products, the CPU kernel reads the selected
-matrices in place. Other operators may materialize an intermediate.
+right operand of eligible matrix products, the CPU and supported device kernels read
+the selected matrices in place. Other operators may materialize an intermediate.
 
 The planner tracks the final reader of each underlying buffer, including
 readers through views. A result with a single destination and no other
@@ -107,8 +107,7 @@ scalars needs twelve. With an eight-byte budget the CPU handles the second
 operation and a later operation may run on the device again.
 
 A zero budget selects the CPU for the entire call. The CPU also handles
-operations that the device declines, operations too large for the budget
-and matrix products with implicit gather selections. A transfer or kernel
+operations that the device declines and operations too large for the budget. A transfer or kernel
 failure ends the call. The runtime never retries a failed kernel on the CPU.
 The caller receives host outputs, and all per-call device buffers are
 released on return.
@@ -153,3 +152,25 @@ Inspect `session.cached_bytes()` between calls. A budget smaller than the
 retained total clears the cache before placement. A zero budget, an error,
 `session.clear()` or dropping the session releases all retained buffers.
 The original `execute_on` remains a single-call API.
+
+Use `session.set_host_inputs(indices)` to keep specific graph input positions
+on the CPU across calls. This releases any cached copies of those inputs.
+Operations that read their storage run on the CPU. Later operations that
+read the resulting tensors can still use the device. Passing `[]` restores
+automatic placement.
+
+## Profile graph operations
+
+Call `session.set_profiling(true)` before `DeviceSession::execute`. Read
+`session.profile()` after success. Each `OpProfile` identifies one materialized
+node, whether it ran on the device, whether it consumed an implicit matrix
+selection, elapsed time and transfer bytes. A selected product includes its
+gather. A view that borrows storage has no separate event.
+
+Times use the host clock around placement, transfers, synchronous execution
+and release. Upload and download counts cover runtime payload bytes charged
+to the triggering operation. They exclude backend-internal transfers and
+final output export. Graph resolution, initial placement, output export and
+other work outside the node loop are outside these times. A zero budget
+profiles the host path. The next call or disabling profiling discards the
+events. Profiling defaults to off.

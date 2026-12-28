@@ -47,6 +47,20 @@ transfer or kernel ends the call. See the [placement rules](../tensor-engine-run
 for budget accounting and eviction order. The [CUDA benchmark](../benchmarks/cuda-budget/README.md)
 measures the transfer cost of evicting a live tensor.
 
+### Selected matrix products on CUDA
+
+For a rank-three shared Float32 bank, CUDA can multiply a vector by each
+matrix selected along axis zero. The supported layout has one logical row,
+indices `[T, S]` of type `UInt32`, left input `[T, 1, 1, K]` or
+`[T, S, 1, K]`, bank `[E, K, N]` and output `[T, S, 1, N]`. T × S must
+fit in 65,535. Inputs must have zero offset. The gathered tensor must
+only feed eligible products.
+
+The kernel reads the selected weights directly. Budget for the **entire**
+bank, left input, indices, output and a four-byte error flag. Invalid indices
+fail the call. Unsupported layouts, Metal and insufficient budgets use the
+CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selected-expert-products).
+
 ## C and C++ callers
 
 Build with `cargo build --release -p tensor-engine --features cuda` on Linux.

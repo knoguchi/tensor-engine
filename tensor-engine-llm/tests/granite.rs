@@ -111,3 +111,30 @@ fn device_session_with_cpu_fallback() {
 fn cuda_reuses_granite_weights_after_reset() {
     check_device(&mut tensor_engine_cuda::Device::new().unwrap(), true);
 }
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn selected_experts_follow_the_decode_budget() {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let mut cpu = model.session();
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = model.device_session(&mut gpu);
+    session.set_profiling(true);
+    // 656 bytes of dense weights plus two 576-byte expert groups.
+    for (tokens, budget, expected) in [
+        (&[0, 2, 6][..], 4096, 6),
+        (&[3][..], 1400, 3),
+        (&[6][..], 1024, 0),
+        (&[3][..], 4096, 6),
+    ] {
+        assert_eq!(
+            session.step(tokens, budget).unwrap(),
+            cpu.step(tokens).unwrap()
+        );
+        let selected: Vec<_> = session.profile().iter().filter(|op| op.selected).collect();
+        assert_eq!(selected.len(), 6);
+        assert_eq!(selected.iter().filter(|op| op.on_device).count(), expected);
+        assert!(session.cached_bytes() <= budget);
+    }
+}
