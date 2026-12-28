@@ -35,6 +35,8 @@ struct Mock {
     events: Vec<Event>,
     live: Rc<Cell<usize>>,
     peak: usize,
+    queued: usize,
+    drains: usize,
     workspace: usize,
     fail: Option<&'static str>,
 }
@@ -89,6 +91,20 @@ impl Device for Mock {
             dst.copy_from_slice(&x.to_ne_bytes());
         }
         Ok(())
+    }
+
+    fn enqueue(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&Allocation],
+    ) -> Result<Allocation, TensorError> {
+        self.queued += 1;
+        self.compute(op, inputs)
+    }
+
+    fn finish(&mut self) -> Result<(), TensorError> {
+        self.drains += 1;
+        self.check("finish")
     }
 
     fn compute(
@@ -307,13 +323,14 @@ fn failed_device_calls_release_allocations_and_propagate() {
     let x = input(&mut g, Cardinality::PerRow);
     let a = g.binary(Add, x, x).unwrap();
     let graph = g.finish([a]).unwrap();
-    for stage in ["upload", "compute", "download"] {
+    for stage in ["upload", "compute", "download", "finish"] {
         let mut device = Mock {
             fail: Some(stage),
             ..Mock::default()
         };
         let error = run(&graph, &[batch(&[1.], 1, false)], &mut device, 8).unwrap_err();
         assert_eq!(error.message(), stage);
+        assert_eq!(device.drains, 1);
         assert_eq!(device.live.get(), 0);
     }
 }
@@ -587,6 +604,37 @@ fn retained_weights_yield_to_workspace_and_release_on_failure() {
 }
 
 #[test]
+fn deferred_error_discards_cached_weights_after_a_chain() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let twice = g.binary(Add, w, w).unwrap();
+    let four = g.binary(Add, twice, twice).unwrap();
+    let graph = g.finish([four]).unwrap();
+    let arg = batch(&[2.], 1, true);
+    let resolved = graph
+        .resolve(std::slice::from_ref(&arg.descriptor))
+        .unwrap();
+    let mut out = [0f32];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: arg.descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut out),
+    }];
+    let mut gpu = Mock {
+        fail: Some("finish"),
+        ..Mock::default()
+    };
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    let err = session
+        .execute(&resolved, &[arg], &[Some([1; 16])], &mut outputs, 16)
+        .unwrap_err();
+    assert_eq!(err.message(), "finish");
+    assert_eq!(session.cached_bytes(), 0);
+    assert_eq!(session.device().live.get(), 0);
+    assert_eq!((session.device().queued, session.device().drains), (2, 1));
+}
+
+#[test]
 fn profile_attributes_transfers_and_resets_per_call() {
     let mut g = GraphBuilder::new();
     let x = input(&mut g, Cardinality::PerRow);
@@ -621,6 +669,7 @@ fn profile_attributes_transfers_and_resets_per_call() {
         );
         assert_eq!((a.downloaded, b.uploaded), (0, 0));
     }
+    assert_eq!((session.device().queued, session.device().drains), (0, 0));
     session.set_profiling(false);
     session
         .execute(&resolved, &[arg], &[], &mut out, 8)

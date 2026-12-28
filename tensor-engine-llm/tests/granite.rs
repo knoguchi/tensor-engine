@@ -246,26 +246,32 @@ fn aligned_decode_selects_all_three_projections_per_layer() {
     });
     let mut gpu = tensor_engine_cuda::Device::new().unwrap();
     let mut session = model.cuda_session(&mut gpu).unwrap();
-    let mut cpu = model.session();
-    session.set_profiling(true);
-    for (tokens, budget, expected) in [
-        (&[1, 3][..], 1 << 20, 0),
-        (&[2], 1 << 20, 6),
-        (&[4], 0, 0),
-        (&[1], 1 << 20, 6),
-    ] {
-        assert_eq!(
-            session.step(tokens, budget).unwrap(),
-            cpu.step(tokens).unwrap()
-        );
-        assert_eq!(
-            session
-                .profile()
-                .iter()
-                .filter(|e| e.on_device && e.fused == Some("SelectedMatMul"))
-                .count(),
-            expected
-        );
+    for profile in [true, false] {
+        session.set_profiling(profile);
+        session.reset();
+        let mut cpu = model.session();
+        for (tokens, budget, expected) in [
+            (&[1, 3][..], 1 << 20, 0),
+            (&[2], 1 << 20, 2),
+            (&[4], 0, 0),
+            (&[1], 1 << 20, 2),
+        ] {
+            assert_eq!(
+                session.step(tokens, budget).unwrap(),
+                cpu.step(tokens).unwrap()
+            );
+            for name in ["ExpertGateUp", "SelectedMatMul"] {
+                assert_eq!(
+                    session
+                        .profile()
+                        .iter()
+                        .filter(|e| e.on_device && e.fused == Some(name))
+                        .count(),
+                    if profile { expected } else { 0 },
+                    "{name}"
+                );
+            }
+        }
     }
 }
 

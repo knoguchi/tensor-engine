@@ -69,7 +69,9 @@ Direct calls and graph execution share the same dispatch for a left
 operand with K features and a shared K × N weight matrix.
 
 - One output row uses `GEMV`. Each block produces up to 32 adjacent
-  columns, splitting the reduction across eight warps.
+  columns, splitting the reduction across eight warps. Each warp loads
+  eight weights ahead of the dependent FMAs, then handles any tail in
+  the same reduction order.
 - Multiple rows use `cuBLAS_SGEMM` when every row is stored and the
   dimensions fit the cuBLAS integer interface. The device reuses one
   handle on its stream with pedantic F32 math and zero workspace.
@@ -90,6 +92,11 @@ Selected matrix banks, quantized weights and F64 keep separate paths.
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
 manages separate buffers for each call. See the [backend guide](https://knoguchi.github.io/tensor-engine/docs/backends.html)
 for supported graph operations and hardware tests.
+
+Unprofiled graph computations share one ordered stream. CUDA synchronizes
+at host transfers, checked selection status reads and session completion.
+Dense graph kernels overwrite their full output, so allocation skips the
+initial zero fill. Profiling still waits after each operation.
 
 ## License
 

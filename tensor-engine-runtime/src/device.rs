@@ -29,9 +29,9 @@ pub struct DeviceOp<'a> {
     pub rows: usize,
 }
 
-/// A synchronous backend for [execute_on]. Buffers own their allocations and
-/// must release them on drop, including after failed calls. Complete every
-/// operation before returning. Treat inputs as immutable.
+/// Backend for [execute_on]. Calls are synchronous except for explicit
+/// queue submission. Buffers own their allocations, including on error.
+/// Treat inputs as immutable.
 pub trait Device {
     type Buffer;
 
@@ -60,6 +60,22 @@ pub trait Device {
         op: &DeviceOp<'_>,
         inputs: &[&Self::Buffer],
     ) -> Result<Self::Buffer, TensorError>;
+
+    /// Submit a computation in order. Backends that defer work must keep all
+    /// allocations valid through their last queued use, even after drop.
+    /// Downloads must wait for producers. Host transfers remain synchronous.
+    fn enqueue(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&Self::Buffer],
+    ) -> Result<Self::Buffer, TensorError> {
+        self.compute(op, inputs)
+    }
+
+    /// Drain queued work and report deferred errors before the session returns.
+    fn finish(&mut self) -> Result<(), TensorError> {
+        Ok(())
+    }
 }
 
 /// An alternative implementation of one output from earlier storage owners.
@@ -70,7 +86,7 @@ pub struct Replacement {
     pub inputs: Vec<ValueId>,
 }
 
-/// Graph-specific, synchronous kernels. Only offer equivalent replacements
+/// Graph-specific kernels. Only offer equivalent replacements
 /// for the bound graph and resolved shapes. The runtime can decline them
 /// before pruning, e.g. for small budgets or inputs restricted to the host.
 pub trait Fusion<D: Device> {
@@ -81,6 +97,18 @@ pub trait Fusion<D: Device> {
         op: &DeviceOp<'_>,
         inputs: &[&D::Buffer],
     ) -> Result<D::Buffer, TensorError>;
+
+    /// Submit on the device queue. Synchronous extensions wait for inputs
+    /// by default. Overrides must follow [Device::enqueue] ordering.
+    fn enqueue(
+        &self,
+        device: &mut D,
+        op: &DeviceOp<'_>,
+        inputs: &[&D::Buffer],
+    ) -> Result<D::Buffer, TensorError> {
+        device.finish()?;
+        self.compute(device, op, inputs)
+    }
 }
 
 /// Run supported operations on `device` when their operands, output and
@@ -208,6 +236,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             self.clear();
         }
         let result = self.run(graph, inputs, cache_keys, outputs, budget);
+        // Also drain after a failed submission. Keep the first error and
+        // invalidate cached weights on a deferred execution failure.
+        let result = if budget > 0 && self.profile.is_none() {
+            result.and(self.device.finish())
+        } else {
+            result
+        };
         if result.is_err() {
             if let Some(profile) = &mut self.profile {
                 profile.clear();
@@ -373,12 +408,16 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     })
                     .collect();
                 let result = if fused.is_some() {
-                    self.fusion
-                        .as_ref()
-                        .unwrap()
-                        .compute(device, &op, &buffers)?
-                } else {
+                    let fusion = self.fusion.as_ref().unwrap();
+                    if self.profile.is_some() {
+                        fusion.compute(device, &op, &buffers)?
+                    } else {
+                        fusion.enqueue(device, &op, &buffers)?
+                    }
+                } else if self.profile.is_some() {
                     device.compute(&op, &buffers)?
+                } else {
+                    device.enqueue(&op, &buffers)?
                 };
                 placement.insert(id, result);
             } else {

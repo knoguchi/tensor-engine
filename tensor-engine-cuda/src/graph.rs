@@ -13,7 +13,7 @@ impl GraphBuffer {
         &self.0
     }
 
-    /// Wrap an initialized custom kernel result after synchronization.
+    /// Wrap a result initialized in order on the graph stream.
     pub fn from_values(values: CudaSlice<f32>) -> Self {
         Self(values)
     }
@@ -88,6 +88,20 @@ impl tensor_engine_runtime::Device for Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
+        let buffer = self.enqueue(op, inputs)?;
+        self.finish_graph_step()?;
+        Ok(buffer)
+    }
+
+    fn finish(&mut self) -> Result<(), TensorError> {
+        self.finish_graph_step()
+    }
+
+    fn enqueue(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
         if inputs
             .iter()
             .any(|b| !Arc::ptr_eq(b.0.stream(), &self.stream))
@@ -106,9 +120,10 @@ impl tensor_engine_runtime::Device for Device {
             return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
         }
         let count = (op.output.byte_size(op.rows)? / 4) as u32;
-        let mut out = self
-            .stream
-            .alloc_zeros::<f32>(count as usize)
+        // SAFETY: bind established complete, nonempty output dimensions.
+        // Every branch overwrites all elements (SGEMM uses beta=0) before
+        // the next stream consumer. A failed launch discards the allocation.
+        let mut out = unsafe { self.stream.alloc::<f32>(count as usize) }
             .map_err(|e| driver_error("allocate graph output", &e))?;
         match kernel {
             Kernel::MatMul {
@@ -161,7 +176,6 @@ impl tensor_engine_runtime::Device for Device {
             }
             Kernel::Scalar(_) => unreachable!(),
         }
-        self.finish_graph_step()?;
         Ok(GraphBuffer(out))
     }
 }

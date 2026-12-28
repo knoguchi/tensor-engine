@@ -160,7 +160,14 @@ checks the router width against each bank and TopK supplies the indices.
 The kernel guards the index on the device without reading a status flag
 back to the host. Other shapes use the generic checked implementation.
 
-Check `OpProfile::fused` for `GroupedExpertGEMM` or `SelectedMatMul`.
+When both gate and up banks fit alongside the token, routes and output,
+aligned single-token steps use `ExpertGateUp`. Each block loads the same
+input for both projections, reduces both dot products and applies SiLU
+times up before storing the hidden vector. The down projection still uses
+`SelectedMatMul`. Smaller budgets can fall back to separate projections.
+See the [decode comparison](../benchmarks/granite/README.md#ordered-cuda-execution-and-decode-fusion).
+
+Check `OpProfile::fused` for `GroupedExpertGEMM`, `ExpertGateUp` or `SelectedMatMul`.
 The CSV keeps the same operation names for comparisons with
 [previous runs](../benchmarks/granite/README.md#expert-kernel-optimization).
 The generic selected implementation also appears as `SelectedMatMul`
