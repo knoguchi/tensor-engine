@@ -290,7 +290,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 })
             });
         }
-        let mut host = State::new(graph, inputs, &[], None, rows);
+        let mut host = State::new(graph, inputs, &[], None, None, rows);
         let mut pool = Pool::default();
         let mut placement = Placement::new(ir, &plan, budget);
         let weight_key = |id: ValueId| {

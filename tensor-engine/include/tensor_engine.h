@@ -202,8 +202,13 @@ int32_t te_matmul(const te_batch *lhs,
  * Bind shared inputs to shared inputs in declaration order. The graph language
  * guide ships with tensor-engine-ir.
  *
- * The shared inputs are not copied. Their `data` must stay valid and unmodified
+ * The call does not copy the shared inputs. Their `data` must stay valid and unmodified
  * until te_model_release. Nothing else is kept after the call.
+ *
+ * The first products on the CPU with 12 rows or more keep a rearranged copy of
+ * their TE_FLOAT32 and TE_FLOAT64 matrices, which makes the next ones faster.
+ * A model can thus take as much memory as its shared inputs, until it is
+ * released.
  *
  * Returns TE_OK, or another code on failure. `*model` is then unwritten.
  * `error` is used as in te_matmul, here and in the functions below.

@@ -7,7 +7,7 @@ use tensor_engine_core::{
     BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph, ValueId};
-use tensor_engine_runtime::execute_with;
+use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
     SharedDevice, catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output,
@@ -43,6 +43,8 @@ pub struct te_model {
     /// Identity of each shared input, generated at load. The shared inputs do not change
     /// while the model exists, so the cache_key stays valid.
     cache_keys: Vec<[u8; 16]>,
+    /// Copies of the shared inputs for products on the CPU, made on first use.
+    packed: PackedInputs,
 }
 
 impl te_model {
@@ -174,10 +176,12 @@ pub unsafe extern "C" fn te_model_load(
             .collect::<Result<Vec<_>, _>>()?;
 
         let cache_keys = shared_inputs.iter().map(|_| random_cache_key()).collect();
+        let packed = PackedInputs::new(&graph);
         let value = Box::into_raw(Box::new(te_model {
             graph,
             shared_inputs,
             cache_keys,
+            packed,
         }));
         // SAFETY: not null, and guaranteed by the caller to be writable.
         unsafe { model.write(value) };
@@ -370,12 +374,13 @@ pub unsafe extern "C" fn te_model_execute(
         };
         let bound = model.bind(shared_input, inputs)?;
         let cache_keys = model.bind(|index, _| Some(model.cache_keys[index]), call_cache_keys)?;
-        execute_with(
+        execute_packed(
             &resolved,
             &bound,
             &cache_keys,
             &mut outputs,
             Some(&mut SharedDevice),
+            &model.packed,
         )
     });
     // SAFETY: guaranteed by the caller.

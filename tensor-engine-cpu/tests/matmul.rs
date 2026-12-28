@@ -7,7 +7,7 @@ use tensor_engine_core::{
     BufferView, DType, Element, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
     TensorDescriptor, TensorError,
 };
-use tensor_engine_cpu::matmul;
+use tensor_engine_cpu::{PackedMatrix, matmul, matmul_packed};
 
 trait TestFloat: Element + PartialEq + Debug {
     /// Precision in bits; the unit roundoff is `2^-PRECISION`.
@@ -449,4 +449,63 @@ fn concurrent_calls_share_inputs() {
             });
         }
     });
+}
+
+/// A kept copy gives the same bits, for left vectors and matrices, and for
+/// fewer rows than the copy is used for.
+#[test]
+fn packed_matrix_gives_the_same_bits() {
+    fn check<T: TestFloat + PartialEq + std::fmt::Debug>() {
+        let (n, m) = (9, 35);
+        let values = |len: usize| -> Vec<T> {
+            (0..len)
+                .map(|i| T::from_f64((i as f64 * 0.7).sin()))
+                .collect()
+        };
+        let b = values(n * m);
+        for (k, rows) in [(None, 5), (None, 40), (Some(3), 2), (Some(3), 7)] {
+            let len = k.unwrap_or(1) * rows;
+            let a = values(len * n);
+            let shape = |last| k.into_iter().chain([last]).collect::<Vec<usize>>();
+            let lhs = batch(&shape(n), &a, rows, false);
+            let rhs = batch(&[n, m], &b, rows, true);
+            let packed = PackedMatrix::new(&rhs);
+            // Processors without vector instructions have no copy.
+            let Some(packed) = packed else { return };
+            let mut out = vec![T::from_f64(f64::NAN); len * m];
+            let output = &mut TensorBatchOutput {
+                descriptor: TensorDescriptor::new(T::DTYPE, shape(m)),
+                data: MutableBufferView::from_slice(&mut out),
+                rows,
+            };
+            matmul_packed(&lhs, &rhs, &packed, output).unwrap();
+            assert_eq!(out, run::<T>(&lhs, &rhs, &shape(m), len * m).unwrap());
+        }
+    }
+    check::<f32>();
+    check::<f64>();
+}
+
+#[test]
+fn packed_matrix_must_match_the_operand() {
+    let data = [1.0f32; 12];
+    let Some(packed) = PackedMatrix::new(&batch(&[2, 3], &data[..6], 1, true)) else {
+        return;
+    };
+    let lhs = batch(&[3], &data[..3], 1, false);
+    let mut out = [0.0f32; 2];
+    let output = &mut TensorBatchOutput {
+        descriptor: TensorDescriptor::new(DType::Float32, [2]),
+        data: MutableBufferView::from_slice(&mut out),
+        rows: 1,
+    };
+    let other = batch(&[3, 2], &data[..6], 1, true);
+    let error = matmul_packed(&lhs, &other, &packed, output).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InputMismatch);
+
+    assert!(PackedMatrix::new(&batch(&[6], &data[..6], 1, true)).is_none());
+    assert!(PackedMatrix::new(&batch(&[2, 3], &data[..6], 1, false)).is_none());
+    assert!(PackedMatrix::new(&batch(&[2, 3], &data, 1, true)).is_none());
+    assert!(PackedMatrix::new(&batch(&[2, 0], &data[..0], 1, true)).is_none());
+    assert!(PackedMatrix::new(&batch(&[2, 3], &[1i8; 6], 1, true)).is_none());
 }

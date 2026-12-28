@@ -70,7 +70,10 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
    length excluding the terminating NUL, and one `te_shared` per shared
    input in declaration order. Here `w` is the only shared input. The caller
    can release graph text and shape arrays after loading. Keep the shared
-   data alive and immutable until `te_model_release`.
+   data alive and immutable until `te_model_release`. The model also keeps
+   its own rearranged copy of each floating-point matrix that it multiplies
+   by on the CPU with 12 rows or more. Plan for up to twice the memory of
+   the shared inputs.
 2. **Inspect.** `te_model_input_count` counts only per-row inputs. Here it
    returns one for `x`. Use `te_model_output_count` to size the result array.
    The two `*_dtype` accessors take zero-based indices and return zero

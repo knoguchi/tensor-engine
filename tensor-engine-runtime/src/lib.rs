@@ -2,6 +2,7 @@
 
 pub mod dense;
 mod device;
+mod packed;
 mod placement;
 mod plan;
 mod scratch;
@@ -9,6 +10,7 @@ mod scratch;
 pub use device::{
     Device, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement, execute_on,
 };
+pub use packed::PackedInputs;
 use plan::Plan;
 use scratch::{Pool, Scratch};
 use std::cell::RefCell;
@@ -16,7 +18,7 @@ use std::cell::RefCell;
 use tensor_engine_core::{
     BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
-use tensor_engine_cpu::{matmul, ops};
+use tensor_engine_cpu::{matmul, matmul_packed, ops};
 use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
 
 /// Computes the graph outputs for every row.
@@ -46,6 +48,40 @@ pub fn execute_with(
     outputs: &mut [TensorBatchOutput<'_>],
     accelerator: Option<&mut dyn MatmulAccelerator>,
 ) -> Result<(), TensorError> {
+    run(graph, inputs, cache_keys, outputs, accelerator, None)
+}
+
+/// Like `execute_with`, and keeps copies of shared matrices in `packed` for the
+/// next call. The results are the same to the last bit.
+///
+/// `packed` must have been made for the same graph. Every call with it must
+/// pass shared inputs with the same contents.
+pub fn execute_packed(
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    cache_keys: &[Option<[u8; 16]>],
+    outputs: &mut [TensorBatchOutput<'_>],
+    accelerator: Option<&mut dyn MatmulAccelerator>,
+    packed: &PackedInputs,
+) -> Result<(), TensorError> {
+    run(
+        graph,
+        inputs,
+        cache_keys,
+        outputs,
+        accelerator,
+        Some(packed),
+    )
+}
+
+fn run(
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    cache_keys: &[Option<[u8; 16]>],
+    outputs: &mut [TensorBatchOutput<'_>],
+    accelerator: Option<&mut dyn MatmulAccelerator>,
+    packed: Option<&PackedInputs>,
+) -> Result<(), TensorError> {
     let rows = check_outputs(graph, outputs)?;
     check_inputs(graph, inputs, rows)?;
 
@@ -56,7 +92,7 @@ pub fn execute_with(
     let ir = graph.graph();
     let plan = Plan::new(graph, rows, inputs)?;
     let mut pool = Pool::default();
-    let mut state = State::new(graph, inputs, cache_keys, accelerator, rows);
+    let mut state = State::new(graph, inputs, cache_keys, accelerator, packed, rows);
     for (id, node) in ir.nodes() {
         if !ir.is_required(id) || plan.skip[id.index()] {
             continue;
@@ -76,6 +112,7 @@ struct State<'a, 'd> {
     inputs: &'a [TensorBatch<'a>],
     cache_keys: &'a [Option<[u8; 16]>],
     accelerator: RefCell<Option<&'d mut dyn MatmulAccelerator>>,
+    packed: Option<&'a PackedInputs>,
     results: Vec<Option<Scratch>>,
     rows: usize,
 }
@@ -86,6 +123,7 @@ impl<'a, 'd> State<'a, 'd> {
         inputs: &'a [TensorBatch<'a>],
         cache_keys: &'a [Option<[u8; 16]>],
         accelerator: Option<&'d mut dyn MatmulAccelerator>,
+        packed: Option<&'a PackedInputs>,
         rows: usize,
     ) -> Self {
         Self {
@@ -93,6 +131,7 @@ impl<'a, 'd> State<'a, 'd> {
             inputs,
             cache_keys,
             accelerator: RefCell::new(accelerator),
+            packed,
             results: (0..graph.graph().nodes().count()).map(|_| None).collect(),
             rows,
         }
@@ -161,9 +200,9 @@ impl<'a, 'd> State<'a, 'd> {
         Ok(())
     }
 
-    /// The cache_key of `id` if it is a whole constant input, as stored in the
-    /// graph's input order.
-    fn constant_cache_key(&self, id: ValueId, plan: &Plan<'_>) -> Option<[u8; 16]> {
+    /// The position of `id` in the graph's inputs if it is a whole constant
+    /// input.
+    fn constant_input(&self, id: ValueId, plan: &Plan<'_>) -> Option<usize> {
         if plan.start[id.index()].is_some() {
             return None;
         }
@@ -175,7 +214,7 @@ impl<'a, 'd> State<'a, 'd> {
                 if !input.is_constant || input.descriptor != *declared {
                     return None;
                 }
-                self.cache_keys.get(index).copied().flatten()
+                Some(index)
             }
             _ => None,
         }
@@ -199,13 +238,23 @@ impl<'a, 'd> State<'a, 'd> {
                 }
                 let (lhs, rhs) = (get(lhs)?, get(rhs_id)?);
                 if lhs.descriptor.rank() <= 2 && rhs.descriptor.rank() == 2 {
-                    if let Some(cache_key) = self.constant_cache_key(rhs_id, plan) {
+                    let input = self.constant_input(rhs_id, plan);
+                    if let Some(index) = input
+                        && let Some(&Some(cache_key)) = self.cache_keys.get(index)
+                    {
                         let mut accelerator = self.accelerator.borrow_mut();
                         if let Some(device) = accelerator.as_deref_mut()
                             && device.matmul(&cache_key, &lhs, &rhs, output)?
                         {
                             return Ok(());
                         }
+                    }
+                    // Per-row inputs can change between calls.
+                    if let (Some(index), Some(packed)) = (input, self.packed)
+                        && self.graph.graph().cardinality(rhs_id) == Cardinality::Shared
+                        && let Some(matrix) = packed.get(index, &lhs, &rhs)
+                    {
+                        return matmul_packed(&lhs, &rhs, matrix, output);
                     }
                     matmul(&lhs, &rhs, output)
                 } else {
