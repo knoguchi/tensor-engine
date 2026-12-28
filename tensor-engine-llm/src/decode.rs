@@ -466,41 +466,65 @@ impl<D: Backend> Decoder<'_, D> {
             );
             normalize!(ffn, &*residual, w("ffn_norm"), rows);
             let (experts, h) = if let Some(ops) = q8 {
-                let (experts, h) = ops.dims[layer];
-                launch!(
-                    ops.router,
-                    block(rows, 1, 32, 8),
-                    &*norm,
-                    w("ffn_gate_inp"),
-                    &mut *router,
-                    &e,
-                    &experts
-                );
-                (experts, h)
+                ops.dims[layer]
             } else {
                 let experts = (w("ffn_gate_inp").len() / e as usize) as u32;
                 let h = (w("ffn_gate_exps").len() / experts as usize / e as usize) as u32;
-                gemv!(rows, norm, w("ffn_gate_inp"), router, e, experts);
                 (experts, h)
             };
-            launch!(
-                f.route_topk,
-                block(rows, 1, 32, 1),
-                &*router,
-                &mut *ids,
-                &experts,
-                &used
-            );
-            launch!(
-                f.route_weights,
-                block(rows, 1, 32, 1),
-                &*router,
-                &*ids,
-                &mut *shares,
-                &experts,
-                &used
-            );
-
+            // The previous projection consumed mixed. Reuse that storage
+            // when it fits all 32 rows of 32 partial sums.
+            if let Some(ops) = q8.filter(|_| rows == 1 && e >= 1024) {
+                launch!(
+                    ops.router_partial,
+                    block(32, 1, 32, 8),
+                    &*norm,
+                    w("ffn_gate_inp"),
+                    &mut *mixed,
+                    &e,
+                    &experts
+                );
+                launch!(
+                    ops.router_select,
+                    block(1, 1, 32, experts),
+                    &*mixed,
+                    &mut *ids,
+                    &mut *shares,
+                    &experts,
+                    &used
+                );
+            } else {
+                if let Some(ops) = q8 {
+                    launch!(
+                        ops.router,
+                        block(rows, 1, 32, 8),
+                        &*norm,
+                        w("ffn_gate_inp"),
+                        &mut *router,
+                        &e,
+                        &experts
+                    );
+                } else {
+                    gemv!(rows, norm, w("ffn_gate_inp"), router, e, experts);
+                }
+                launch!(
+                    f.route_topk,
+                    block(rows, 1, 32, 1),
+                    &*router,
+                    &mut *ids,
+                    &experts,
+                    &used
+                );
+                launch!(
+                    f.route_weights,
+                    block(rows, 1, 32, 1),
+                    &*router,
+                    &*ids,
+                    &mut *shares,
+                    &experts,
+                    &used
+                );
+            }
             if rows > 1 {
                 let ops = q8.expect("multi-row Q8");
                 let gate = &mut *hidden;

@@ -333,6 +333,20 @@ table. Empty slices contribute zero. Multi-token prefill, head widths
 outside 32, 64, 128 and 256, and layouts with room for fewer than four
 partitions use the original attention kernel.
 
+## CUDA decode routing
+
+For one token with packed Q8_0 model weights and embedding width at least
+1024, the F32 router splits the inner dimension over 32 blocks. Each block
+produces one partial score per expert. These 32 rows reuse the attention
+output buffer after projection. One warp per expert then ranks its
+candidate with a ballot. The first warp normalizes the selected scores
+in rank order. No additional device memory or host synchronization is
+required.
+
+The parallel F32 sums can change close scores. Ties still prefer lower
+expert indices, and NaNs rank after numbers. Smaller embeddings, F32
+models and multi-token prompts keep the original routing path.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

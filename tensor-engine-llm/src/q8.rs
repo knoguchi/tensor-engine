@@ -26,6 +26,8 @@ pub(super) struct Q8Ops {
     pub vector: CudaFunction,
     pub matrix: CudaFunction,
     pub router: CudaFunction,
+    pub router_partial: CudaFunction,
+    pub router_select: CudaFunction,
     pub dims: Vec<(u32, u32)>,
 }
 
@@ -162,6 +164,8 @@ impl GraniteQ8 {
             vector: product("vector")?,
             matrix: product("matrix")?,
             router: kernel("router_product")?,
+            router_partial: kernel("router_partial")?,
+            router_select: kernel("router_select")?,
             dims: self.dims.clone(),
         };
         let mut bank = HashMap::new();
@@ -689,5 +693,116 @@ fn swiglu_q81_matches_separate_kernels_byte_for_byte() {
         let expected = stream.clone_dtoh(&expected).unwrap();
         let actual = stream.clone_dtoh(&actual).unwrap();
         assert!(actual == expected, "shape {rows} x {width}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn split_router_matches_original_ids_and_weights() {
+    let device = Device::new().unwrap();
+    let stream = device.graph_stream();
+    let module = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
+        .unwrap();
+    let load = |name| module.load_function(name).unwrap();
+    let product = load("router_product");
+    let topk = load("route_topk");
+    let weights = load("route_weights");
+    let partial = load("router_partial");
+    let select = load("router_select");
+    let cfg = |blocks, warps| LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (32, warps, 1),
+        shared_mem_bytes: 0,
+    };
+    for (k, n, used) in [
+        (1024u32, 1u32, 1u32),
+        (1088, 7, 3),
+        (1536, 13, 5),
+        (2048, 13, 5),
+        (1024, 32, 8),
+        (1024, 32, 32),
+    ] {
+        let x: Vec<_> = (0..k).map(|i| (i as f32 * 0.31).sin()).collect();
+        let x = stream.clone_htod(&x).unwrap();
+        for case in 0..3 {
+            let w: Vec<_> = (0..k * n)
+                .map(|i| match case {
+                    0 => (i as f32 * 0.07).cos() * 0.13,
+                    1 => 0.0, // all experts tie
+                    _ if i % n == 0 => f32::NAN,
+                    _ => 1.0,
+                })
+                .collect();
+            let w = stream.clone_htod(&w).unwrap();
+            let run = |split| {
+                let mut scratch = stream.alloc_zeros::<f32>(1024).unwrap();
+                let mut ids = stream.alloc_zeros::<u32>(used as usize).unwrap();
+                let mut shares = stream.alloc_zeros::<f32>(used as usize).unwrap();
+                // SAFETY: k is tiled, used <= n <= 32. The split stage
+                // writes a 32 by 32 matrix and select uses n warps.
+                unsafe {
+                    if split {
+                        stream
+                            .launch_builder(&partial)
+                            .arg(&x)
+                            .arg(&w)
+                            .arg(&mut scratch)
+                            .arg(&k)
+                            .arg(&n)
+                            .launch(cfg(32, 8))
+                            .unwrap();
+                        stream
+                            .launch_builder(&select)
+                            .arg(&scratch)
+                            .arg(&mut ids)
+                            .arg(&mut shares)
+                            .arg(&n)
+                            .arg(&used)
+                            .launch(cfg(1, n))
+                            .unwrap();
+                    } else {
+                        stream
+                            .launch_builder(&product)
+                            .arg(&x)
+                            .arg(&w)
+                            .arg(&mut scratch)
+                            .arg(&k)
+                            .arg(&n)
+                            .launch(cfg(1, 8))
+                            .unwrap();
+                        stream
+                            .launch_builder(&topk)
+                            .arg(&scratch)
+                            .arg(&mut ids)
+                            .arg(&n)
+                            .arg(&used)
+                            .launch(cfg(1, 1))
+                            .unwrap();
+                        stream
+                            .launch_builder(&weights)
+                            .arg(&scratch)
+                            .arg(&ids)
+                            .arg(&mut shares)
+                            .arg(&n)
+                            .arg(&used)
+                            .launch(cfg(1, 1))
+                            .unwrap();
+                    }
+                }
+                (
+                    stream.clone_dtoh(&ids).unwrap(),
+                    stream.clone_dtoh(&shares).unwrap(),
+                )
+            };
+            let (ids, shares) = run(false);
+            let (actual, probs) = run(true);
+            assert_eq!(actual, ids);
+            for (a, b) in probs.into_iter().zip(shares) {
+                assert!((a - b).abs() <= 2e-6 || (a.is_nan() && b.is_nan()));
+            }
+        }
     }
 }

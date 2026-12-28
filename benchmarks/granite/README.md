@@ -1093,3 +1093,83 @@ The [metadata](../performance/history/granite-pr20/metadata.json) records
 checksums. Raw Nsight reports and the separate diagnostic script, KV
 snapshots and scores are archived on black under
 `~/.local/share/tensor-engine/profiles/granite-pr20-1a82e1c/`.
+
+## PR 21 decode routing
+
+[PR 21 at be7db8b](../performance/history/granite-after-router.json.gz)
+ran on black with the same GPU, driver, model, tokens and 6144 MiB
+budget as [PR 20](../performance/history/granite-after-split.json.gz).
+The table uses medians of five passes after one warmup with 128 prompt
+and 128 decode tokens. Both comparison rows use saved data. Native
+llama.cpp used CUDA with flash attention disabled and F32 KV.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| PR 20 | 15717.63 | 646.01 |
+| PR 21 | 15662.25 | 745.51 |
+| llama.cpp native Q8_0 | 18490.71 | 615.64 |
+
+Decode improved by 15.4% over PR 20 and exceeded the saved llama.cpp
+rate by 21.1%. Decode p95 fell from 1.55 to 1.35 ms. Prefill changed
+by −0.35% versus PR 20 and remained 15.3% behind llama.cpp. The prompt
+still uses the original router. Each pass captured one graph and replayed
+it 128 times, with 1,420,500,160 bytes of resident weights.
+
+### Choosing the reduction order
+
+Keeping the original eight interleaved FMA chains yielded 706.73 decode
+tok/s. Splitting the inner dimension across 32 blocks reduced the length
+of each chain. The new kernel reuses the previous attention output for
+partial sums. A second kernel reduces the partials, ranks experts with
+warp votes and normalizes the selected scores. The reduction can change
+F32 rounding. CUDA tests cover ties, NaNs, partial warps and widths that
+leave an incomplete tile. They compare the selected IDs and allow an
+absolute difference of 0.000002 in the normalized weights on those cases.
+
+On the fixed replay, predictions changed at indices 11 and 78 versus PR 20
+and at 11 and 110 versus native llama.cpp. All 129 predictions agreed
+with the saved CPU run. These comparisons describe one input sequence
+and do not establish a quality ranking.
+
+### Nsight comparison with PR 20
+
+The [Systems timeline](../performance/history/granite-pr21/timeline.csv.gz)
+covers all 128 decode steps, including graph capture. Values are mean
+microseconds per step except for the launch count.
+
+| Component | PR 20 | PR 21 |
+| --- | ---: | ---: |
+| Router product or partial products | 236.17 | 45.01 |
+| Selection and weights, including final reduction in PR 21 | 61.65 | 40.29 |
+| Router family total | 297.82 | 85.30 |
+| Expert products and preparation | 592.96 | 592.88 |
+| Attention including KV and RoPE | 166.54 | 167.33 |
+| Time covered by kernels | 1563.38 | 1352.30 |
+| Total marked time | 1745.00 | 1527.36 |
+| Kernel launches per step | 389 | 365 |
+
+Routing fell by 71.4%, accounting for 212.52 µs of the 217.65 µs
+reduction in marked time. Combining selection and normalization saved
+one launch per layer. Prompt routing took 349.70 µs versus 348.93 µs.
+
+[Compute counters](../performance/history/granite-pr21/counters.csv.gz)
+at decode step 64 with cache flushing show the product spreading from
+one block to 32. Sampled occupancy stayed close to 16%, while DRAM
+throughput increased from 1.87% to 8.03% of peak. The fused selection
+kernel reached 60.48% occupancy. These are individual launch samples.
+Use the uninstrumented results above for throughput.
+
+Compare the saved profiles from the repository root with
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr21" \
+    --baseline "$history/granite-pr20" --counters all
+```
+
+For a fresh engine-only replay, follow the PR 19 setup and set
+`BASELINE` to the absolute PR 20 profile directory before running
+`ENGINE_ONLY=1 bash "$scripts/replay.sh"` in a fresh directory.
+[Metadata](../performance/history/granite-pr21/metadata.json) includes
+checksums for the exports and raw reports archived on black in
+`~/.local/share/tensor-engine/profiles/granite-pr21-be7db8b/`.

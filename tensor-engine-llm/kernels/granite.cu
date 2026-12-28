@@ -413,3 +413,34 @@ extern "C" __global__ void token_top1(const float *logits, float *out, unsigned 
         if (t == 0) out[0] = __uint_as_float(index);
     }
 }
+
+// Finish the product, rank experts and normalize the selected scores in
+// one block. Keep the softmax sum in rank order.
+extern "C" __global__ void router_select(const float *partial, float *ids,
+                                         float *weights, unsigned experts, unsigned choices)
+{
+    const unsigned lane = threadIdx.x;
+    float value = 0.f;
+    if (lane < experts) {
+        value = partial[lane];
+        #pragma unroll
+        for (unsigned i = 1; i < 32; ++i) value += partial[i*32+lane];
+    }
+    // Each warp ranks one candidate using one vote across the experts.
+    const unsigned candidate = threadIdx.y;
+    const float score = __shfl_sync(0xffffffff, value, candidate);
+    const unsigned rank = __popc(__ballot_sync(0xffffffff,
+        lane < experts && precedes(value, lane, score, candidate)));
+    __shared__ float selected[32];
+    if (!lane && rank < choices) {
+        ids[rank] = __uint_as_float(candidate);
+        selected[rank] = score;
+    }
+    __syncthreads();
+    if (candidate) return;
+    const float e = lane < choices ? expf(selected[lane] - selected[0]) : 0.f;
+    float sum = 0.f;
+    for (unsigned j = 0; j < choices; ++j)
+        sum += __shfl_sync(0xffffffff, e, j);
+    if (lane < choices) weights[lane] = e / sum;
+}

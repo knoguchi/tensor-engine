@@ -11,7 +11,7 @@ report_args=()
 if [[ ${ENGINE_ONLY:-0} == 1 ]]; then
     backends=(engine)
     extract_args=(--engine-only)
-    report_args=(--baseline "$repo/benchmarks/performance/history/granite-pr19")
+    report_args=(--baseline "${BASELINE:-$repo/benchmarks/performance/history/granite-pr19}")
     REVISION=${REVISION:-$(git -C "$repo" rev-parse HEAD)}
 fi
 git clone --quiet --no-hardlinks "$repo" work
