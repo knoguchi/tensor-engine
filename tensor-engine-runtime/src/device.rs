@@ -98,6 +98,7 @@ pub struct DeviceSession<'d, D: Device> {
     weights: std::collections::BTreeMap<usize, Weight<D::Buffer>>,
     cached_bytes: usize,
     profile: Option<Vec<OpProfile>>,
+    host_inputs: std::collections::BTreeSet<usize>,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -107,6 +108,19 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             weights: Default::default(),
             cached_bytes: 0,
             profile: None,
+            host_inputs: Default::default(),
+        }
+    }
+
+    /// Keep these graph input positions on the host on subsequent calls.
+    /// Consumers of their storage run on CPU. Other nodes remain eligible
+    /// for device placement. An empty iterator restores automatic placement.
+    pub fn set_host_inputs(&mut self, inputs: impl IntoIterator<Item = usize>) {
+        self.host_inputs = inputs.into_iter().collect();
+        for index in &self.host_inputs {
+            if let Some(old) = self.weights.remove(index) {
+                self.cached_bytes -= old.descriptor.byte_size(1).expect("validated shared input");
+            }
         }
     }
 
@@ -219,6 +233,10 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         // now participate in exactly the same victim selection as fresh uploads.
         self.clear();
         let device = &mut *self.device;
+        let host_only = |owner: &ValueId| {
+            matches!(ir.node(*owner),
+            Node::Input {index} if self.host_inputs.contains(index))
+        };
         for (id, node) in ir.nodes() {
             if !ir.is_required(id) || plan.skip[id.index()] {
                 continue;
@@ -265,18 +283,19 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     rows
                 },
             };
-            let victims = if budget == 0 {
-                None
-            } else if selection.is_some() {
-                device.selected_workspace(&op)
-            } else {
-                device.workspace(&op)
-            }
-            .and_then(|workspace| {
-                placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
-                    host.available(owner)
-                })
-            });
+            let victims =
+                if budget == 0 || (!self.host_inputs.is_empty() && reads.iter().any(host_only)) {
+                    None
+                } else if selection.is_some() {
+                    device.selected_workspace(&op)
+                } else {
+                    device.workspace(&op)
+                }
+                .and_then(|workspace| {
+                    placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
+                        host.available(owner)
+                    })
+                });
             let on_device = victims.is_some();
             if let Some(victims) = victims {
                 for owner in victims {

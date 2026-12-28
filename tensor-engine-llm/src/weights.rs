@@ -152,6 +152,36 @@ impl Model {
         Ok(())
     }
 
+    /// Prefer dense weights, then admit complete gate/up/down groups in
+    /// layer order. The runtime still accounts for scratch on every call.
+    pub fn host_experts(&self, budget: usize) -> Vec<usize> {
+        let slots: HashMap<_, _> = self
+            .weights
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.name.as_str(), i))
+            .collect();
+        let bytes = |i: usize| self.weights[i].shape.iter().product::<usize>() * size_of::<f32>();
+        let mut remaining = budget;
+        for (i, w) in self.weights.iter().enumerate() {
+            if w.shape.len() != 3 {
+                remaining = remaining.saturating_sub(bytes(i));
+            }
+        }
+        let mut host = Vec::new();
+        for layer in 0..self.size("layers") {
+            let group = ["gate", "up", "down"]
+                .map(|kind| slots[format!("blk.{layer}.ffn_{kind}_exps.weight").as_str()]);
+            let size = group.into_iter().map(bytes).sum::<usize>();
+            if size <= remaining {
+                remaining -= size;
+            } else {
+                host.extend(group);
+            }
+        }
+        host
+    }
+
     pub fn parameter(&self, name: &str) -> f64 {
         self.parameters[name]
     }
