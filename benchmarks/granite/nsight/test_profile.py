@@ -158,3 +158,26 @@ class ProfileTest(unittest.TestCase):
                       if r["Kernel Name"] == "flash_prefill"}
         self.assertEqual(set(active), {"all", "none"})
         self.assertGreater(min(active.values()), 0)
+
+    def test_multiwarp_experts(self):
+        profile = PROFILE.parent / "granite-pr27"
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", 0)})
+        self.assertEqual(data["engine", 0]["calls"], 412)
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = list(csv.DictReader(f))
+        self.assertNotIn("swiglu_q81", {r["kernel"] for r in rows})
+        fused = {"q81_expert_glu", "q81_expert_down"}
+        launches = [r for r in rows if r["kernel"] in fused]
+        self.assertEqual({r["kernel"] for r in launches}, fused)
+        self.assertEqual(data["engine", 0]["gemm"], sum(int(r["kernel_ns"]) for r in launches))
+        for r in launches:
+            self.assertEqual(group(r["kernel"], 8, 160, None, True), "expert")
+            self.assertEqual([int(r[k]) for k in ("gx", "gy", "gz", "bx", "by", "calls")],
+                             [8, 160, 4, 32, 8, 23])
+        with gzip.open(profile / "counters.csv.gz", "rt") as f:
+            metric = "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"
+            active = {(r["Kernel Name"], r["cache"]): float(r[metric]) for r in csv.DictReader(f)
+                      if r["Kernel Name"] in fused}
+        self.assertEqual(set(active), {(op, cache) for op in fused for cache in ("all", "none")})
+        self.assertGreater(min(active.values()), 0)

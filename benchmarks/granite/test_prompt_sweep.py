@@ -63,3 +63,21 @@ class PromptSweepTest(unittest.TestCase):
             self.assertEqual([len(run) for run in sample["decode_ns"]], [DECODE] * REPEATS)
             self.assertEqual(sample["prefill_tok_s"], median(n * 1e9 / t for t in sample["prefill_ns"]))
             self.assertEqual(sample["decode_tok_s"], median(DECODE * 1e9 / sum(ts) for ts in sample["decode_ns"]))
+
+    def test_multiwarp_expert_sweep(self):
+        history = HERE.parent / "performance/history"
+        previous = read(history / "granite-pr26.json.gz")
+        report = read(history / "granite-pr27.json.gz")
+        validate_controls(previous, report["metadata"])
+        for n in LENGTHS:
+            row = report["samples"][str(n)]
+            old = previous["samples"][str(n)]
+            for mode in ("native", "flash"):
+                self.assertEqual(row[mode], old[mode])
+            sample = row["engine"]
+            self.assertNotIn("reused_from", sample)
+            self.assertEqual(sample["top1"], old["engine"]["top1"])
+            self.assertEqual(len(sample["prefill_ns"]), REPEATS)
+            self.assertEqual([len(run) for run in sample["decode_ns"]], [DECODE] * REPEATS)
+            self.assertEqual(sample["prefill_tok_s"], median(n * 1e9 / t for t in sample["prefill_ns"]))
+            self.assertEqual(sample["decode_tok_s"], median(DECODE * 1e9 / sum(ts) for ts in sample["decode_ns"]))

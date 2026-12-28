@@ -60,6 +60,7 @@ __device__ __forceinline__ unsigned route_rows(const float *index_bits, unsigned
 
 #include "q8.cuh"
 #include "q81.cuh"
+#include "expert_mmq.cuh"
 
 // Within a 1024-route chunk every block must agree on the row order:
 // different blocks own different 32-row tiles of the same expert.

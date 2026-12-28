@@ -372,13 +372,21 @@ models and multi-row FFN batches keep the original routing path.
 
 ## CUDA prefill expert products
 
-With Q8_1 activations, each warp computes 16 routed rows by 64 output
-columns. The two halves of a 32-row route descriptor run independently.
-Gate and up use one grid with alternating banks of weights. They write
-separate outputs for the existing fused SwiGLU and Q8_1 packing kernel.
-A fixed inner width of 1024 has a specialized loop. Other widths use the
-existing vector or scalar scale loads. Dense projections keep their
-original tile shape.
+With Q8_1 activations, each block of eight warps computes a 64-row
+by 128-column tile. One routing pass groups up to 8192 assignments at
+a time into 64-row descriptors. Both projections scatter results back
+to the original token and expert slots, so the order of assignments
+within a tile does not affect the reduction order.
+
+Each block stages 64 activation rows and 128 weight rows in 13,056 bytes
+of shared memory. A stage contains 64 signed codes and two FP16 scales
+per row. Each warp accumulates 16 rows by 64 columns with signed INT8
+Tensor Core products and F32 rescaling. For gate and up, the first 32
+columns of each warp hold gate and the other 32 hold up. The warp
+computes SwiGLU and reuses shared memory to pack the result into Q8_1
+blocks. Down reads those blocks directly. No separate gate or up matrix
+is written to global memory. Down also supports a final 64-column tail.
+Dense projections keep their original tiles.
 
 The packed session returns a prediction for the last row. Once every
 prompt row has updated the last layer's KV cache, the last FFN only needs

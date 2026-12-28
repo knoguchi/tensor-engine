@@ -16,8 +16,8 @@ pub struct GraniteQ8 {
 pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
-    pub pair: CudaFunction,
-    pub swiglu: CudaFunction,
+    pub glu: CudaFunction,
+    pub down: CudaFunction,
     pub qkv: CudaFunction,
     pub routes: CudaFunction,
 }
@@ -155,8 +155,8 @@ impl GraniteQ8 {
                 Some(ActivationKernels {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
-                    pair: kernel("q81_expert_pair")?,
-                    swiglu: kernel("swiglu_q81")?,
+                    glu: kernel("q81_expert_glu")?,
+                    down: kernel("q81_expert_down")?,
                     qkv: kernel("q81_qkv")?,
                     routes: kernel("q81_routes")?,
                 })
@@ -189,20 +189,19 @@ impl GraniteQ8 {
     }
 }
 
-// One warp per 16 rows and 64 columns. Each descriptor has two
-// independently scheduled row halves, including the final partial tile.
+// 64 routed rows and 128 columns per block. Gate and up each
+// contribute 64 columns. Down masks the last warp column if needed.
 pub(super) fn expert_tiles(cols: u32, experts: u32, chunks: u32) -> LaunchConfig {
     LaunchConfig {
-        grid_dim: (cols / 64 * 2, 32 + experts, chunks),
-        block_dim: (32, 1, 1),
+        grid_dim: (cols.div_ceil(128), 128 + experts, chunks),
+        block_dim: (32, 8, 1),
         shared_mem_bytes: 0,
     }
 }
 
-// Append the tile map to the ID buffer. Each 1024-route chunk owns
-// 32 full tiles and at most one extra per expert, each with 34 words.
+// Match Q81Tile in expert_mmq.cuh, including the extra seam per expert.
 fn route_words(pairs: usize, experts: usize) -> usize {
-    pairs + pairs.div_ceil(1024) * (32 + experts) * 34
+    pairs + pairs.div_ceil(8192) * (128 + experts) * 66
 }
 
 impl Q8Session<'_> {
@@ -256,6 +255,13 @@ impl Q8Session<'_> {
         } else {
             t * used
         };
+        // Fused prefill writes packed GLU directly. The last layer still
+        // needs one full F32 token's worth of selected expert outputs.
+        let hidden = if self.ops.quantize.is_some() {
+            (t * used * h / 32 * 9).max(used * h)
+        } else {
+            t * used * h
+        };
         let mut sizes = vec![
             t * e,
             t * e,
@@ -268,21 +274,18 @@ impl Q8Session<'_> {
             t * 32,
             id_words,
             t * used,
-            t * used * h,
+            hidden,
             t * used * e,
             d.model.vocab,
             t * kv.width + 1,
         ];
-        if t > 1 {
-            // The fused path reuses hidden for gate, with only up separate.
-            sizes.push(t * used * h);
-            if self.ops.quantize.is_none() {
-                sizes.push(t * used * h);
-            }
+        if t > 1 && self.ops.quantize.is_none() {
+            // Only the FP16 path materializes separate up and GLU buffers.
+            sizes.extend([t * used * h; 2]);
         }
         if self.ops.quantize.is_some() {
             // One shared scratch bank, nine 32-bit words per block of 32 inputs.
-            sizes.push(t * e.max(used * h) / 32 * 9);
+            sizes.push((t * e).max(used * h) / 32 * 9);
         }
         let work = (sizes.iter().sum::<usize>() + t + 2) * 4;
         let available = self.budget - self.bytes;
@@ -341,9 +344,15 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
 
-    for (pairs, k) in [(1026usize, 128usize), (70, 64), (70, 512), (70, 1024)] {
-        let (n, experts) = (128usize, 3usize);
-        let chunks = pairs.div_ceil(1024) as u32;
+    for (pairs, k, n) in [
+        (1026usize, 128usize, 128usize),
+        (70, 64, 64),
+        (70, 512, 192),
+        (70, 1024, 128),
+        (8194, 64, 64),
+    ] {
+        let experts = 3usize;
+        let chunks = pairs.div_ceil(8192) as u32;
         let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
         let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
         // Poison tail slots to catch stale descriptors after a partial chunk.
@@ -353,7 +362,7 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         let len = pairs as u32;
         let mut prepare_call = stream.launch_builder(&prepare);
         prepare_call.arg(&mut routes).arg(&len);
-        // SAFETY: one block per expert per 1024-route chunk, including
+        // SAFETY: one block per expert per 8192-route chunk, including
         // descriptor storage for inactive experts and a partial last chunk.
         unsafe {
             prepare_call.launch(LaunchConfig {
@@ -371,7 +380,11 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         let bank = stream.clone_htod(&packed).unwrap();
         for integer in [false, true] {
             let product = module
-                .load_function(if integer { "q81_matrix" } else { "q8_matrix" })
+                .load_function(if integer {
+                    "q81_expert_down"
+                } else {
+                    "q8_matrix"
+                })
                 .unwrap();
             for divisor in [1usize, 2] {
                 let data: Vec<_> = (0..pairs / divisor * k)
@@ -416,14 +429,18 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
                     .arg(&args[1])
                     .arg(&args[2])
                     .arg(&args[3]);
-                // SAFETY: two 64-column tiles, three experts, padded final chunk.
+                // SAFETY: complete 64-column tiles, three experts, padded final chunk.
                 // Both divisors divide pairs and all IDs are within the packed bank.
                 unsafe {
                     call.launch(if integer {
                         expert_tiles(n as u32, experts as u32, chunks)
                     } else {
                         LaunchConfig {
-                            grid_dim: (8, experts as u32, chunks),
+                            grid_dim: (
+                                n as u32 / 64 * 4,
+                                experts as u32,
+                                pairs.div_ceil(1024) as u32,
+                            ),
                             block_dim: (32, 4, 1),
                             shared_mem_bytes: 0,
                         }
@@ -437,32 +454,53 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
                         *sign ^= 0x80;
                     }
                     let up = stream.clone_htod(&negative).unwrap();
-                    let pair = module.load_function("q81_expert_pair").unwrap();
-                    let mut gate_out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
-                    let mut up_out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
-                    let mut call = stream.launch_builder(&pair);
+                    let fused = module.load_function("q81_expert_glu").unwrap();
+                    let mut actual = stream.alloc_zeros::<u8>(pairs * n / 32 * 36).unwrap();
+                    let mut call = stream.launch_builder(&fused);
                     call.arg(&x)
                         .arg(&bank)
                         .arg(&up)
                         .arg(&routes)
-                        .arg(&mut gate_out)
-                        .arg(&mut up_out);
+                        .arg(&mut actual);
                     for arg in &args {
                         call.arg(arg);
                     }
-                    // SAFETY: twice the single-bank grid covers both full outputs.
+                    // SAFETY: every tile packs 64 columns of complete Q8_1 blocks.
                     unsafe { call.launch(expert_tiles(2 * n as u32, experts as u32, chunks)) }
                         .unwrap();
-                    let expected = stream.clone_dtoh(&out).unwrap();
-                    assert_eq!(stream.clone_dtoh(&gate_out).unwrap(), expected);
-                    for (got, value) in stream
-                        .clone_dtoh(&up_out)
+                    let opposite: Vec<_> = stream
+                        .clone_dtoh(&out)
                         .unwrap()
-                        .into_iter()
-                        .zip(expected)
-                    {
-                        assert_eq!(got, -value);
+                        .iter()
+                        .map(|v| -v)
+                        .collect();
+                    let other = stream.clone_htod(&opposite).unwrap();
+                    let mut expected = stream.alloc_zeros::<u8>(actual.len()).unwrap();
+                    let reference = module.load_function("swiglu_q81").unwrap();
+                    let count = (pairs * n) as u32;
+                    // SAFETY: out and its negation are complete reference projections.
+                    unsafe {
+                        stream
+                            .launch_builder(&reference)
+                            .arg(&out)
+                            .arg(&other)
+                            .arg(&mut expected)
+                            .arg(&count)
+                            .arg(&args[3])
+                            .launch(LaunchConfig {
+                                grid_dim: (count.div_ceil(256), 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
                     }
+                    .unwrap();
+                    let got = stream.clone_dtoh(&actual).unwrap();
+                    let want = stream.clone_dtoh(&expected).unwrap();
+                    assert_eq!(
+                        got.iter().zip(want).position(|(a, b)| *a != b),
+                        None,
+                        "first differing packed byte at K={k}, N={n}, pairs={pairs}"
+                    );
                 }
                 for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
                     let row = i / n;
