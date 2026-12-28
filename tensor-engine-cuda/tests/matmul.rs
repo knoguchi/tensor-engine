@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-//! Compares the Metal kernel with the CPU backend.
+//! Compares CUDA products with the CPU backend.
 
 use tensor_engine_core::{
     BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,

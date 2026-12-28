@@ -1,0 +1,323 @@
+# tensor-engine-llm
+
+Build a Granite mixture-of-experts graph and manage a separate key-value
+(KV) cache for each sequence. The crate depends on the core types, IR
+and runtime. The generic crates do not depend on this crate.
+
+`Op::lower` expands RMS normalization, SiLU times up, rotary position
+embeddings and grouped-query attention into the existing F32 graph language.
+The output of `Granite::graph` can be serialized and loaded through the C ABI.
+That graph retains the original full-cache input and output for C callers.
+
+CPU and generic device sessions use `Granite::session_graph`. Each layer stores keys and
+values separately in token order on the host. A step returns just the
+new slices with shape `[new tokens, KV heads, head width]`. After all
+outputs succeed, the session appends those slices to growable buffers.
+Attention still assembles the current context for each layer. The default
+session runs on CPU.
+
+## Run Granite
+
+From the workspace root, use Python with NumPy and gguf to export the
+Granite 3.1 1B A400M Instruct model with tied embeddings. Allow about 5 GiB
+of disk space for the expanded F32 weights.
+
+```sh
+python3 tensor-engine-llm/examples/granite/export.py granite-3.1-1b-a400m-instruct-Q8_0.gguf model
+cargo run --release -p tensor-engine-llm --example granite -- model 40 1318 18926 432 971
+```
+
+The numbers after the directory specify the prediction count and prompt
+token IDs. The Rust example writes `model/graph.txt`. To run that graph in C
+with the same weights and prompt, follow the build instructions in
+[granite.c](examples/granite.c).
+
+## Example
+
+```rust
+use tensor_engine_llm::Granite;
+use std::fs;
+
+fn predict() -> Result<u32, Box<dyn std::error::Error>> {
+    let metadata = fs::read_to_string("model/model.txt")?;
+    let model = Granite::read(&metadata, fs::File::open("model/weights.bin")?)?;
+    let mut session = model.session();
+    let first = session.step(&[1318, 18926, 432, 971])?;
+    Ok(session.step(&[first])?)
+}
+```
+
+A session borrows the model. Start a new session for each independent
+sequence. An unsuccessful step leaves its previous state intact.
+
+Run `cargo test --locked -p tensor-engine-llm` for the small model tests.
+The [llama.cpp comparison](../benchmarks/granite/README.md) streams weights
+into memory and replays fixed tokens.
+
+## Run with a device budget
+
+On Linux with CUDA, use the same exported directory and pass a budget
+in MiB. The first step includes weight uploads.
+
+```bash
+cargo run --release --locked -p tensor-engine-llm --features cuda --example granite -- \
+    --cuda-mib 6144 model 40 1318 18926 432 971
+```
+
+The example uses `model.cuda_session(&mut gpu)?` on Linux with the
+`cuda` feature. It combines each RMS normalization, pairwise rotary
+embedding, SiLU times up and scaled residual addition into one CUDA
+kernel. Kernel selection uses the graph built with this model. If a
+replacement cannot fit, the runtime executes the original operators
+under the same budget. Parallel reduction can change F32 rounding.
+
+Use `Granite::device_session` to run supported graph operations on a
+device such as `tensor_engine_cuda::Device`. The budget covers retained
+weights, temporary device buffers and workspace. A zero budget clears
+device weights and runs the step on the CPU.
+
+```rust
+use tensor_engine_llm::Granite;
+use tensor_engine_runtime::Device;
+use tensor_engine_core::TensorError;
+
+fn predict_on<D: Device>(model: &Granite, gpu: &mut D) -> Result<u32, TensorError> {
+    let mut session = model.device_session(gpu);
+    let budget = 6144usize * 1024 * 1024;
+    let first = session.step(&[1318, 18926, 432, 971], budget)?;
+    session.step(&[first], budget)
+}
+```
+
+The device session binds one immutable model to one device. Only the
+weight inputs have cache keys. Tokens, angles, masks, positions and the
+KV cache change between calls. Use `reset()` to start another sequence
+with empty KV state and keep resident weights. Inspect `cached_bytes()`
+between calls. A failed step preserves sequence state but may clear
+the device cache.
+
+CUDA handles supported dense operations and selected expert products.
+Budget for the full bank of weights for each expert projection. Standalone reductions,
+softmax and other unsupported steps run on the CPU.
+Multi-token steps can stream banks through the cache. Single-token steps
+prioritize dense weights, then assign complete gate, up and down groups in
+layer order. Excess groups stay on the CPU. The runtime checks available
+space for activations and scratch on each operation.
+Call `set_profiling(true)` before a step and `profile()` afterwards for
+per-node times, transfer counts and placement. Look up IDs in
+`session_graph()` and use `OpProfile::fused` for the replacement name.
+The [CUDA comparison](../benchmarks/granite/README.md#granite-fusion-and-kv-updates)
+measures this mixed execution path.
+
+## CUDA Graphs for decode
+
+On Linux, `cuda_session` can capture a single-token step once all model
+weights and the KV cache are resident. The session checks that the budget
+also covers fixed scratch buffers, input and prediction. It captures on a
+private nonblocking stream, then submits the graph once per token. Each
+submission uploads a UInt32 token ID and its absolute position. The host
+waits for the four-byte prediction before advancing the sequence.
+
+The graph uses the tied weight matrix for input embedding and output
+logits. The embedding kernel gathers and scales the selected columns.
+A rotary kernel computes one table of sine and cosine pairs on the GPU
+using double-precision angles and F32 outputs. Every layer reads that
+table and the current position. The ordinary resident path uses the same
+kernels and passes the position as a launch argument.
+
+Changing the budget, growing KV, passing a multi-token batch, toggling
+profiling or resetting the sequence discards the capture before any
+storage can move. The next eligible step captures again. The specialized
+path supports embedding and expert hidden widths divisible by 64, up to
+32 experts and the resident attention shapes. Other shapes, external
+streams, partial placement and per-node profiling use ordinary execution.
+
+`graph_counts()` returns cumulative successful captures and launches
+across resets. The first execution counts as a launch. See the
+[measured reuse and input traffic](../benchmarks/granite/README.md#cuda-graphs-and-device-inputs).
+
+## Resident KV and CUDA attention
+
+On Linux, `cuda_session` reserves F32 KV storage before placing weights.
+Use `kv_bytes()` for the allocated capacity and `cached_bytes()` for
+weights. Each token needs two vectors per layer and KV head. Capacity
+grows to a power of two when the budget permits. Growth copies the
+committed prefix on the device or stages it through host memory if the
+two allocations cannot coexist.
+
+Each layer rotates and appends new keys and stores new values. The
+`CudaAttention` profile entry covers that launch and a second launch
+that rotates queries, reads the visible prefix and combines 256-key
+tiles with online softmax. The first layer also builds the rotary table.
+Query heads share KV heads. The session
+advances the sequence only after every layer succeeds. It returns
+only the prediction and skips the host mask and KV outputs.
+
+If the cache and attention operands cannot fit together, the session
+copies the committed prefix to the host and uses the ordinary session
+graph. A larger budget can move that prefix back on the next step.
+Head widths above 256 use the host cache. `reset()` releases KV storage
+and keeps cached weights. See the [Granite results](../benchmarks/granite/README.md#resident-kv-and-cuda-attention).
+
+## CUDA routing and token selection
+
+For up to 32 experts, `Granite::cuda_session` uses one warp per token.
+`RouteTopK` ranks the router logits in descending order. Equal values
+prefer the lower index and NaNs follow all numbers. `RouteWeights`
+reads the selected logits in rank order and applies stable softmax.
+The projections and residual kernel can consume the indices and
+probabilities on the same stream. Wider routers use the portable graph.
+
+At the end of a step, `LastRow` copies the last hidden row on the device.
+`TokenTop1` reduces the vocabulary logits to one UInt32 prediction with
+the same tie rules. With resident KV and enough space for these operations,
+the session only downloads the four-byte prediction. The planner checks
+each replacement separately and can retain the portable operations under
+memory pressure. See the [routing measurements](../benchmarks/granite/README.md#cuda-routing-and-token-selection).
+
+## Grouped expert products
+
+For a multi-token step, `Granite::cuda_session` considers the gate, up
+and down projections separately. It uses the grouped F32 kernel when
+the average number of routes per expert is at least eight and the
+dimensions fit the CUDA grid. This threshold is a heuristic. With
+32 experts and eight choices per token it starts at 32 tokens.
+Shorter multi-token steps use the generic selected product. The runtime
+can still place products on the CPU under memory pressure.
+
+Each group of four CUDA blocks handles one expert and 64 output columns
+in a chunk of up to 1,024 (token, choice) pairs. Each block builds the
+same ordered list of matching rows using warp ballots and prefix sums.
+The blocks divide 32-row tiles among themselves, so a heavily used
+expert can run several tiles concurrently. Aligned rows use four-float
+loads. Scalar loads handle irregular widths.
+
+Gate and up read the input token row. Down reads the corresponding
+choice's hidden row. Each result goes directly to its original position.
+The operation needs the full weight bank but no additional global
+buffer for sorting, packed activations or reordered outputs.
+
+For single-token decode, the Granite kernel handles matrices whose input
+width is a multiple of 64 and output width is a multiple of 32. Eight
+warps split the dot products across 32 adjacent columns. The model loader
+checks the router width against each bank and TopK supplies the indices.
+The kernel guards the index on the device without reading a status flag
+back to the host. Other shapes use the generic checked implementation.
+
+When both gate and up banks fit alongside the token, routes and output,
+aligned single-token steps use `ExpertGateUp`. Each block loads the same
+input for both projections, reduces both dot products and applies SiLU
+times up before storing the hidden vector. The down projection still uses
+`SelectedMatMul`. Smaller budgets can fall back to separate projections.
+See the [decode comparison](../benchmarks/granite/README.md#ordered-cuda-execution-and-decode-fusion).
+
+Check `OpProfile::fused` for `GroupedExpertGEMM`, `ExpertGateUp` or `SelectedMatMul`.
+The CSV keeps the same operation names for comparisons with
+[previous runs](../benchmarks/granite/README.md#expert-kernel-optimization).
+The generic selected implementation also appears as `SelectedMatMul`
+in the CSV.
+
+## Expert weighting and residual addition
+
+On CUDA, `Granite::cuda_session` can combine the MoE output in a single
+`ExpertResidual` operation during both prefill and decode. Each thread
+computes one feature for one token. It multiplies each down projection
+by its routing probability, sums in choice order, applies the residual
+scale and adds the input from before feed-forward normalization.
+
+The kernel reads the original choice order produced by either expert
+product path. It needs the residual, down projections, routing weights
+and result on the device. It uses no additional global workspace. With
+resident inputs and CUDA routing, this step needs no host transfers.
+CPU routing or a CPU projection can require uploading probabilities
+or the down output. If the full operation cannot fit, the runtime
+uses the portable graph expansion. The C graph keeps its original nodes.
+
+See the [transfer and timing comparison](../benchmarks/granite/README.md#expert-weighting-and-residual-addition)
+for the effect on a full Granite sequence.
+
+## Resident Q8_0 weights
+
+On Linux with CUDA, export a Granite MoE model with tied embeddings,
+Q8_0 matrices and F32 router and normalization weights. Use a separate
+directory for this format.
+
+```bash
+python3 tensor-engine-llm/examples/granite/export.py "$MODEL" granite-q8 --q8
+cargo run --release -p tensor-engine-llm --features cuda --example granite -- \
+    --cuda-mib 6144 granite-q8 40 1318 18926 432 971
+```
+
+`GraniteQ8::read` expects the `granite-q8_0-v1` header. Positions count
+logical elements. Each packed tensor contains output-major signed bytes
+followed by one original binary16 scale per 32 codes. Expert matrices
+share one scale array per tensor. The exporter preserves the GGUF values
+without requantization. The portable F32 export remains the default.
+
+`GraniteQ8::cuda_session` uploads the bank once. Call `Q8Session::step`
+with a nonempty slice of token IDs. The result is the prediction for the
+last row. A reset keeps the bank and clears the KV cache and decode graph.
+Weights, KV and workspace must fit the session budget. Use the F32
+session for mixed CPU and GPU placement or portable graph export.
+
+The packed path supports up to 32 experts per layer, a head width up to
+256 and multiples of 64 for embedding, combined KV width and expert
+hidden size. Prefill uses Tensor Cores for dense and grouped products.
+Each warp converts activation pairs to FP16 in registers and represents
+the signed codes exactly in FP16. Four K=8 products accumulate into an
+F32 partial sum before applying the original scale for each block of 32.
+Activations must fit the FP16 range. Rounding can affect routing and
+predictions. The activation buffers and KV cache remain F32.
+Decode uses one warp per output feature, combines gate and up projections
+and replays a CUDA Graph while KV addresses stay stable. Both read the
+packed bank directly and accumulate in F32. Only the current tile or
+register values are expanded. The embedding lookup and tied output
+projection share the same allocation.
+
+See the [Granite benchmark](../benchmarks/granite/README.md#resident-q8_0-weights)
+for throughput, weight memory and prediction comparisons.
+
+### Integer matrix products
+
+Use `GraniteQ8::cuda_session_q81` with the same packed export and budget
+to quantize matrix inputs on the GPU. The example selects this option
+when `GRANITE_Q81` is set. Leave it unset for the FP16 prefill path.
+
+```bash
+GRANITE_Q81=1 cargo run --release -p tensor-engine-llm --features cuda \
+    --example granite -- --cuda-mib 6144 granite-q8 40 1318 18926 432 971
+```
+
+Each group of 32 activations uses the maximum absolute value divided by
+127 as its scale. A zero block produces zero codes and scale. Each row
+stores signed bytes followed by FP16 pairs of scale and scaled code sum.
+The symmetric Q8_0 weights only require the scale. Packing shares one
+budgeted scratch allocation across layers. RMSNorm packs the projection
+input and retains the F32 values for routing. KV storage stays F32.
+
+Dense and grouped prefill products use signed INT8 Tensor Core instructions.
+Decode uses DP4A and computes Q, K and V in a single launch. The final
+vocabulary projection also uses DP4A because it only reads the last row.
+Integer partial sums are rescaled and accumulated in F32. Quantization
+may change routing and predictions. See the [fixed-token comparison](../benchmarks/granite/README.md#q8_1-activations).
+
+### Shared activation kernels
+
+The CUDA header `kernels/activations.cuh` contains row operations shared
+by dense and routed feed-forward layers. These internal kernels take
+contiguous matrices and sizes. They require no model configuration,
+expert IDs or tokenizer. A caller may flatten batch and token dimensions
+into rows, or use one row per token and expert choice.
+
+Use `swiglu_q81` when the next matrix product consumes Q8_1. It computes
+`SiLU(gate) * up` from two F32 inputs with identical shape and packs the
+result directly. Each row has a multiple of 32 columns. Allocate 36 bytes
+per 32 columns, with signed codes followed by scale and sum pairs in each
+row. For a consumer that requires F32, use `silu_mul`. The CUDA tests
+compare the fused output byte by byte with `silu_mul` and `quantize_q81`.
+These are internal LLM building blocks. The portable tensor IR and C ABI
+are unchanged.
+
+## License
+
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

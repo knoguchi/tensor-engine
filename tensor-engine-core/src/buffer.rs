@@ -154,6 +154,21 @@ impl<'a> MutableBufferView<'a> {
         check(name, self.ptr, self.byte_len, expected_len, align)
     }
 
+    /// Fills the buffer with zeros and returns its bytes.
+    pub fn zeroed_bytes(&mut self) -> Result<&mut [u8], TensorError> {
+        if self.byte_len == 0 {
+            return Ok(&mut []);
+        }
+        self.check("output", self.byte_len, 1)?;
+        // SAFETY: the pointer is not null, as just checked, and the
+        // constructors guarantee exclusive access to `byte_len` bytes for 'a.
+        // They are initialized before the slice is made.
+        Ok(unsafe {
+            self.ptr.write_bytes(0, self.byte_len);
+            slice::from_raw_parts_mut(self.ptr, self.byte_len)
+        })
+    }
+
     /// Reinterprets the buffer as possibly uninitialized elements of `T`.
     ///
     /// # Safety

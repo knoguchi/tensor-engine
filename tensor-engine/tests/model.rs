@@ -1,17 +1,22 @@
 //! Calls the model functions of the C ABI from Rust, so that Miri can check
 //! them.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use tensor_engine::te_gpu_set_device;
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
-    te_batch, te_batch_output, te_descriptor, te_error, te_model, te_model_execute,
-    te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
-    te_model_output_dtype, te_model_release, te_model_resolve, te_model_result, te_weight,
+    te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant, te_gpu_set_stream,
+    te_model, te_model_execute, te_model_input_count, te_model_input_dtype, te_model_load,
+    te_model_output_count, te_model_output_dtype, te_model_release, te_model_resolve,
+    te_model_result, te_shared,
 };
 
-/// The weights surround an input, to test the order of binding:
+/// The shared inputs surround an input, to test the order of binding:
 /// `x × w + b`, and the position of the largest element.
 const GRAPH: &str = "(graph
   (shared w Float32 (2 3))
@@ -30,8 +35,8 @@ fn descriptor(dtype: u32, shape: &[u64]) -> te_descriptor {
     }
 }
 
-fn weight(shape: &[u64], data: &[f32]) -> te_weight {
-    te_weight {
+fn shared_input(shape: &[u64], data: &[f32]) -> te_shared {
+    te_shared {
         descriptor: descriptor(1, shape),
         data: data.as_ptr().cast(),
         byte_len: size_of_val(data) as u64,
@@ -62,13 +67,13 @@ impl Drop for Model {
     }
 }
 
-fn load(graph: &[u8], weights: &[te_weight]) -> Result<Model, i32> {
+fn load(graph: &[u8], shared_inputs: &[te_shared]) -> Result<Model, i32> {
     let mut model = null_mut();
     let code = with_error(|error| {
         let text = graph.as_ptr().cast::<c_char>();
-        let (len, count) = (graph.len() as u64, weights.len() as u64);
-        // SAFETY: all pointers are valid, and the weights are constants.
-        unsafe { te_model_load(text, len, weights.as_ptr(), count, &mut model, error) }
+        let (len, count) = (graph.len() as u64, shared_inputs.len() as u64);
+        // SAFETY: all pointers are valid, and the shared inputs are constants.
+        unsafe { te_model_load(text, len, shared_inputs.as_ptr(), count, &mut model, error) }
     });
     assert_eq!(code == 0, !model.is_null());
     if code == 0 {
@@ -79,7 +84,11 @@ fn load(graph: &[u8], weights: &[te_weight]) -> Result<Model, i32> {
 }
 
 fn valid() -> Model {
-    load(GRAPH.as_bytes(), &[weight(&[2, 3], &W), weight(&[3], &B)]).unwrap()
+    load(
+        GRAPH.as_bytes(),
+        &[shared_input(&[2, 3], &W), shared_input(&[3], &B)],
+    )
+    .unwrap()
 }
 
 fn resolve(
@@ -121,6 +130,7 @@ fn check_execution(model: &Model) {
         byte_len: 16,
         rows: 2,
         is_constant: 0,
+        cache_key: std::ptr::null(),
     };
     let outputs = [
         te_batch_output {
@@ -202,10 +212,51 @@ fn one_model_in_many_threads() {
     });
 }
 
+/// With this many rows the first calls also make the copies of the weights.
+#[test]
+fn first_calls_with_many_rows_in_many_threads() {
+    let model = &valid();
+    let x: Vec<f32> = (0..40).flat_map(|i| [i as f32, 1.0]).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let (mut sums, mut largest) = ([0.0f32; 120], [9u32; 40]);
+                let input = te_batch {
+                    descriptor: descriptor(1, &[2]),
+                    data: x.as_ptr().cast(),
+                    byte_len: 320,
+                    rows: 40,
+                    is_constant: 0,
+                    cache_key: null(),
+                };
+                let output = |dtype, shape, data, byte_len| te_batch_output {
+                    descriptor: descriptor(dtype, shape),
+                    data,
+                    byte_len,
+                    rows: 40,
+                };
+                let outputs = [
+                    output(1, &[3], sums.as_mut_ptr().cast(), 480),
+                    output(3, &[1], largest.as_mut_ptr().cast(), 160),
+                ];
+                // SAFETY: all pointers are valid.
+                let code = with_error(|e| unsafe {
+                    te_model_execute(model.0, &input, 1, outputs.as_ptr(), 2, e)
+                });
+                assert_eq!(code, 0);
+                for (i, y) in sums.as_chunks::<3>().0.iter().enumerate() {
+                    let i = i as f32;
+                    assert_eq!(*y, [i + 4.0, 2.0 * i + 5.0, 3.0 * i - 94.0]);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn load_errors_have_the_specified_codes() {
-    let (w, b) = (weight(&[2, 3], &W), weight(&[3], &B));
-    let code = |graph: &[u8], weights: &[te_weight]| load(graph, weights).err();
+    let (w, b) = (shared_input(&[2, 3], &W), shared_input(&[3], &B));
+    let code = |graph: &[u8], shared_inputs: &[te_shared]| load(graph, shared_inputs).err();
     let graph = GRAPH.as_bytes();
     assert_eq!(code(b"", &[w, b]), Some(11));
     assert_eq!(code(b"(graph \xff", &[w, b]), Some(11));
@@ -261,6 +312,7 @@ fn use_errors_have_the_specified_codes() {
         byte_len: 8,
         rows: 1,
         is_constant: 0,
+        cache_key: std::ptr::null(),
     };
     let e = null_mut();
     // SAFETY: pointers are valid or null, and nothing is written on failure.
@@ -273,4 +325,104 @@ fn use_errors_have_the_specified_codes() {
         assert_eq!(te_model_execute(model.0, &input, 1, null(), 2, e), 8);
         assert_eq!(te_model_execute(model.0, &input, 1, null(), 0, e), 5);
     }
+}
+
+/// Executes the valid model on one row and returns its two outputs.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
+    let x = [1.0f32, 0.0];
+    let mut sums = [MaybeUninit::<f32>::uninit(); 6];
+    let mut largest = [MaybeUninit::<u32>::uninit(); 2];
+    let input = te_batch {
+        descriptor: descriptor(1, &[2]),
+        data: x.as_ptr().cast(),
+        byte_len: 8,
+        rows: 1,
+        is_constant: 0,
+        cache_key: std::ptr::null(),
+    };
+    let outputs = [
+        te_batch_output {
+            descriptor: descriptor(1, &[3]),
+            data: sums.as_mut_ptr().cast(),
+            byte_len: 12,
+            rows: 1,
+        },
+        te_batch_output {
+            descriptor: descriptor(3, &[1]),
+            data: largest.as_mut_ptr().cast(),
+            byte_len: 4,
+            rows: 1,
+        },
+    ];
+    // SAFETY: all pointers are valid.
+    let code =
+        with_error(|e| unsafe { te_model_execute(model.0, &input, 1, outputs.as_ptr(), 2, e) });
+    assert_eq!(code, 0);
+    // SAFETY: the call succeeded, so the outputs are initialized.
+    let sums = sums.map(|x| unsafe { x.assume_init() });
+    // SAFETY: as above.
+    let largest = largest.map(|x| unsafe { x.assume_init() });
+    (sums, largest)
+}
+
+/// A stream of the device needs a device index and a stream; neither may be missing.
+#[test]
+fn gpu_stream_rejects_a_missing_stream_or_index() {
+    // A valid address that is never read: the index is checked first.
+    let mut placeholder = 0u8;
+    let stream = (&mut placeholder as *mut u8).cast::<c_void>();
+    // SAFETY: the error is null, which is allowed, and no stream is read.
+    let missing_stream = unsafe { te_gpu_set_stream(0, null_mut(), null_mut()) };
+    assert_ne!(missing_stream, 0);
+    // SAFETY: the error is null, which is allowed, and the negative index is rejected before `stream` is read.
+    let negative_index = unsafe { te_gpu_set_stream(-1, stream, null_mut()) };
+    assert_ne!(negative_index, 0);
+}
+
+/// The CUDA device gives the CPU's results, also when the shared inputs are reused.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
+fn cuda_gives_the_cpu_results() {
+    let model = valid();
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+    let (cpu_sums, cpu_largest) = execute_values(&model);
+
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    for _ in 0..3 {
+        let (sums, largest) = execute_values(&model);
+        for (gpu, cpu) in sums.iter().zip(&cpu_sums) {
+            assert!(
+                (gpu - cpu).abs() <= 1e-4 * (1.0 + cpu.abs()),
+                "gpu {gpu} cpu {cpu}"
+            );
+        }
+        assert_eq!(largest, cpu_largest);
+    }
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}
+
+#[test]
+fn forget_constant_rejects_a_null_identity() {
+    let identity = [0u8; 16];
+    // SAFETY: the error is null, which is allowed. The identity is 16 readable bytes.
+    assert_ne!(unsafe { te_forget_constant(null(), null_mut()) }, 0);
+    // SAFETY: as above. Without a device, forgetting an identity has nothing to drop.
+    let forgotten = unsafe { te_forget_constant(identity.as_ptr(), null_mut()) };
+    assert_eq!(forgotten, 0);
+}
+
+/// Without a GPU the request fails, and the models still run on the CPU.
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[test]
+fn gpu_request_falls_back_to_the_cpu() {
+    let model = valid();
+    // SAFETY: the error pointer comes from `with_error`, which is valid.
+    let code = with_error(|e| unsafe { te_gpu_set_device(0, e) });
+    assert_ne!(code, 0);
+    check_execution(&model);
 }

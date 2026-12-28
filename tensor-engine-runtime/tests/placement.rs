@@ -1,0 +1,806 @@
+//! The device has its own allocations. Check bytes in flight and the exact
+//! transfers, as well as the numbers produced by each mixed execution.
+use std::{cell::Cell, rc::Rc};
+use tensor_engine_core::{
+    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError,
+};
+use tensor_engine_ir::{
+    BinaryOp::Add, Cardinality, Dim, Graph, GraphBuilder, Node, ShapeConstraint, TensorType,
+    UnaryOp::Sqrt, ValueId,
+};
+use tensor_engine_runtime::{Device, DeviceOp, execute, execute_on};
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Upload(Vec<f32>),
+    Download(Vec<f32>),
+    Add(ValueId),
+}
+use Event::{Add as Ran, Download, Upload};
+
+struct Allocation {
+    values: Vec<f32>,
+    live: Rc<Cell<usize>>,
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - self.values.len() * 4);
+    }
+}
+
+#[derive(Default)]
+struct Mock {
+    events: Vec<Event>,
+    live: Rc<Cell<usize>>,
+    peak: usize,
+    queued: usize,
+    drains: usize,
+    workspace: usize,
+    fail: Option<&'static str>,
+}
+
+impl Mock {
+    fn allocate(&mut self, values: Vec<f32>, extra: usize) -> Allocation {
+        self.live.set(self.live.get() + values.len() * 4);
+        self.peak = self.peak.max(self.live.get() + extra);
+        Allocation {
+            values,
+            live: Rc::clone(&self.live),
+        }
+    }
+
+    fn check(&self, stage: &str) -> Result<(), TensorError> {
+        if self.fail == Some(stage) {
+            return Err(TensorError::new(ErrorCode::Internal, stage));
+        }
+        Ok(())
+    }
+}
+
+impl Device for Mock {
+    type Buffer = Allocation;
+
+    fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        if matches!(op.node, Node::Binary { op: Add, .. })
+            && op.output.dtype == DType::Float32
+            && op
+                .operands
+                .iter()
+                .all(|input| input.descriptor == op.output)
+        {
+            Some(self.workspace)
+        } else {
+            None
+        }
+    }
+
+    fn upload(&mut self, data: BufferView<'_>) -> Result<Allocation, TensorError> {
+        let values = data.as_slice::<f32>()?.to_vec();
+        self.events.push(Upload(values.clone()));
+        self.check("upload")?;
+        Ok(self.allocate(values, 0))
+    }
+
+    fn download(&mut self, buffer: &Allocation, data: &mut [u8]) -> Result<(), TensorError> {
+        self.events.push(Download(buffer.values.clone()));
+        self.check("download")?;
+        assert_eq!(data.len(), buffer.values.len() * 4);
+        for (dst, x) in data.as_chunks_mut::<4>().0.iter_mut().zip(&buffer.values) {
+            dst.copy_from_slice(&x.to_ne_bytes());
+        }
+        Ok(())
+    }
+
+    fn enqueue(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&Allocation],
+    ) -> Result<Allocation, TensorError> {
+        self.queued += 1;
+        self.compute(op, inputs)
+    }
+
+    fn finish(&mut self) -> Result<(), TensorError> {
+        self.drains += 1;
+        self.check("finish")
+    }
+
+    fn compute(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&Allocation],
+    ) -> Result<Allocation, TensorError> {
+        self.events.push(Ran(op.id));
+        self.check("compute")?;
+        let width = op.output.byte_size(1)? / 4;
+        let get = |i: usize, index: usize| {
+            let view = &op.operands[i];
+            let at = if view.is_constant {
+                index % width
+            } else {
+                index
+            };
+            inputs[i].values[view.offset / 4 + at]
+        };
+        let values = (0..width * op.rows)
+            .map(|i| get(0, i) + get(1, i))
+            .collect();
+        Ok(self.allocate(values, self.workspace))
+    }
+}
+
+fn input(g: &mut GraphBuilder, cardinality: Cardinality) -> ValueId {
+    g.input(
+        TensorType {
+            dtype: DType::Float32,
+            shape: ShapeConstraint::Unknown,
+        },
+        cardinality,
+    )
+}
+
+fn batch(data: &[f32], rows: usize, constant: bool) -> TensorBatch<'_> {
+    let width = if constant {
+        data.len()
+    } else {
+        data.len() / rows.max(1)
+    };
+    TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [width]),
+        data: BufferView::from_slice(data),
+        rows,
+        is_constant: constant,
+    }
+}
+
+fn run(
+    graph: &Graph,
+    inputs: &[TensorBatch<'_>],
+    device: &mut Mock,
+    budget: usize,
+) -> Result<Vec<Vec<f32>>, TensorError> {
+    let types: Vec<_> = inputs.iter().map(|x| x.descriptor.clone()).collect();
+    let resolved = graph.resolve(&types)?;
+    let rows = inputs[0].rows;
+    let mut evaluate = |mixed| {
+        let mut data: Vec<_> = resolved
+            .output_descriptors()
+            .iter()
+            .map(|d| vec![f32::NAN; d.byte_size(rows).unwrap() / 4])
+            .collect();
+        let mut outputs: Vec<_> = resolved
+            .output_descriptors()
+            .iter()
+            .zip(&mut data)
+            .map(|(d, buf)| TensorBatchOutput {
+                descriptor: d.clone(),
+                rows,
+                data: MutableBufferView::from_slice(buf),
+            })
+            .collect();
+        if mixed {
+            execute_on(&resolved, inputs, &mut outputs, device, budget)?;
+        } else {
+            execute(&resolved, inputs, &mut outputs)?;
+        }
+        Ok::<_, TensorError>(data)
+    };
+    let expected = evaluate(false)?;
+    let actual = evaluate(true)?;
+    assert_eq!(actual, expected);
+    assert_eq!(device.live.get(), 0);
+    assert!(device.peak <= budget);
+    Ok(actual)
+}
+
+#[test]
+fn live_branch_spills_and_returns_only_at_its_next_device_use() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let b = g.binary(Add, y, y).unwrap();
+    let c = g.binary(Add, b, b).unwrap();
+    let d = g.binary(Add, a, a).unwrap();
+    let sum = g.binary(Add, c, d).unwrap();
+    let graph = g.finish([sum]).unwrap();
+    let mut device = Mock::default();
+    let inputs = [batch(&[1.], 1, false), batch(&[3.], 1, false)];
+    assert_eq!(run(&graph, &inputs, &mut device, 8).unwrap(), [vec![16.]]);
+    // The final sum requires 12 bytes and runs on the host.
+    assert_eq!(
+        device.events,
+        [
+            Upload(vec![1.]),
+            Ran(a),
+            Download(vec![2.]),
+            Upload(vec![3.]),
+            Ran(b),
+            Ran(c),
+            Download(vec![12.]),
+            Upload(vec![2.]),
+            Ran(d),
+            Download(vec![4.])
+        ]
+    );
+    assert_eq!(device.peak, 8);
+}
+
+#[test]
+fn unsupported_middle_node_crosses_the_boundary_and_resumes() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let root = g.unary(Sqrt, a).unwrap();
+    let b = g.binary(Add, root, root).unwrap();
+    let graph = g.finish([b]).unwrap();
+    let mut device = Mock::default();
+    run(&graph, &[batch(&[8.], 1, false)], &mut device, 8).unwrap();
+    assert_eq!(
+        device.events,
+        [
+            Upload(vec![8.]),
+            Ran(a),
+            Download(vec![16.]),
+            Upload(vec![4.]),
+            Ran(b),
+            Download(vec![8.])
+        ]
+    );
+}
+
+#[test]
+fn nested_views_pin_one_owner_and_export_shared_outputs_once() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::Shared);
+    let a = g.binary(Add, x, x).unwrap();
+    let slice = g.slice(a, 0, 1, 3).unwrap();
+    let view = g.reshape(slice, [Dim::Fixed(3)]).unwrap();
+    let left = g.slice(view, 0, 0, 2).unwrap();
+    let right = g.slice(view, 0, 1, 2).unwrap();
+    let b = g.binary(Add, left, right).unwrap();
+    let graph = g.finish([right, b, b]).unwrap();
+    let mut device = Mock::default();
+    let result = run(
+        &graph,
+        &[batch(&[1., 2., 3., 4.], 3, true)],
+        &mut device,
+        32,
+    )
+    .unwrap();
+    assert_eq!(result[0], [6., 8., 6., 8., 6., 8.]);
+    assert_eq!(result[1], [10., 14., 10., 14., 10., 14.]);
+    assert_eq!(
+        device.events,
+        [
+            Upload(vec![1., 2., 3., 4.]),
+            Ran(a),
+            Ran(b),
+            Download(vec![2., 4., 6., 8.]),
+            Download(vec![10., 14.])
+        ]
+    );
+}
+
+/// A result goes straight into its output only if it is stored in the same
+/// form. The others take the way through the host.
+#[test]
+fn per_row_shared_and_repeated_outputs_reach_the_caller() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let s = input(&mut g, Cardinality::Shared);
+    let per_row = g.binary(Add, x, x).unwrap();
+    let shared = g.binary(Add, s, s).unwrap();
+    let repeated = g.binary(Add, x, s).unwrap();
+    let graph = g.finish([per_row, shared, repeated, repeated]).unwrap();
+    for (x, rows) in [(&[1., 2.][..], 1), (&[1., 2., 3., 4.], 2)] {
+        let inputs = [batch(x, rows, false), batch(&[10., 20.], rows, true)];
+        let mut device = Mock::default();
+        run(&graph, &inputs, &mut device, 1024).unwrap();
+        let downloads = |event: &&Event| matches!(event, Download(_));
+        assert_eq!(device.events.iter().filter(downloads).count(), 3);
+    }
+}
+
+#[test]
+fn constant_storage_workspace_and_budget_boundaries() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, y).unwrap();
+    let graph = g.finish([a]).unwrap();
+    let inputs = [batch(&[3.], 2, true), batch(&[1., 2.], 2, false)];
+    for (workspace, budget) in [(0, 0), (5, 24), (usize::MAX, usize::MAX)] {
+        let mut device = Mock {
+            workspace,
+            ..Mock::default()
+        };
+        run(&graph, &inputs, &mut device, budget).unwrap();
+        assert!(device.events.is_empty());
+    }
+    let mut device = Mock {
+        workspace: 5,
+        ..Mock::default()
+    };
+    run(&graph, &inputs, &mut device, 25).unwrap();
+    assert_eq!(device.peak, 25);
+    assert_eq!(
+        device.events,
+        [
+            Upload(vec![3.]),
+            Upload(vec![1., 2.]),
+            Ran(a),
+            Download(vec![4., 5.])
+        ]
+    );
+}
+
+#[test]
+fn failed_device_calls_release_allocations_and_propagate() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let graph = g.finish([a]).unwrap();
+    for stage in ["upload", "compute", "download", "finish"] {
+        let mut device = Mock {
+            fail: Some(stage),
+            ..Mock::default()
+        };
+        let error = run(&graph, &[batch(&[1.], 1, false)], &mut device, 8).unwrap_err();
+        assert_eq!(error.message(), stage);
+        assert_eq!(device.drains, 1);
+        assert_eq!(device.live.get(), 0);
+    }
+}
+
+#[test]
+fn evict_a_reusable_host_copy_before_a_live_device_only_output() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let b = g.binary(Add, y, y).unwrap();
+    let c = g.binary(Add, x, b).unwrap();
+    let graph = g.finish([a, c]).unwrap();
+    let mut device = Mock::default();
+    run(
+        &graph,
+        &[batch(&[2.], 1, false), batch(&[3.], 1, false)],
+        &mut device,
+        12,
+    )
+    .unwrap();
+    // x is available on the host. Spill a only when c needs three buffers.
+    assert_eq!(
+        device.events,
+        [
+            Upload(vec![2.]),
+            Ran(a),
+            Upload(vec![3.]),
+            Ran(b),
+            Download(vec![4.]),
+            Upload(vec![2.]),
+            Ran(c),
+            Download(vec![8.])
+        ]
+    );
+}
+
+#[test]
+fn prefer_the_farthest_next_read_when_both_copies_are_live() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let z = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let b = g.binary(Add, y, y).unwrap();
+    let c = g.binary(Add, z, z).unwrap();
+    let d = g.binary(Add, a, c).unwrap();
+    let e = g.binary(Add, b, d).unwrap();
+    let graph = g.finish([e]).unwrap();
+    let mut device = Mock::default();
+    let inputs = [
+        batch(&[1.], 1, false),
+        batch(&[2.], 1, false),
+        batch(&[3.], 1, false),
+    ];
+    run(&graph, &inputs, &mut device, 12).unwrap();
+    assert_eq!(
+        device.events,
+        [
+            Upload(vec![1.]),
+            Ran(a),
+            Upload(vec![2.]),
+            Ran(b),
+            Download(vec![4.]),
+            Upload(vec![3.]),
+            Ran(c),
+            Ran(d),
+            Upload(vec![4.]),
+            Ran(e),
+            Download(vec![12.])
+        ]
+    );
+}
+
+#[test]
+fn empty_batches_and_dead_nodes_do_not_touch_the_device() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let _dead = g.binary(Add, x, x).unwrap();
+    let a = g.unary(Sqrt, x).unwrap();
+    let graph = g.finish([a]).unwrap();
+    let mut device = Mock::default();
+    run(&graph, &[batch(&[4.], 1, false)], &mut device, 32).unwrap();
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    run(
+        &g.finish([a]).unwrap(),
+        &[batch(&[], 0, false)],
+        &mut device,
+        32,
+    )
+    .unwrap();
+    assert!(device.events.is_empty());
+}
+
+#[test]
+fn device_output_spilled_before_export_still_reaches_the_caller() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let b = g.binary(Add, y, y).unwrap();
+    let graph = g.finish([a, b]).unwrap();
+    let inputs = [batch(&[1.], 1, false), batch(&[2.], 1, false)];
+    for budget in 0..=16 {
+        let mut device = Mock::default();
+        assert_eq!(
+            run(&graph, &inputs, &mut device, budget).unwrap(),
+            [vec![2.], vec![4.]]
+        );
+    }
+}
+
+#[test]
+fn implicit_matrix_selection_reads_the_real_storage_on_the_host() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let matrices = input(&mut g, Cardinality::Shared);
+    let indices = g.input(
+        TensorType {
+            dtype: DType::UInt32,
+            shape: ShapeConstraint::Unknown,
+        },
+        Cardinality::Shared,
+    );
+    let doubled = g.binary(Add, matrices, matrices).unwrap();
+    let selected = g.gather(doubled, indices, 0).unwrap();
+    let product = g.matmul(x, selected).unwrap();
+    let result = g.binary(Add, product, product).unwrap();
+    let graph = g.finish([result]).unwrap();
+    let mut lhs = batch(&[2.], 1, false);
+    lhs.descriptor.shape = vec![1, 1];
+    let mut rhs = batch(&[3., 5.], 1, true);
+    rhs.descriptor.shape = vec![2, 1, 1];
+    let selection = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::UInt32, [1]),
+        data: BufferView::from_slice(&[1u32]),
+        rows: 1,
+        is_constant: true,
+    };
+    let mut device = Mock::default();
+    let output = run(&graph, &[lhs, rhs, selection], &mut device, 16).unwrap();
+    assert_eq!(output, [vec![40.]]);
+    assert_eq!(
+        device.events,
+        [
+            Upload(vec![3., 5.]),
+            Ran(doubled),
+            Download(vec![6., 10.]),
+            Upload(vec![20.]),
+            Ran(result),
+            Download(vec![40.])
+        ]
+    );
+}
+
+#[test]
+fn session_reuses_only_matching_shared_inputs() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = g.binary(Add, x, w).unwrap();
+    let graph = g.finish([y]).unwrap();
+    let mut device = Mock {
+        workspace: 4,
+        ..Mock::default()
+    };
+    let live = device.live.clone();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut device);
+    let mut call = |w: &[f32], x: &[f32], key, budget, expected_uploads, cached| {
+        let rows = x.len() / w.len();
+        let inputs = [batch(w, rows, true), batch(x, rows, false)];
+        let resolved = graph
+            .resolve(&[inputs[0].descriptor.clone(), inputs[1].descriptor.clone()])
+            .unwrap();
+        let mut data = vec![f32::NAN; x.len()];
+        let offset = session.device().events.len();
+        session
+            .execute(
+                &resolved,
+                &inputs,
+                &[key, Some([9; 16])],
+                &mut [TensorBatchOutput {
+                    descriptor: inputs[1].descriptor.clone(),
+                    rows,
+                    data: MutableBufferView::from_slice(&mut data),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert_eq!(
+            session.device().events[offset..]
+                .iter()
+                .filter(|e| matches!(e, Upload(_)))
+                .count(),
+            expected_uploads
+        );
+        assert_eq!(session.cached_bytes(), cached);
+        assert_eq!(live.get(), cached);
+        for (i, v) in data.iter().enumerate() {
+            assert_eq!(*v, x[i] + w[i % w.len()]);
+        }
+    };
+    let key = Some([1; 16]);
+    call(&[5.], &[1.], key, 16, 2, 4);
+    call(&[5.], &[2., 3.], key, 24, 1, 4);
+    call(&[6.], &[4.], Some([2; 16]), 16, 2, 4);
+    call(&[6.], &[4.], None, 16, 2, 0);
+    call(&[5., 4.], &[1., 2.], key, 28, 2, 8);
+    call(&[5.], &[3.], key, 16, 2, 4);
+    // Even a hit cannot make the output and workspace fit.
+    call(&[5.], &[3.], key, 15, 0, 4);
+    call(&[5.], &[3.], key, 3, 0, 0);
+    call(&[5.], &[3.], key, 16, 2, 4);
+    call(&[5.], &[3.], key, 0, 0, 0);
+    assert_eq!(session.device().peak, 28);
+}
+
+#[test]
+fn retained_weights_yield_to_workspace_and_release_on_failure() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, w).unwrap();
+    let b = g.binary(Add, a, a).unwrap();
+    let c = g.binary(Add, a, b).unwrap();
+    let graph = g.finish([c]).unwrap();
+    let inputs = [batch(&[2.], 1, true), batch(&[1.], 1, false)];
+    let desc = inputs[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    let mut device = Mock {
+        workspace: 4,
+        ..Mock::default()
+    };
+    let live = device.live.clone();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut device);
+    let mut data = [0f32];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: desc,
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    }];
+    let mut peak = 0;
+    for (budget, retained) in [(16, 0), (20, 4), (16, 0), (20, 4)] {
+        session
+            .execute(&resolved, &inputs, &[Some([3; 16])], &mut outputs, budget)
+            .unwrap();
+        assert_eq!(live.get(), retained);
+        assert_eq!(session.cached_bytes(), retained);
+        peak = peak.max(budget);
+        assert_eq!(session.device().peak, peak);
+    }
+    assert!(
+        session
+            .execute(&resolved, &[], &[], &mut outputs, 20)
+            .is_err()
+    );
+    assert_eq!(live.get(), 0);
+    session
+        .execute(&resolved, &inputs, &[Some([3; 16])], &mut outputs, 20)
+        .unwrap();
+    session.clear();
+    assert_eq!(live.get(), 0);
+    session
+        .execute(&resolved, &inputs, &[Some([3; 16])], &mut outputs, 20)
+        .unwrap();
+    drop(session);
+    assert_eq!(live.get(), 0);
+    assert_eq!(data, [9.]);
+}
+
+#[test]
+fn deferred_error_discards_cached_weights_after_a_chain() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let twice = g.binary(Add, w, w).unwrap();
+    let four = g.binary(Add, twice, twice).unwrap();
+    let graph = g.finish([four]).unwrap();
+    let arg = batch(&[2.], 1, true);
+    let resolved = graph
+        .resolve(std::slice::from_ref(&arg.descriptor))
+        .unwrap();
+    let mut out = [0f32];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: arg.descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut out),
+    }];
+    let mut gpu = Mock {
+        fail: Some("finish"),
+        ..Mock::default()
+    };
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    let err = session
+        .execute(&resolved, &[arg], &[Some([1; 16])], &mut outputs, 16)
+        .unwrap_err();
+    assert_eq!(err.message(), "finish");
+    assert_eq!(session.cached_bytes(), 0);
+    assert_eq!(session.device().live.get(), 0);
+    assert_eq!((session.device().queued, session.device().drains), (2, 1));
+}
+
+#[test]
+fn profile_attributes_transfers_and_resets_per_call() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let product = g.binary(Add, x, x).unwrap();
+    let root = g.unary(Sqrt, product).unwrap();
+    let graph = g.finish([root]).unwrap();
+    let arg = batch(&[8.], 1, false);
+    let resolved = graph
+        .resolve(std::slice::from_ref(&arg.descriptor))
+        .unwrap();
+    let mut data = [0f32];
+    let mut out = [TensorBatchOutput {
+        descriptor: arg.descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    }];
+    let mut gpu = Mock::default();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_profiling(true);
+    for budget in [8, 0] {
+        session
+            .execute(&resolved, std::slice::from_ref(&arg), &[], &mut out, budget)
+            .unwrap();
+        let [a, b] = session.profile() else {
+            panic!("expected two nodes")
+        };
+        assert_eq!((a.id, b.id), (product, root));
+        assert_eq!((a.on_device, b.on_device), (budget > 0, false));
+        assert_eq!(
+            (a.uploaded, b.downloaded),
+            if budget > 0 { (4, 4) } else { (0, 0) }
+        );
+        assert_eq!((a.downloaded, b.uploaded), (0, 0));
+    }
+    assert_eq!((session.device().queued, session.device().drains), (0, 0));
+    session.set_profiling(false);
+    session
+        .execute(&resolved, &[arg], &[], &mut out, 8)
+        .unwrap();
+    assert!(session.profile().is_empty());
+    assert_eq!(data, [4.]);
+}
+
+#[test]
+fn host_input_policy_releases_one_weight_and_allows_later_device_steps() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, w, x).unwrap();
+    let b = g.binary(Add, a, x).unwrap();
+    let graph = g.finish([b]).unwrap();
+    let args = [batch(&[1.], 1, true), batch(&[2.], 1, false)];
+    let desc = args[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    let mut gpu = Mock::default();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_profiling(true);
+    let mut data = [0f32];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: desc,
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    }];
+    for pinned in [false, true, false] {
+        session.set_host_inputs(pinned.then_some(0));
+        if pinned {
+            assert_eq!(session.cached_bytes(), 0);
+        }
+        session
+            .execute(&resolved, &args, &[Some([1; 16])], &mut outputs, 32)
+            .unwrap();
+        assert_eq!(session.cached_bytes(), if pinned { 0 } else { 4 });
+        let [first, second] = session.profile() else {
+            panic!("expected two steps")
+        };
+        assert_eq!(first.on_device, !pinned);
+        assert!(second.on_device);
+    }
+    assert_eq!(data, [5.]);
+}
+
+#[test]
+fn replacements_respect_other_readers_budget_and_host_inputs() {
+    use tensor_engine_ir::ResolvedGraph;
+    use tensor_engine_runtime::{DeviceSession, Fusion, Replacement};
+    struct Triple(ValueId, ValueId);
+    impl Fusion<Mock> for Triple {
+        fn select(&self, _: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+            (id == self.1).then(|| Replacement {
+                name: "triple",
+                inputs: vec![self.0],
+            })
+        }
+        fn compute(
+            &self,
+            device: &mut Mock,
+            op: &DeviceOp<'_>,
+            buffers: &[&Allocation],
+        ) -> Result<Allocation, TensorError> {
+            assert_eq!(op.id, self.1);
+            assert_eq!(buffers.len(), 1);
+            Ok(device.allocate(buffers[0].values.iter().map(|v| 3. * v).collect(), 0))
+        }
+    }
+    for shared in [false, true] {
+        let mut g = GraphBuilder::new();
+        let x = input(&mut g, Cardinality::PerRow);
+        let twice = g.binary(Add, x, x).unwrap();
+        let triple = g.binary(Add, twice, x).unwrap();
+        let result = if shared {
+            g.binary(Add, triple, twice).unwrap()
+        } else {
+            triple
+        };
+        let graph = g.finish([result]).unwrap();
+        let inputs = [batch(&[2.], 1, false)];
+        let types = [inputs[0].descriptor.clone()];
+        let resolved = graph.resolve(&types).unwrap();
+        let mut device = Mock::default();
+        let mut session = DeviceSession::new(&mut device);
+        session.set_fusion(Triple(x, triple));
+        session.set_profiling(true);
+        for (budget, pinned) in [(7, false), (8, false), (16, true), (16, false)] {
+            session.set_host_inputs(pinned.then_some(0));
+            let mut data = [0f32];
+            let mut outputs = [TensorBatchOutput {
+                descriptor: types[0].clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(&mut data),
+            }];
+            session
+                .execute(&resolved, &inputs, &[], &mut outputs, budget)
+                .unwrap();
+            assert_eq!(data[0], if shared { 10. } else { 6. });
+            let fused = budget >= 8 && !pinned;
+            assert_eq!(
+                session
+                    .profile()
+                    .iter()
+                    .any(|op| op.fused == Some("triple")),
+                fused
+            );
+            assert_eq!(
+                session.profile().iter().any(|op| op.id == twice),
+                shared || !fused
+            );
+        }
+    }
+}

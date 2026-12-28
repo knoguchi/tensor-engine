@@ -9,7 +9,7 @@ use tensor_engine_core::{
 };
 use tensor_engine_cpu::matmul;
 use tensor_engine_ir::{Cardinality, Graph, GraphBuilder, ShapeConstraint, TensorType, ValueId};
-use tensor_engine_runtime::execute;
+use tensor_engine_runtime::{PackedInputs, execute, execute_packed};
 
 use Cardinality::{PerRow, Shared};
 
@@ -362,4 +362,51 @@ fn intermediate_size_overflow_leaves_all_outputs_untouched() {
     let error = execute(&resolved, &[x], &mut outputs).unwrap_err();
     assert_eq!(error.code(), ErrorCode::SizeOverflow);
     assert_eq!(data, [[-1.0]; 2]);
+}
+
+/// Kept copies belong to one input each, are used only for whole shared
+/// matrices, and never for a per-row input that happens to be constant.
+#[test]
+fn packed_inputs_do_not_change_results() {
+    let graph = graph::<f32>(&[PerRow, Shared, Shared, PerRow], |g, ids| {
+        let [x, v, w, p] = ids[..] else {
+            unreachable!()
+        };
+        let y = g.matmul(x, v).unwrap();
+        let y = g.matmul(y, w).unwrap();
+        let turned = g.transpose(w, [1, 0]).unwrap();
+        let y = g.matmul(y, turned).unwrap();
+        g.matmul(y, p).unwrap()
+    });
+    let n = 17;
+    let data =
+        |len: usize, step: f32| -> Vec<f32> { (0..len).map(|i| (i as f32 * step).sin()).collect() };
+    let (v, w) = (data(n * n, 0.3), data(n * n, 0.5));
+    let packed = PackedInputs::new(&graph);
+    // The per-row matrix changes between the calls.
+    for (rows, step) in [(3, 0.7), (40, 0.7), (40, 0.9), (12, 1.1)] {
+        let (x, p) = (data(rows * n, step), data(n * n, step));
+        let inputs = [
+            batch(&[n], &x, rows, false),
+            batch(&[n, n], &v, rows, true),
+            batch(&[n, n], &w, rows, true),
+            batch(&[n, n], &p, rows, true),
+        ];
+        let types: Vec<_> = inputs.iter().map(|b| b.descriptor.clone()).collect();
+        let resolved = graph.resolve(&types).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut out = vec![f32::NAN; rows * n];
+                    let outputs = &mut [TensorBatchOutput {
+                        descriptor: resolved.output_descriptors()[0].clone(),
+                        data: MutableBufferView::from_slice(&mut out),
+                        rows,
+                    }];
+                    execute_packed(&resolved, &inputs, &[], outputs, None, &packed).unwrap();
+                    assert_eq!(out, run::<f32>(&graph, &inputs, rows).unwrap());
+                });
+            }
+        });
+    }
 }

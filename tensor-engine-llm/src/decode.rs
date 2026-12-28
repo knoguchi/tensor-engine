@@ -1,0 +1,586 @@
+//! One fixed-buffer CUDA Graph per stable KV allocation. Capture never
+//! modifies the runtime cache and only borrows fully resident weights.
+use super::super::Cache;
+use super::{Device, Granite, GraphBuffer, Kernels, error};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, DriverError, LaunchConfig,
+    PushKernelArg, sys,
+};
+use std::{collections::HashMap, sync::Arc};
+use tensor_engine_core::TensorError;
+use tensor_engine_runtime::{Device as Backend, DeviceSession};
+
+#[path = "q8.rs"]
+mod q8;
+use q8::Q8Ops;
+pub use q8::{GraniteQ8, Q8Session};
+
+struct Captured {
+    graph: CudaGraph,
+    budget: usize,
+    capacity: usize,
+    input: CudaSlice<u32>,
+    output: CudaSlice<f32>,
+    // Keep all intermediate addresses alive through graph destruction.
+    _scratch: Vec<CudaSlice<f32>>,
+}
+
+pub(in crate::granite) struct Decoder<'a, D: Backend> {
+    captured: Option<Captured>,
+    model: &'a Granite,
+    kernels: Kernels<'a>,
+    gemv: CudaFunction,
+    stream: Arc<CudaStream>,
+    buffer: fn(&D::Buffer) -> &GraphBuffer,
+    pub profiling: bool,
+    pub counts: (usize, usize),
+}
+
+impl<'a> Decoder<'a, Device> {
+    pub fn new(model: &'a Granite, device: &Device, kernels: &Kernels<'a>) -> Option<Self> {
+        let stream = device.graph_stream();
+        // Capture on a private nonblocking stream. A blocking stream would
+        // also restrict legacy-stream launches in unrelated sessions.
+        if !stream.cu_stream().is_null() || stream.context().is_in_multi_stream_mode() {
+            return None;
+        }
+        let context = CudaContext::new(stream.context().ordinal()).ok()?;
+        if context.cu_ctx() != stream.context().cu_ctx() {
+            return None;
+        }
+        // SAFETY: this wrapper of the primary context only owns one stream.
+        // All ordinary session calls and graph launches complete before the
+        // other stream can access weights or KV. No event waits are captured.
+        unsafe { context.disable_event_tracking() };
+        Some(Self {
+            captured: None,
+            model,
+            kernels: kernels.clone(),
+            gemv: device.gemv_kernel().clone(),
+            stream: context.new_stream().ok()?,
+            buffer: |b| b,
+            profiling: false,
+            counts: (0, 0),
+        })
+    }
+}
+
+impl<D: Backend> Decoder<'_, D> {
+    pub fn invalidate(&mut self) {
+        self.captured = None;
+    }
+
+    pub fn ready(&self, budget: usize, position: usize) -> bool {
+        self.captured
+            .as_ref()
+            .is_some_and(|c| c.budget == budget && position < c.capacity)
+    }
+
+    pub fn launch(&mut self, id: u32, cache: &mut Cache) -> Result<u32, TensorError> {
+        let c = self.captured.as_mut().expect("capture before launch");
+        let input = [id, cache.tokens as u32];
+        let mut result = [0f32];
+        let run = self
+            .stream
+            .memcpy_htod(&input[..], &mut c.input)
+            .and_then(|_| c.graph.launch())
+            .and_then(|_| self.stream.memcpy_dtoh(&c.output, &mut result[..]));
+        let finish = self.stream.synchronize();
+        if let Err(e) = run.and(finish) {
+            self.invalidate();
+            return Err(error(e));
+        }
+        cache.tokens += 1;
+        self.counts.1 += 1;
+        Ok(result[0].to_bits())
+    }
+
+    pub fn capture(
+        &mut self,
+        session: &DeviceSession<'_, D>,
+        budget: usize,
+        reserved: usize,
+    ) -> Result<bool, TensorError> {
+        let model = &self.model.model;
+        let weights = std::mem::size_of_val(model.data.as_slice());
+        if self.profiling || session.cached_bytes() != weights {
+            return Ok(false);
+        }
+        let kv = &self.kernels.kv;
+        let e = model.size("embedding");
+        let stride = kv.width * kv.kv_heads;
+        let used = model.size("experts_used");
+        let vocab = self.model.vocab;
+        if !e.is_multiple_of(64) || e > i32::MAX as usize || vocab > u32::MAX as usize {
+            return Ok(false);
+        }
+        let mut bank = HashMap::new();
+        let mut hidden = 0;
+        for (slot, w) in model.weights.iter().enumerate() {
+            let Some(buffer) = session.cached_input(slot) else {
+                return Ok(false);
+            };
+            bank.insert(w.name.as_str(), (self.buffer)(buffer).values());
+            if w.name.ends_with(".ffn_gate_exps.weight") {
+                let [experts, _, h] = w.shape[..] else {
+                    return Ok(false);
+                };
+                if experts > 32 || !h.is_multiple_of(64) || h > u32::MAX as usize {
+                    return Ok(false);
+                }
+                hidden = hidden.max(h);
+            }
+        }
+        // Fixed working set, reused by all layers. Include token, position
+        // and prediction in addition to the scratch arrays.
+        let sizes = [
+            e,
+            e,
+            e,
+            stride,
+            stride,
+            e,
+            e,
+            e,
+            32,
+            used,
+            used,
+            used * hidden,
+            used * e,
+            vocab,
+            kv.width + 1,
+        ];
+        if (sizes.iter().sum::<usize>() + 3) * 4 > (budget - reserved).saturating_sub(weights) {
+            return Ok(false);
+        }
+        self.capture_bank(&bank, budget, &sizes, None)
+    }
+
+    fn capture_bank<T: cudarc::driver::DeviceRepr>(
+        &mut self,
+        bank: &HashMap<&str, &CudaSlice<T>>,
+        budget: usize,
+        sizes: &[usize],
+        q8: Option<&Q8Ops>,
+    ) -> Result<bool, TensorError> {
+        let kv = &self.kernels.kv;
+        let stream = &self.stream;
+        let input = stream.alloc_zeros::<u32>(2).map_err(error)?;
+        let mut output = stream.alloc_zeros::<f32>(1).map_err(error)?;
+        let mut scratch = sizes
+            .iter()
+            .copied()
+            .map(|n| stream.alloc_zeros::<f32>(n))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        let mut state = kv.state.borrow_mut();
+        let capacity = state.capacity;
+        let data = state.data.as_mut().expect("resident cache");
+        stream.synchronize().map_err(error)?;
+        if stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        // Always leave capture mode before propagating a submission error.
+        let recorded = self.record(bank, data, &input, &mut output, &mut scratch, q8);
+        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        recorded.map_err(error)?;
+        let Some(graph) = graph.map_err(error)? else {
+            return Ok(false);
+        };
+        self.captured = Some(Captured {
+            graph,
+            budget,
+            capacity,
+            input,
+            output,
+            _scratch: scratch,
+        });
+        self.counts.0 += 1;
+        Ok(true)
+    }
+
+    fn record<T: cudarc::driver::DeviceRepr>(
+        &self,
+        weights: &HashMap<&str, &CudaSlice<T>>,
+        data: &mut CudaSlice<f32>,
+        input: &CudaSlice<u32>,
+        output: &mut CudaSlice<f32>,
+        scratch: &mut [CudaSlice<f32>],
+        q8: Option<&Q8Ops>,
+    ) -> Result<(), DriverError> {
+        let [
+            x,
+            norm,
+            q,
+            k,
+            v,
+            mixed,
+            proj,
+            residual,
+            router,
+            ids,
+            shares,
+            hidden,
+            down,
+            logits,
+            table,
+            extra @ ..,
+        ] = scratch
+        else {
+            unreachable!()
+        };
+        let f = &self.kernels;
+        let kv = &f.kv;
+        let m = &self.model.model;
+        let e = m.size("embedding") as u32;
+        let vocab = self.model.vocab as u32;
+        let used = m.size("experts_used") as u32;
+        let width = kv.width as u32;
+        let half = width / 2;
+        let heads = kv.heads as u32;
+        let groups = kv.kv_heads as u32;
+        let stride = groups * width;
+        let rows = (input.len() - 1) as u32;
+        let count = rows * e;
+        let pairs = rows * stride / 2;
+        let angles = rows * half;
+        let plane = data.len() / (2 * m.size("layers"));
+        let plane_arg = plane as u64;
+        let epsilon = m.parameter("rms_epsilon") as f32;
+        let scale = m.parameter("residual_scale") as f32;
+        let factor = m.parameter("embedding_scale") as f32;
+        let embedding = weights["token_embd.weight"];
+        let block = |x, y, threads, warps| LaunchConfig {
+            grid_dim: (x, y, 1),
+            block_dim: (threads, warps, 1),
+            shared_mem_bytes: 0,
+        };
+        let flat = |n: u32| block(n.div_ceil(256), 1, 256, 1);
+        // SAFETY: Model::validate checks each matrix and router shape.
+        // capture checks tile divisibility and allocates full-width scratch.
+        // The caller bounds the token and position before every launch.
+        // All pointers remain pinned until invalidate, before any placement
+        // change. No operation outside this stream uses them during replay.
+        macro_rules! launch {
+            ($fun:expr,$cfg:expr,$($arg:expr),+) => {{
+                let mut l = self.stream.launch_builder(&$fun);
+                $(l.arg($arg);)+
+                let cfg = $cfg;
+                // SAFETY: argument sizes and lifetimes follow the invariants above.
+                unsafe { l.launch(cfg) }?;
+            }};
+        }
+        let tile = |x, y, z| LaunchConfig {
+            grid_dim: (x, y, z),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
+        let quantized = q8.and_then(|ops| ops.quantize.as_ref());
+        let (extra, packed) = extra.split_at_mut(extra.len() - usize::from(quantized.is_some()));
+        // Reuse one packed activation across projections with identical inputs.
+        macro_rules! activation {
+            ($dst:ident,$src:ident,$count:expr,$width:expr) => {
+                let $dst = if let Some(ops) = quantized {
+                    let len = $count;
+                    launch!(ops.pack, flat(len), &*$src, &mut packed[0], &len, &$width);
+                    &packed[0]
+                } else {
+                    &*$src
+                };
+            };
+        }
+        macro_rules! normalize {
+            ($dst:ident,$src:expr,$weight:expr,$rows:expr) => {
+                let cfg = block($rows, 1, 256, 1);
+                let $dst = if let Some(ops) = quantized {
+                    launch!(
+                        ops.rms,
+                        cfg,
+                        $src,
+                        $weight,
+                        &mut *norm,
+                        &e,
+                        &epsilon,
+                        &mut packed[0]
+                    );
+                    &packed[0]
+                } else {
+                    launch!(f.rms, cfg, $src, $weight, &mut *norm, &e, &epsilon);
+                    &*norm
+                };
+            };
+        }
+        let warps = if quantized.is_none() { 8 } else { 4 };
+        macro_rules! gemv {
+            ($batch:expr,$a:ident,$b:expr,$out:ident,$k:expr,$n:expr) => {
+                if let Some(ops) = q8 {
+                    if $batch == 1 {
+                        launch!(
+                            ops.vector,
+                            block($n.div_ceil(warps), 1, 32, warps),
+                            &*$a,
+                            $b,
+                            &mut *$out,
+                            &$k,
+                            &$n
+                        );
+                    } else {
+                        launch!(
+                            ops.matrix,
+                            tile($n.div_ceil(32), 1, rows.div_ceil(32)),
+                            &*$a,
+                            $b,
+                            &0u64,
+                            &mut *$out,
+                            &rows,
+                            &1u32,
+                            &$k,
+                            &$n
+                        );
+                    }
+                } else {
+                    launch!(
+                        self.gemv,
+                        block($n.div_ceil(32), 1, 32, 8),
+                        &*$a,
+                        $b,
+                        &mut *$out,
+                        &$k,
+                        &$n
+                    );
+                }
+            };
+        }
+        launch!(
+            f.embed,
+            flat(count),
+            embedding,
+            input,
+            &mut *x,
+            &count,
+            &e,
+            &vocab,
+            &factor
+        );
+        launch!(
+            f.rotary,
+            flat(angles),
+            input,
+            &mut *table,
+            &0u32,
+            &angles,
+            &half,
+            &kv.base
+        );
+        for layer in 0..m.size("layers") {
+            let w = |kind: &str| weights[format!("blk.{layer}.{kind}.weight").as_str()];
+            normalize!(attn, &*x, w("attn_norm"), rows);
+            if let Some(ops) = quantized.filter(|_| rows == 1) {
+                // Both widths are multiples of 64, so every warp has a column.
+                launch!(
+                    ops.qkv,
+                    block((e + 2 * stride) / warps, 1, 32, warps),
+                    attn,
+                    w("attn_q"),
+                    w("attn_k"),
+                    w("attn_v"),
+                    &mut *q,
+                    &mut *k,
+                    &mut *v,
+                    &e,
+                    &stride
+                );
+            } else {
+                gemv!(rows, attn, w("attn_q"), q, e, e);
+                gemv!(rows, attn, w("attn_k"), k, e, stride);
+                gemv!(rows, attn, w("attn_v"), v, e, stride);
+            }
+            let offset = layer * 2 * plane;
+            let mut cache = data.slice_mut(offset..offset + 2 * plane);
+            launch!(
+                f.append,
+                flat(pairs),
+                &*k,
+                &*v,
+                &*table,
+                &mut cache,
+                &pairs,
+                &stride,
+                &width,
+                &plane_arg
+            );
+            let cache = cache.as_view();
+            launch!(
+                f.attention,
+                block(rows * heads, 1, 256, 1),
+                &*q,
+                &*table,
+                &cache,
+                &mut *mixed,
+                &heads,
+                &groups,
+                &width,
+                &plane_arg,
+                &kv.scale
+            );
+            activation!(context, mixed, count, e);
+            gemv!(rows, context, w("attn_output"), proj, e, e);
+            launch!(
+                f.residual,
+                flat(count),
+                &*x,
+                &*proj,
+                &mut *residual,
+                &count,
+                &scale
+            );
+            normalize!(ffn, &*residual, w("ffn_norm"), rows);
+            let (experts, h) = if let Some(ops) = q8 {
+                let (experts, h) = ops.dims[layer];
+                launch!(
+                    ops.router,
+                    block(rows, 1, 32, 8),
+                    &*norm,
+                    w("ffn_gate_inp"),
+                    &mut *router,
+                    &e,
+                    &experts
+                );
+                (experts, h)
+            } else {
+                let experts = (w("ffn_gate_inp").len() / e as usize) as u32;
+                let h = (w("ffn_gate_exps").len() / experts as usize / e as usize) as u32;
+                gemv!(rows, norm, w("ffn_gate_inp"), router, e, experts);
+                (experts, h)
+            };
+            launch!(
+                f.route_topk,
+                block(rows, 1, 32, 1),
+                &*router,
+                &mut *ids,
+                &experts,
+                &used
+            );
+            launch!(
+                f.route_weights,
+                block(rows, 1, 32, 1),
+                &*router,
+                &*ids,
+                &mut *shares,
+                &experts,
+                &used
+            );
+
+            if rows > 1 {
+                let ops = q8.expect("multi-row Q8");
+                let gate = &mut *hidden;
+                let [up, rest @ ..] = extra else {
+                    unreachable!()
+                };
+                let routes = rows * used;
+                let chunks = routes.div_ceil(1024);
+                if let Some(q) = quantized {
+                    launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
+                }
+                let cfg = |cols: u32| {
+                    if quantized.is_some() {
+                        tile(cols / 64, 32 + experts, chunks)
+                    } else {
+                        tile(cols / 64 * 4, experts, chunks)
+                    }
+                };
+                launch!(
+                    ops.matrix,
+                    cfg(h),
+                    ffn,
+                    w("ffn_gate_exps"),
+                    &*ids,
+                    &mut *gate,
+                    &routes,
+                    &used,
+                    &e,
+                    &h
+                );
+                launch!(
+                    ops.matrix,
+                    cfg(h),
+                    ffn,
+                    w("ffn_up_exps"),
+                    &*ids,
+                    &mut *up,
+                    &routes,
+                    &used,
+                    &e,
+                    &h
+                );
+                let len = routes * h;
+                let activated = if let Some(q) = quantized {
+                    launch!(q.swiglu, flat(len), &*gate, &*up, &mut packed[0], &len, &h);
+                    &packed[0]
+                } else {
+                    launch!(f.silu, flat(len), &*gate, &*up, &mut rest[0], &len);
+                    &rest[0]
+                };
+                launch!(
+                    ops.matrix,
+                    cfg(e),
+                    activated,
+                    w("ffn_down_exps"),
+                    &*ids,
+                    &mut *down,
+                    &routes,
+                    &1u32,
+                    &h,
+                    &e
+                );
+            } else {
+                let columns = if q8.is_some() { warps } else { 32 };
+                launch!(
+                    f.gate_up,
+                    block(h / columns, used, 32, warps),
+                    ffn,
+                    w("ffn_gate_exps"),
+                    w("ffn_up_exps"),
+                    &*ids,
+                    &mut *hidden,
+                    &experts,
+                    &e,
+                    &h
+                );
+                activation!(activated, hidden, used * h, h);
+                launch!(
+                    f.selected,
+                    block(e / columns, used, 32, warps),
+                    activated,
+                    w("ffn_down_exps"),
+                    &*ids,
+                    &mut *down,
+                    &experts,
+                    &1u32,
+                    &h,
+                    &e
+                );
+            }
+            launch!(
+                f.expert_residual,
+                flat(count),
+                &*residual,
+                &*down,
+                &*shares,
+                &mut *x,
+                &count,
+                &e,
+                &used,
+                &scale
+            );
+        }
+        let last = x.slice((count - e) as usize..);
+        normalize!(last_norm, &last, weights["output_norm.weight"], 1);
+        gemv!(1, last_norm, embedding, logits, e, vocab);
+        launch!(f.token_top1, block(1, 1, 1024, 1), &*logits, output, &vocab);
+        Ok(())
+    }
+}

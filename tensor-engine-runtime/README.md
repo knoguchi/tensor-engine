@@ -4,10 +4,8 @@
 [![docs.rs](https://docs.rs/tensor-engine-runtime/badge.svg)](https://docs.rs/tensor-engine-runtime)
 
 Execute a [resolved graph](https://crates.io/crates/tensor-engine-ir) on a batch
-of rows. The runtime plans temporary storage and calls the
-[CPU kernels](https://crates.io/crates/tensor-engine-cpu).
-
-Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
+of rows. The runtime plans temporary storage and runs operations on the
+CPU or a device supplied by the caller.
 
 Read the [Memory management guide](docs/memory-management.md) or open the [crate documentation](https://docs.rs/tensor-engine-runtime/).
 
@@ -92,8 +90,17 @@ If execution fails, discard all outputs.
 - The memory of intermediate results is reused.
 - Scratch storage is released after each call. State such as a KV cache is an input and an output.
 
-The [Granite example](https://github.com/knoguchi/tensor-engine/blob/main/tensor-engine-runtime/examples/granite/main.rs) runs a complete language model.
+## Device placement
+
+Use `execute_on` with a synchronous `Device` implementation and a device
+memory budget in bytes. The runtime can keep intermediate results on the
+device across consecutive operations and run unsupported operations on
+the CPU. See [memory management](docs/memory-management.md#placement-on-one-device)
+for the placement rules. For repeated batches, use a
+[DeviceSession](docs/memory-management.md#keep-weights-across-calls)
+to keep immutable shared inputs within the same device budget. Use `execute_with` for a matrix accelerator such
+as the CUDA weight cache.
 
 ## License
 
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

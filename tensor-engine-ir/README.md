@@ -7,13 +7,12 @@ Parse a tensor graph, check its types and determine output shapes before allocat
 memory. Use [`tensor-engine-runtime`](https://crates.io/crates/tensor-engine-runtime)
 to evaluate the graph.
 
-Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
-
 Read the [Graph language guide](docs/graph-language.md) or open the [crate documentation](https://docs.rs/tensor-engine-ir/).
 
 ## The graph language
 
-A graph is an S-expression. Here is a linear classifier.
+Write the computation for one row as an S-expression. This classifier
+shares the same weights and bias across all rows.
 
 ```lisp
 (graph
@@ -81,4 +80,4 @@ fn main() -> Result<(), TensorError> {
 
 ## License
 
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

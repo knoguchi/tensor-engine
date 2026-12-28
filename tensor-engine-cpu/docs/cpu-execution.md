@@ -39,7 +39,14 @@ fn main() -> Result<(), TensorError> {
 }
 ```
 
-## Where the two scales go
+## Keep a packed matrix
+
+With 12 left rows or more, `matmul` first copies a floating-point matrix into
+panels. To multiply many batches by one matrix, copy it once with
+`PackedMatrix::new` and pass the copy to `matmul_packed`. The result is the
+same to the last bit. The copy takes about as much memory as the matrix.
+
+## Quantization scales
 
 For `Float32 × Int8` and `Float32 × Q8_0` the public result is `Float32`.
 Inside the kernel, both factors in each product are 8-bit integers.

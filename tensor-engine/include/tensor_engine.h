@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /* Changes whenever a type or function below changes incompatibly. */
-#define TE_ABI_VERSION 1u
+#define TE_ABI_VERSION 2u
 
 /* Values of te_descriptor.dtype. */
 enum {
@@ -72,11 +72,16 @@ typedef struct {
     uint64_t byte_len;
     uint64_t rows;
     uint8_t is_constant;
+    /*
+     * Identity of a constant: 16 bytes, equal only for equal contents, valid
+     * for the call. NULL if none. Only a constant may have one.
+     */
+    const uint8_t *cache_key;
 } te_batch;
 
 /*
  * Caller-allocated space for `rows` tensors. It may be uninitialized and
- * must not overlap an input, a weight or any other output. NULL only if `byte_len` is 0.
+ * must not overlap an input, a shared input or any other output. NULL only if `byte_len` is 0.
  */
 typedef struct {
     te_descriptor descriptor;
@@ -104,9 +109,9 @@ typedef struct {
     te_descriptor descriptor;
     const void *data;
     uint64_t byte_len;
-} te_weight;
+} te_shared;
 
-/* Highest rank of inputs, weights, and outputs of a model. */
+/* Highest rank of inputs, shared inputs, and outputs of a model. */
 #define TE_MAX_RANK 8
 
 /* Output of te_model_execute. The fields are as in te_matmul_result. */
@@ -117,7 +122,7 @@ typedef struct {
     uint64_t byte_len;
 } te_model_result;
 
-/* A graph with its weights. Immutable. */
+/* A graph with its shared inputs. Immutable. */
 typedef struct te_model te_model;
 
 /* NUL-terminated UTF-8, truncated if necessary. */
@@ -127,6 +132,39 @@ typedef struct {
 
 /* Compare with TE_ABI_VERSION before calling anything else. */
 uint32_t te_abi_version(void);
+
+/*
+ * Uses the CUDA device with the given ordinal, from 0, for products with
+ * constant inputs, or the CPU only if `index` is negative. Builds without
+ * CUDA support, and platforms other than Linux, fail. Returns 0 on success.
+ *
+ * Calls that are running are not interrupted. Their products that have not
+ * started yet use the new device.
+ */
+int32_t te_gpu_set_device(int32_t index, te_error *error);
+
+/*
+ * Like te_gpu_set_device, but the products with constant inputs run on
+ * `cu_stream`, a CUstream of the primary context of the device `index`, which
+ * the caller owns. Work queued on the stream before a product runs before it,
+ * in stream order. The stream must stay valid until the device is replaced by
+ * another call to te_gpu_set_device or te_gpu_set_stream, or until the process
+ * exits. A negative `index` is an error here: use te_gpu_set_device with -1 to
+ * return to the CPU. Returns 0 on success.
+ *
+ * Calls that are running are not interrupted. Their products that have not
+ * started yet use the new device.
+ */
+int32_t te_gpu_set_stream(int32_t index, void *cu_stream, te_error *error);
+
+/*
+ * Drops the device copy of the constant with the 16-byte `identity`, so that
+ * the device memory of it is freed. Later products with the identity upload
+ * the constant again, so the identity must not be used after this call.
+ * Without a device, or when the device keeps no copy of it, this does
+ * nothing. Returns 0 on success.
+ */
+int32_t te_forget_constant(const uint8_t *identity, te_error *error);
 
 /*
  * Determines the output of te_matmul from the input types, without data.
@@ -161,23 +199,28 @@ int32_t te_matmul(const te_batch *lhs,
  * Prepares a graph for execution.
  *
  * `graph` is a UTF-8 S-expression of `graph_len` bytes, without a terminator.
- * Bind weights to shared inputs in declaration order. The graph language
+ * Bind shared inputs to shared inputs in declaration order. The graph language
  * guide ships with tensor-engine-ir.
  *
- * The weights are not copied. Their `data` must stay valid and unmodified
+ * The call does not copy the shared inputs. Their `data` must stay valid and unmodified
  * until te_model_release. Nothing else is kept after the call.
+ *
+ * The first products on the CPU with 12 rows or more keep a rearranged copy of
+ * their TE_FLOAT32 and TE_FLOAT64 matrices, which makes the next ones faster.
+ * A model can thus take as much memory as its shared inputs, until it is
+ * released.
  *
  * Returns TE_OK, or another code on failure. `*model` is then unwritten.
  * `error` is used as in te_matmul, here and in the functions below.
  */
 int32_t te_model_load(const char *graph,
                       uint64_t graph_len,
-                      const te_weight *weights,
-                      uint64_t weight_count,
+                      const te_shared *shared_inputs,
+                      uint64_t shared_count,
                       te_model **model,
                       te_error *error);
 
-/* Number of inputs of a model, without its weights. */
+/* Number of inputs of a model, without its shared inputs. */
 uint64_t te_model_input_count(const te_model *model);
 
 uint64_t te_model_output_count(const te_model *model);

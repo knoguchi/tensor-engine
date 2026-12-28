@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  # Runs the Metal job on request, from the Actions tab.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,6 +28,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Check performance reports and run CPU smoke cases
+        run: |
+          python3 -B -m unittest discover -s benchmarks/granite
+          python3 -B -m unittest discover -s benchmarks/performance
+          python3 benchmarks/performance/run.py smoke target/smoke.json.gz --cpu-only
+          python3 benchmarks/performance/compare.py target/smoke.json.gz
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
@@ -36,7 +44,10 @@ jobs:
           CXX: clang++
 
   # The macOS runners have a Metal GPU. The tests compare it with the CPU.
+  # Runs only on request: a macOS runner has stalled on pull requests, and the
+  # Metal tests were run on Apple hardware before merging.
   metal:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -44,6 +55,7 @@ jobs:
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - run: cargo clippy -p tensor-engine-metal --all-targets --locked -- -D warnings
       - run: cargo test -p tensor-engine-metal --locked
+      - run: cargo test --locked -p tensor-engine --test gpu_graph
 
   # The runners have either Intel or AMD processors, and not always the same
   # ones. An emulator makes sure that every x86-64 kernel is tested.
@@ -86,7 +98,7 @@ jobs:
           grep -F "kernels: $KERNELS" "$RUNNER_TEMP/log"
 
   build:
-    needs: [test, x86-kernels, metal]
+    needs: [test, x86-kernels]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

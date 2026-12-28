@@ -3,10 +3,8 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine-cuda.svg)](https://crates.io/crates/tensor-engine-cuda)
 [![docs.rs](https://docs.rs/tensor-engine-cuda/badge.svg)](https://docs.rs/tensor-engine-cuda)
 
-Multiply batches of `Float32` vectors and matrices on an NVIDIA GPU with CUDA. Only Linux
-has this backend. On other systems the crate compiles to nothing.
-
-Part of [Tensor Engine](https://github.com/knoguchi/tensor-engine), a tensor library that runs inside databases.
+Run matrix products and graph operations on an NVIDIA GPU on Linux.
+This crate exposes its device API only on that platform.
 
 Read the [crate documentation](https://docs.rs/tensor-engine-cuda/) for the API.
 
@@ -53,16 +51,53 @@ fn main() -> Result<(), TensorError> {
 }
 ```
 
-## Behavior
+## Device memory
 
-- The CUDA driver and NVRTC are loaded when `Device::new` runs. The crate builds without the CUDA toolkit,
-  and `Device::new` fails with `Internal` when no driver or GPU is present.
-- The kernel is compiled at run time with NVRTC for the device's architecture.
-- The weight matrix stays in device memory until the `DeviceMatrix` is dropped. Each call copies the left
-  operand to the device, waits for the stream and copies the result back.
-- Results match `tensor_engine_cpu::matmul` up to the rounding error of the sum.
-- Only `Float32` is supported. Other operators run on the CPU.
+Keep the `DeviceMatrix` alive to reuse its weights. Each `Device::matmul`
+call uploads the left operand, waits for the GPU and returns the result to
+host memory. Floating-point sums can differ slightly from CPU results.
+
+Use `Float32` with `Float32`, `Int8` or `Q8_0` weights, or `Float64` with
+`Float64` weights. The build script compiles kernels to PTX. Set `NVCC`
+if nvcc is outside `PATH` and `/usr/local/cuda/bin`. A build without nvcc
+can run CPU tests, but opening a device requires embedded PTX and a working
+CUDA driver.
+
+## Dense F32 products
+
+Direct calls and graph execution share the same dispatch for a left
+operand with K features and a shared K × N weight matrix.
+
+- One output row uses `GEMV`. Each block produces up to 32 adjacent
+  columns, splitting the reduction across eight warps. Each warp loads
+  eight weights ahead of the dependent FMAs, then handles any tail in
+  the same reduction order.
+- Multiple rows use `cuBLAS_SGEMM` when every row is stored and the
+  dimensions fit the cuBLAS integer interface. The device reuses one
+  handle on its stream with pedantic F32 math and zero workspace.
+  Swapping the operand order gives the column-major product of the
+  transposed views without copying the matrices.
+- Repeated left rows and unsupported dimensions use the original
+  `MatMul` kernel. The same fallback applies if cuBLAS is unavailable
+  during initialization. An error during SGEMM propagates to the caller.
+
+Make `libcublas.so` discoverable by the dynamic loader before opening
+the device. Check `Device::has_cublas()` to confirm initialization.
+A graph profile reports the implementation in `OpProfile::kernel`.
+The logical device budget excludes CUDA context and library overhead.
+Selected matrix banks, quantized weights and F64 keep separate paths.
+
+## Graph execution
+
+Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
+manages separate buffers for each call. See the [backend guide](https://knoguchi.github.io/tensor-engine/docs/backends.html)
+for supported graph operations and hardware tests.
+
+Unprofiled graph computations share one ordered stream. CUDA synchronizes
+at host transfers, checked selection status reads and session completion.
+Dense graph kernels overwrite their full output, so allocation skips the
+initial zero fill. Profiling still waits after each operation.
 
 ## License
 
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

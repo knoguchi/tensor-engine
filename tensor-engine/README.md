@@ -3,9 +3,9 @@
 [![crates.io](https://img.shields.io/crates/v/tensor-engine.svg)](https://crates.io/crates/tensor-engine)
 [![docs.rs](https://docs.rs/tensor-engine/badge.svg)](https://docs.rs/tensor-engine)
 
-Link a Rust static library from C or C++ to multiply matrices or execute a graph
-over a batch of rows. The caller owns column buffers. A loaded model borrows
-immutable weights until release. Each call runs synchronously and returns any
+Link `libtensor_engine.a` from C or C++ to multiply matrices or run a graph
+over a batch of rows. The caller owns the buffers. A loaded model borrows
+immutable shared inputs until release. Each call runs synchronously and returns any
 updated state, such as a KV cache, in its outputs.
 
 Read the [C API guide](docs/c-api.md) or open the [crate documentation](https://docs.rs/tensor-engine/).
@@ -13,13 +13,13 @@ Read the [C API guide](docs/c-api.md) or open the [crate documentation](https://
 ## Build
 
 ```bash
-git clone https://github.com/knoguchi/tensor-engine
+git clone --branch develop https://github.com/knoguchi/tensor-engine
 cd tensor-engine
 cargo build --release -p tensor-engine
 ```
 
 This makes the static library `target/release/libtensor_engine.a`. The header is
-[`tensor-engine/include/tensor_engine.h`](https://github.com/knoguchi/tensor-engine/blob/main/tensor-engine/include/tensor_engine.h).
+[`tensor-engine/include/tensor_engine.h`](https://github.com/knoguchi/tensor-engine/blob/develop/tensor-engine/include/tensor_engine.h).
 
 To expose the C functions through an existing Rust library, add the dependency and re-export the API.
 
@@ -57,7 +57,7 @@ int main(void) {
     const uint64_t weights_shape[] = {3, 2}, bias_shape[] = {2}, features_shape[] = {3};
     te_error error;
 
-    const te_weight shared[] = {
+    const te_shared shared[] = {
         {{TE_FLOAT32, 2, weights_shape}, weights, sizeof weights},
         {{TE_FLOAT32, 1, bias_shape}, bias, sizeof bias},
     };
@@ -79,7 +79,7 @@ int main(void) {
         return 1;
     }
     if (code == TE_OK) {
-        const te_batch input = {input_type, features, sizeof features, 2, 0};
+        const te_batch input = {input_type, features, sizeof features, 2, 0, NULL};
         const te_batch_output output = {{type.dtype, type.rank, type.shape}, result, sizeof result, 2};
         code = te_model_execute(model, &input, 1, &output, 1, &error);
     }
@@ -106,17 +106,19 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 
 ## Functions
 
-| function | what it does |
+| Function | Purpose |
 |---|---|
 | `te_abi_version` | returns the version of the ABI, to compare with `TE_ABI_VERSION` |
 | `te_matmul_resolve` | returns the type and size of a product |
-| `te_matmul` | multiplies |
-| `te_model_load` | prepares a graph, with weights that stay in the caller's memory |
+| `te_matmul` | writes a matrix product to the output buffer |
+| `te_model_load` | prepares a graph, with shared inputs that stay in the caller's memory |
 | `te_model_input_count`, `te_model_output_count` | return the number of inputs and outputs |
 | `te_model_input_dtype`, `te_model_output_dtype` | return their element types |
 | `te_model_resolve` | returns the types and sizes of the outputs |
 | `te_model_execute` | computes the outputs |
 | `te_model_release` | frees the model |
+| `te_gpu_set_device` | selects the CUDA device for products with shared inputs, or the CPU with a negative index |
+| `te_gpu_set_stream` | like `te_gpu_set_device`, but runs those products on a CUDA stream the caller owns |
 
 Load, resolve and execute return `TE_OK` or an error code and accept an optional `te_error`.
 The version, count and dtype accessors return values directly.
@@ -127,7 +129,7 @@ The language of the graphs is described in [`tensor-engine-ir`](https://crates.i
 
 Rust programs can use the crates below directly, without the C ABI:
 
-| crate | contents |
+| Crate | Purpose |
 |---|---|
 | [`tensor-engine-core`](https://crates.io/crates/tensor-engine-core) | element types, shapes, batches of rows |
 | [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir) | the graph and its text format |
@@ -136,4 +138,4 @@ Rust programs can use the crates below directly, without the C ABI:
 
 ## License
 
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/main/LICENSE)
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

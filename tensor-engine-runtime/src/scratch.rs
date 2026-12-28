@@ -2,7 +2,7 @@ use tensor_engine_core::{BufferView, ErrorCode, MutableBufferView, TensorError};
 
 /// Fully initialized memory that holds an intermediate result.
 pub(crate) struct Scratch {
-    /// Always has length 0; only the capacity is used. `u64` gives an
+    /// Stored with length 0; only the capacity is used. `u64` gives an
     /// alignment that suits every dtype.
     memory: Vec<u64>,
     byte_len: usize,
@@ -54,6 +54,15 @@ impl Scratch {
         byte_len: usize,
         write: impl FnOnce(MutableBufferView<'_>) -> Result<(), TensorError>,
     ) -> Result<Self, TensorError> {
+        let mut memory = Self::allocate(pool, byte_len)?;
+        // SAFETY: the reserved capacity covers `byte_len` bytes in one
+        // allocation, which fits in `isize`. `memory` is not touched while
+        // the view exists.
+        write(unsafe { MutableBufferView::from_raw_parts(memory.as_mut_ptr().cast(), byte_len) })?;
+        Ok(Self { memory, byte_len })
+    }
+
+    fn allocate(pool: &mut Pool, byte_len: usize) -> Result<Vec<u64>, TensorError> {
         let len = byte_len.div_ceil(size_of::<u64>());
         let mut memory = pool.take(len).unwrap_or_default();
         memory.try_reserve_exact(len).map_err(|error| {
@@ -62,16 +71,28 @@ impl Scratch {
                 format!("cannot allocate {byte_len} bytes: {error}"),
             )
         })?;
-        // SAFETY: the reserved capacity covers `byte_len` bytes in one
-        // allocation, which fits in `isize`. `memory` is not touched while
-        // the view exists.
-        write(unsafe { MutableBufferView::from_raw_parts(memory.as_mut_ptr().cast(), byte_len) })?;
+        Ok(memory)
+    }
+
+    /// A safe external device implementation can leave bytes unwritten.
+    /// Initialize them before passing out a mutable byte slice.
+    pub(crate) fn download(
+        pool: &mut Pool,
+        byte_len: usize,
+        copy: impl FnOnce(&mut [u8]) -> Result<(), TensorError>,
+    ) -> Result<Self, TensorError> {
+        let mut memory = Self::allocate(pool, byte_len)?;
+        memory.resize(byte_len.div_ceil(size_of::<u64>()), 0);
+        // SAFETY: the initialized u64s cover the slice, all bit patterns are
+        // valid and no other view is used while the callback runs.
+        copy(unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), byte_len) })?;
+        memory.clear();
         Ok(Self { memory, byte_len })
     }
 
     pub(crate) fn view(&self) -> BufferView<'_> {
-        // SAFETY: `compute` returned this value, so `write` succeeded and
-        // initialized all `byte_len` bytes. They are not modified again, and
+        // SAFETY: both constructors initialize all `byte_len` bytes
+        // before returning. They are not modified again, and
         // the result borrows `self`, which owns them.
         unsafe { BufferView::from_raw_parts(self.memory.as_ptr().cast(), self.byte_len) }
     }

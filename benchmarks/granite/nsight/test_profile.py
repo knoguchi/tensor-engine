@@ -1,0 +1,43 @@
+import csv
+import gzip
+from pathlib import Path
+import unittest
+
+from extract import group
+from report import steps
+
+PROFILE = Path(__file__).resolve().parents[2] / "performance/history/granite-pr19"
+
+
+class ProfileTest(unittest.TestCase):
+    def test_assignments(self):
+        self.assertEqual(group("q81_matrix", 8, 64, None), "expert")
+        self.assertEqual(group("q81_matrix", 16, 1, None), "dense")
+        self.assertEqual(group("Kernel2", 2, 1, ("splitKreduce_kernel",)), "router")
+        self.assertEqual(group("Kernel2", 2, 1, ("cpy_scalar",)), "attention")
+        self.assertEqual(group("quantize_q8_1", 4, 1, ("mul_mat_vec_q", 512, 8)), "expert")
+        self.assertEqual(group("quantize_q8_1", 4, 1, ("mul_mat_vec_q", 512, 1)), "norm_pack")
+
+    def test_timeline(self):
+        data = steps(PROFILE)
+        self.assertEqual(len(data), 258)
+        for (backend, step), row in data.items():
+            self.assertGreaterEqual(row["outside"], 0)
+            self.assertGreater(row["busy"], 0)
+            calls = {"engine": (461, 365), "llama": (892, 655)}
+            self.assertEqual(row["calls"], calls[backend][int(step > 0)])
+            for category in ("attention", "router", "expert", "dense", "norm_pack"):
+                self.assertGreater(row[category], 0)
+
+    def test_counters(self):
+        with gzip.open(PROFILE / "counters.csv.gz", "rt") as f:
+            reader = csv.DictReader(f)
+            self.assertEqual(next(reader)["backend"], "units")
+            rows = list(reader)
+        for backend, expected in (("engine", (20, 18)), ("llama", (36, 21))):
+            for phase, count in zip(("prefill", "decode64"), expected):
+                for cache in ("all", "none"):
+                    selected = [r for r in rows if (r["backend"], r["phase"], r["cache"])
+                                == (backend, phase, cache)]
+                    self.assertEqual(len(selected), count)
+                    self.assertTrue(all(int(r["gpu__time_duration.sum"]) > 0 for r in selected))

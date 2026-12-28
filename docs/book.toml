@@ -1,0 +1,19 @@
+[book]
+title = "Tensor Engine"
+description = "A guide to batched tensor computation in Rust, C and C++ on CPU, CUDA and Metal."
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
+[output.html]
+additional-js = ["mermaid.min.js", "mermaid-init.js"]
+git-repository-url = "https://github.com/knoguchi/tensor-engine"
+site-url = "/tensor-engine/"
+
+[output.html.playground]
+runnable = false

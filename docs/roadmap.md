@@ -1,42 +1,35 @@
 # Roadmap
 
-The current engine runs on one CPU thread per call and operates on dense host
-memory. The following experiments have no scheduled release. The
-[architecture](architecture.md) describes what works today.
+The [backend guide](backends.md) describes current support. These experiments
+have no scheduled release.
 
-## GPU execution
+## Measure device placement
 
-[`tensor-engine-cuda`](../tensor-engine-cuda/README.md) runs the same direct
-`Float32` matrix product on an NVIDIA GPU on Linux, with weights kept on the
-device. It does not yet run graphs. Each call still copies inputs and results.
+The runtime already moves live tensors between host memory and one GPU.
+The [CUDA budget sweep](../benchmarks/cuda-budget/README.md) measures
+when those transfers cost more than the computation they enable. Extend
+that baseline to additional graphs and backends.
 
-[`tensor-engine-metal`](../tensor-engine-metal/README.md) runs a direct
-`Float32` matrix product on the default Metal device, with weights kept on
-the device. It does not yet run graphs, and each call still copies inputs and
-results. The next steps are below.
+- Run the same graph with a zero budget, a budget that forces eviction and
+  a budget large enough to keep every intermediate on the GPU.
+- Record peak bytes, transfer counts, time spent waiting and total latency.
+  Vary the batch size independently of the weight matrix.
+- Check shapes, output order, rounding error and non-finite values against
+  CPU execution before comparing speed.
 
-Start with one graph and one device. Keep weights on the device across calls
-and measure the cost of bringing inputs in and results back to the host.
+The [weight residency benchmark](../benchmarks/cuda-budget/README.md#weight-residency)
+measures keyed shared inputs across batches. Next, compare eviction policies
+when several active models compete for the same device.
 
-- Compare a single matrix multiplication, a batch of rows and one token of
-  autoregressive decoding. Report transfer and synchronization time separately.
-- Compare results against the CPU backend, including shapes, output order,
-  quantization error and non-finite values.
-- Decide how an adapter will describe device memory and signal completion
-  before it reuses a buffer. A host pointer currently denotes CPU-accessible memory.
+## Test model-specific optimizations
 
-## Distributed attention
+Use the [Granite comparison](../benchmarks/granite/README.md) to identify
+expensive sequences of operations. Prototype fused kernels in
+[tensor-engine-llm](../tensor-engine-llm/README.md). Keep the graph built
+from generic operations as a reference for correctness. Report prompt
+processing and single-token decoding separately.
 
-Split the key and value matrices across machines and measure how much work
-each machine can do locally for one new token. Weights remain fixed while the KV
-cache grows, so vary context length independently of model size.
-
-- Compare the distributed result with attention over the full cache. Check
-  normalization across partitions, including uneven and fully masked partitions.
-- Record bytes exchanged per token, peak memory per machine and end-to-end
-  latency. Compare with one machine at the same precision.
-- Decide which component owns each partition and what happens when a query
-  is cancelled or retried.
-
-These experiments will inform the backend and memory interfaces. Applications
-can keep using the current synchronous CPU API while those questions are open.
+For distributed attention, compare a partitioned key-value cache with a
+single cache at the same precision. Test uneven and fully masked partitions.
+Track bytes exchanged per token, peak memory and latency as context grows.
+Define who releases partitions after cancellation or a retry.

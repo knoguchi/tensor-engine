@@ -1,0 +1,24 @@
+# Not part of the main workspace, so that it adds nothing to its builds.
+[workspace]
+
+[package]
+name = "scaling"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# The GPU benchmark. Building it needs nvcc.
+cuda = ["dep:tensor-engine-cuda"]
+
+[dependencies]
+tensor-engine = { path = "../../tensor-engine" }
+tensor-engine-core = { path = "../../tensor-engine-core" }
+tensor-engine-cpu = { path = "../../tensor-engine-cpu" }
+tensor-engine-cuda = { path = "../../tensor-engine-cuda", optional = true }
+tensor-engine-ir = { path = "../../tensor-engine-ir" }
+tensor-engine-runtime = { path = "../../tensor-engine-runtime" }
+
+[[bin]]
+name = "gpu_export"
+required-features = ["cuda"]

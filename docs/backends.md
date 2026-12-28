@@ -1,0 +1,104 @@
+# Choosing a backend
+
+Choose the execution API first. A device can support more operand types for
+a single matrix product than for a graph.
+
+| Task | Entry point | What stays on the GPU |
+| --- | --- | --- |
+| Run a CPU graph | `execute` | Nothing |
+| Run consecutive operations on one GPU | `execute_on` | Live tensors within this call, subject to the byte budget |
+| Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
+| Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
+| Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
+
+## Direct matrix products
+
+| Left operand | Right operand | Result | [CPU](../tensor-engine-cpu/README.md) | [CUDA](../tensor-engine-cuda/README.md) (Linux, NVIDIA) | [Metal](../tensor-engine-metal/README.md) (macOS) |
+|---|---|---|:---:|:---:|:---:|
+| `Float32` | `Float32` | `Float32` | yes | yes | yes |
+| `Float32` | `Int8` | `Float32` | yes | yes | yes |
+| `Float32` | `Q8_0` | `Float32` | yes | yes | yes |
+| `Float64` | `Float64` | `Float64` | yes | yes | no |
+| `Int8` | `Int8` | | no | no | no |
+
+| Backend | Operating systems | Hardware | Tested on |
+|---|---|---|---|
+| CPU | Linux, macOS | x86-64 (AVX2, AVX-512, AVX-VNNI) and ARM64 (NEON), others portable | Linux x86-64 and ARM64 in CI, macOS locally |
+| CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda`; compile kernels with nvcc | Linux x86-64, GeForce RTX 4070 Ti SUPER |
+| Metal | macOS | GPU with Metal support | Apple M4 Pro |
+
+## Graph execution
+
+Start with the [Rust classifier](../tensor-engine-runtime/README.md#example).
+Pass a mutable CUDA or Metal device and a byte budget to `execute_on`.
+Both devices accept dense `Float32` scalar constants, vector or matrix
+products with a constant right matrix, and the elementwise operators
+`add`, `mul`, `exp`, `sqrt` and `reciprocal`. An elementwise input may
+repeat a contiguous suffix of the output shape, such as a bias vector.
+
+For example, the classifier can keep the product on the GPU for the bias
+addition. The CPU needs the scores for softmax, so the runtime copies them
+back. Empty tensors, nonzero view offsets and unsupported broadcasts also
+use the CPU. Each operation completes synchronously.
+
+When memory runs low, the runtime can evict a live tensor and upload it
+again on demand. If an operation cannot fit, the CPU runs it. A failed
+transfer or kernel ends the call. See the [placement rules](../tensor-engine-runtime/docs/memory-management.md#placement-on-one-device)
+for budget accounting and eviction order. The [CUDA benchmark](../benchmarks/cuda-budget/README.md)
+measures the transfer cost of evicting a live tensor.
+
+### Dense matrix products on CUDA
+
+The [CUDA backend](../tensor-engine-cuda/README.md#dense-f32-products)
+uses GEMV for a single F32 output row and cuBLAS SGEMM for eligible
+multi-row products. The shape selects the implementation. For example,
+the last-token vocabulary projection uses GEMV even during prefill.
+See the [Granite comparison](../benchmarks/granite/README.md#dense-cuda-products)
+for measured operation counts and throughput.
+
+### Selected matrix products on CUDA
+
+For a rank-three shared Float32 bank, CUDA can multiply a vector by each
+matrix selected along axis zero. The supported layout has one logical row,
+indices `[T, S]` of type `UInt32`, left input `[T, 1, 1, K]` or
+`[T, S, 1, K]`, bank `[E, K, N]` and output `[T, S, 1, N]`. T × S must
+fit in 65,535. Inputs must have zero offset. The gathered tensor must
+only feed eligible products.
+
+The kernel reads the selected weights directly. Budget for the **entire**
+bank, left input, indices, output and a four-byte error flag. Invalid indices
+fail the call. Unsupported layouts, Metal and insufficient budgets use the
+CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selected-expert-products).
+
+### Granite CUDA fusion
+
+The [LLM crate](../tensor-engine-llm/README.md#run-with-a-device-budget)
+registers its own kernels for normalization, rotation, activation,
+residual addition, [attention with a resident KV cache](../tensor-engine-llm/README.md#resident-kv-and-cuda-attention),
+[routing and token selection](../tensor-engine-llm/README.md#cuda-routing-and-token-selection),
+[grouped expert products](../tensor-engine-llm/README.md#grouped-expert-products)
+and [expert weighting](../tensor-engine-llm/README.md#expert-weighting-and-residual-addition). The [runtime](../tensor-engine-runtime/docs/memory-management.md#register-fused-device-kernels)
+checks replacement storage and schedules any remaining operations.
+A fully resident Granite session can reuse a
+[CUDA Graph for single-token decode](../tensor-engine-llm/README.md#cuda-graphs-for-decode).
+The portable IR and serialized model stay unchanged.
+
+## C and C++ callers
+
+Build with `cargo build --release -p tensor-engine --features cuda` on Linux.
+The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) selects the CUDA
+matrix accelerator. Other operations stay on the CPU. Use Rust for
+whole-graph placement or Metal.
+
+## Check a device
+
+The [hardware test](../tensor-engine/tests/gpu_graph.rs) compares results
+with the CPU and counts transfers. Run the command for your platform.
+
+```bash
+# Linux with CUDA
+cargo test --locked -p tensor-engine --features cuda --test gpu_graph -- --ignored
+
+# macOS with Metal
+cargo test --locked -p tensor-engine --test gpu_graph
+```

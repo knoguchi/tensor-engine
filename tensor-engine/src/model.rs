@@ -7,18 +7,18 @@ use tensor_engine_core::{
     BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph, ValueId};
-use tensor_engine_runtime::execute;
+use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
-    catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output, te_descriptor,
-    te_error,
+    SharedDevice, catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output,
+    te_descriptor, te_error,
 };
 
 pub const TE_MAX_RANK: usize = MAX_RANK;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct te_weight {
+pub struct te_shared {
     pub descriptor: te_descriptor,
     pub data: *const c_void,
     pub byte_len: u64,
@@ -33,24 +33,29 @@ pub struct te_model_result {
     pub byte_len: u64,
 }
 
-/// A graph with its weights.
+/// A graph with its shared inputs.
 #[derive(Debug)]
 pub struct te_model {
     graph: Graph,
     /// Bound to the shared inputs, in order. The lifetime is really that of
     /// the model: the caller of `te_model_load` keeps the data until then.
-    weights: Vec<TensorBatch<'static>>,
+    shared_inputs: Vec<TensorBatch<'static>>,
+    /// Identity of each shared input, generated at load. The shared inputs do not change
+    /// while the model exists, so the cache_key stays valid.
+    cache_keys: Vec<[u8; 16]>,
+    /// Copies of the shared inputs for products on the CPU, made on first use.
+    packed: PackedInputs,
 }
 
 impl te_model {
     fn input_count(&self) -> usize {
-        self.graph.inputs().len() - self.weights.len()
+        self.graph.inputs().len() - self.shared_inputs.len()
     }
 
-    /// Merges weights and inputs into the order of the graph inputs.
+    /// Merges shared inputs and inputs into the order of the graph inputs.
     fn bind<T>(
         &self,
-        weight: impl Fn(&TensorBatch<'static>) -> T,
+        shared_input: impl Fn(usize, &TensorBatch<'static>) -> T,
         inputs: Vec<T>,
     ) -> Result<Vec<T>, TensorError> {
         if inputs.len() != self.input_count() {
@@ -63,13 +68,16 @@ impl te_model {
                 ),
             ));
         }
-        let (mut weights, mut inputs) = (self.weights.iter(), inputs.into_iter());
+        let (mut shared_inputs, mut inputs) =
+            (self.shared_inputs.iter().enumerate(), inputs.into_iter());
         let bound = self
             .graph
             .inputs()
             .iter()
             .filter_map(|&id| match self.graph.cardinality(id) {
-                Cardinality::Shared => weights.next().map(&weight),
+                Cardinality::Shared => shared_inputs
+                    .next()
+                    .map(|(index, shared_batch)| shared_input(index, shared_batch)),
                 Cardinality::PerRow => inputs.next(),
             });
         Ok(bound.collect())
@@ -77,7 +85,7 @@ impl te_model {
 
     fn resolve(&self, inputs: Vec<TensorDescriptor>) -> Result<ResolvedGraph<'_>, TensorError> {
         self.graph
-            .resolve(&self.bind(|weight| weight.descriptor.clone(), inputs)?)
+            .resolve(&self.bind(|_, shared_input| shared_input.descriptor.clone(), inputs)?)
     }
 }
 
@@ -88,7 +96,7 @@ impl te_model {
 /// Each pointer must be null or valid for its type for the whole call:
 ///
 /// - `graph` points to `graph_len` readable bytes.
-/// - `weights` points to `weight_count` values. Each `shape` points to
+/// - `shared_inputs` points to `shared_count` values. Each `shape` points to
 ///   `rank` readable values, and each `data` to `byte_len` initialized
 ///   bytes that nothing modifies until the model is released.
 /// - `model` and `error` point to writable memory, possibly uninitialized,
@@ -97,8 +105,8 @@ impl te_model {
 pub unsafe extern "C" fn te_model_load(
     graph: *const c_char,
     graph_len: u64,
-    weights: *const te_weight,
-    weight_count: u64,
+    shared_inputs: *const te_shared,
+    shared_count: u64,
     model: *mut *mut te_model,
     error: *mut te_error,
 ) -> i32 {
@@ -107,10 +115,10 @@ pub unsafe extern "C" fn te_model_load(
             return Err(null("model"));
         }
         // SAFETY: guaranteed by the caller.
-        let (text, weights) = unsafe {
+        let (text, shared_inputs) = unsafe {
             (
                 array(graph.cast::<u8>(), graph_len, "graph")?,
-                array(weights, weight_count, "weights")?,
+                array(shared_inputs, shared_count, "shared_inputs")?,
             )
         };
         let text = str::from_utf8(text).map_err(|error| {
@@ -118,33 +126,36 @@ pub unsafe extern "C" fn te_model_load(
         })?;
         let graph: Graph = text.parse()?;
 
-        let shared: Vec<_> = graph
+        let declared: Vec<_> = graph
             .inputs()
             .iter()
             .filter(|&&id| graph.cardinality(id) == Cardinality::Shared)
             .collect();
-        if shared.len() != weights.len() {
+        if declared.len() != shared_inputs.len() {
             return Err(TensorError::new(
                 ErrorCode::InputMismatch,
                 format!(
-                    "graph has {} shared inputs, got {} weights",
-                    shared.len(),
-                    weights.len()
+                    "graph declares {} shared inputs, got {}",
+                    declared.len(),
+                    shared_inputs.len()
                 ),
             ));
         }
-        let weights = weights
+        let shared_inputs = shared_inputs
             .iter()
-            .zip(shared)
+            .zip(declared)
             .enumerate()
-            .map(|(index, (weight, &id))| {
+            .map(|(index, (shared_input, &id))| {
                 let batch = TensorBatch {
                     // SAFETY: guaranteed by the caller.
-                    descriptor: unsafe { descriptor(&weight.descriptor)? },
+                    descriptor: unsafe { descriptor(&shared_input.descriptor)? },
                     // SAFETY: the caller guarantees the data until the model
                     // is released, and nothing uses it after that.
                     data: unsafe {
-                        BufferView::from_raw_parts(weight.data.cast(), size(weight.byte_len)?)
+                        BufferView::from_raw_parts(
+                            shared_input.data.cast(),
+                            size(shared_input.byte_len)?,
+                        )
                     },
                     rows: 1,
                     is_constant: true,
@@ -154,17 +165,24 @@ pub unsafe extern "C" fn te_model_load(
                     return Err(TensorError::new(
                         ErrorCode::InputMismatch,
                         format!(
-                            "weight {index} is {:?}, declared as {declared:?}",
+                            "shared_input {index} is {:?}, declared as {declared:?}",
                             batch.descriptor
                         ),
                     ));
                 }
-                batch.check(&format!("weight {index}"))?;
+                batch.check(&format!("shared_input {index}"))?;
                 Ok(batch)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let value = Box::into_raw(Box::new(te_model { graph, weights }));
+        let cache_keys = shared_inputs.iter().map(|_| random_cache_key()).collect();
+        let packed = PackedInputs::new(&graph);
+        let value = Box::into_raw(Box::new(te_model {
+            graph,
+            shared_inputs,
+            cache_keys,
+            packed,
+        }));
         // SAFETY: not null, and guaranteed by the caller to be writable.
         unsafe { model.write(value) };
         Ok(())
@@ -173,7 +191,7 @@ pub unsafe extern "C" fn te_model_load(
     unsafe { report(&outcome, error) }
 }
 
-/// Returns the number of inputs without the weights, or 0 for null.
+/// Returns the number of inputs without the shared inputs, or 0 for null.
 ///
 /// # Safety
 ///
@@ -328,11 +346,17 @@ pub unsafe extern "C" fn te_model_execute(
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
         // SAFETY: guaranteed by the caller.
-        let inputs = unsafe { array(inputs, input_count, "inputs")? }
+        let batches = unsafe { array(inputs, input_count, "inputs")? };
+        let inputs = batches
             .iter()
             // SAFETY: guaranteed by the caller.
             .map(|batch| unsafe { input(batch) })
             .collect::<Result<Vec<_>, _>>()?;
+        let call_cache_keys = batches
+            .iter()
+            // SAFETY: guaranteed by the caller.
+            .map(|batch| unsafe { cache_key(batch) })
+            .collect::<Vec<_>>();
         // SAFETY: guaranteed by the caller.
         let mut outputs = unsafe { array(outputs, output_count, "outputs")? }
             .iter()
@@ -344,11 +368,20 @@ pub unsafe extern "C" fn te_model_execute(
         let resolved = model.resolve(types.collect())?;
         // All outputs have the same number of rows, or `execute` fails.
         let rows = outputs.first().map_or(0, |output| output.rows);
-        let weight = |weight: &TensorBatch<'static>| TensorBatch {
+        let shared_input = |_: usize, shared_input: &TensorBatch<'static>| TensorBatch {
             rows,
-            ..weight.clone()
+            ..shared_input.clone()
         };
-        execute(&resolved, &model.bind(weight, inputs)?, &mut outputs)
+        let bound = model.bind(shared_input, inputs)?;
+        let cache_keys = model.bind(|index, _| Some(model.cache_keys[index]), call_cache_keys)?;
+        execute_packed(
+            &resolved,
+            &bound,
+            &cache_keys,
+            &mut outputs,
+            Some(&mut SharedDevice),
+            &model.packed,
+        )
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
@@ -385,4 +418,37 @@ unsafe fn array<'a, T>(data: *const T, len: u64, name: &str) -> Result<&'a [T], 
 
 fn null(name: &str) -> TensorError {
     TensorError::new(ErrorCode::InvalidBuffer, format!("{name} is null"))
+}
+
+/// The cache_key that a caller gave a constant input, if any.
+///
+/// # Safety
+///
+/// If `batch.cache_key` is not null, it points to 16 readable bytes.
+unsafe fn cache_key(batch: &te_batch) -> Option<[u8; 16]> {
+    if batch.cache_key.is_null() {
+        return None;
+    }
+    // SAFETY: guaranteed by the caller.
+    Some(unsafe { std::ptr::read_unaligned(batch.cache_key.cast::<[u8; 16]>()) })
+}
+
+/// A 128-bit cache_key that is unlikely to repeat in this process. Each half
+/// hashes a counter with a random key from the operating system.
+fn random_cache_key() -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let half = |tag: u8| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(counter);
+        hasher.write_u8(tag);
+        hasher.finish().to_le_bytes()
+    };
+    let mut cache_key = [0u8; 16];
+    cache_key[..8].copy_from_slice(&half(0));
+    cache_key[8..].copy_from_slice(&half(1));
+    cache_key
 }

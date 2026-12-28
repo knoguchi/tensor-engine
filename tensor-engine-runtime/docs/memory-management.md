@@ -1,8 +1,8 @@
 # Memory management
 
 The caller owns all input and output buffers. The runtime borrows them for
-one synchronous call to `execute`. It allocates temporary storage for
-intermediate results and releases it before returning.
+one synchronous call to `execute`, `execute_with`, `execute_packed` or `execute_on`. It allocates
+temporary storage for intermediate results and releases it before returning.
 
 ## Allocate for a batch
 
@@ -59,15 +59,31 @@ input and output checks.
 
 A reshape borrows its operand's storage. A contiguous slice of one stored
 row can borrow a subrange. For a gather of whole matrices used only as the
-right operand of eligible matrix products, the CPU kernel reads the selected
-matrices in place. Other operators may materialize an intermediate.
+right operand of eligible matrix products, the CPU and supported device kernels read
+the selected matrices in place. Other operators may materialize an intermediate.
 
 The planner tracks the final reader of each underlying buffer, including
 readers through views. A result with a single destination and no other
 readers can be computed directly into that destination. Otherwise it may
-need a final copy. Freed scratch buffers can be reused during this call.
+need a final copy. The same holds for a result on a device: it is downloaded
+directly into its output, unless the output repeats a shared result for
+several rows. Freed scratch buffers can be reused during this call.
 The pool limits retained free capacity to 32 MiB. Live intermediates and
 kernel workspaces are additional memory.
+
+## Keep packed weights on the CPU
+
+A CPU product with 12 rows or more first copies its right matrix into panels.
+Create one `PackedInputs` per graph and pass it to [`execute_packed`] to keep
+these copies between calls. They matter most when each call has few rows.
+
+- Only shared `Float32` and `Float64` matrices that are direct right operands
+  of `matmul` are copied. The first product that needs a copy makes it.
+- The copies take up to as much memory as the shared inputs until you drop
+  the `PackedInputs`. Without memory for a copy the product still runs.
+- Pass the same shared contents in every call. The runtime checks the type and
+  shape, but not the contents. Create a new `PackedInputs` for new weights.
+- Several threads can share one `PackedInputs`. Results do not change.
 
 ## Failures and reuse
 
@@ -80,3 +96,131 @@ Use distinct output buffers for concurrent calls. For a stateful algorithm,
 pass state in and return its successor. For example, keep the previous KV
 cache alive until the call succeeds, then hand the new cache to the next call.
 If a tensor shape changes, resolve again before allocating the next outputs.
+
+## Placement on one device
+
+[`execute_on`] accepts a [`Device`] and a byte budget. It uses
+the same validated storage plan as [`execute`]. The existing [`execute_with`]
+path continues to handle cached matrix products independently.
+
+For each operation the device reports the workspace it needs, or declines
+the operation. To run on the device, all distinct operand allocations, the
+result and the workspace must fit together. A view can pin a larger parent
+allocation. Repeated operands and views of the same storage count only once.
+A constant input occupies a single stored row. The budget covers logical
+bytes within this call, excluding host memory, allocator overhead, other
+calls and any backend-specific caches.
+
+The runtime releases buffers at their final use. Under pressure it first
+drops device copies that still have a host copy. It then copies live
+device-only values to host scratch before releasing their device buffers.
+Within each group the value needed farthest in the future goes first.
+An evicted value returns to the device only when an operation needs it.
+
+For example, adding a scalar F32 value to itself needs eight device bytes
+for the input and output, assuming no workspace. Adding two distinct F32
+scalars needs twelve. With an eight-byte budget the CPU handles the second
+operation and a later operation may run on the device again.
+
+A zero budget selects the CPU for the entire call. The CPU also handles
+operations that the device declines and operations too large for the budget. A transfer or kernel
+failure ends the call. The runtime never retries a failed kernel on the CPU.
+The caller receives host outputs, and all per-call device buffers are
+released on return.
+
+## Keep weights across calls
+
+Use one `DeviceSession` per device to reuse immutable shared inputs.
+Provide the host buffers on every call so the CPU can still run a step.
+Give each shared input a 16-byte content key in graph input order. Use
+`None` for mutable data. Change the key when bytes change, even when
+reusing the same allocation or switching graphs. The runtime checks the
+input position, key, shape and dtype. It trusts the caller to identify
+contents and never hashes the weights. Per-row inputs are never cached.
+
+This example assumes the graph declares features first and weights second.
+The caller supplies a unique weight revision and a fresh batch each time.
+
+```rust
+use tensor_engine_core::{TensorBatch, TensorBatchOutput, TensorError};
+use tensor_engine_ir::ResolvedGraph;
+use tensor_engine_runtime::{Device, DeviceSession};
+
+fn run_batch<D: Device>(
+    session: &mut DeviceSession<'_, D>,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    outputs: &mut [TensorBatchOutput<'_>],
+    weight_revision: [u8; 16],
+) -> Result<(), TensorError> {
+    let keys = [None, Some(weight_revision)];
+    session.execute(graph, inputs, &keys, outputs, 64 * 1024 * 1024)
+}
+```
+
+Create the session with `DeviceSession::new(&mut device)` outside the
+batch loop. Weights enter the cache only on device use. Their bytes count
+against the same budget as intermediate results, inputs and workspace.
+A finished weight can yield its space to the next operation. Retention at
+the end of a call does not guarantee a hit on the next call.
+
+Inspect `session.cached_bytes()` between calls. A budget smaller than the
+retained total clears the cache before placement. A zero budget, an error,
+`session.clear()` or dropping the session releases all retained buffers.
+The original `execute_on` remains a single-call API.
+
+Use `session.set_host_inputs(indices)` to keep specific graph input positions
+on the CPU across calls. This releases any cached copies of those inputs.
+Operations that read their storage run on the CPU. Later operations that
+read the resulting tensors can still use the device. Passing `[]` restores
+automatic placement.
+
+## Ordered device execution
+
+A session returns only after the graph finishes. Within a call,
+`Device::enqueue` can submit consecutive computations in order. Its
+default implementation calls synchronous `compute`. A queued backend
+must keep storage valid through its last use, even if the runtime drops
+the buffer earlier. Uploads and downloads complete before returning.
+
+With profiling disabled and a positive budget, the session calls
+`Device::finish` on success and error. A deferred failure invalidates
+the outputs and clears cached weights. A zero budget skips the queue.
+Profiling uses synchronous `compute` so one node cannot inherit the
+execution time of earlier submissions.
+
+## Register fused device kernels
+
+`DeviceSession::set_fusion` accepts a graph-specific `Fusion` implementation.
+For a single logical row, `select` can offer an equivalent implementation
+of a materialized output. Its `Replacement` lists earlier storage owners
+in kernel argument order. Check graph identity, shapes and types before
+offering a kernel. It must use no extra device workspace and produce the
+original output descriptor. The default `Fusion::enqueue` waits for queued
+producers before calling `compute`. A fusion on the same ordered queue can
+override this method to submit directly.
+
+The planner checks the budget and host restrictions before accepting a
+replacement. It walks back from all outputs, preserving shared dependencies
+and omitting operations whose results are no longer read. The original
+graph remains available for smaller budgets and CPU execution. An accepted
+kernel that fails ends the call. `OpProfile::fused` records its name.
+
+## Profile graph operations
+
+Call `session.set_profiling(true)` before `DeviceSession::execute`. Read
+`session.profile()` after success. Each `OpProfile` identifies one materialized
+node, whether it ran on the device, whether it consumed an implicit matrix
+selection, elapsed time and transfer bytes. A selected product includes its
+gather. A view that borrows storage has no separate event.
+A backend can report the implementation of a regular device operation
+through `Device::last_kernel`. The runtime records it in `OpProfile::kernel`
+only when profiling. Fused replacements use `OpProfile::fused`.
+
+Times use the host clock around placement, transfers, synchronous execution
+and release. Upload and download counts cover runtime payload bytes charged
+to the triggering operation. They exclude backend-internal transfers and
+final output export. Graph resolution, initial placement, output export and
+other work outside the node loop are outside these times. A zero budget
+profiles the host path. The next call or disabling profiling discards the
+events. Profiling defaults to off.

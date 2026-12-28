@@ -1,34 +1,40 @@
 //! Matrix multiplication on an NVIDIA GPU with CUDA. Only Linux has this
 //! backend; on other systems the crate is empty.
 //!
-//! A [`Device`] owns a CUDA context, a stream and the kernels compiled with
-//! NVRTC. [`Device::upload`] copies a constant right operand into device
-//! memory once. Each [`Device::matmul`] call copies the left operand to the
+//! A `Device` owns a CUDA context, a stream and the kernels, which nvcc
+//! compiles to PTX when the crate is built. `Device::upload` copies a constant right operand into device
+//! memory once. Each `Device::matmul` call copies the left operand to the
 //! device, runs the kernels, waits for the stream and copies the result back.
-//! The same [`DeviceMatrix`] can serve any number of calls.
+//! The same `DeviceMatrix` can serve any number of calls.
 //!
 //! The supported operands are the same as for `tensor_engine_cpu::matmul`:
 //! `Float32` times `Float32`, `Int8` or `Q8_0`, and `Float64` times `Float64`.
 //! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
 //!
-//! The CUDA driver and NVRTC are loaded when [`Device::new`] runs, so the crate
-//! builds without the CUDA toolkit. The GPU may fuse operations differently
+//! The CUDA driver is loaded when `Device::new` runs. Building the crate
+//! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
 //! from the CPU, so floating-point results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.
 
 #![cfg(target_os = "linux")]
 
+mod graph;
+mod product;
+pub use graph::GraphBuffer;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use cudarc::driver::sys::CUstream;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError, LaunchConfig,
     PushKernelArg, ValidAsZeroBits,
 };
-use cudarc::nvrtc::compile_ptx;
+use cudarc::nvrtc::Ptx;
 use tensor_engine_core::{
-    DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor,
-    TensorError, infer_matmul,
+    DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError, infer_matmul,
 };
 
 /// Kernels. Each output element is one thread, except in `quantize`, where
@@ -37,171 +43,7 @@ use tensor_engine_core::{
 /// `lhs_period` is 0 when the left operand has a row for every output row,
 /// and otherwise the number of rows it is stored with, since a constant
 /// operand repeats.
-const SOURCE: &str = r#"
-#define GROUP 32
-
-extern "C" __global__ void matmul_f32(
-    const float *lhs, const float *rhs, float *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lhs_row = lhs_period == 0 ? row : row % lhs_period;
-    const float *a = lhs + (size_t)lhs_row * n;
-    float sum = 0.0f;
-    for (unsigned int i = 0; i < n; i++) {
-        sum = fmaf(a[i], rhs[(size_t)i * m + col], sum);
-    }
-    out[(size_t)row * m + col] = sum;
-}
-
-extern "C" __global__ void matmul_f64(
-    const double *lhs, const double *rhs, double *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lhs_row = lhs_period == 0 ? row : row % lhs_period;
-    const double *a = lhs + (size_t)lhs_row * n;
-    double sum = 0.0;
-    for (unsigned int i = 0; i < n; i++) {
-        sum = fma(a[i], rhs[(size_t)i * m + col], sum);
-    }
-    out[(size_t)row * m + col] = sum;
-}
-
-/// Rounds one group of up to 32 values of the left operand to 8 bits, as the
-/// CPU does: the scale is max|x| / 127, and values are rounded to the nearest
-/// integer with ties to even. A group with NaN or infinity gets a NaN scale,
-/// and an all-zero group gets scale 0.
-extern "C" __global__ void quantize(
-    const float *x, signed char *q, float *scales,
-    unsigned int rows, unsigned int n, unsigned int blocks)
-{
-    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= rows * blocks) {
-        return;
-    }
-    unsigned int r = idx / blocks;
-    unsigned int b = idx % blocks;
-    unsigned int start = b * GROUP;
-    unsigned int end = min(n, start + GROUP);
-    const float *xs = x + (size_t)r * n;
-    signed char *qs = q + (size_t)r * n;
-
-    float maxabs = 0.0f;
-    bool finite = true;
-    for (unsigned int i = start; i < end; i++) {
-        float v = xs[i];
-        finite = finite && isfinite(v);
-        maxabs = fmaxf(maxabs, fabsf(v));
-    }
-    if (!finite) {
-        scales[idx] = __int_as_float(0x7fc00000);
-        for (unsigned int i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    if (maxabs == 0.0f) {
-        scales[idx] = 0.0f;
-        for (unsigned int i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    float s = maxabs / 127.0f;
-    float inv = 1.0f / s;
-    for (unsigned int i = start; i < end; i++) {
-        float v;
-        if (isfinite(inv)) {
-            v = rintf(xs[i] * inv);
-        } else {
-            // The scale is subnormal, so the reciprocal does not fit in a float.
-            v = (float)rint((double)xs[i] / ((double)maxabs / 127.0));
-        }
-        v = fminf(fmaxf(v, -127.0f), 127.0f);
-        qs[i] = (signed char)v;
-    }
-    scales[idx] = s;
-}
-
-/// Converts an IEEE 754 half-precision number, given as its bits.
-__device__ float half_to_float(unsigned int h) {
-    unsigned int sign = (h >> 15) & 1u;
-    unsigned int exponent = (h >> 10) & 0x1Fu;
-    unsigned int mantissa = h & 0x3FFu;
-    float v;
-    if (exponent == 0) {
-        v = ldexpf((float)mantissa, -24);
-    } else if (exponent == 31) {
-        v = mantissa ? __int_as_float(0x7fc00000) : __int_as_float(0x7f800000);
-    } else {
-        v = ldexpf((float)(mantissa | 0x400u), (int)exponent - 25);
-    }
-    return sign ? -v : v;
-}
-
-/// Products of quantized rows and `Int8` weights, which are row-major.
-extern "C" __global__ void matmul_i8(
-    const signed char *q, const float *scales, const signed char *w, float *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int blocks,
-    unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lr = lhs_period == 0 ? row : row % lhs_period;
-    const signed char *qr = q + (size_t)lr * n;
-    const float *sr = scales + (size_t)lr * blocks;
-    float acc = 0.0f;
-    for (unsigned int b = 0; b < blocks; b++) {
-        unsigned int start = b * GROUP;
-        unsigned int end = min(n, start + GROUP);
-        int isum = 0;
-        for (unsigned int i = start; i < end; i++) {
-            isum += (int)qr[i] * (int)w[(size_t)i * m + col];
-        }
-        acc = fmaf((float)isum, sr[b], acc);
-    }
-    out[(size_t)row * m + col] = acc;
-}
-
-/// Products of quantized rows and `Q8_0` weights. Each column is a run of
-/// 34-byte blocks: a half-precision scale, then 32 values.
-extern "C" __global__ void matmul_q8(
-    const signed char *q, const float *scales, const unsigned char *w, float *out,
-    unsigned int rows, unsigned int n, unsigned int m, unsigned int blocks,
-    unsigned int lhs_period)
-{
-    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int row = blockIdx.y * blockDim.y + threadIdx.y;
-    if (row >= rows || col >= m) {
-        return;
-    }
-    unsigned int lr = lhs_period == 0 ? row : row % lhs_period;
-    const signed char *qr = q + (size_t)lr * n;
-    const float *sr = scales + (size_t)lr * blocks;
-    float acc = 0.0f;
-    for (unsigned int b = 0; b < blocks; b++) {
-        const unsigned char *blk = w + ((size_t)col * blocks + b) * 34;
-        float wscale = half_to_float((unsigned int)blk[0] | ((unsigned int)blk[1] << 8));
-        const signed char *vals = (const signed char *)(blk + 2);
-        unsigned int start = b * GROUP;
-        unsigned int end = min(n, start + GROUP);
-        int isum = 0;
-        for (unsigned int i = start; i < end; i++) {
-            isum += (int)qr[i] * (int)vals[i - start];
-        }
-        acc = fmaf((float)isum * wscale, sr[b], acc);
-    }
-    out[(size_t)row * m + col] = acc;
-}
-"#;
+const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/matmul.ptx"));
 
 const BLOCK: u32 = 16;
 const GROUP: usize = 32;
@@ -217,10 +59,154 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     kernel_f32: CudaFunction,
+    graph_kernel: Option<&'static str>,
+    gemv: CudaFunction,
+    blas: Option<cudarc::cublas::CudaBlas>,
+    selected_f32: CudaFunction,
+    elementwise: CudaFunction,
     kernel_f64: CudaFunction,
     quantize: CudaFunction,
     kernel_i8: CudaFunction,
     kernel_q8: CudaFunction,
+}
+
+/// The default limit of the device memory that `CachedDevice` keeps for
+/// constant matrices.
+pub const DEFAULT_CACHE_BYTES: usize = 4 << 30;
+
+/// A device that keeps each constant matrix in device memory, once per
+/// cache_key, so the runtime can reuse it for every call.
+///
+/// The matrices together stay within a limit. When a new matrix does not fit,
+/// the least recently used ones are dropped. A matrix over the whole limit is
+/// computed without being kept.
+pub struct CachedDevice {
+    device: Device,
+    matrices: HashMap<([u8; 16], TensorDescriptor, usize), CachedMatrix>,
+    /// Device bytes of the matrices in `matrices`.
+    cached_bytes: usize,
+    limit: usize,
+    /// Counts calls, to order uses for eviction.
+    clock: u64,
+}
+
+struct CachedMatrix {
+    matrix: DeviceMatrix,
+    bytes: usize,
+    last_use: u64,
+}
+
+impl CachedDevice {
+    /// Opens the first CUDA device, like `Device::new`, with the default limit.
+    pub fn new() -> Result<Self, TensorError> {
+        Self::with_ordinal(0)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0, with the default
+    /// limit.
+    pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
+        Self::with_limit(ordinal, DEFAULT_CACHE_BYTES)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0, like
+    /// `Device::with_external_stream`, with the default limit.
+    ///
+    /// # Safety
+    ///
+    /// See `Device::with_external_stream`.
+    pub unsafe fn with_external_stream(
+        ordinal: usize,
+        stream: CUstream,
+    ) -> Result<Self, TensorError> {
+        Ok(Self {
+            // SAFETY: as the caller of this function guarantees.
+            device: unsafe { Device::with_external_stream(ordinal, stream)? },
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit: DEFAULT_CACHE_BYTES,
+            clock: 0,
+        })
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0, and keeps at most
+    /// `limit` bytes of constant matrices.
+    pub fn with_limit(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        Ok(Self {
+            device: Device::with_ordinal(ordinal)?,
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit,
+            clock: 0,
+        })
+    }
+
+    /// Device bytes of the constant matrices kept now.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+}
+
+impl MatmulAccelerator for CachedDevice {
+    fn forget(&mut self, identity: &[u8; 16]) {
+        let cached_bytes = &mut self.cached_bytes;
+        self.matrices.retain(|(id, _, _), entry| {
+            if id != identity {
+                return true;
+            }
+            *cached_bytes -= entry.bytes;
+            false
+        });
+    }
+
+    fn matmul(
+        &mut self,
+        cache_key: &[u8; 16],
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<bool, TensorError> {
+        // Equal cache_keys name equal contents, and the descriptor and size
+        // are part of the key, so a mismatched reuse cannot happen.
+        let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
+        self.clock += 1;
+        if !self.matrices.contains_key(&key) {
+            let bytes = rhs.data.byte_len();
+            if bytes > self.limit {
+                // Too large to keep: compute with a matrix that is dropped.
+                let matrix = self.device.upload(rhs)?;
+                self.device.matmul(lhs, &matrix, output)?;
+                return Ok(true);
+            }
+            while self.cached_bytes + bytes > self.limit {
+                let oldest = self
+                    .matrices
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_use)
+                    .map(|(key, _)| key.clone());
+                let Some(oldest) = oldest else { break };
+                if let Some(entry) = self.matrices.remove(&oldest) {
+                    self.cached_bytes -= entry.bytes;
+                }
+            }
+            let matrix = self.device.upload(rhs)?;
+            self.cached_bytes += bytes;
+            self.matrices.insert(
+                key.clone(),
+                CachedMatrix {
+                    matrix,
+                    bytes,
+                    last_use: 0,
+                },
+            );
+        }
+        let entry = self
+            .matrices
+            .get_mut(&key)
+            .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a matrix"))?;
+        entry.last_use = self.clock;
+        self.device.matmul(lhs, &entry.matrix, output)?;
+        Ok(true)
+    }
 }
 
 /// A constant matrix `[n, m]` that stays in device memory.
@@ -262,6 +248,31 @@ struct Dims {
 impl Device {
     /// Opens the first CUDA device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
+        Self::with_ordinal(0)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0.
+    pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
+        Self::open(ordinal, None)
+    }
+
+    /// Opens the CUDA device with the given ordinal, from 0, and runs the products on `stream`, which the caller
+    /// owns, instead of a stream of its own. The device's primary context is retained, so memory allocated through
+    /// it is the device's default memory pool, the same one other users of the primary context allocate from.
+    ///
+    /// # Safety
+    ///
+    /// `stream` must be a valid stream of the primary context of the device `ordinal`. It must not be destroyed while
+    /// the returned device, or anything holding it, is in use. Work queued on `stream` before a product runs before
+    /// it, in stream order.
+    pub unsafe fn with_external_stream(
+        ordinal: usize,
+        stream: CUstream,
+    ) -> Result<Self, TensorError> {
+        Self::open(ordinal, Some(stream))
+    }
+
+    fn open(ordinal: usize, external_stream: Option<CUstream>) -> Result<Self, TensorError> {
         // Without the libraries, cudarc panics instead of returning an error.
         // Check first, so that callers without a GPU get an error.
         // SAFETY: the checks only try to load the libraries.
@@ -271,20 +282,21 @@ impl Device {
                 "no CUDA driver library (libcuda)",
             ));
         }
-        // SAFETY: as above, for NVRTC.
-        if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
-            return Err(error(ErrorCode::ResourceExhausted, "no NVRTC library"));
-        }
-        let context = CudaContext::new(0).map_err(|e| driver_error("open the device", &e))?;
-        let stream = context.default_stream();
-        let ptx = compile_ptx(SOURCE).map_err(|e| {
-            error(
+        let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
+        let stream = match external_stream {
+            // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
+            // and outlives the device.
+            Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
+            None => context.default_stream(),
+        };
+        if PTX.is_empty() {
+            return Err(error(
                 ErrorCode::Internal,
-                format!("cannot compile the kernels: {e:?}"),
-            )
-        })?;
+                "the crate was built without nvcc, so it has no CUDA kernels",
+            ));
+        }
         let module = context
-            .load_module(ptx)
+            .load_module(Ptx::from_src(PTX))
             .map_err(|e| driver_error("load the kernels", &e))?;
         let function = |name: &str| {
             module
@@ -292,8 +304,13 @@ impl Device {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            blas: product::open_blas(&stream),
             stream,
+            graph_kernel: None,
+            gemv: function("gemv_f32")?,
             kernel_f32: function("matmul_f32")?,
+            selected_f32: function("selected_matmul_f32")?,
+            elementwise: function("elementwise_f32")?,
             kernel_f64: function("matmul_f64")?,
             quantize: function("quantize")?,
             kernel_i8: function("matmul_i8")?,
@@ -398,9 +415,26 @@ impl Device {
         // `infer_matmul` has checked that the operand types are supported.
         match &rhs.buffer {
             Buffer::F32(weights) => {
-                let lhs_values = lhs.data.as_slice::<f32>()?;
-                let computed =
-                    self.run(&self.kernel_f32, lhs_values, weights, dims, out_elements)?;
+                let x = self.upload_values(lhs.data.as_slice::<f32>()?)?;
+                let mut out = self
+                    .stream
+                    .alloc_zeros::<f32>(out_elements)
+                    .map_err(|e| driver_error("allocate output", &e))?;
+                self.product(
+                    &x,
+                    weights,
+                    &mut out,
+                    product::Shape {
+                        rows: dims.rows,
+                        k: dims.n,
+                        n: dims.m,
+                        period: dims.lhs_period,
+                    },
+                )?;
+                let computed = self
+                    .stream
+                    .clone_dtoh(&out)
+                    .map_err(|e| driver_error("copy the result", &e))?;
                 write_output(output, &computed)
             }
             Buffer::F64(weights) => {

@@ -113,8 +113,32 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "tensor-engine-core",
+ "tensor-engine-cpu",
+ "tensor-engine-cuda",
+ "tensor-engine-ir",
+ "tensor-engine-metal",
+ "tensor-engine-runtime",
+]
+
+[[package]]
+name = "tensor-engine-core"
+version = "0.3.0"
+
+[[package]]
+name = "tensor-engine-cpu"
+version = "0.3.0"
+dependencies = [
+ "tensor-engine-core",
+]
+
+[[package]]
+name = "tensor-engine-cuda"
+version = "0.3.0"
+dependencies = [
+ "cudarc",
  "tensor-engine-core",
  "tensor-engine-cpu",
  "tensor-engine-ir",
@@ -122,46 +146,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "tensor-engine-core"
-version = "0.2.0"
-
-[[package]]
-name = "tensor-engine-cpu"
-version = "0.2.0"
+name = "tensor-engine-ir"
+version = "0.3.0"
 dependencies = [
  "tensor-engine-core",
 ]
 
 [[package]]
-name = "tensor-engine-cuda"
-version = "0.2.0"
+name = "tensor-engine-llm"
+version = "0.3.0"
 dependencies = [
  "cudarc",
  "tensor-engine-core",
- "tensor-engine-cpu",
-]
-
-[[package]]
-name = "tensor-engine-ir"
-version = "0.2.0"
-dependencies = [
- "tensor-engine-core",
+ "tensor-engine-cuda",
+ "tensor-engine-ir",
+ "tensor-engine-runtime",
 ]
 
 [[package]]
 name = "tensor-engine-metal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
  "tensor-engine-core",
  "tensor-engine-cpu",
+ "tensor-engine-runtime",
 ]
 
 [[package]]
 name = "tensor-engine-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tensor-engine-core",
  "tensor-engine-cpu",
