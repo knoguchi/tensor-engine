@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/granite.cu");
     println!("cargo:rerun-if-changed=kernels/decode_attention.cuh");
     println!("cargo:rerun-if-changed=kernels/prefill_attention.cuh");
+    println!("cargo:rerun-if-changed=kernels/flash_attention.cuh");
     println!("cargo:rerun-if-changed=kernels/activations.cuh");
     println!("cargo:rerun-if-changed=kernels/q8.cuh");
     println!("cargo:rerun-if-changed=kernels/q81.cuh");

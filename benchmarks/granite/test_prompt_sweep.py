@@ -46,3 +46,20 @@ class PromptSweepTest(unittest.TestCase):
         for marker in ("FLASH_ATTN_EXT", "K (f32)", "n_ubatch", "enabled"):
             with self.assertRaises(ValueError):
                 parse_sample(512, "flash", text, log.replace(marker, ""))
+
+    def test_engine_flash_sweep(self):
+        report = read(HERE.parent / "performance/history/granite-pr26.json.gz")
+        validate_controls(self.report, report["metadata"])
+        for n in LENGTHS:
+            row = report["samples"][str(n)]
+            for mode in ("native", "flash"):
+                expected = self.report["samples"][str(n)][mode].copy()
+                expected.setdefault("reused_from", self.report["metadata"]["revision"])
+                self.assertEqual(row[mode], expected)
+            sample = row["engine"]
+            self.assertNotIn("reused_from", sample)
+            self.assertEqual(len(sample["top1"]), DECODE + 1)
+            self.assertEqual(len(sample["prefill_ns"]), REPEATS)
+            self.assertEqual([len(run) for run in sample["decode_ns"]], [DECODE] * REPEATS)
+            self.assertEqual(sample["prefill_tok_s"], median(n * 1e9 / t for t in sample["prefill_ns"]))
+            self.assertEqual(sample["decode_tok_s"], median(DECODE * 1e9 / sum(ts) for ts in sample["decode_ns"]))

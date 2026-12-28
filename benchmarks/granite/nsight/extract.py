@@ -31,7 +31,7 @@ def group(name, x, y, following, long_prefill=False):
         return "router" if following and following[0] in ("splitKreduce_kernel", "topk_moe_cuda") else "attention"
     if name == "mul_mat_vec_f":
         return "router" if y == 1 else "attention"
-    if name in ("causal_attention", "prefill_attention", "attention_split", "attention_merge",
+    if name in ("causal_attention", "prefill_attention", "flash_prefill", "attention_split", "attention_merge",
                 "flash_attn_ext_f16", "flash_attn_mask_to_KV_max", "flash_attn_stream_k_fixup_general",
                 "append_kv", "rope_norm", "k_set_rows", "soft_max_f32",
                 "cpy_scalar", "k_compute_batched_ptrs", "rotary_table"):

@@ -1516,3 +1516,85 @@ script="$PWD/benchmarks/granite/nsight/replay.sh"
 cd "$(mktemp -d)"
 LONG_PREFILL=1 M="$M" B="$B" bash "$script"
 ```
+
+## PR 26 Tensor Core prefill attention
+
+At 4096 tokens, prefill improved **2.22×** to 33,316 tok/s. End-to-end
+time fell from 273.03 to 122.94 ms. llama.cpp with Flash Attention
+still leads at 91.18 ms. The largest remaining cost is expert GEMM.
+
+Black ran only Tensor Engine at `24812a3` on the same RTX 4070 Ti SUPER
+with Granite Q8_0, Q8_1 activations, F32 KV and a 6144 MiB budget.
+The [new sweep](../performance/history/granite-pr26.json.gz) reuses both
+llama.cpp CUDA configurations from the
+[PR 24 sweep](../performance/history/granite-pr24.json.gz).
+All rates are medians after one warmup and five timed passes.
+Each pass uses the same fixed tokens and 128 decode steps.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR 24 | PR 26 | Change | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 20,325.03 | 21,119.33 | +3.91% | 18,490.71 | 18,792.73 |
+| 512 | 28,411.44 | 33,198.43 | +16.85% | 37,736.87 | 46,509.82 |
+| 1024 | 26,095.91 | 34,415.56 | +31.88% | 30,896.55 | 56,950.15 |
+| 2048 | 20,915.66 | 34,104.13 | +63.06% | 24,369.32 | 54,400.72 |
+| 4096 | 15,002.12 | 33,316.47 | +122.08% | 13,969.28 | 44,922.89 |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR 24 | PR 26 | Change | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 746.39 | 746.55 | +0.02% | 615.64 | 596.42 |
+| 512 | 680.22 | 680.60 | +0.06% | 556.15 | 529.25 |
+| 1024 | 618.15 | 618.73 | +0.09% | 518.09 | 477.64 |
+| 2048 | 528.84 | 529.81 | +0.18% | 454.99 | 402.26 |
+| 4096 | 411.22 | 411.75 | +0.13% | 363.97 | 303.51 |
+
+Decode uses the same kernels. Changes below 0.2% are too small to
+claim a speedup. With half operands and F32 accumulation, top-1 matched
+PR 24 at 127 of 129 positions for each of 128 and 512, and all 129
+positions at each longer length. The fixed sequence isolates timing
+from generated token choices. These counts do not measure model quality.
+
+### Nsight comparison with PR 25
+
+The [4096-token timeline](../performance/history/granite-pr26/timeline.csv.gz)
+covers one NVTX prefill. Both reference columns use saved PR 25 traces.
+Times are milliseconds. The two indented subsets are included in their
+parent rows.
+
+| Operation | PR 25 | PR 26 | llama.cpp FA on |
+| --- | ---: | ---: | ---: |
+| Attention with RoPE and KV handling | 161.27 | 14.76 | 22.97 |
+| ↳ Attention core including FA mask and fixup | 160.59 | 14.10 | 18.48 |
+| Experts with packing and activation | 63.96 | 62.47 | 30.70 |
+| ↳ Expert GEMM | 57.80 | 56.34 | 23.27 |
+| Dense projections | 17.75 | 17.25 | 5.47 |
+| Wall time | 272.17 | 123.50 | 96.05 |
+
+Attention saved 146.51 of the 148.67 ms traced improvement. The 24
+launches now use 1024 blocks each, down from 16,384. Four warps reuse
+32-key tiles across 64 queries. Both matrix products run on Tensor Cores
+without writing the score matrix to global memory. The full trace still
+contains 435 launches. Expert GEMM alone takes 33.07 ms longer than
+llama.cpp, partly offset by lower attention and outside-kernel times.
+
+[Compute counters](../performance/history/granite-pr26/counters.csv.gz)
+for the first attention launch with cache flushing show Tensor activity
+rising from 0 to 34.63% and long scoreboard stalls dropping from 4.75
+to 2.01 cycles per active issue. DRAM throughput rises from 0.88% to
+9.24% of peak. Without flushing, Tensor activity is 34.68%.
+The [metadata](../performance/history/granite-pr26/metadata.json) locates
+the archived raw reports and checksum on black.
+
+Read both captures locally with the commands below. For a fresh capture
+use the PR 25 replay procedure with LONG_PREFILL=1 and ENGINE_ONLY=1.
+For a fresh sweep use the PR 24 procedure with --reuse-llama.
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/prompt_sweep.py --show "$history/granite-pr26.json.gz"
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr26" \
+    --baseline "$history/granite-pr25" --counters all
+```

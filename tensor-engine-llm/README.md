@@ -149,7 +149,7 @@ Each layer rotates and appends new keys and stores new values. The
 `CudaAttention` profile entry covers that launch and a second launch
 that rotates queries, reads the visible prefix and combines tiles with
 online softmax. The [64-wide prefill path](#cuda-prefill-attention)
-uses 64-key tiles. The fallback uses 256-key tiles. The first layer
+uses 32- or 64-key tiles. The fallback uses 256-key tiles. The first layer
 also builds the rotary table.
 Query heads share KV heads. The session
 advances the sequence only after every layer succeeds. It returns
@@ -322,12 +322,20 @@ are unchanged.
 
 ## CUDA prefill attention
 
-For 64-wide heads and more than one query, each block processes four
-consecutive queries for one head. A half warp reads one 64-element key
-or value in aligned four-float vectors. All four queries reuse those
-loads. Each warp computes one row of online softmax over 64-key tiles.
-The running maximum rescales the previous weighted sum and denominator.
-Scores stay in shared memory. The KV cache and accumulators stay in F32.
+For 64-wide heads and at least 64 queries, four warps share a tile
+of 32 keys and values across 64 queries of one head. Each warp rotates
+16 queries and computes both matrix products with SM75 FP16 Tensor Core
+instructions. The online softmax, accumulators and persistent KV cache
+stay in F32. The kernel rounds Q, K, V and softmax weights to FP16
+on chip. It expects finite activations within half range. Rounding can
+change close token rankings. The block tracks NaNs in V along the
+causal boundary so masked future values cannot contaminate earlier rows.
+Scratch space is 9472 bytes of shared memory per block. No score matrix
+or half cache is allocated in device memory.
+
+For 2 through 63 queries at width 64, the F32 kernel shares each
+64-key tile across four queries. Both kernels rescale the previous
+weighted sum and denominator whenever the running maximum increases.
 
 The causal limit includes any prefix from earlier steps and advances
 independently for each query. Only valid rows of the final block are
