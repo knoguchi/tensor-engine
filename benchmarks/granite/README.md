@@ -1011,3 +1011,85 @@ Check the first and last 32 decode steps separately to see how cost grows
 with the visible prefix. PR 19 averaged 467.48 and 725.29 microseconds
 respectively. Check wall time as well, since the merge adds a launch per
 layer. Use the uninstrumented benchmark for throughput.
+
+## PR 20 results on black
+
+[PR 20 at 1a82e1c](../performance/history/granite-after-split.json.gz)
+ran on the RTX 4070 Ti SUPER with 6144 MiB, Q8_0 weights, Q8_1 activations
+and F32 KV. Rates are medians of five uninstrumented passes after one
+warmup with the same 128 prompt and 128 decode tokens. The controls
+come from [PR 18](../performance/history/granite-after-q81-swiglu.json.gz)
+and its saved llama.cpp CUDA reference (flash attention disabled).
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| PR 18 | 15584.01 | 504.98 |
+| PR 20 | 15717.63 | 646.01 |
+| llama.cpp native Q8_0 | 18490.71 | 615.64 |
+
+Decode increased 27.9% over PR 18 and exceeded this llama.cpp configuration
+by 4.9%. Prefill remained 15.0% behind llama.cpp. The 0.9% prefill increase
+over PR 18 is small and the prompt kernel did not change. Decode p95
+was 1.55 ms. Each pass captured one graph and launched it 128 times.
+
+### Where decode time changed
+
+The [Systems timeline](../performance/history/granite-pr20/timeline.csv.gz)
+covers one marked pass. Times below are mean microseconds per decode
+step, including the first capture. Compare these with the saved PR 19
+profile separately from the throughput measurements.
+
+| Component | PR 19 | PR 20 |
+| --- | ---: | ---: |
+| Attention kernel or split plus merge | 567.28 | 137.36 |
+| Attention including rotary table and KV append | 596.61 | 166.54 |
+| Same family, first 32 steps | 467.48 | 160.77 |
+| Same family, last 32 steps | 725.29 | 171.11 |
+| Expert products and preparation | 593.04 | 592.96 |
+| Time covered by kernels | 1995.39 | 1563.38 |
+| Time outside kernels | 171.49 | 181.63 |
+| Total marked time | 2166.88 | 1745.00 |
+
+The split took 106.28 µs and the merge 31.08 µs. The extra 24 launches
+per step raised the count from 365 to 389. The attention family saved
+430.07 µs and total time fell by 421.88 µs. In the last 32 steps the
+saving reached 554.18 µs for attention alone.
+
+[Compute counters](../performance/history/granite-pr20/counters.csv.gz)
+at decode step 64 with cache flushing show 256 blocks for the split
+versus 16 for the old kernel. Sampled occupancy rose from 16.59% to
+59.62% and DRAM throughput from 4.97% to 23.34% of peak. The separate
+16-block merge reached 4.16% occupancy. The prompt attention family took
+1120.93 µs versus 1119.01 µs previously.
+
+### Prediction at index 78
+
+The prompt prediction is index 0. PR 20 differed from PR 18 at one of
+129 predictions, from the CPU at indices 11 and 78, and from native
+llama.cpp at 78 and 110. Inputs stayed fixed throughout. The Systems
+trace reproduced all PR 20 predictions.
+
+A separate instrumented build recaptured the graph before consuming
+input 205, keeping the KV history. Switching only the current attention
+kernel left both leading logits unchanged for each history.
+
+| Earlier decode attention | Current attention | Token 203 | Token 31 | Winner |
+| --- | --- | ---: | ---: | ---: |
+| Original | Original or split | 147.79153 | 147.22403 | 203 |
+| Split | Original or split | 146.92853 | 147.04898 | 31 |
+
+With zero-based indices, the first differing KV row was input 150 in
+layer 4. At layer 3, attention output 70 changed from 0.14759336 to
+0.14759335. Dividing by the Q8_1 block scale gave 67.5 versus 67.49999,
+so rounding produced 68 versus 67. This was the only differing code in
+that layer's 1024-element attention output. Restoring just that code in
+a diagnostic replay flipped the prediction back to 203 (147.73094 versus
+147.33113) and recovered all 129 PR 18 winners. KV values still differed.
+The measured engine uses normal quantization throughout. This test
+establishes sensitivity to rounding on one sequence. It does not measure
+quality during free generation.
+
+The [metadata](../performance/history/granite-pr20/metadata.json) records
+checksums. Raw Nsight reports and the separate diagnostic script, KV
+snapshots and scores are archived on black under
+`~/.local/share/tensor-engine/profiles/granite-pr20-1a82e1c/`.
