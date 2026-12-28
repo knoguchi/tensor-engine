@@ -284,6 +284,26 @@ fn nested_views_pin_one_owner_and_export_shared_outputs_once() {
     );
 }
 
+/// A result goes straight into its output only if it is stored in the same
+/// form. The others take the way through the host.
+#[test]
+fn per_row_shared_and_repeated_outputs_reach_the_caller() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let s = input(&mut g, Cardinality::Shared);
+    let per_row = g.binary(Add, x, x).unwrap();
+    let shared = g.binary(Add, s, s).unwrap();
+    let repeated = g.binary(Add, x, s).unwrap();
+    let graph = g.finish([per_row, shared, repeated, repeated]).unwrap();
+    for (x, rows) in [(&[1., 2.][..], 1), (&[1., 2., 3., 4.], 2)] {
+        let inputs = [batch(x, rows, false), batch(&[10., 20.], rows, true)];
+        let mut device = Mock::default();
+        run(&graph, &inputs, &mut device, 1024).unwrap();
+        let downloads = |event: &&Event| matches!(event, Download(_));
+        assert_eq!(device.events.iter().filter(downloads).count(), 3);
+    }
+}
+
 #[test]
 fn constant_storage_workspace_and_budget_boundaries() {
     let mut g = GraphBuilder::new();
