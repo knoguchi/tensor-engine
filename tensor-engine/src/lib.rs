@@ -17,8 +17,8 @@ use std::slice;
 use std::sync::Mutex;
 
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError, infer_matmul,
+    BufferView, DType, ErrorCode, MatmulAccelerator, MutableBufferView, TensorBatch,
+    TensorBatchOutput, TensorDescriptor, TensorError, infer_matmul,
 };
 use tensor_engine_cpu::matmul;
 
@@ -34,7 +34,7 @@ static DEVICE: Mutex<Option<NoDevice>> = Mutex::new(None);
 pub(crate) enum NoDevice {}
 
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-impl tensor_engine_core::MatmulAccelerator for NoDevice {
+impl MatmulAccelerator for NoDevice {
     fn forget(&mut self, _: &[u8; 16]) {
         match *self {}
     }
@@ -47,6 +47,35 @@ impl tensor_engine_core::MatmulAccelerator for NoDevice {
         _: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
         match *self {}
+    }
+}
+
+/// The device that is selected when a product starts, if any.
+///
+/// Locks `DEVICE` for one product at a time, so that calls that compute on the
+/// CPU run at the same time.
+pub(crate) struct SharedDevice;
+
+impl MatmulAccelerator for SharedDevice {
+    fn forget(&mut self, identity: &[u8; 16]) {
+        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(device) = device.as_mut() {
+            device.forget(identity);
+        }
+    }
+
+    fn matmul(
+        &mut self,
+        cache_key: &[u8; 16],
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<bool, TensorError> {
+        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        match device.as_mut() {
+            Some(device) => device.matmul(cache_key, lhs, rhs, output),
+            None => Ok(false),
+        }
     }
 }
 
@@ -310,15 +339,8 @@ pub unsafe extern "C" fn te_matmul(
         // As in `te_model_execute`: a product with a constant right operand that has an identity may run on the device.
         // SAFETY: a non-null identity points to 16 bytes, guaranteed by the caller.
         let identity = (!identity.is_null()).then(|| unsafe { *identity.cast::<[u8; 16]>() });
-        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
-        if let (Some(device), Some(identity)) = (device.as_mut(), identity)
-            && tensor_engine_core::MatmulAccelerator::matmul(
-                device,
-                &identity,
-                &lhs,
-                &rhs,
-                &mut output,
-            )?
+        if let Some(identity) = identity
+            && SharedDevice.matmul(&identity, &lhs, &rhs, &mut output)?
         {
             return Ok(());
         }
@@ -477,6 +499,42 @@ mod tests {
             assert_eq!(error.code(), ErrorCode::Internal);
             assert!(error.message().starts_with("panic: f"));
         }
+    }
+
+    /// A CPU product in one thread must not wait for a product in another.
+    #[test]
+    fn products_without_an_identity_do_not_wait_for_the_device() {
+        let _busy = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (x, w, mut y) = ([2.0f32], [3.0f32], [0.0f32]);
+            let (vector, matrix) = ([1u64], [1u64; 2]);
+            let descriptor = |shape: &[u64]| te_descriptor {
+                dtype: DType::Float32 as u32,
+                rank: shape.len() as u32,
+                shape: shape.as_ptr(),
+            };
+            let batch = |shape: &[u64], data: &[f32], is_constant| te_batch {
+                descriptor: descriptor(shape),
+                data: data.as_ptr().cast(),
+                byte_len: 4,
+                rows: 1,
+                is_constant,
+                cache_key: std::ptr::null(),
+            };
+            let output = te_batch_output {
+                descriptor: descriptor(&vector),
+                data: y.as_mut_ptr().cast(),
+                byte_len: 4,
+                rows: 1,
+            };
+            let (lhs, rhs) = (batch(&vector, &x, 0), batch(&matrix, &w, 1));
+            // SAFETY: all pointers are valid.
+            let code = unsafe { te_matmul(&lhs, &rhs, &output, std::ptr::null_mut()) };
+            let _ = sender.send((code, y));
+        });
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(result, Ok((TE_OK, [6.0])));
     }
 
     #[test]

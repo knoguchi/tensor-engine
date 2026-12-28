@@ -104,6 +104,10 @@ is missing, the call fails and the device stays as it was, so the CPU path
 keeps working. `te_gpu_set_stream` does the same on a CUDA stream that the
 caller owns. Its stream must outlive the device selection.
 
+Products on the device run one at a time. Products on the CPU run on the
+calling threads at the same time. A new selection applies to every product
+that has not started, also in calls that are already running.
+
 ## Memory and errors
 
 - A descriptor contains the dtype, rank and a pointer to `rank` dimensions.

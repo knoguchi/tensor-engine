@@ -137,6 +137,9 @@ uint32_t te_abi_version(void);
  * Uses the CUDA device with the given ordinal, from 0, for products with
  * constant inputs, or the CPU only if `index` is negative. Builds without
  * CUDA support, and platforms other than Linux, fail. Returns 0 on success.
+ *
+ * Calls that are running are not interrupted. Their products that have not
+ * started yet use the new device.
  */
 int32_t te_gpu_set_device(int32_t index, te_error *error);
 
@@ -148,6 +151,9 @@ int32_t te_gpu_set_device(int32_t index, te_error *error);
  * another call to te_gpu_set_device or te_gpu_set_stream, or until the process
  * exits. A negative `index` is an error here: use te_gpu_set_device with -1 to
  * return to the CPU. Returns 0 on success.
+ *
+ * Calls that are running are not interrupted. Their products that have not
+ * started yet use the new device.
  */
 int32_t te_gpu_set_stream(int32_t index, void *cu_stream, te_error *error);
 

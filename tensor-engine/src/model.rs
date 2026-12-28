@@ -10,8 +10,8 @@ use tensor_engine_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph, ValueId};
 use tensor_engine_runtime::execute_with;
 
 use crate::{
-    catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output, te_descriptor,
-    te_error,
+    SharedDevice, catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output,
+    te_descriptor, te_error,
 };
 
 pub const TE_MAX_RANK: usize = MAX_RANK;
@@ -370,13 +370,13 @@ pub unsafe extern "C" fn te_model_execute(
         };
         let bound = model.bind(shared_input, inputs)?;
         let cache_keys = model.bind(|index, _| Some(model.cache_keys[index]), call_cache_keys)?;
-        let mut device = crate::DEVICE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let accelerator = device
-            .as_mut()
-            .map(|device| device as &mut dyn tensor_engine_core::MatmulAccelerator);
-        execute_with(&resolved, &bound, &cache_keys, &mut outputs, accelerator)
+        execute_with(
+            &resolved,
+            &bound,
+            &cache_keys,
+            &mut outputs,
+            Some(&mut SharedDevice),
+        )
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
