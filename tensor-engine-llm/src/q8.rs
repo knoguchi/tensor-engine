@@ -16,6 +16,7 @@ pub struct GraniteQ8 {
 pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
+    pub dense: DenseKernels,
     pub glu: CudaFunction,
     pub down: CudaFunction,
     pub qkv: CudaFunction,
@@ -155,6 +156,7 @@ impl GraniteQ8 {
                 Some(ActivationKernels {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
+                    dense: DenseKernels::load(&kernel)?,
                     glu: kernel("q81_expert_glu")?,
                     down: kernel("q81_expert_down")?,
                     qkv: kernel("q81_qkv")?,
@@ -186,6 +188,46 @@ impl GraniteQ8 {
             budget,
             bytes: self.bytes,
         })
+    }
+}
+
+// Each entry point has its own register and shared-memory footprint.
+// Small row counts need more independent blocks to fill the GPU.
+pub(super) struct DenseKernels {
+    small: CudaFunction,
+    medium: CudaFunction,
+    large: CudaFunction,
+}
+
+impl DenseKernels {
+    fn load(load: impl Fn(&str) -> Result<CudaFunction, TensorError>) -> Result<Self, TensorError> {
+        Ok(Self {
+            small: load("q81_dense_32x32")?,
+            medium: load("q81_dense_32x64")?,
+            large: load("q81_dense_64x128")?,
+        })
+    }
+
+    pub(super) fn select(&self, m: u32, k: u32, n: u32) -> Option<(&CudaFunction, LaunchConfig)> {
+        // Every stage reads 128 codes. Leave shorter K tails to q81_matrix.
+        if !k.is_multiple_of(128) || !n.is_multiple_of(64) {
+            return None;
+        }
+        let (kernel, rows, cols) = if m <= 128 {
+            (&self.small, 32, 32)
+        } else if m <= 512 || !n.is_multiple_of(128) {
+            (&self.medium, 32, 64)
+        } else {
+            (&self.large, 64, 128)
+        };
+        Some((
+            kernel,
+            LaunchConfig {
+                grid_dim: (n / cols, 1, m.div_ceil(rows)),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: 0,
+            },
+        ))
     }
 }
 
@@ -602,9 +644,17 @@ fn q81_codes_scales_sums_and_integer_products() {
     let pack = module.load_function("quantize_q81").unwrap();
     let matrix = module.load_function("q81_matrix").unwrap();
     let vector = module.load_function("q81_vector").unwrap();
-    // Exercise the short-width fallback and the four-scale vector path.
-    for k in [64usize, 256] {
-        let (m, n) = (35usize, 64usize);
+    let dense = DenseKernels::load(|name| module.load_function(name).map_err(error)).unwrap();
+    for (m, k, n) in [
+        (35usize, 64usize, 64usize),
+        (35, 256, 64),
+        (128, 1024, 128),
+        (129, 128, 192),
+        (512, 1024, 64),
+        (513, 256, 256),
+        (577, 128, 192),
+        (641, 1024, 128),
+    ] {
         let mut data = vec![0f32; m * k];
         let mut codes = vec![0i8; m * k];
         for (i, x) in data.iter_mut().enumerate() {
@@ -661,7 +711,7 @@ fn q81_codes_scales_sums_and_integer_products() {
         }
         let mut bank: Vec<_> = (0..k * n).map(|i| (i * 23 + i / 11) as u8).collect();
         for i in 0..k * n / 32 {
-            bank.extend(if i % 2 == 0 { 0x3800u16 } else { 0xbc00u16 }.to_le_bytes());
+            bank.extend(if i % 3 == 0 { 0x3800u16 } else { 0xbc00u16 }.to_le_bytes());
         }
         let weights = stream.clone_htod(&bank).unwrap();
         let mut out = stream.alloc_zeros::<f32>(m * n).unwrap();
@@ -678,17 +728,46 @@ fn q81_codes_scales_sums_and_integer_products() {
         // SAFETY: dense 32x32 tiles cover all rows with a partial final tile.
         unsafe {
             call.launch(LaunchConfig {
-                grid_dim: (2, 1, 2),
+                grid_dim: (cols / 32, 1, rows.div_ceil(32)),
                 block_dim: (32, 4, 1),
                 shared_mem_bytes: 0,
             })
         }
         .unwrap();
         let result = stream.clone_dtoh(&out).unwrap();
+        if let Some((kernel, cfg)) = dense.select(rows, width, cols) {
+            let mut tiled = stream.alloc_zeros::<f32>(m * n).unwrap();
+            // SAFETY: the selected tile divides N, K contains full 128-code
+            // stages, and the kernel masks stores past the last valid row.
+            unsafe {
+                stream
+                    .launch_builder(kernel)
+                    .arg(&packed)
+                    .arg(&weights)
+                    .arg(&mut tiled)
+                    .arg(&rows)
+                    .arg(&width)
+                    .arg(&cols)
+                    .launch(cfg)
+            }
+            .unwrap();
+            let got = stream.clone_dtoh(&tiled).unwrap();
+            assert_eq!(
+                got.iter().zip(&result).position(|(a, b)| a != b),
+                None,
+                "first dense mismatch for M={m}, K={k}, N={n}"
+            );
+        } else {
+            assert_eq!(k, 64);
+        }
         for (i, &v) in result.iter().enumerate() {
             let expected: f32 = (0..k)
                 .map(|j| {
-                    let sw = if j / 32 % 2 == 0 { 0.5 } else { -1. };
+                    let sw = if ((i % n * k + j) / 32).is_multiple_of(3) {
+                        0.5
+                    } else {
+                        -1.
+                    };
                     codes[i / n * k + j] as f32 * 0.5 * bank[i % n * k + j] as i8 as f32 * sw
                 })
                 .sum();
@@ -704,7 +783,7 @@ fn q81_codes_scales_sums_and_integer_products() {
         // SAFETY: one warp per column computes the first row only.
         unsafe {
             call.launch(LaunchConfig {
-                grid_dim: (16, 1, 1),
+                grid_dim: (cols / 4, 1, 1),
                 block_dim: (32, 4, 1),
                 shared_mem_bytes: 0,
             })

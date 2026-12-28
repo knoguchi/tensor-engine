@@ -330,6 +330,10 @@ impl<D: Backend> Decoder<'_, D> {
                             &$k,
                             &$n
                         );
+                    } else if let Some((kernel, cfg)) =
+                        quantized.and_then(|q| q.dense.select($batch, $k, $n))
+                    {
+                        launch!(*kernel, cfg, &*$a, $b, &mut *$out, &$batch, &$k, &$n);
                     } else {
                         launch!(
                             ops.matrix,
