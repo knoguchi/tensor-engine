@@ -1,11 +1,14 @@
 //! Tensors that the engine keeps between calls.
 
 use std::ffi::c_void;
+use std::ops::Deref;
+use std::rc::Rc;
 
 use tensor_engine_core::{
     BufferView, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     TensorError,
 };
+use tensor_engine_ir::{Limit, Loop, Source};
 use tensor_engine_runtime::execute_packed;
 
 use crate::model::{array, null};
@@ -238,6 +241,9 @@ pub unsafe extern "C" fn te_tensor_release(tensor: *mut te_tensor) {
     }
 }
 
+/// Asks the caller whether to stop. Not 0 means yes.
+pub type te_cancel = Option<unsafe extern "C" fn(context: *mut c_void) -> i32>;
+
 /// Computes the outputs for one row, and keeps them.
 ///
 /// # Safety
@@ -249,6 +255,8 @@ pub unsafe extern "C" fn te_tensor_release(tensor: *mut te_tensor) {
 /// - `outputs` points to `output_count` writable pointers and `error` to
 ///   writable memory, possibly uninitialized, that nothing else accesses
 ///   during the call.
+/// - `is_cancelled` can be called with `context` on this thread during the
+///   call. It returns normally.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn te_model_run(
     model: *const te_model,
@@ -256,6 +264,8 @@ pub unsafe extern "C" fn te_model_run(
     input_count: u64,
     outputs: *mut *mut te_tensor,
     output_count: u64,
+    is_cancelled: te_cancel,
+    context: *mut c_void,
     error: *mut te_error,
 ) -> i32 {
     let outcome = catch(|| {
@@ -270,7 +280,15 @@ pub unsafe extern "C" fn te_model_run(
         if outputs.is_null() {
             return Err(null("outputs"));
         }
-        let results = run(model, &inputs, output_count)?;
+        // SAFETY: guaranteed by the caller.
+        let is_cancelled = || is_cancelled.is_some_and(|f| unsafe { f(context) } != 0);
+        let results = match &model.repeat {
+            None => run(model, &inputs, output_count)?,
+            Some(repeat) => {
+                check_output_count(repeat.collect.len(), output_count)?;
+                run_loop(model, repeat, &inputs, is_cancelled)?
+            }
+        };
         for (index, result) in results.into_iter().enumerate() {
             // SAFETY: `run` returns `output_count` tensors, for which the
             // caller guarantees space.
@@ -282,6 +300,187 @@ pub unsafe extern "C" fn te_model_run(
     unsafe { report(&outcome, error) }
 }
 
+fn check_output_count(expected: usize, actual: u64) -> Result<(), TensorError> {
+    if actual == expected as u64 {
+        return Ok(());
+    }
+    Err(TensorError::new(
+        ErrorCode::OutputMismatch,
+        format!("model has {expected} outputs, not {actual}"),
+    ))
+}
+
+/// A value that goes through a loop.
+#[derive(Clone)]
+enum Value<'a> {
+    Borrowed(&'a te_tensor),
+    Owned(Rc<te_tensor>),
+}
+
+impl Deref for Value<'_> {
+    type Target = te_tensor;
+
+    fn deref(&self) -> &te_tensor {
+        match self {
+            Value::Borrowed(tensor) => tensor,
+            Value::Owned(tensor) => tensor,
+        }
+    }
+}
+
+/// Results of the steps, joined along the first axis.
+struct Collected {
+    descriptor: TensorDescriptor,
+    data: Vec<u8>,
+}
+
+impl Collected {
+    /// Results will have the type `step`, except for the first axis.
+    fn new(step: &TensorDescriptor) -> Result<Self, TensorError> {
+        let mut descriptor = step.clone();
+        match descriptor.shape.first_mut() {
+            Some(dim) => *dim = 0,
+            None => {
+                return Err(TensorError::new(
+                    ErrorCode::ShapeMismatch,
+                    "a collected value has rank 0",
+                ));
+            }
+        }
+        Ok(Self {
+            descriptor,
+            data: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, value: &te_tensor) -> Result<(), TensorError> {
+        let (all, new) = (&mut self.descriptor.shape, &value.descriptor.shape);
+        if new.is_empty() || new[1..] != all[1..] {
+            return Err(TensorError::new(
+                ErrorCode::ShapeMismatch,
+                format!("collected {new:?} after {all:?}"),
+            ));
+        }
+        all[0] += new[0];
+        let old = self.data.len();
+        let bytes = value.byte_len()?;
+        self.data.try_reserve(bytes).map_err(|error| {
+            TensorError::new(
+                ErrorCode::ResourceExhausted,
+                format!("cannot allocate {bytes} bytes: {error}"),
+            )
+        })?;
+        self.data.resize(old + bytes, 0);
+        value.read(&mut self.data[old..])
+    }
+
+    fn finish(self) -> Result<te_tensor, TensorError> {
+        let mut memory = Memory::zeroed(self.data.len())?;
+        memory.bytes_mut().copy_from_slice(&self.data);
+        Ok(te_tensor {
+            descriptor: self.descriptor,
+            storage: Storage::Host(memory),
+        })
+    }
+}
+
+/// The element of a `UInt32` tensor that has only one.
+fn read_one(tensor: &te_tensor, what: &str) -> Result<u32, TensorError> {
+    if tensor.byte_len()? != size_of::<u32>() {
+        return Err(TensorError::new(
+            ErrorCode::ShapeMismatch,
+            format!(
+                "{what} has shape {:?}, not one element",
+                tensor.descriptor.shape
+            ),
+        ));
+    }
+    let mut bytes = [0; size_of::<u32>()];
+    tensor.read(&mut bytes)?;
+    Ok(u32::from_ne_bytes(bytes))
+}
+
+fn run_loop(
+    model: &te_model,
+    repeat: &Loop,
+    inputs: &[&te_tensor],
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Vec<te_tensor>, TensorError> {
+    let expected = model.bound_input_count();
+    if inputs.len() != expected {
+        return Err(TensorError::new(
+            ErrorCode::InputMismatch,
+            format!("model has {expected} inputs, got {}", inputs.len()),
+        ));
+    }
+    let limit = match repeat.limit {
+        Limit::Fixed(limit) => limit,
+        Limit::Input(index) => read_one(inputs[index], "the limit")?,
+    };
+    // Otherwise, every step would copy them.
+    let mut values = place_on_device(model, inputs)?;
+    let states: Vec<_> = repeat.states.iter().map(|&i| values[i].clone()).collect();
+    values.extend(states);
+
+    // Checks the first step, and gives types to the results of no steps.
+    let types = values.iter().map(|value| value.descriptor.clone());
+    let first = model.resolve(types.collect())?;
+    let mut collected = (repeat.collect.iter())
+        .map(|&index| Collected::new(&first.output_descriptors()[index]))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for _ in 0..limit {
+        if is_cancelled() {
+            return Err(TensorError::new(ErrorCode::Cancelled, "cancelled"));
+        }
+        let step: Vec<&te_tensor> = values.iter().map(|value| &**value).collect();
+        let output_count = model.graph.outputs().len() as u64;
+        let results: Vec<_> = (run(model, &step, output_count)?.into_iter())
+            .map(Rc::new)
+            .collect();
+        if let Some(index) = repeat.until
+            && read_one(&results[index], "the value of until")? != 0
+        {
+            break;
+        }
+        for (collected, &index) in collected.iter_mut().zip(&repeat.collect) {
+            collected.push(&results[index])?;
+        }
+        let next: Vec<_> = (repeat.next.iter())
+            .map(|&source| match source {
+                Source::Input(index) => values[index].clone(),
+                Source::Output(index) => Value::Owned(results[index].clone()),
+            })
+            .collect();
+        values.truncate(expected);
+        values.extend(next);
+    }
+    collected.into_iter().map(Collected::finish).collect()
+}
+
+/// Copies inputs to the device if it runs the model.
+fn place_on_device<'a>(
+    model: &te_model,
+    inputs: &[&'a te_tensor],
+) -> Result<Vec<Value<'a>>, TensorError> {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if model.runs_on_device() {
+        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(device) = device.as_mut() {
+            let upload = |&input: &&'a te_tensor| match &input.storage {
+                Storage::Device(_) => Ok(Value::Borrowed(input)),
+                Storage::Host(memory) => Ok(Value::Owned(Rc::new(te_tensor {
+                    descriptor: input.descriptor.clone(),
+                    storage: Storage::Device(device.upload(memory.view())?),
+                }))),
+            };
+            return inputs.iter().map(upload).collect();
+        }
+    }
+    let _ = model;
+    Ok(inputs.iter().map(|&input| Value::Borrowed(input)).collect())
+}
+
 fn run(
     model: &te_model,
     inputs: &[&te_tensor],
@@ -290,15 +489,7 @@ fn run(
     let types = inputs.iter().map(|input| input.descriptor.clone());
     let resolved = model.resolve(types.collect())?;
     let descriptors = resolved.output_descriptors();
-    if output_count != descriptors.len() as u64 {
-        return Err(TensorError::new(
-            ErrorCode::OutputMismatch,
-            format!(
-                "model has {} outputs, not {output_count}",
-                descriptors.len()
-            ),
-        ));
-    }
+    check_output_count(descriptors.len(), output_count)?;
     let cache_keys = model.bind(
         |index, _| Some(model.cache_keys[index]),
         vec![None; inputs.len()],

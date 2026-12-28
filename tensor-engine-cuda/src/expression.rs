@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tensor_engine_core::{DType, ErrorCode, TensorError};
-use tensor_engine_ir::{BinaryOp, Graph, MAX_RANK, Node, ResolvedGraph, UnaryOp, ValueId};
+use tensor_engine_ir::{BinaryOp, Extent, Graph, MAX_RANK, Node, ResolvedGraph, UnaryOp, ValueId};
 use tensor_engine_runtime::{DeviceOp, Fusion, Replacement};
 
 const LEAVES: usize = 8;
@@ -266,9 +266,12 @@ impl<'a> Builder<'a> {
     /// Follows views while the position stays linear.
     fn look_through(&self, mut id: ValueId, access: &mut Access) -> ValueId {
         loop {
-            match *self.graph.graph().node(id) {
+            match *self.graph.node(id) {
                 Node::Slice {
-                    input, axis, start, ..
+                    input,
+                    axis,
+                    start: Extent::Fixed(start),
+                    ..
                 } => {
                     access[axis].start += start as i64;
                     id = input;
@@ -300,10 +303,13 @@ impl<'a> Builder<'a> {
     fn storage(&self, mut id: ValueId) -> (ValueId, i64) {
         let mut first = 0;
         loop {
-            match *self.graph.graph().node(id) {
+            match *self.graph.node(id) {
                 Node::Reshape { input, .. } => id = input,
                 Node::Slice {
-                    input, axis, start, ..
+                    input,
+                    axis,
+                    start: Extent::Fixed(start),
+                    ..
                 } if self.shape(input)[..axis].iter().all(|&dim| dim == 1) => {
                     let inner: usize = self.shape(input)[axis + 1..].iter().product();
                     first += (start * inner) as i64;

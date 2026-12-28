@@ -21,7 +21,7 @@ use tensor_engine_core::{
     TensorError,
 };
 use tensor_engine_cpu::{matmul, matmul_packed, ops};
-use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
+use tensor_engine_ir::{BinaryOp, Cardinality, Extent, Node, ResolvedGraph, UnaryOp, ValueId};
 
 /// Computes the graph outputs for every row.
 ///
@@ -241,7 +241,7 @@ impl<'a, 'd> State<'a, 'd> {
     ) -> Result<(), TensorError> {
         debug_assert!(rows == 1 || rows == self.rows);
         let get = |id| self.operand(id, plan, rows);
-        match *self.graph.graph().node(id) {
+        match *self.graph.node(id) {
             Node::MatMul { lhs, rhs: rhs_id } => {
                 if let Some((matrices, indices)) = plan.selection(rhs_id) {
                     let selection = get(indices)?;
@@ -294,7 +294,10 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Softmax { input } => ops::softmax(&get(input)?, output),
             Node::Concat { lhs, rhs, axis } => ops::concat(&get(lhs)?, &get(rhs)?, axis, output),
             Node::Slice {
-                input, axis, start, ..
+                input,
+                axis,
+                start: Extent::Fixed(start),
+                ..
             } => ops::slice(&get(input)?, axis, start, output),
             Node::Transpose {
                 input,
@@ -308,6 +311,7 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Dequantize { input } => ops::dequantize(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
+            Node::Contains { set, input } => ops::contains(&get(set)?, &get(input)?, output),
             _ => Err(internal(id, "is not computed by the backend")),
         }
     }

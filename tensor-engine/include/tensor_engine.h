@@ -51,7 +51,8 @@ enum {
     TE_INTERNAL = 10,
     TE_INVALID_GRAPH = 11,
     TE_INPUT_MISMATCH = 12,
-    TE_INDEX_OUT_OF_RANGE = 13
+    TE_INDEX_OUT_OF_RANGE = 13,
+    TE_CANCELLED = 14
 };
 
 /* Type of one row. `shape` has `rank` entries; NULL only if rank is 0. */
@@ -228,6 +229,12 @@ uint64_t te_model_input_count(const te_model *model);
 
 uint64_t te_model_output_count(const te_model *model);
 
+/*
+ * 1 if the graph has a loop, and 0 otherwise. The shapes of the outputs of a loop
+ * depend on the data, so only te_model_run accepts it.
+ */
+uint8_t te_model_has_loop(const te_model *model);
+
 /* Element type, which is known without the shapes. 0 if there is no such
  * input or output. */
 uint32_t te_model_input_dtype(const te_model *model, uint64_t index);
@@ -295,6 +302,11 @@ void te_tensor_release(te_tensor *tensor);
  * of this or another model, copies nothing. This suits values that go from
  * step to step and that the caller does not look at.
  *
+ * The outputs of a loop are in host memory. `is_cancelled` may be NULL. Otherwise
+ * it is called with `context` before each step of a loop, on this thread. If it
+ * returns a value other than 0, the call ends with TE_CANCELLED. It must not
+ * throw, or use the model.
+ *
  * Returns TE_OK, or another code on failure. `outputs` is then unwritten.
  */
 int32_t te_model_run(const te_model *model,
@@ -302,6 +314,8 @@ int32_t te_model_run(const te_model *model,
                      uint64_t input_count,
                      te_tensor **outputs,
                      uint64_t output_count,
+                     int32_t (*is_cancelled)(void *context),
+                     void *context,
                      te_error *error);
 
 /* Frees a model that no call is using. NULL is ignored. */

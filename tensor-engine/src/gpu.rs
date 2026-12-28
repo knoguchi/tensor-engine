@@ -2,7 +2,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tensor_engine_core::{MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError};
+use tensor_engine_core::{
+    BufferView, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
+};
 use tensor_engine_cuda::{
     CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, Expressions, GraphBuffer,
 };
@@ -70,6 +72,11 @@ impl Gpu {
         self.with_session(model, graph, inputs, cache_keys, |session, budget| {
             session.execute_resident(graph, inputs, buffers, cache_keys, budget)
         })
+    }
+
+    pub fn upload(&mut self, data: BufferView<'_>) -> Result<Arc<GraphBuffer>, TensorError> {
+        let device: &mut Device = self.products.device_mut();
+        tensor_engine_runtime::Device::upload(device, data).map(Arc::new)
     }
 
     pub fn has(&mut self, buffer: &GraphBuffer) -> bool {

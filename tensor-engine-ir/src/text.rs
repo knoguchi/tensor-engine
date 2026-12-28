@@ -7,8 +7,8 @@ use std::str::FromStr;
 use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 use crate::{
-    BinaryOp, Cardinality, Dim, Graph, GraphBuilder, MAX_RANK, Node, ShapeConstraint, TensorType,
-    UnaryOp, ValueId,
+    BinaryOp, Cardinality, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK, Node, Program,
+    ShapeConstraint, Source, TensorType, UnaryOp, ValueId,
 };
 
 /// How deep expressions can be nested. Reading is recursive, so this bounds
@@ -47,7 +47,7 @@ impl fmt::Display for Graph {
             for operand in node.operands() {
                 write!(f, " t{}", number(operand))?;
             }
-            write_parameters(f, node)?;
+            write_parameters(f, node, &number)?;
             write!(f, "))")?;
         }
         write!(f, ")\n    (output")?;
@@ -58,7 +58,28 @@ impl fmt::Display for Graph {
     }
 }
 
-fn write_parameters(f: &mut fmt::Formatter<'_>, node: &Node) -> fmt::Result {
+fn write_extent(
+    f: &mut fmt::Formatter<'_>,
+    extent: &Extent,
+    number: &impl Fn(ValueId) -> usize,
+) -> fmt::Result {
+    let (name, a, b) = match extent {
+        Extent::Fixed(value) => return write!(f, " {value}"),
+        Extent::Size { input, axis } => return write!(f, " (size t{} {axis})", number(*input)),
+        Extent::Add(a, b) => ("add", a, b),
+        Extent::Sub(a, b) => ("sub", a, b),
+    };
+    write!(f, " ({name}")?;
+    write_extent(f, a, number)?;
+    write_extent(f, b, number)?;
+    write!(f, ")")
+}
+
+fn write_parameters(
+    f: &mut fmt::Formatter<'_>,
+    node: &Node,
+    number: &impl Fn(ValueId) -> usize,
+) -> fmt::Result {
     match node {
         // `{:?}` gives the digits that identify the value.
         Node::Scalar { dtype, value } => write!(f, " {dtype:?} {value:?}"),
@@ -67,7 +88,11 @@ fn write_parameters(f: &mut fmt::Formatter<'_>, node: &Node) -> fmt::Result {
         }
         Node::Slice {
             axis, start, len, ..
-        } => write!(f, " {axis} {start} {len}"),
+        } => {
+            write!(f, " {axis}")?;
+            write_extent(f, start, number)?;
+            write_extent(f, len, number)
+        }
         Node::Reshape { dims, .. } => dims.iter().try_for_each(|dim| match dim {
             Dim::Fixed(size) => write!(f, " {size}"),
             Dim::Same(axis) => write!(f, " (size {axis})"),
@@ -82,6 +107,7 @@ fn write_parameters(f: &mut fmt::Formatter<'_>, node: &Node) -> fmt::Result {
         | Node::Unary { .. }
         | Node::Binary { .. }
         | Node::Softmax { .. }
+        | Node::Contains { .. }
         | Node::Dequantize { .. } => Ok(()),
     }
 }
@@ -110,10 +136,26 @@ fn name(node: &Node) -> &'static str {
         Node::Dequantize { .. } => "dequantize",
         Node::TopKValues { .. } => "top_k_values",
         Node::TopKIndices { .. } => "top_k_indices",
+        Node::Contains { .. } => "contains",
     }
 }
 
 impl FromStr for Graph {
+    type Err = TensorError;
+
+    /// Checks the graph like [`GraphBuilder`] does. Errors name the line.
+    ///
+    /// Read a text with a loop as a [`Program`].
+    fn from_str(text: &str) -> Result<Self, TensorError> {
+        let program: Program = text.parse()?;
+        match program.repeat {
+            None => Ok(program.graph),
+            Some(_) => Err(invalid("the graph has a loop".to_owned())),
+        }
+    }
+}
+
+impl FromStr for Program {
     type Err = TensorError;
 
     /// Checks the graph like [`GraphBuilder`] does. Errors name the line.
@@ -125,11 +167,14 @@ impl FromStr for Graph {
             builder: GraphBuilder::new(),
             names: HashMap::new(),
         };
-        let outputs = parser.graph().map_err(|error| {
+        let (outputs, repeat) = parser.graph().map_err(|error| {
             let message = format!("line {}: {}", parser.line, error.message());
             TensorError::new(error.code(), message)
         })?;
-        parser.builder.finish(outputs)
+        Ok(Program {
+            graph: parser.builder.finish(outputs)?,
+            repeat,
+        })
     }
 }
 
@@ -178,45 +223,195 @@ enum Operand {
 }
 
 impl<'a> Parser<'a> {
-    fn graph(&mut self) -> Result<Vec<ValueId>, TensorError> {
+    /// Reads the outputs, or a loop and the outputs of a step.
+    fn graph(&mut self) -> Result<(Vec<ValueId>, Option<Loop>), TensorError> {
         self.expect("(")?;
         self.expect("graph")?;
-        let outputs = loop {
+        let result = loop {
             self.expect("(")?;
             match self.next()? {
                 "shared" => self.input(Cardinality::Shared)?,
                 "per_row" => self.input(Cardinality::PerRow)?,
                 "let*" => {
-                    self.expect("(")?;
-                    while !self.skip(")") {
-                        self.expect("(")?;
-                        let name = self.next()?;
-                        let value = self.value(0)?;
-                        self.define(name, value)?;
-                        self.expect(")")?;
-                    }
+                    self.bindings()?;
                     self.expect("(")?;
                     self.expect("output")?;
                     let outputs = self.outputs()?;
                     self.expect(")")?;
-                    break outputs;
+                    break (outputs, None);
                 }
-                "output" => break self.outputs()?,
+                "output" => break (self.outputs()?, None),
+                "loop" => {
+                    let (outputs, repeat) = self.repeat()?;
+                    break (outputs, Some(repeat));
+                }
                 other => {
-                    let message =
-                        format!("expected shared, per_row, let*, or output instead of {other}");
+                    let message = format!(
+                        "expected shared, per_row, let*, loop, or output instead of {other}"
+                    );
                     return Err(invalid(message));
                 }
             }
         };
         self.expect(")")?;
         match self.tokens.get(self.position) {
-            None => Ok(outputs),
+            None => Ok(result),
             Some(token) => {
                 self.line = token.line;
                 Err(invalid(format!("{} after the graph", token.text)))
             }
         }
+    }
+
+    fn bindings(&mut self) -> Result<(), TensorError> {
+        self.expect("(")?;
+        while !self.skip(")") {
+            self.expect("(")?;
+            let name = self.next()?;
+            let value = self.value(0)?;
+            self.define(name, value)?;
+            self.expect(")")?;
+        }
+        Ok(())
+    }
+
+    /// Reads a loop after its name, and the closing parenthesis.
+    fn repeat(&mut self) -> Result<(Vec<ValueId>, Loop), TensorError> {
+        let word = self.next()?;
+        let limit = match (self.names.get(word), word.parse()) {
+            (Some(&id), _) => {
+                if self.builder.dtype(id)? != DType::UInt32 {
+                    return Err(invalid(format!("the limit {word} is not UInt32")));
+                }
+                Limit::Input(self.per_row(id, "the limit")?)
+            }
+            (None, Ok(number)) => Limit::Fixed(number),
+            (None, Err(_)) => return Err(invalid(format!("{word} is not a limit"))),
+        };
+
+        self.expect("(")?;
+        let mut states = Vec::new();
+        while !self.skip(")") {
+            self.expect("(")?;
+            let name = self.next()?;
+            let first = self.value(0)?;
+            self.expect(")")?;
+            states.push((
+                name,
+                self.builder.dtype(first)?,
+                self.per_row(first, "the first value of a state")?,
+            ));
+        }
+        // Declared together, so that no state starts with another one.
+        for &(name, dtype, _) in &states {
+            let shape = ShapeConstraint::Unknown;
+            let state = TensorType { dtype, shape };
+            let state = self.builder.input(state, Cardinality::PerRow);
+            self.define(name, state)?;
+        }
+
+        self.expect("(")?;
+        let has_bindings = self.skip("let*");
+        if has_bindings {
+            self.bindings()?;
+            self.expect("(")?;
+        }
+        self.expect("next")?;
+        let next = self.outputs()?;
+        let line = self.line;
+        let types = next.iter().map(|&id| self.builder.dtype(id));
+        let types = types.collect::<Result<Vec<_>, _>>()?;
+        if !types.iter().eq(states.iter().map(|(_, dtype, _)| dtype)) {
+            return Err(invalid(format!(
+                "the next values are {types:?}, which does not match the states"
+            )));
+        }
+        self.expect("(")?;
+        let mut until = None;
+        if self.skip("until") {
+            let value = self.value(0)?;
+            if self.builder.dtype(value)? != DType::UInt32 {
+                return Err(invalid("the value of until is not UInt32".to_owned()));
+            }
+            until = Some(value);
+            self.expect(")")?;
+            self.expect("(")?;
+        }
+        self.expect("collect")?;
+        let collect = self.outputs()?;
+        if collect.is_empty() {
+            return Err(invalid("the loop collects nothing".to_owned()));
+        }
+        if has_bindings {
+            self.expect(")")?;
+        }
+        self.expect(")")?;
+
+        // A value is computed once, also if several clauses use it.
+        let mut outputs = Vec::new();
+        let mut output = |id: ValueId| match outputs.iter().position(|&other| other == id) {
+            Some(position) => position,
+            None => {
+                outputs.push(id);
+                outputs.len() - 1
+            }
+        };
+        let until = until.map(&mut output);
+        let collect = collect.into_iter().map(&mut output).collect();
+        self.line = line;
+        let next = (next.into_iter())
+            .map(|id| match self.builder.is_input(id) {
+                true => self.per_row(id, "the next value").map(Source::Input),
+                false => Ok(Source::Output(output(id))),
+            })
+            .collect::<Result<_, _>>()?;
+        let states = states.into_iter().map(|(_, _, first)| first).collect();
+        let repeat = Loop {
+            limit,
+            states,
+            next,
+            until,
+            collect,
+        };
+        Ok((outputs, repeat))
+    }
+
+    /// The position of an input among those that are not shared.
+    fn per_row(&self, id: ValueId, what: &str) -> Result<usize, TensorError> {
+        let position = self.builder.per_row_inputs().position(|other| other == id);
+        position.ok_or_else(|| invalid(format!("{what} is not a per_row input")))
+    }
+
+    /// A number, the size of an axis of an input, or a sum or difference.
+    fn extent(&mut self, depth: usize) -> Result<Extent, TensorError> {
+        if !self.skip("(") {
+            return self.number().map(Extent::Fixed);
+        }
+        if depth == MAX_DEPTH {
+            return Err(invalid(format!("more than {MAX_DEPTH} nested sizes")));
+        }
+        let extent = match self.next()? {
+            "size" => {
+                let name = self.next()?;
+                let input = match self.names.get(name) {
+                    Some(&id) if self.builder.is_input(id) => id,
+                    _ => return Err(invalid(format!("{name} is not an input"))),
+                };
+                let axis = self.number()?;
+                Extent::Size { input, axis }
+            }
+            name @ ("add" | "sub") => {
+                let a = Box::new(self.extent(depth + 1)?);
+                let b = Box::new(self.extent(depth + 1)?);
+                match name {
+                    "add" => Extent::Add(a, b),
+                    _ => Extent::Sub(a, b),
+                }
+            }
+            other => return Err(invalid(format!("expected size, add or sub, not {other}"))),
+        };
+        self.expect(")")?;
+        Ok(extent)
     }
 
     fn outputs(&mut self) -> Result<Vec<ValueId>, TensorError> {
@@ -334,11 +529,15 @@ impl<'a> Parser<'a> {
                 rhs: self.value(depth)?,
                 axis: self.number()?,
             },
+            "contains" => Node::Contains {
+                set: self.value(depth)?,
+                input: self.value(depth)?,
+            },
             "slice" => Node::Slice {
                 input: self.value(depth)?,
                 axis: self.number()?,
-                start: self.number()?,
-                len: self.number()?,
+                start: self.extent(depth)?,
+                len: self.extent(depth)?,
             },
             "reshape" => {
                 let input = self.value(depth)?;

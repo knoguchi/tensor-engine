@@ -11,10 +11,10 @@ use tensor_engine::te_gpu_set_device;
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
     te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant, te_gpu_set_stream,
-    te_model, te_model_execute, te_model_input_count, te_model_input_dtype, te_model_load,
-    te_model_output_count, te_model_output_dtype, te_model_release, te_model_resolve,
-    te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create, te_tensor_read,
-    te_tensor_release, te_tensor_type,
+    te_model, te_model_execute, te_model_has_loop, te_model_input_count, te_model_input_dtype,
+    te_model_load, te_model_output_count, te_model_output_dtype, te_model_release,
+    te_model_resolve, te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create,
+    te_tensor_read, te_tensor_release, te_tensor_type,
 };
 
 /// The shared inputs surround an input, to test the order of binding:
@@ -429,7 +429,7 @@ fn gpu_request_falls_back_to_the_cpu() {
 }
 
 /// Counts how often it ran, and doubles its state.
-const LOOP: &str = "(graph
+const STEP: &str = "(graph
   (shared w Float32 (2 2))
   (per_row state Float32)
   (per_row old Float32)
@@ -479,7 +479,18 @@ fn run<const N: usize>(model: &Model, inputs: &[&Tensor]) -> Result<[Tensor; N],
     let code = with_error(|error| {
         let (count, to) = (inputs.len() as u64, outputs.as_mut_ptr());
         // SAFETY: all pointers are valid.
-        unsafe { te_model_run(model.0, inputs.as_ptr(), count, to, N as u64, error) }
+        unsafe {
+            te_model_run(
+                model.0,
+                inputs.as_ptr(),
+                count,
+                to,
+                N as u64,
+                None,
+                null_mut(),
+                error,
+            )
+        }
     });
     if code == 0 {
         Ok(outputs.map(Tensor))
@@ -492,7 +503,7 @@ fn run<const N: usize>(model: &Model, inputs: &[&Tensor]) -> Result<[Tensor; N],
 /// Runs a few steps. `between` is called after each.
 fn check_loop(mut between: impl FnMut(usize)) {
     let twice = [2.0, 0.0, 0.0, 2.0];
-    let model = load(LOOP.as_bytes(), &[shared_input(&[2, 2], &twice)]).unwrap();
+    let model = load(STEP.as_bytes(), &[shared_input(&[2, 2], &twice)]).unwrap();
     let mut state = tensor(&[1, 2], &[1.0, -3.0]);
     let mut history = tensor(&[0, 2], &[]);
     let mut expected = Vec::new();
@@ -535,6 +546,136 @@ fn tensor_errors_have_the_specified_codes() {
     assert_eq!(unsafe { te_tensor_type(null()) }.dtype, 0);
 }
 
+/// Doubles a state until it is above a limit. It has everything that a loop can
+/// have: a state that does not change, one that grows, and a changing slice.
+const LOOP: &str = "(graph
+  (shared w Float32 (2 2))
+  (per_row x Float32)
+  (per_row none Float32)
+  (per_row table Float32)
+  (per_row stop UInt32)
+  (per_row limit UInt32)
+  (loop limit ((state x) (same x) (history none))
+    (let* ((new (matmul state w))
+           (all (concat history new 0))
+           (row (slice table 0 (size history 0) (size x 0)))
+           (last (slice all 0 (sub (add (size history 0) (size x 0)) 1) 1))
+           (position (reshape (top_k_indices (reshape row _) 1) _)))
+      (next new same all)
+      (until (contains stop position))
+      (collect last (add same row) position))))";
+
+fn indices(data: &[u32]) -> Tensor {
+    let shape = [data.len() as u64];
+    let value = te_batch {
+        descriptor: descriptor(3, &shape),
+        data: data.as_ptr().cast(),
+        byte_len: size_of_val(data) as u64,
+        rows: 1,
+        is_constant: 0,
+        cache_key: null(),
+    };
+    let mut tensor = null_mut();
+    // SAFETY: all pointers are valid.
+    let code = with_error(|error| unsafe { te_tensor_create(&value, &mut tensor, error) });
+    assert_eq!(code, 0);
+    Tensor(tensor)
+}
+
+fn check_graph_loop() {
+    let twice = [2.0, 0.0, 0.0, 2.0];
+    let model = load(LOOP.as_bytes(), &[shared_input(&[2, 2], &twice)]).unwrap();
+    // SAFETY: the model is valid.
+    unsafe {
+        assert_eq!(te_model_has_loop(model.0), 1);
+        assert_eq!(te_model_input_count(model.0), 5);
+        assert_eq!(te_model_output_count(model.0), 3);
+        assert_eq!(te_model_input_dtype(model.0, 5), 0);
+        assert_eq!(te_model_output_dtype(model.0, 2), 3);
+    }
+    let x = tensor(&[1, 2], &[1.0, -3.0]);
+    let none = tensor(&[0, 2], &[]);
+    // The largest element is the second one in the row 3.
+    let table: Vec<f32> = (0..6)
+        .flat_map(|i| if i == 3 { [0.0, 1.0] } else { [1.0, 0.0] })
+        .collect();
+    let table = tensor(&[6, 2], &table);
+    let run_with = |stop: &[u32], limit: u32| {
+        let (stop, limit) = (indices(stop), indices(&[limit]));
+        run::<3>(&model, &[&x, &none, &table, &stop, &limit])
+    };
+    let last = |steps: i32| -> Vec<f32> {
+        let scales = (1..=steps).map(|step| 2f32.powi(step));
+        scales.flat_map(|scale| [scale, -3.0 * scale]).collect()
+    };
+    for (stop, limit, steps) in [
+        (&[7, 1][..], 6, 3),
+        (&[7], 6, 6),
+        (&[], 2, 2),
+        (&[0], 6, 0),
+        (&[], 0, 0),
+    ] {
+        let [values, sums, positions] = run_with(stop, limit).unwrap();
+        let count = steps as u64;
+        assert_eq!(read(&values), (vec![count, 2], last(steps)));
+        let (shape, sums) = read(&sums);
+        assert_eq!(shape, [count, 2]);
+        assert!(sums.chunks(2).take(3).all(|row| row == [2.0, -3.0]));
+        assert!(sums.chunks(2).skip(3).take(1).all(|row| row == [1.0, -2.0]));
+        // SAFETY: the tensor is valid.
+        let ty = unsafe { te_tensor_type(positions.0) };
+        assert_eq!((ty.dtype, ty.rank, ty.shape[0]), (3, 1, count));
+    }
+    // The table has no row for the step 7.
+    assert_eq!(run_with(&[], 7).err(), Some(4));
+}
+
+#[test]
+fn a_loop_runs_until_its_condition_or_limit() {
+    check_graph_loop();
+}
+
+#[test]
+fn a_loop_can_be_cancelled() {
+    unsafe extern "C" fn third(context: *mut std::ffi::c_void) -> i32 {
+        // SAFETY: the context is the counter below.
+        let calls = unsafe { &mut *context.cast::<i32>() };
+        *calls += 1;
+        (*calls == 3).into()
+    }
+    let text = "(graph (per_row x Float32) (loop 100 ((y x)) (next (exp y)) (collect (exp y))))";
+    let model = load(text.as_bytes(), &[]).unwrap();
+    let x = tensor(&[1], &[0.0]);
+    let (inputs, mut output, mut calls) = ([x.0.cast_const()], null_mut(), 0);
+    let context = (&raw mut calls).cast();
+    let code = with_error(|error| {
+        // SAFETY: all pointers are valid.
+        unsafe {
+            te_model_run(
+                model.0,
+                inputs.as_ptr(),
+                1,
+                &mut output,
+                1,
+                Some(third),
+                context,
+                error,
+            )
+        }
+    });
+    assert_eq!((code, calls), (14, 3));
+    assert!(output.is_null());
+
+    // Only te_model_run accepts it.
+    let ty = descriptor(1, &[1]);
+    let mut result = std::mem::MaybeUninit::uninit();
+    let code = with_error(|error| {
+        // SAFETY: all pointers are valid.
+        unsafe { te_model_resolve(model.0, &ty, 1, 1, result.as_mut_ptr(), 1, error) }
+    });
+    assert_eq!(code, 11);
+}
+
 /// Tensors stay valid when the device is replaced, or when there is none.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[test]
@@ -544,6 +685,7 @@ fn tensors_go_from_step_to_step_on_any_device() {
     let select = |index| assert_eq!(unsafe { te_gpu_set_device(index, null_mut()) }, 0);
     select(0);
     check_loop(|_| ());
+    check_graph_loop();
     select(0);
     check_loop(|step| match step {
         2 => select(-1),

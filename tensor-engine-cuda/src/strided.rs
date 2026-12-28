@@ -7,7 +7,7 @@ use cudarc::driver::{
 };
 use std::sync::Arc;
 use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
-use tensor_engine_ir::{BinaryOp, Node, UnaryOp};
+use tensor_engine_ir::{BinaryOp, Extent, Node, UnaryOp};
 use tensor_engine_runtime::{DeviceOp, Operand};
 
 const AXES: usize = 8;
@@ -349,7 +349,9 @@ impl Call {
             }
             (
                 Node::Slice {
-                    axis, start: first, ..
+                    axis,
+                    start: Extent::Fixed(first),
+                    ..
                 },
                 [a],
             ) if words(dtype(0)) => {

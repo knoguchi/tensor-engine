@@ -1,7 +1,9 @@
 use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::infer::infer_type;
-use crate::{BinaryOp, Cardinality, Dim, MAX_RANK, Node, ShapeConstraint, TensorType, UnaryOp};
+use crate::{
+    BinaryOp, Cardinality, Dim, Extent, MAX_RANK, Node, ShapeConstraint, TensorType, UnaryOp,
+};
 
 /// A value in a graph: the position of the node that defines it.
 ///
@@ -89,12 +91,27 @@ impl GraphBuilder {
         start: usize,
         len: usize,
     ) -> Result<ValueId, TensorError> {
+        self.slice_by(input, axis, start.into(), len.into())
+    }
+
+    /// A slice whose place depends on the shapes of graph inputs.
+    pub fn slice_by(
+        &mut self,
+        input: ValueId,
+        axis: usize,
+        start: Extent,
+        len: Extent,
+    ) -> Result<ValueId, TensorError> {
         self.operator(Node::Slice {
             input,
             axis,
             start,
             len,
         })
+    }
+
+    pub fn contains(&mut self, set: ValueId, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::Contains { set, input })
     }
 
     pub fn reshape(
@@ -196,6 +213,22 @@ impl GraphBuilder {
             .operands()
             .map(|id| self.get(id))
             .collect::<Result<Vec<_>, _>>()?;
+        if let Node::Slice { start, len, .. } = &node {
+            for extent in [start, len] {
+                let mut wrong = None;
+                extent.inputs(&mut |id| {
+                    if !self.is_input(id) {
+                        wrong = Some(id);
+                    }
+                });
+                if let Some(id) = wrong {
+                    return Err(TensorError::new(
+                        ErrorCode::InvalidGraph,
+                        format!("size of value {}, which is not a graph input", id.0),
+                    ));
+                }
+            }
+        }
         let types: Vec<_> = operands.iter().map(|value| &value.ty).collect();
         let ty = infer_type(&node, &types)?;
         let shared = operands
@@ -220,6 +253,16 @@ impl GraphBuilder {
 
     pub(crate) fn dtype(&self, id: ValueId) -> Result<DType, TensorError> {
         self.get(id).map(|value| value.ty.dtype)
+    }
+
+    pub(crate) fn is_input(&self, id: ValueId) -> bool {
+        self.inputs.contains(&id)
+    }
+
+    /// The inputs that are not shared, in order.
+    pub(crate) fn per_row_inputs(&self) -> impl Iterator<Item = ValueId> {
+        (self.inputs.iter().copied())
+            .filter(|id| self.values[id.0].cardinality == Cardinality::PerRow)
     }
 
     fn get(&self, id: ValueId) -> Result<&Value, TensorError> {

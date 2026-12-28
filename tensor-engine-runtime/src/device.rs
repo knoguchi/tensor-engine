@@ -474,7 +474,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 .collect();
             let op = DeviceOp {
                 id,
-                node,
+                node: graph.node(id),
                 operands: &operands,
                 output: graph
                     .descriptor(id)
