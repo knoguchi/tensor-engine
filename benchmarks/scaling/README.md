@@ -1,13 +1,17 @@
-# Thread affinity
+# Runtime optimization
 
 The engine runs each CPU call on the thread of its caller and never makes
 threads. To use all CPUs, split a batch by rows and call the engine from several
-threads. For the best throughput, do both of the following:
+threads. How you do this decides how much of the machine you get.
+
+## Keep and pin the threads
+
+For the best throughput, do both of the following:
 
 - **Keep the threads** between batches, for example in a thread pool.
 - **Pin each thread** to its own CPU, so that the system does not move it.
 
-## Pin a thread
+### Pin a thread
 
 On Linux, call this function once at the start of each thread:
 
@@ -28,7 +32,7 @@ It returns zero on success. Use a different CPU for each thread. `lscpu -e` list
 the CPUs and shows which of them share a core. Pin threads only if your program
 has these CPUs to itself. A pinned thread cannot move away from a busy CPU.
 
-## Effect
+### Effect of thread affinity
 
 This example multiplies 8,192 Float32 rows of width 1,024 by a 1,024 × 1,024
 matrix. It uses 28 threads and 128 rows per call on an Intel Core i7-14700KF,
