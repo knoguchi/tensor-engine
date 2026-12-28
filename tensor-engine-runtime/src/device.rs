@@ -2,6 +2,7 @@
 use super::{
     Plan, Pool, Scratch, State, check_inputs, check_outputs, internal, placement::Placement,
 };
+use std::time::{Duration, Instant};
 use tensor_engine_core::{
     BufferView, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
@@ -20,7 +21,8 @@ pub struct Operand<'a> {
 pub struct DeviceOp<'a> {
     pub id: ValueId,
     pub node: &'a Node,
-    /// In the order returned by [Node::operands].
+    /// In the order returned by [Node::operands]. For a selected product
+    /// these are the left input, the matrix bank and the UInt32 indices.
     pub operands: &'a [Operand<'a>],
     pub output: &'a TensorDescriptor,
     /// Number of rows to produce. Shared intermediates produce one row.
@@ -36,6 +38,12 @@ pub trait Device {
     /// Additional peak workspace in bytes, or None for an unsupported call.
     /// Check the shapes, types, offsets and constant operands here.
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize>;
+    /// Opt into MatMul with an implicit axis-zero Gather. On acceptance
+    /// `compute` receives three buffers in the order specified by DeviceOp.
+    /// Validate indices and return IndexOutOfRange for invalid selections.
+    fn selected_workspace(&self, _op: &DeviceOp<'_>) -> Option<usize> {
+        None
+    }
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
     /// Copy the whole allocation into an equally sized host buffer.
@@ -63,6 +71,19 @@ pub fn execute_on<D: Device>(
     DeviceSession::new(device).execute(graph, inputs, &[], outputs, budget)
 }
 
+/// One materialized node. Elapsed wall time includes placement, synchronous
+/// transfers, compute and release. Bytes cover runtime transfers triggered by
+/// this node, excluding final export and backend-private workspace.
+#[derive(Debug, Clone)]
+pub struct OpProfile {
+    pub id: ValueId,
+    pub selected: bool,
+    pub on_device: bool,
+    pub elapsed: Duration,
+    pub uploaded: usize,
+    pub downloaded: usize,
+}
+
 struct Weight<B> {
     key: [u8; 16],
     descriptor: TensorDescriptor,
@@ -76,6 +97,8 @@ pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
     weights: std::collections::BTreeMap<usize, Weight<D::Buffer>>,
     cached_bytes: usize,
+    profile: Option<Vec<OpProfile>>,
+    host_inputs: std::collections::BTreeSet<usize>,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -84,7 +107,31 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             device,
             weights: Default::default(),
             cached_bytes: 0,
+            profile: None,
+            host_inputs: Default::default(),
         }
+    }
+
+    /// Keep these graph input positions on the host on subsequent calls.
+    /// Consumers of their storage run on CPU. Other nodes remain eligible
+    /// for device placement. An empty iterator restores automatic placement.
+    pub fn set_host_inputs(&mut self, inputs: impl IntoIterator<Item = usize>) {
+        self.host_inputs = inputs.into_iter().collect();
+        for index in &self.host_inputs {
+            if let Some(old) = self.weights.remove(index) {
+                self.cached_bytes -= old.descriptor.byte_size(1).expect("validated shared input");
+            }
+        }
+    }
+
+    /// Enable per-operation wall-clock sampling for subsequent calls.
+    /// Disabled by default. Only the latest successful call is retained.
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.profile = enabled.then(Vec::new);
+    }
+
+    pub fn profile(&self) -> &[OpProfile] {
+        self.profile.as_deref().unwrap_or_default()
     }
 
     /// Inspect backend statistics without replacing the device.
@@ -118,11 +165,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         outputs: &mut [TensorBatchOutput<'_>],
         budget: usize,
     ) -> Result<(), TensorError> {
+        if let Some(profile) = &mut self.profile {
+            profile.clear();
+        }
         if budget == 0 || self.cached_bytes > budget {
             self.clear();
         }
         let result = self.run(graph, inputs, cache_keys, outputs, budget);
         if result.is_err() {
+            if let Some(profile) = &mut self.profile {
+                profile.clear();
+            }
             self.clear();
         }
         result
@@ -136,7 +189,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         outputs: &mut [TensorBatchOutput<'_>],
         budget: usize,
     ) -> Result<(), TensorError> {
-        if budget == 0 {
+        if budget == 0 && self.profile.is_none() {
             return super::execute(graph, inputs, outputs);
         }
         let rows = check_outputs(graph, outputs)?;
@@ -180,18 +233,30 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         // now participate in exactly the same victim selection as fresh uploads.
         self.clear();
         let device = &mut *self.device;
+        let host_only = |owner: &ValueId| {
+            matches!(ir.node(*owner),
+            Node::Input {index} if self.host_inputs.contains(index))
+        };
         for (id, node) in ir.nodes() {
             if !ir.is_required(id) || plan.skip[id.index()] {
                 continue;
             }
+            let start = self.profile.is_some().then(Instant::now);
+            let (mut uploaded, mut downloaded) = (0, 0);
             let reads = plan.reads(node);
-
-            // The host MatMul can consume an unmaterialized Gather directly.
-            // That selection is not a dense operand for a device kernel.
-            let selected =
-                matches!(*node, Node::MatMul { rhs, .. } if plan.selection(rhs).is_some());
-            let operands: Vec<_> = node
-                .operands()
+            let selection = match *node {
+                Node::MatMul { lhs, rhs } => plan.selection(rhs).map(|(w, i)| [lhs, w, i]),
+                _ => None,
+            };
+            // Preserve repeated operands and aliases in kernel order. Placement
+            // separately charges each distinct backing allocation once.
+            let bindings = || {
+                selection
+                    .into_iter()
+                    .flatten()
+                    .chain(node.operands().filter(|_| selection.is_none()))
+            };
+            let operands: Vec<_> = bindings()
                 .map(|input| {
                     let owner = plan.storage[input.index()];
                     let is_constant = match *ir.node(owner) {
@@ -218,29 +283,33 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     rows
                 },
             };
-            let victims = if selected {
-                None
-            } else {
-                device.workspace(&op)
-            }
-            .and_then(|workspace| {
-                placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
-                    host.available(owner)
-                })
-            });
+            let victims =
+                if budget == 0 || (!self.host_inputs.is_empty() && reads.iter().any(host_only)) {
+                    None
+                } else if selection.is_some() {
+                    device.selected_workspace(&op)
+                } else {
+                    device.workspace(&op)
+                }
+                .and_then(|workspace| {
+                    placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
+                        host.available(owner)
+                    })
+                });
+            let on_device = victims.is_some();
             if let Some(victims) = victims {
                 for owner in victims {
-                    host.ensure(owner, &plan, &mut pool, device, &placement)?;
+                    downloaded += host.ensure(owner, &plan, &mut pool, device, &placement)?;
                     placement.remove(owner);
                 }
                 for &owner in &reads {
                     if placement.get(owner).is_none() {
                         let data = host.operand(owner, &plan, rows)?.data;
+                        uploaded += data.byte_len();
                         placement.insert(owner, device.upload(data)?);
                     }
                 }
-                let buffers: Vec<_> = node
-                    .operands()
+                let buffers: Vec<_> = bindings()
                     .map(|input| {
                         placement
                             .get(plan.storage[input.index()])
@@ -251,7 +320,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 placement.insert(id, result);
             } else {
                 for &owner in &reads {
-                    host.ensure(owner, &plan, &mut pool, device, &placement)?;
+                    downloaded += host.ensure(owner, &plan, &mut pool, device, &placement)?;
                 }
                 host.compute_host(id, &plan, &mut pool, outputs)?;
             }
@@ -266,6 +335,16 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     placement.remove(owner);
                     host.release(owner, &mut pool);
                 }
+            }
+            if let (Some(start), Some(profile)) = (start, &mut self.profile) {
+                profile.push(OpProfile {
+                    id,
+                    selected: selection.is_some(),
+                    on_device,
+                    elapsed: start.elapsed(),
+                    uploaded,
+                    downloaded,
+                });
             }
         }
         for &id in ir.outputs() {
@@ -305,7 +384,7 @@ impl State<'_, '_> {
         pool: &mut Pool,
         device: &mut D,
         placement: &Placement<'_, D::Buffer>,
-    ) -> Result<(), TensorError> {
+    ) -> Result<usize, TensorError> {
         if !self.available(owner) {
             let buffer = placement
                 .get(owner)
@@ -315,7 +394,8 @@ impl State<'_, '_> {
                 plan.byte_len[owner.index()],
                 |bytes| device.download(buffer, bytes),
             )?);
+            return Ok(plan.byte_len[owner.index()]);
         }
-        Ok(())
+        Ok(0)
     }
 }

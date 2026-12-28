@@ -585,3 +585,84 @@ fn retained_weights_yield_to_workspace_and_release_on_failure() {
     assert_eq!(live.get(), 0);
     assert_eq!(data, [9.]);
 }
+
+#[test]
+fn profile_attributes_transfers_and_resets_per_call() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let product = g.binary(Add, x, x).unwrap();
+    let root = g.unary(Sqrt, product).unwrap();
+    let graph = g.finish([root]).unwrap();
+    let arg = batch(&[8.], 1, false);
+    let resolved = graph
+        .resolve(std::slice::from_ref(&arg.descriptor))
+        .unwrap();
+    let mut data = [0f32];
+    let mut out = [TensorBatchOutput {
+        descriptor: arg.descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    }];
+    let mut gpu = Mock::default();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_profiling(true);
+    for budget in [8, 0] {
+        session
+            .execute(&resolved, std::slice::from_ref(&arg), &[], &mut out, budget)
+            .unwrap();
+        let [a, b] = session.profile() else {
+            panic!("expected two nodes")
+        };
+        assert_eq!((a.id, b.id), (product, root));
+        assert_eq!((a.on_device, b.on_device), (budget > 0, false));
+        assert_eq!(
+            (a.uploaded, b.downloaded),
+            if budget > 0 { (4, 4) } else { (0, 0) }
+        );
+        assert_eq!((a.downloaded, b.uploaded), (0, 0));
+    }
+    session.set_profiling(false);
+    session
+        .execute(&resolved, &[arg], &[], &mut out, 8)
+        .unwrap();
+    assert!(session.profile().is_empty());
+    assert_eq!(data, [4.]);
+}
+
+#[test]
+fn host_input_policy_releases_one_weight_and_allows_later_device_steps() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, w, x).unwrap();
+    let b = g.binary(Add, a, x).unwrap();
+    let graph = g.finish([b]).unwrap();
+    let args = [batch(&[1.], 1, true), batch(&[2.], 1, false)];
+    let desc = args[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    let mut gpu = Mock::default();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_profiling(true);
+    let mut data = [0f32];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: desc,
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    }];
+    for pinned in [false, true, false] {
+        session.set_host_inputs(pinned.then_some(0));
+        if pinned {
+            assert_eq!(session.cached_bytes(), 0);
+        }
+        session
+            .execute(&resolved, &args, &[Some([1; 16])], &mut outputs, 32)
+            .unwrap();
+        assert_eq!(session.cached_bytes(), if pinned { 0 } else { 4 });
+        let [first, second] = session.profile() else {
+            panic!("expected two steps")
+        };
+        assert_eq!(first.on_device, !pinned);
+        assert!(second.on_device);
+    }
+    assert_eq!(data, [5.]);
+}

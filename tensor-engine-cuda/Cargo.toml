@@ -13,13 +13,13 @@ repository.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
 tensor-engine-runtime.workspace = true
+tensor-engine-ir.workspace = true
 
 [dependencies]
 tensor-engine-core.workspace = true
 
 [dev-dependencies]
 tensor-engine-cpu.workspace = true
-tensor-engine-ir.workspace = true
 
 [lints]
 workspace = true

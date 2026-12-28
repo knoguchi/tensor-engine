@@ -91,13 +91,16 @@ def offloaded_layers(log):
     return int(match[1])
 
 
-def measure(model, ids, prompt, repeats, work, binary, budgets):
+def measure(model, ids, prompt, repeats, work, binary, budgets, profile):
     args = list(map(str, [repeats, prompt, *ids]))
     export = [sys.executable, EXPORT, model, work]
     subprocess.run([*export, "--metadata-only"], check=True)
     print("Measuring Tensor Engine F32", file=sys.stderr)
     env = os.environ.copy()
     env.pop("GRANITE_CUDA_MIB", None)
+    env.pop("GRANITE_PROFILE", None)
+    if profile:
+        env["GRANITE_PROFILE"] = str(profile)
     if budgets:
         env["GRANITE_CUDA_MIB"] = ",".join(map(str, budgets))
     with subprocess.Popen([*export, "--stdout"], stdout=subprocess.PIPE) as weights:
@@ -128,6 +131,7 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--cuda-mib", nargs="+", type=int, default=[],
                         help="run these device budgets plus CPU and full CUDA llama.cpp")
+    parser.add_argument("--profile", type=Path, help="new per-node CSV for separate CPU and CUDA passes")
     parser.add_argument("--llama-build", type=Path, help="local llama.cpp CMake build directory")
     parser.add_argument("--prompt", type=int, default=128)
     parser.add_argument("--decode", type=int, default=128)
@@ -138,6 +142,9 @@ def main():
     if args.cuda_mib and (sys.platform != "linux" or min(args.cuda_mib) <= 0 or
                           len(set(args.cuda_mib)) != len(args.cuda_mib)):
         parser.error("CUDA requires Linux and distinct positive MiB budgets")
+    if args.profile and (not args.cuda_mib or args.profile.exists() or
+                         args.profile.resolve() == args.output.resolve() or not args.profile.parent.is_dir()):
+        parser.error("use --cuda-mib and a separate new profile path in an existing directory")
     if args.llama_build:
         build = args.llama_build.resolve()
         source = Path(next(line.split("=", 1)[1] for line in (build / "CMakeCache.txt").read_text().splitlines()
@@ -207,7 +214,7 @@ def main():
         subprocess.run(["c++", "-std=c++17", "-O3", HERE / "llama.cpp", *flags,
                         "-o", work / "llama"], check=True)
         results = measure(args.model, ids, args.prompt, args.repeats, work,
-                          target / "release/examples/granite", args.cuda_mib)
+                          target / "release/examples/granite", args.cuda_mib, args.profile)
     report = {"metadata": meta, "engine_over_llama_f32": compare(results), "results": results}
     with args.output.open("x") as output:
         json.dump(report, output, indent=2)

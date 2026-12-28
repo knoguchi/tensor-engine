@@ -43,6 +43,7 @@ impl Granite {
     pub fn device_session<'a, D: Device>(&'a self, device: &'a mut D) -> DeviceGranite<'a, D> {
         DeviceGranite {
             sequence: self.session(),
+            placement: None,
             device: DeviceSession::new(device),
             // This private session never changes models. A slot identifies
             // immutable contents for its full lifetime. Dynamic inputs follow
@@ -86,6 +87,7 @@ impl Session<'_> {
 /// A sequence with a device cache scoped to one immutable model.
 pub struct DeviceGranite<'a, D: Device> {
     sequence: Session<'a>,
+    placement: Option<(usize, bool)>,
     device: DeviceSession<'a, D>,
     keys: Vec<Option<[u8; 16]>>,
 }
@@ -93,6 +95,19 @@ pub struct DeviceGranite<'a, D: Device> {
 impl<D: Device> DeviceGranite<'_, D> {
     /// Run one step with the given byte budget. Zero selects CPU execution.
     pub fn step(&mut self, tokens: &[u32], budget: usize) -> Result<u32> {
+        // Prefill can amortize a whole matrix upload across many tokens.
+        // On decode, avoid rotating the entire expert set through a small cache.
+        let decode = tokens.len() == 1;
+        if self.placement != Some((budget, decode)) {
+            let model = &self.sequence.granite.model;
+            let host = if decode && budget < std::mem::size_of_val(model.data.as_slice()) {
+                model.host_experts(budget)
+            } else {
+                Vec::new()
+            };
+            self.device.set_host_inputs(host);
+            self.placement = Some((budget, decode));
+        }
         let (id, cache) = step(
             self.sequence.granite,
             tokens,
@@ -113,6 +128,15 @@ impl<D: Device> DeviceGranite<'_, D> {
 
     pub fn tokens(&self) -> usize {
         self.sequence.tokens()
+    }
+
+    /// Enable per-node wall-clock timing. Disabled by default.
+    pub fn set_profiling(&mut self, enabled: bool) {
+        self.device.set_profiling(enabled);
+    }
+
+    pub fn profile(&self) -> &[tensor_engine_runtime::OpProfile] {
+        self.device.profile()
     }
 
     /// Logical bytes of weights held between steps.

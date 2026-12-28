@@ -1,5 +1,6 @@
 import unittest
 
+from ops import aggregate
 from run import compare, engine_results, offloaded_layers, summarize
 
 
@@ -28,6 +29,13 @@ class SummaryTest(unittest.TestCase):
         for rows in ("10 1", "10 1\n20 2\n10 1\n20 3", "10 1\n0 2\n10 1\n20 2"):
             with self.assertRaises(ValueError):
                 summarize(rows, 1, 1, 2)
+
+    def test_operator_totals_keep_placement_and_phase_separate(self):
+        row = dict(budget_bytes="16", phase="decode", device="CUDA", op="MatMul",
+                   calls="2", elapsed_ns="7", h2d_bytes="8", d2h_bytes="0")
+        groups = aggregate([row, row, dict(row, phase="prefill"), dict(row, device="CPU")])
+        self.assertEqual(len(groups), 3)
+        self.assertEqual(groups[16, "decode", "CUDA", "MatMul"], [4, 14, 16, 0])
 
     def test_require_full_cuda_offload(self):
         self.assertEqual(offloaded_layers("load_tensors: offloaded 25/25 layers to GPU"), 25)

@@ -31,7 +31,13 @@ impl tensor_engine_runtime::Device for Device {
         select(op).map(|_| 0)
     }
 
+    fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        Selected::select(op).map(|_| size_of::<u32>())
+    }
+
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
+        // Transfers preserve the bit pattern of every 32-bit word. The
+        // selected kernel reads UInt32 indices with __float_as_uint.
         let buffer = self.upload_values(data.as_slice::<f32>()?)?;
         self.finish_graph_step()?;
         Ok(GraphBuffer(buffer))
@@ -67,6 +73,9 @@ impl tensor_engine_runtime::Device for Device {
                 ErrorCode::InvalidBuffer,
                 "graph buffer belongs to a different stream",
             ));
+        }
+        if op.operands.len() == 3 {
+            return self.selected_product(op, inputs);
         }
         let kernel = Kernel::bind(op, inputs.iter().map(|b| b.0.len() * 4))?;
         if let Kernel::Scalar(value) = kernel {
@@ -135,6 +144,129 @@ impl tensor_engine_runtime::Device for Device {
         }
         .map_err(|e| driver_error("launch graph operation", &e))?;
         self.finish_graph_step()?;
+        Ok(GraphBuffer(out))
+    }
+}
+
+struct Selected {
+    pairs: u32,
+    matrices: u32,
+    choices: u32,
+    k: u32,
+    n: u32,
+    broadcast: u32,
+}
+
+impl Selected {
+    // A single logical batch contains a vector per token or per choice.
+    fn select(op: &DeviceOp<'_>) -> Option<Self> {
+        use tensor_engine_core::DType::{Float32, UInt32};
+        let [x, bank, ids] = op.operands else {
+            return None;
+        };
+        if !matches!(op.node, tensor_engine_ir::Node::MatMul { .. })
+            || op.rows != 1
+            || !bank.is_constant
+            || op.operands.iter().any(|v| v.offset != 0)
+            || (
+                x.descriptor.dtype,
+                bank.descriptor.dtype,
+                ids.descriptor.dtype,
+                op.output.dtype,
+            ) != (Float32, Float32, UInt32, Float32)
+        {
+            return None;
+        }
+        let &[tokens, choices] = ids.descriptor.shape.as_slice() else {
+            return None;
+        };
+        let &[matrices, k, n] = bank.descriptor.shape.as_slice() else {
+            return None;
+        };
+        let broadcast = x.descriptor.shape == [tokens, 1, 1, k];
+        if (!broadcast && x.descriptor.shape != [tokens, choices, 1, k])
+            || op.output.shape != [tokens, choices, 1, n]
+            || [tokens, choices, matrices, k, n].contains(&0)
+        {
+            return None;
+        }
+        for v in op.operands {
+            v.descriptor.byte_size(1).ok()?;
+        }
+        op.output.byte_size(1).ok()?;
+        let pairs = u16::try_from(tokens.checked_mul(choices)?).ok()?;
+        Some(Self {
+            pairs: pairs.into(),
+            matrices: matrices.try_into().ok()?,
+            choices: choices.try_into().ok()?,
+            k: k.try_into().ok()?,
+            n: n.try_into().ok()?,
+            broadcast: broadcast.into(),
+        })
+    }
+}
+
+impl Device {
+    fn selected_product(
+        &self,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        let dims = Selected::select(op)
+            .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported selected product"))?;
+        if inputs.len() != 3 {
+            return Err(error(
+                ErrorCode::InputMismatch,
+                "expected three selected product operands",
+            ));
+        }
+        for (buffer, operand) in inputs.iter().zip(op.operands) {
+            if buffer.0.len() < operand.descriptor.byte_size(1)? / 4 {
+                return Err(error(
+                    ErrorCode::InvalidBuffer,
+                    "short selected product operand",
+                ));
+            }
+        }
+        let mut out = self
+            .stream
+            .alloc_zeros::<f32>(op.output.byte_size(1)? / 4)
+            .map_err(|e| driver_error("allocate selected product", &e))?;
+        let mut invalid = self
+            .stream
+            .alloc_zeros::<u32>(1)
+            .map_err(|e| driver_error("allocate index status", &e))?;
+        let cfg = LaunchConfig {
+            grid_dim: (dims.n.div_ceil(32), dims.pairs, 1),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&self.selected_f32);
+        launch
+            .arg(&inputs[0].0)
+            .arg(&inputs[1].0)
+            .arg(&inputs[2].0)
+            .arg(&mut out)
+            .arg(&mut invalid)
+            .arg(&dims.matrices)
+            .arg(&dims.choices)
+            .arg(&dims.k)
+            .arg(&dims.n)
+            .arg(&dims.broadcast);
+        // SAFETY: shapes and allocation lengths were checked above. The kernel
+        // checks every UInt32 index before addressing the matrix bank.
+        unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch selected product", &e))?;
+        let mut status = [0u32];
+        self.stream
+            .memcpy_dtoh(&invalid, &mut status[..])
+            .map_err(|e| driver_error("read index status", &e))?;
+        self.finish_graph_step()?;
+        if status[0] != 0 {
+            return Err(error(
+                ErrorCode::IndexOutOfRange,
+                "selected matrix index out of range",
+            ));
+        }
         Ok(GraphBuffer(out))
     }
 }

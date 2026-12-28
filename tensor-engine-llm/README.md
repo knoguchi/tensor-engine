@@ -70,7 +70,7 @@ use tensor_engine_core::TensorError;
 
 fn predict_on<D: Device>(model: &Granite, gpu: &mut D) -> Result<u32, TensorError> {
     let mut session = model.device_session(gpu);
-    let budget = 512 * 1024 * 1024;
+    let budget = 6144usize * 1024 * 1024;
     let first = session.step(&[1318, 18926, 432, 971], budget)?;
     session.step(&[first], budget)
 }
@@ -83,9 +83,16 @@ with empty KV state and keep resident weights. Inspect `cached_bytes()`
 between calls. A failed step preserves sequence state but may clear
 the device cache.
 
-CUDA handles supported dense operations. The CPU still runs selected
-expert products, reductions, softmax and other unsupported steps.
-The [CUDA comparison](../benchmarks/granite/README.md#cuda-budget-sweep)
+CUDA handles supported dense operations and selected expert products.
+Budget for the full bank of weights for each expert projection. Reductions,
+softmax and other unsupported steps run on the CPU.
+Multi-token steps can stream banks through the cache. Single-token steps
+prioritize dense weights, then assign complete gate, up and down groups in
+layer order. Excess groups stay on the CPU. The runtime checks available
+space for activations and scratch on each operation.
+Call `set_profiling(true)` before a step and `profile()` afterwards for
+per-node times, transfer counts and placement.
+The [CUDA comparison](../benchmarks/granite/README.md#selected-expert-products)
 measures this mixed execution path.
 
 ## License
