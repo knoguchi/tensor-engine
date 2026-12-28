@@ -861,3 +861,131 @@ python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
 python3 benchmarks/performance/compare.py \
     benchmarks/performance/history/granite-after-q8-mma.json.gz granite-q81.json
 ```
+
+## PR 19 CUDA profile
+
+**Prefill is limited primarily by expert products. Decode loses time in
+attention and routing.** On black, Tensor Engine actually spent less time
+in decode expert kernels than llama.cpp. Optimizing the same operation for
+both phases would miss the largest decode cost.
+
+We profiled the merged PR 18 engine (`ee0e6b2`) and native CUDA llama.cpp
+(`d3178706c`) on the same RTX 4070 Ti SUPER with driver 595.112.07, using
+the Q8_0 GGUF and 256 input IDs from the [PR 18 report](../performance/history/granite-after-q81-swiglu.json.gz).
+Tensor Engine used Q8_1 activations and a 6 GiB budget. llama.cpp offloaded
+25/25 layers with flash attention disabled. Both used F32 KV. Every
+driver invocation performed a full warmup followed by one marked pass.
+The Systems runs reproduced all 129 predictions of their respective
+saved runs, differing from each other at position 110.
+
+### Where the time goes
+
+[Nsight Systems 2025.5.2 timeline](../performance/history/granite-pr19/timeline.csv.gz)
+uses CUDA Graph node tracing and NVTX ranges. Times are microseconds
+per 128-token prompt and means per decode token across 128 calls,
+including the first capture. Positive differences favor llama.cpp.
+Profiling adds overhead. Keep the [unprofiled throughput](#q8_1-activations)
+as the speed reference.
+
+| Kernel family | Engine prompt | llama prompt | Difference | Engine decode | llama decode | Difference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Expert products and preparation | 4639.9 | 2878.8 | +1761.1 | 593.0 | 627.4 | −34.4 |
+| Attention, RoPE and KV | 1119.0 | 774.0 | +345.1 | 596.6 | 231.7 | +364.9 |
+| Router and top-k | 352.8 | 154.2 | +198.6 | 298.6 | 88.2 | +210.3 |
+| Dense and vocabulary products | 931.2 | 1426.4 | −495.2 | 268.0 | 334.9 | −66.9 |
+| Normalization and other packing | 215.2 | 217.3 | −2.1 | 185.3 | 156.6 | +28.7 |
+| Remaining kernels | 115.9 | 239.0 | −123.1 | 54.0 | 125.4 | −71.4 |
+| Time covered by any kernel | 7373.9 | 5689.7 | +1684.3 | 1995.4 | 1564.1 | +431.3 |
+| Time outside kernels | 1320.7 | 1608.4 | −287.7 | 171.5 | 253.2 | −81.7 |
+| Total marked time | 8694.6 | 7298.0 | +1396.6 | 2166.9 | 1817.2 | +349.6 |
+
+Families sum kernel durations. Covered time uses the union of intervals
+to avoid double-counting small overlaps. Outside time includes copies,
+host work, synchronization and gaps. It cannot be attributed solely to
+launch latency. The engine launched 461 versus 892 kernels per prompt
+and 365 versus 655 per decode call. The smaller launch count did not
+translate to shorter GPU execution.
+
+### What the counters show
+
+[Nsight Compute 2025.4.1 counters](../performance/history/granite-pr19/counters.csv.gz)
+sample the first matching launch per configuration in the marked prompt
+and decode step 64 (192 visible tokens). The table uses cache flushing
+between replay passes. Tensor pipe activity is relative to peak during
+active cycles, DRAM throughput to peak over elapsed cycles. Long
+scoreboard is the warp stall ratio per active issue for dependencies
+on L1TEX operations. These are individual samples, not layer averages.
+
+| Sample and grid | Registers/thread | Occupancy % | Tensor % | DRAM % | L2 hit % | Long scoreboard |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Engine gate or up, 8 × 64 | 96 | 32.8 | 6.7 | 43.0 | 50.1 | 21.48 |
+| llama fused gate/up, 64 × 8 | 226 | 16.7 | 13.3 | 79.0 | 52.1 | 2.05 |
+| Engine down, 16 × 64 | 96 | 31.7 | 9.3 | 65.1 | 53.6 | 13.95 |
+| llama down, 512 × 1 | 154 | 16.6 | 12.6 | 73.3 | 54.3 | 1.84 |
+| Engine decode gate/up, 128 × 8 | 42 | 66.7 | 0 | 84.0 | 3.4 | 84.27 |
+| llama decode gate/up, 512 × 8 | 56 | 63.6 | 0 | 81.3 | 3.1 | 21.78 |
+| Engine decode attention, 16 × 1 | 39 | 16.6 | 0 | 5.0 | 53.3 | 16.99 |
+| Engine decode router, 1 × 1 | 34 | 16.6 | 0 | 2.0 | 21.0 | 12.11 |
+
+**Prefill.** The trace shows two separate gate and up products per
+engine layer (48 calls, 3.316 ms). llama.cpp uses 23 fused matrix launches
+(1.662 ms) and switches to a single-row vector product for the last layer
+after gathering the last token. Its recorded MMQ specialization has the
+[fusion flag](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/mmq.cuh#L1048-L1052)
+enabled. The engine runs all 128 rows through the last FFN. Even excluding
+the last layer, the engine's first 23 gate/up pairs took about 3.17 ms.
+The lower tensor activity and higher dependency stalls point to tile
+loading and reuse as priorities. Occupancy alone would predict the wrong
+winner. These captures cannot isolate the gains from fusion, tile layout
+and scheduling separately.
+
+**Decode attention.** The engine runs one 256-thread block per query head.
+Only 16 blocks can run across 66 SMs. For head width 64 just four workers
+per feature accumulate the values along the sequence. At step 64 each
+worker covers 48 positions. The engine's causal kernel alone grew from
+438 to 696 µs per token between the first and last 32 decode calls.
+llama.cpp's entire attention family stayed near 232 µs. Its two matrix
+vector launches at step 64 used grids of 256 × 16 and 64 × 16 with a
+separate softmax. Evaluate splitting the KV axis and merging partial
+softmax results before adding more fusion.
+
+**Decode routing.** The engine uses a single block for 32 logits. Each
+thread accumulates 128 terms serially for width 1024. This product took
+237 µs across 24 layers at step 64, versus 38 µs for llama.cpp's 32-block
+router. Try one block per output with a parallel reduction. Decode expert
+products already achieved similar DRAM throughput on both sides. Additional
+DP4A work has lower priority for this workload.
+
+### Replay and compare
+
+The [profile scripts](https://github.com/knoguchi/tensor-engine/tree/1249fc7a8a384f7c1b6c8c4b0bd41dd93c36f700/benchmarks/granite/nsight)
+instrument disposable copies of both drivers. The normal benchmark and
+inference binaries stay unchanged. Reproduce on Linux with the CUDA
+toolkit in `/usr/local/cuda`, both profilers on PATH, gguf and NumPy
+installed and the same llama.cpp build. Set absolute `M` and `B` paths
+for the model and CMake build. The default revision is the measured
+engine. Set `REVISION` to another local commit for a comparison.
+
+```bash
+scripts="$PWD/benchmarks/granite/nsight"
+baseline="$PWD/benchmarks/performance/history/granite-pr19"
+python3 "$scripts/report.py" "$baseline" --counters all
+cd "$(mktemp -d)"
+bash "$scripts/replay.sh"
+python3 "$scripts/report.py" export --counters all
+```
+
+The default uses ordinary user permissions. On black the driver restricts
+GPU counters to administrators. Only on a trusted checkout with trusted
+binaries, libraries and input files, `NCU_ADMIN=1` runs the Compute profiler
+and its targets via noninteractive sudo. No driver configuration changes
+are needed. Both cache settings are saved. With `none`, replay can leave
+data in L2 (98.9% hits for the engine decode gate/up sample versus 3.4%
+after flushing). Neither condition measures normal end-to-end bandwidth.
+
+The portable exports preserve launch geometry, kernel names, counts,
+per-step durations and hardware metrics with a units row. The
+[attribution rules](https://github.com/knoguchi/tensor-engine/blob/1249fc7a8a384f7c1b6c8c4b0bd41dd93c36f700/benchmarks/granite/nsight/extract.py)
+are specific to this model and revision. They include expert input packing
+in the expert family and keep weighted reduction with residuals in other
+kernels. Check the launch sequence again if shapes or kernel names change.
