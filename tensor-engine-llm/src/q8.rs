@@ -302,7 +302,7 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
-    let product = module.load_function("q8_matrix").unwrap();
+
     let (pairs, k, n, experts) = (1026usize, 128usize, 64usize, 3usize);
     let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
     let routes = stream
@@ -314,50 +314,81 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
     }
     let bank = stream.clone_htod(&packed).unwrap();
-    for divisor in [1usize, 2] {
-        let data: Vec<_> = (0..pairs / divisor * k)
-            .map(|i| (i % 7) as f32 - 3.)
-            .collect();
-        let x = stream.clone_htod(&data).unwrap();
-        let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
-        let args = [pairs, divisor, k, n].map(|v| v as u32);
-        let mut call = stream.launch_builder(&product);
-        call.arg(&x)
-            .arg(&bank)
-            .arg(&routes)
-            .arg(&mut out)
-            .arg(&args[0])
-            .arg(&args[1])
-            .arg(&args[2])
-            .arg(&args[3]);
-        // SAFETY: 64 columns, three experts, two chunks of at most 1024 routes.
-        // Both divisors divide pairs and all IDs are within the packed bank.
-        unsafe {
-            call.launch(LaunchConfig {
-                grid_dim: (4, 3, 2),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .unwrap();
-        for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
-            let row = i / n;
-            let start = (ids[row] * n + i % n) * k;
-            let expected: f32 = (0..k)
-                .map(|j| {
-                    let scale = if ((start + j) / 32).is_multiple_of(3) {
-                        -1.
+    for integer in [false, true] {
+        let product = module
+            .load_function(if integer { "q81_matrix" } else { "q8_matrix" })
+            .unwrap();
+        for divisor in [1usize, 2] {
+            let data: Vec<_> = (0..pairs / divisor * k)
+                .map(|i| {
+                    if integer && i % 32 == 0 {
+                        127.
                     } else {
-                        0.5
-                    };
-                    data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
+                        (i % 7) as f32 - 3.
+                    }
                 })
-                .sum();
-            assert_eq!(y, expected, "pair {row}, column {}", i % n);
+                .collect();
+            let input = stream.clone_htod(&data).unwrap();
+            let x = if integer {
+                let pack = module.load_function("quantize_q81").unwrap();
+                let mut x = stream.alloc_zeros::<f32>(data.len() / 32 * 9).unwrap();
+                let len = data.len() as u32;
+                let width = k as u32;
+                let mut call = stream.launch_builder(&pack);
+                call.arg(&input).arg(&mut x).arg(&len).arg(&width);
+                // SAFETY: full blocks with 36 bytes per 32 values. Each maximum
+                // is 127 so scale one preserves every integer input exactly.
+                unsafe {
+                    call.launch(LaunchConfig {
+                        grid_dim: (len.div_ceil(256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+                x
+            } else {
+                input
+            };
+            let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+            let args = [pairs, divisor, k, n].map(|v| v as u32);
+            let mut call = stream.launch_builder(&product);
+            call.arg(&x)
+                .arg(&bank)
+                .arg(&routes)
+                .arg(&mut out)
+                .arg(&args[0])
+                .arg(&args[1])
+                .arg(&args[2])
+                .arg(&args[3]);
+            // SAFETY: 64 columns, three experts, two chunks of at most 1024 routes.
+            // Both divisors divide pairs and all IDs are within the packed bank.
+            unsafe {
+                call.launch(LaunchConfig {
+                    grid_dim: (4, 3, 2),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .unwrap();
+            for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
+                let row = i / n;
+                let start = (ids[row] * n + i % n) * k;
+                let expected: f32 = (0..k)
+                    .map(|j| {
+                        let scale = if ((start + j) / 32).is_multiple_of(3) {
+                            -1.
+                        } else {
+                            0.5
+                        };
+                        data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
+                    })
+                    .sum();
+                assert_eq!(y, expected, "pair {row}, column {}", i % n);
+            }
         }
     }
 }
-
 #[cfg(test)]
 #[test]
 #[ignore = "requires a CUDA GPU"]

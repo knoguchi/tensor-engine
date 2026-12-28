@@ -277,6 +277,30 @@ projection share the same allocation.
 See the [Granite benchmark](../benchmarks/granite/README.md#resident-q8_0-weights)
 for throughput, weight memory and prediction comparisons.
 
+### Integer matrix products
+
+Use `GraniteQ8::cuda_session_q81` with the same packed export and budget
+to quantize matrix inputs on the GPU. The example selects this option
+when `GRANITE_Q81` is set. Leave it unset for the FP16 prefill path.
+
+```bash
+GRANITE_Q81=1 cargo run --release -p tensor-engine-llm --features cuda \
+    --example granite -- --cuda-mib 6144 granite-q8 40 1318 18926 432 971
+```
+
+Each group of 32 activations uses the maximum absolute value divided by
+127 as its scale. A zero block produces zero codes and scale. Each row
+stores signed bytes followed by FP16 pairs of scale and scaled code sum.
+The symmetric Q8_0 weights only require the scale. Packing shares one
+budgeted scratch allocation across layers. RMSNorm packs the projection
+input and retains the F32 values for routing. KV storage stays F32.
+
+Dense and grouped prefill products use signed INT8 Tensor Core instructions.
+Decode uses DP4A and computes Q, K and V in a single launch. The final
+vocabulary projection also uses DP4A because it only reads the last row.
+Integer partial sums are rescaled and accumulated in F32. Quantization
+may change routing and predictions. See the [fixed-token comparison](../benchmarks/granite/README.md#q8_1-activations).
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)
