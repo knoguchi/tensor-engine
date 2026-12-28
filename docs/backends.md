@@ -47,6 +47,15 @@ transfer or kernel ends the call. See the [placement rules](../tensor-engine-run
 for budget accounting and eviction order. The [CUDA benchmark](../benchmarks/cuda-budget/README.md)
 measures the transfer cost of evicting a live tensor.
 
+### Dense matrix products on CUDA
+
+The [CUDA backend](../tensor-engine-cuda/README.md#dense-f32-products)
+uses GEMV for a single F32 output row and cuBLAS SGEMM for eligible
+multi-row products. The shape selects the implementation. For example,
+the last-token vocabulary projection uses GEMV even during prefill.
+See the [Granite comparison](../benchmarks/granite/README.md#dense-cuda-products)
+for measured operation counts and throughput.
+
 ### Selected matrix products on CUDA
 
 For a rank-three shared Float32 bank, CUDA can multiply a vector by each

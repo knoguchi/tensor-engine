@@ -20,6 +20,7 @@
 #![cfg(target_os = "linux")]
 
 mod graph;
+mod product;
 pub use graph::GraphBuffer;
 
 use std::collections::HashMap;
@@ -58,6 +59,9 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     kernel_f32: CudaFunction,
+    graph_kernel: Option<&'static str>,
+    gemv: CudaFunction,
+    blas: Option<cudarc::cublas::CudaBlas>,
     selected_f32: CudaFunction,
     elementwise: CudaFunction,
     kernel_f64: CudaFunction,
@@ -300,7 +304,10 @@ impl Device {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            blas: product::open_blas(&stream),
             stream,
+            graph_kernel: None,
+            gemv: function("gemv_f32")?,
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,
             elementwise: function("elementwise_f32")?,
@@ -408,9 +415,26 @@ impl Device {
         // `infer_matmul` has checked that the operand types are supported.
         match &rhs.buffer {
             Buffer::F32(weights) => {
-                let lhs_values = lhs.data.as_slice::<f32>()?;
-                let computed =
-                    self.run(&self.kernel_f32, lhs_values, weights, dims, out_elements)?;
+                let x = self.upload_values(lhs.data.as_slice::<f32>()?)?;
+                let mut out = self
+                    .stream
+                    .alloc_zeros::<f32>(out_elements)
+                    .map_err(|e| driver_error("allocate output", &e))?;
+                self.product(
+                    &x,
+                    weights,
+                    &mut out,
+                    product::Shape {
+                        rows: dims.rows,
+                        k: dims.n,
+                        n: dims.m,
+                        period: dims.lhs_period,
+                    },
+                )?;
+                let computed = self
+                    .stream
+                    .clone_dtoh(&out)
+                    .map_err(|e| driver_error("copy the result", &e))?;
                 write_output(output, &computed)
             }
             Buffer::F64(weights) => {

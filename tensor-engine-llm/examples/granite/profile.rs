@@ -64,12 +64,16 @@ pub fn write(
             let phase = if step == 0 { "prefill" } else { "decode" };
             for event in session.profile() {
                 let device = if event.on_device { "CUDA" } else { "CPU" };
-                let key = (phase, event.id.index(), device);
+                let key = (phase, event.id.index(), device, event.kernel);
                 let (_, total) = totals.entry(key).or_insert_with(|| {
                     (
-                        event.fused.map(str::to_owned).unwrap_or_else(|| {
-                            name(model.session_graph().node(event.id), event.selected)
-                        }),
+                        event
+                            .fused
+                            .or(event.kernel)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                name(model.session_graph().node(event.id), event.selected)
+                            }),
                         Total::default(),
                     )
                 });
@@ -79,7 +83,7 @@ pub fn write(
                 total.down += event.downloaded;
             }
         }
-        for ((phase, node, device), (op, t)) in totals {
+        for ((phase, node, device, _), (op, t)) in totals {
             writeln!(
                 out,
                 "{budget},{phase},{node},{op},{device},{},{},{},{}",

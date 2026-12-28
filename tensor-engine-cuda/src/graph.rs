@@ -50,6 +50,10 @@ impl tensor_engine_runtime::Device for Device {
         select(op).map(|_| 0)
     }
 
+    fn last_kernel(&self) -> Option<&'static str> {
+        self.graph_kernel
+    }
+
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         Selected::select(op).map(|_| size_of::<u32>())
     }
@@ -93,6 +97,7 @@ impl tensor_engine_runtime::Device for Device {
                 "graph buffer belongs to a different stream",
             ));
         }
+        self.graph_kernel = None;
         if op.operands.len() == 3 {
             return self.selected_product(op, inputs);
         }
@@ -112,23 +117,17 @@ impl tensor_engine_runtime::Device for Device {
                 m,
                 lhs_period,
             } => {
-                let cfg = LaunchConfig {
-                    grid_dim: (m.div_ceil(BLOCK), rows.div_ceil(BLOCK), 1),
-                    block_dim: (BLOCK, BLOCK, 1),
-                    shared_mem_bytes: 0,
-                };
-                let mut launch = self.stream.launch_builder(&self.kernel_f32);
-                launch
-                    .arg(&inputs[0].0)
-                    .arg(&inputs[1].0)
-                    .arg(&mut out)
-                    .arg(&rows)
-                    .arg(&n)
-                    .arg(&m)
-                    .arg(&lhs_period);
-                // SAFETY: bind checked the matrix shapes and allocation sizes.
-                // The arguments match matmul_f32 and the result is disjoint.
-                unsafe { launch.launch(cfg) }
+                self.graph_kernel = Some(self.product(
+                    &inputs[0].0,
+                    &inputs[1].0,
+                    &mut out,
+                    super::product::Shape {
+                        rows,
+                        k: n,
+                        n: m,
+                        period: lhs_period,
+                    },
+                )?);
             }
             Kernel::Elementwise {
                 op,
@@ -158,10 +157,10 @@ impl tensor_engine_runtime::Device for Device {
                 // SAFETY: bind checked the sizes and nonzero widths. Each
                 // in-range thread writes one element of a fresh allocation.
                 unsafe { launch.launch(cfg) }
+                    .map_err(|e| driver_error("launch graph operation", &e))?;
             }
             Kernel::Scalar(_) => unreachable!(),
         }
-        .map_err(|e| driver_error("launch graph operation", &e))?;
         self.finish_graph_step()?;
         Ok(GraphBuffer(out))
     }
