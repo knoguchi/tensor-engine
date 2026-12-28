@@ -235,6 +235,10 @@ mod kv;
 #[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
 enum Kernel {
     Composite(Op),
+    RouteTopK(ValueId),
+    RouteWeights(ValueId, ValueId),
+    LastRow(ValueId),
+    TokenTop1(ValueId),
     Attention {
         layer: usize,
         inputs: [ValueId; 5],
@@ -423,8 +427,11 @@ impl Builder<'_> {
 
         let logits = self.graph.matmul(x, self.weight(&name("gate_inp")))?;
         let selected = self.graph.top_k_indices(logits, used)?;
+        self.kernels.push((selected, Kernel::RouteTopK(logits)));
         let shares = self.graph.top_k_values(logits, used)?;
         let shares = self.graph.softmax(shares)?;
+        self.kernels
+            .push((shares, Kernel::RouteWeights(logits, selected)));
         let one = Dim::Fixed(1);
         let shares = self
             .graph
@@ -553,11 +560,14 @@ fn build(model: &Model, output: Output, kernels: &mut Vec<(ValueId, Kernel)>) ->
             new_parts.push(b.graph.reshape(part, dims)?);
         }
     }
-    let x = b.graph.gather(x, last, 0)?;
+    let hidden = x;
+    let x = b.graph.gather(hidden, last, 0)?;
+    b.kernels.push((x, Kernel::LastRow(hidden)));
     let x = b.rms_norm(x, "output_norm.weight")?;
     // `logit_scale` divides all logits, which does not change the largest.
     let logits = b.graph.matmul(x, embeddings)?;
     let next = b.graph.top_k_indices(logits, 1)?;
+    b.kernels.push((next, Kernel::TokenTop1(logits)));
 
     if output == Output::Resident {
         return b.graph.finish([next]);

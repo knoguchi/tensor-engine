@@ -164,6 +164,10 @@ fn fused_session_switches_budgets_and_preserves_history() {
         for (name, count) in [
             ("RmsNorm", 5),
             ("CudaAttention", 2),
+            ("RouteTopK", 2),
+            ("RouteWeights", 2),
+            ("LastRow", 1),
+            ("TokenTop1", 1),
             ("SiluMul", 2),
             ("Residual", 2),
             ("ExpertResidual", 2),
@@ -362,9 +366,18 @@ fn expert_residual_obeys_the_exact_budget_and_avoids_down_downloads() {
             .collect();
         assert_eq!(events.len(), if budget < bytes { 0 } else { 2 });
         if budget == 65536 {
+            // The final prediction export is outside the node profile.
+            assert_eq!(
+                session
+                    .profile()
+                    .iter()
+                    .map(|e| e.downloaded)
+                    .sum::<usize>(),
+                0
+            );
             for event in events {
                 assert_eq!(event.downloaded, 0);
-                assert_eq!(event.uploaded, tokens.len() * 2 * 4);
+                assert_eq!(event.uploaded, 0);
             }
         }
     }
