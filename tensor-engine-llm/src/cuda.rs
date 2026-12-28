@@ -30,6 +30,8 @@ pub(super) struct Kernels<'a> {
     rotary: CudaFunction,
     append: CudaFunction,
     attention: CudaFunction,
+    split: CudaFunction,
+    merge: CudaFunction,
     operations: Arc<HashMap<ValueId, (Kernel, Replacement)>>,
     rms: CudaFunction,
     silu: CudaFunction,
@@ -102,6 +104,8 @@ impl<'a> Kernels<'a> {
             embed: module.load_function("embed").map_err(error)?,
             rotary: module.load_function("rotary_table").map_err(error)?,
             append: module.load_function("append_kv").map_err(error)?,
+            split: module.load_function("attention_split").map_err(error)?,
+            merge: module.load_function("attention_merge").map_err(error)?,
             attention: module.load_function("causal_attention").map_err(error)?,
 
             rms: module.load_function("rms").map_err(error)?,

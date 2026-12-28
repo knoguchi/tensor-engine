@@ -249,6 +249,9 @@ impl<D: Backend> Decoder<'_, D> {
         let angles = rows * half;
         let plane = data.len() / (2 * m.size("layers"));
         let plane_arg = plane as u64;
+        let capacity = plane / stride as usize;
+        let records = logits.len() / (kv.heads * (kv.width + 2));
+        let parts = capacity.div_ceil(16).min(32).min(records) as u32;
         let epsilon = m.parameter("rms_epsilon") as f32;
         let scale = m.parameter("residual_scale") as f32;
         let factor = m.parameter("embedding_scale") as f32;
@@ -413,19 +416,43 @@ impl<D: Backend> Decoder<'_, D> {
                 &plane_arg
             );
             let cache = cache.as_view();
-            launch!(
-                f.attention,
-                block(rows * heads, 1, 256, 1),
-                &*q,
-                &*table,
-                &cache,
-                &mut *mixed,
-                &heads,
-                &groups,
-                &width,
-                &plane_arg,
-                &kv.scale
-            );
+            if rows == 1 && width >= 32 && 256 % width == 0 && parts >= 4 {
+                // Reuse the idle vocabulary buffer until the final projection.
+                launch!(
+                    f.split,
+                    block(heads, parts, 256, 1),
+                    &*q,
+                    &*table,
+                    &cache,
+                    &mut *logits,
+                    &groups,
+                    &width,
+                    &plane_arg,
+                    &kv.scale
+                );
+                launch!(
+                    f.merge,
+                    block(heads, 1, width, 1),
+                    &*logits,
+                    &mut *mixed,
+                    &width,
+                    &parts
+                );
+            } else {
+                launch!(
+                    f.attention,
+                    block(rows * heads, 1, 256, 1),
+                    &*q,
+                    &*table,
+                    &cache,
+                    &mut *mixed,
+                    &heads,
+                    &groups,
+                    &width,
+                    &plane_arg,
+                    &kv.scale
+                );
+            }
             activation!(context, mixed, count, e);
             gemv!(rows, context, w("attn_output"), proj, e, e);
             launch!(
