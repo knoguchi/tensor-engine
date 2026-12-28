@@ -94,11 +94,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return benchmark(directory, repeats.parse()?, prompt.parse()?, tokens);
     }
-    let [directory, count, prompt @ ..] = arguments.as_slice() else {
-        return Err("usage: granite <directory> <count> <token>...".into());
+    let (budget, args) = match arguments.as_slice() {
+        [flag, mib, rest @ ..] if flag == "--cuda-mib" => {
+            let bytes = mib
+                .parse::<usize>()?
+                .checked_mul(1024 * 1024)
+                .ok_or("budget overflow")?;
+            if !cfg!(all(target_os = "linux", feature = "cuda")) {
+                return Err("--cuda-mib requires Linux and --features cuda".into());
+            }
+            (bytes, rest)
+        }
+        args => (0, args),
+    };
+    let [directory, count, prompt @ ..] = args else {
+        return Err("usage: granite [--cuda-mib MiB] <directory> <count> <token>...".into());
     };
     let count: usize = count.parse()?;
-    let mut tokens: Vec<u32> = prompt.iter().map(|x| x.parse()).collect::<Result<_, _>>()?;
+    let tokens: Vec<u32> = prompt.iter().map(|x| x.parse()).collect::<Result<_, _>>()?;
 
     let metadata = fs::read_to_string(format!("{directory}/model.txt"))?;
     let model = Granite::read(
@@ -106,15 +119,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::File::open(format!("{directory}/weights.bin"))?,
     )?;
     fs::write(format!("{directory}/graph.txt"), model.graph().to_string())?;
-    let mut session = model.session();
-    if count == 0 {
-        return Err("count must be positive".into());
+    if count == 0 || tokens.is_empty() {
+        return Err("count and prompt length must be positive".into());
     }
+    if budget == 0 {
+        let mut session = model.session();
+        return generate(tokens, count, |batch| session.step(batch));
+    }
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    {
+        let mut device = tensor_engine_cuda::Device::new()?;
+        let mut session = model.device_session(&mut device);
+        generate(tokens, count, |batch| session.step(batch, budget))
+    }
+    #[cfg(not(all(target_os = "linux", feature = "cuda")))]
+    unreachable!()
+}
+
+fn generate(
+    mut tokens: Vec<u32>,
+    count: usize,
+    mut step: impl FnMut(&[u32]) -> Result<u32, tensor_engine_core::TensorError>,
+) -> Result<(), Box<dyn Error>> {
+    let prompt_len = tokens.len();
     let mut result = Vec::new();
     let mut times = Vec::new();
     for _ in 0..count {
         let start = Instant::now();
-        let next = session.step(&tokens)?;
+        let next = step(&tokens)?;
         times.push(start.elapsed().as_secs_f64());
 
         result.push(next);
@@ -123,14 +155,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("{result:?}");
     if count == 1 {
-        eprintln!("prompt: {:.3} s for {} tokens", times[0], prompt.len());
+        eprintln!("prompt: {:.3} s for {} tokens", times[0], prompt_len);
         return Ok(());
     }
     let decode = &times[1..];
     eprintln!(
         "prompt: {:.3} s for {} tokens; then {:.4} s per token",
         times[0],
-        prompt.len(),
+        prompt_len,
         decode.iter().sum::<f64>() / decode.len() as f64
     );
     Ok(())

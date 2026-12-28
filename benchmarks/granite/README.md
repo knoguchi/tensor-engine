@@ -1,4 +1,4 @@
-# Comparing Granite with llama.cpp on CPU
+# Comparing Granite with llama.cpp
 
 Run the Tensor Engine Granite example and libllama on one sequence with the
 same prompt and continuation. This measures the cost of evaluating the graph,
@@ -7,7 +7,7 @@ tokenization, model loading, weight conversion, graph construction and output
 printing. Tensor Engine resolves shapes and constructs its execution plan on
 each step, as in the example.
 
-## Run the benchmark
+## Run the CPU benchmark
 
 Use a trusted, single-file **Granite 3.1 1B A400M Instruct Q8_0** GGUF with
 tied embeddings. The reference loader accepts F32 and Q8_0 tensors. Allow
@@ -31,7 +31,7 @@ Run the summary tests without a model using
 
 ## Interpret the results
 
-- Use one CPU thread, F32 KV and no GPU offload. Flash attention is disabled
+- The CPU benchmark uses one CPU thread, F32 KV and no GPU offload. Flash attention is disabled
   in libllama. The two F32 paths expand the **same** quantized weights before
   timing. The native path keeps llama.cpp's Q8_0 weights and is reported separately.
 - The fixture contains the first 640 token IDs from the repository README at
@@ -47,7 +47,7 @@ Run the summary tests without a model using
   llama.cpp F32 throughput. A value above one favors Tensor Engine.
 - Matching top-1 IDs do not establish equality of all logits. This is a
   fixed-input workload with one thread, so it cannot predict the throughput
-  of unconstrained generation, GPU execution or a multithreaded server.
+  of unconstrained generation or a multithreaded server.
 
 ## Baseline on Apple M4 Pro
 
@@ -83,3 +83,86 @@ Two experiments can separate costs that the overall numbers cannot identify.
    cache output at prompt length 128 and 6,918 MiB at 512. These are
    calculated output sizes. Profiling is needed to establish memory traffic
    and the fraction of latency spent on copies.
+
+## CUDA budget sweep
+
+Use Linux with nvcc and an NVIDIA GPU. Install the Python dependencies
+above and build llama.cpp with CUDA. Pass the CMake build directory
+containing `CMakeCache.txt` and shared libraries in `bin/`. The driver
+uses the corresponding source headers and checks that llama.cpp reports
+full layer offload. Set `MODEL` to the same GGUF used for the CPU run.
+
+```bash
+export LD_LIBRARY_PATH="$BUILD/bin:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
+    --cuda-mib 64 256 512 1024 --prompt 128 --decode 128 --repeats 5 \
+    --output granite-cuda.json
+```
+
+The runner loads the expanded weights once for Tensor Engine. It times
+CPU execution first, then a fresh [device session](../../tensor-engine-llm/README.md#run-with-a-device-budget)
+for each budget in order. Each pass resets the KV cache. Device weights
+survive the reset, so measured prompt ingestion starts after one complete
+warmup. The report records logical bytes retained after every step. The
+budget includes workspace and intermediate tensors. It excludes driver
+allocations and host memory.
+
+The two llama.cpp runs request full CUDA offload, including attention and
+the KV cache. The memory budgets apply only to Tensor Engine. Both drivers
+use one host compute thread, fixed token IDs and greedy top-1 selection.
+llama.cpp uses F32 KV with flash attention disabled. Its F32 run expands
+the same Q8_0 weights as Tensor Engine. Its native run keeps the GGUF
+weights quantized. These settings compare the same input workload and
+do not tune llama.cpp for peak throughput.
+
+Use `python3 benchmarks/performance/compare.py old.json new.json` to compare
+matching runs. The `engine` series is the Tensor Engine CPU baseline,
+`gpu-...MiB` identifies a mixed session, and `f32` and `native` identify
+llama.cpp. Top-1 disagreements use the CPU baseline as the reference.
+
+### RTX 4070 Ti SUPER results
+
+The [raw report](../performance/history/0.3.0-dev-granite-cuda.json.gz)
+uses Tensor Engine `4c1d4ab`, llama.cpp `d3178706c` with CUDA 13,
+driver 595.112.07 and an Intel Core i7-14700KF on Linux. Both llama.cpp
+runs offloaded 25/25 layers. The GGUF hash matches the Apple baseline.
+Each row is the median throughput of five passes after a warmup, with
+128 prompt tokens and 128 fixed continuation tokens. The p95 pools 640
+decode steps. Retained MiB is the logical weight cache after the last
+decode step. It excludes activations, driver memory and KV storage.
+
+| Implementation | Budget MiB | Retained MiB | Prefill tok/s | Decode tok/s | Decode p95 ms | Top-1 matches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tensor Engine CPU F32 | — | — | 36.15 | 17.22 | 59.62 | — |
+| Tensor Engine mixed F32 | 64 | 62.80 | 37.02 | 11.93 | 85.73 | 129/129 |
+| Tensor Engine mixed F32 | 256 | 254.80 | 37.33 | 10.43 | 97.70 | 129/129 |
+| Tensor Engine mixed F32 | 512 | 483.20 | 37.31 | 16.73 | 61.16 | 129/129 |
+| Tensor Engine mixed F32 | 1024 | 483.20 | 38.00 | 16.80 | 60.81 | 129/129 |
+| llama.cpp CUDA F32 | — | — | 9222.12 | 281.05 | 3.56 | 129/129 |
+| llama.cpp CUDA Q8_0 | — | — | 18368.21 | 614.21 | 1.62 | 127/129 |
+
+For Tensor Engine, 1,024 MiB gave the highest observed prefill rate,
+about 5% above the CPU. The CPU led decode. Both 512 and 1,024 MiB
+retained the same 483.20 MiB throughout the measured passes. Prefill
+times overlap across budgets, and the conditions ran in a fixed order.
+Do not infer an optimal budget from the small difference between them.
+
+At matched F32 weight storage, llama.cpp CUDA processed about 243 times
+as many prompt tokens and 16.7 times as many decode tokens per second as
+the 1,024 MiB session. Native Q8_0 changed top-1 at positions 11 and 110.
+The next inputs were fixed, so those differences did not change the workload.
+
+### What remains on the CPU
+
+Granite selects eight of 32 experts for each token in each of 24 layers.
+The three expert matrices per layer account for 4,608 MiB of F32 weights
+(24 × 3 × 32 × 1,024 × 512 elements). The graph passes gathered matrices
+to the CPU product path. Those weights never enter the device cache.
+The CPU also handles reductions and softmax, and each step writes a full
+updated KV cache in host memory.
+
+The measurements establish a residency limit for this graph. They do not
+separate time in expert kernels, transfers, synchronization or KV copies.
+Profile these costs before attributing the 256 MiB slowdown to eviction.
+A useful next test is a selected-expert CUDA product that can read the
+chosen blocks without materializing the gathered tensor.

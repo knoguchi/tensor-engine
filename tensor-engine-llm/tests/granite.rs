@@ -58,3 +58,56 @@ fn reject_missing_or_inconsistent_weights_before_execution() {
         assert!(Granite::read(&bad, data.as_slice()).is_err());
     }
 }
+
+// Run the same sequence transitions in ordinary CI and on CUDA hardware.
+fn check_device<D: tensor_engine_runtime::Device>(device: &mut D, resident: bool) {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let mut session = model.device_session(device);
+    let budget = 1024 * 1024;
+    assert_eq!(session.step(&[0, 2, 6], budget).unwrap(), 3);
+    assert_eq!(session.tokens(), 3);
+    let cached = session.cached_bytes();
+    assert_eq!(cached > 0, resident);
+    assert!(cached <= budget);
+    session.reset();
+    assert_eq!(session.tokens(), 0);
+    assert_eq!(session.cached_bytes(), cached);
+    assert_eq!(session.step(&[2, 1], budget).unwrap(), 6);
+    assert!(session.step(&[8], budget).is_err());
+    assert_eq!(session.tokens(), 2);
+    assert_eq!(session.step(&[6], 0).unwrap(), 4);
+    assert_eq!(session.cached_bytes(), 0);
+    assert_eq!(session.step(&[4], budget).unwrap(), 6);
+    assert_eq!(session.cached_bytes() > 0, resident);
+}
+
+#[test]
+fn device_session_with_cpu_fallback() {
+    use tensor_engine_core::{BufferView, TensorError};
+    use tensor_engine_runtime::{Device, DeviceOp};
+
+    struct CpuOnly;
+    impl Device for CpuOnly {
+        type Buffer = ();
+        fn workspace(&self, _: &DeviceOp<'_>) -> Option<usize> {
+            None
+        }
+        fn upload(&mut self, _: BufferView<'_>) -> Result<(), TensorError> {
+            unreachable!()
+        }
+        fn download(&mut self, _: &(), _: &mut [u8]) -> Result<(), TensorError> {
+            unreachable!()
+        }
+        fn compute(&mut self, _: &DeviceOp<'_>, _: &[&()]) -> Result<(), TensorError> {
+            unreachable!()
+        }
+    }
+    check_device(&mut CpuOnly, false);
+}
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn cuda_reuses_granite_weights_after_reset() {
+    check_device(&mut tensor_engine_cuda::Device::new().unwrap(), true);
+}

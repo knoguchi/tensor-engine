@@ -15,7 +15,7 @@ launching work and transferring weights.
 | Application model | `regression` | Two-layer inference with a squared hidden layer and eight outputs | Four row splits |
 | Oversized matrix | `stream` | Independent column tiles of a wider Float32 product | Four row splits |
 | Runtime placement | `budget` | Two products, two squares and a sum with live intermediates | Automatic, including CPU fallback |
-| Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | One CPU thread today |
+| Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | CPU, budgeted CUDA, full CUDA llama.cpp |
 
 The [fixed-split harness](../../tensor-engine-cuda/examples/performance/cases.rs)
 assigns the first rows to one CPU worker and the remainder to CUDA.
@@ -26,8 +26,9 @@ The host supplies the buffers in every case. GPU-only graph runs check
 that every graph operation reached the device.
 
 The regression workload is synthetic. For a real model use the Granite
-runner below. Add GPU and mixed Granite runs once the model supports them.
-Keep each sequence and its KV cache together when distributing requests.
+runner below. The [Granite CUDA sweep](../granite/README.md#cuda-budget-sweep)
+uses one sequence and varies the device budget. Each session keeps its
+own KV cache. The scheduler chooses placement for each operation.
 For future fused LLM kernels, compare the fused and generic graphs on the
 same inputs, record numerical error, then rerun the application benchmark.
 

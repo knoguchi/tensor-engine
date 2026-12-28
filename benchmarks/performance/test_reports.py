@@ -65,3 +65,17 @@ class Reports(unittest.TestCase):
         result = summarize(self.report)
         self.assertEqual(result["residency rows=1 bytes=16 warm"], ([80], (4, 4)))
         self.assertEqual(len(result), 2)
+
+    def test_granite_version_comparison(self):
+        report = {"metadata": {"sha256": "abc", "dirty": False, "revision": "123",
+                               "llama_backend": "cuda", "cuda_mib": [64]},
+                  "results": {"engine": {"prefill_ns": [10], "decode_ns": [[5]],
+                                         "prefill_tok_s": 100, "decode_tok_s": 20}}}
+        new = deepcopy(report)
+        new["results"]["engine"]["decode_tok_s"] = 25
+        with redirect_stdout(io.StringIO()) as output:
+            compare([report, new])
+        self.assertIn("+25.0%", output.getvalue())
+        new["metadata"]["llama_backend"] = "cpu"
+        with self.assertRaisesRegex(ValueError, "llama_backend"):
+            compare([report, new])

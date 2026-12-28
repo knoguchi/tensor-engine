@@ -84,6 +84,13 @@ def engine_results(text, budgets, prompt, decode, repeats):
     return results
 
 
+def offloaded_layers(log):
+    match = re.search(r"offloaded (\d+)/(\d+) layers to GPU", log)
+    if not match or match[1] != match[2] or int(match[1]) == 0:
+        raise RuntimeError("could not verify full CUDA offload")
+    return int(match[1])
+
+
 def measure(model, ids, prompt, repeats, work, binary, budgets):
     args = list(map(str, [repeats, prompt, *ids]))
     export = [sys.executable, EXPORT, model, work]
@@ -112,10 +119,7 @@ def measure(model, ids, prompt, repeats, work, binary, budgets):
             raise RuntimeError(proc.stderr[-2000:])
         results[mode] = summarize(proc.stdout, prompt, decode, repeats)
         if budgets:
-            match = re.search(r"offloaded (\d+)/(\d+) layers to GPU", proc.stderr)
-            if not match or match[1] != match[2] or int(match[1]) == 0:
-                raise RuntimeError("could not verify full CUDA offload")
-            results[mode]["offloaded_layers"] = int(match[1])
+            results[mode]["offloaded_layers"] = offloaded_layers(proc.stderr)
     return results
 
 
