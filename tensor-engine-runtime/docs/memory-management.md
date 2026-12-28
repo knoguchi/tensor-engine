@@ -1,8 +1,8 @@
 # Memory management
 
 The caller owns all input and output buffers. The runtime borrows them for
-one synchronous call to `execute`, `execute_with` or `execute_on`. It allocates temporary storage for
-intermediate results and releases it before returning.
+one synchronous call to `execute`, `execute_with`, `execute_packed` or `execute_on`. It allocates
+temporary storage for intermediate results and releases it before returning.
 
 ## Allocate for a batch
 
@@ -70,6 +70,20 @@ directly into its output, unless the output repeats a shared result for
 several rows. Freed scratch buffers can be reused during this call.
 The pool limits retained free capacity to 32 MiB. Live intermediates and
 kernel workspaces are additional memory.
+
+## Keep packed weights on the CPU
+
+A CPU product with 12 rows or more first copies its right matrix into panels.
+Create one `PackedInputs` per graph and pass it to [`execute_packed`] to keep
+these copies between calls. They matter most when each call has few rows.
+
+- Only shared `Float32` and `Float64` matrices that are direct right operands
+  of `matmul` are copied. The first product that needs a copy makes it.
+- The copies take up to as much memory as the shared inputs until you drop
+  the `PackedInputs`. Without memory for a copy the product still runs.
+- Pass the same shared contents in every call. The runtime checks the type and
+  shape, but not the contents. Create a new `PackedInputs` for new weights.
+- Several threads can share one `PackedInputs`. Results do not change.
 
 ## Failures and reuse
 

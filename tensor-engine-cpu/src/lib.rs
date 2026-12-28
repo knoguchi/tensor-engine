@@ -3,6 +3,7 @@
 mod bytes;
 mod int8;
 pub mod ops;
+mod packed;
 mod q8;
 #[cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -13,11 +14,12 @@ mod vector;
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
+pub use packed::{PackedMatrix, matmul_packed};
 use tensor_engine_core::{
     DType, Element, ErrorCode, MatmulDims, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
     validate_matmul,
 };
-use vector::Simd;
+use vector::{Panels, Simd};
 
 /// Multiplies each row of `lhs` by the matching row of `rhs`.
 ///
@@ -112,10 +114,14 @@ trait Float:
         simd: Simd,
         a: &[Self],
         b: &[Self],
+        panels: Option<&Panels>,
         out: &mut [MaybeUninit<Self>],
         n: usize,
         m: usize,
     );
+    /// Copies the `[n, m]` matrix `b` for `vector_kernel` with the same
+    /// instructions. Returns `None` without memory for the copy.
+    fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<Box<Panels>>;
 }
 
 macro_rules! impl_float {
@@ -144,6 +150,7 @@ macro_rules! impl_float {
                 simd: Simd,
                 a: &[Self],
                 b: &[Self],
+                panels: Option<&Panels>,
                 out: &mut [MaybeUninit<Self>],
                 n: usize,
                 m: usize,
@@ -151,13 +158,30 @@ macro_rules! impl_float {
                 match simd {
                     // SAFETY: `Simd::available` found the instructions.
                     #[cfg(target_arch = "x86_64")]
-                    Simd::Avx2 => unsafe { vector::avx2::$module::multiply(a, b, out, n, m) },
+                    Simd::Avx2 => unsafe { vector::avx2::$module::multiply(a, b, panels, out, n, m) },
                     // SAFETY: as above.
                     #[cfg(target_arch = "x86_64")]
-                    Simd::Avx512 => unsafe { vector::avx512::$module::multiply(a, b, out, n, m) },
+                    Simd::Avx512 => unsafe { vector::avx512::$module::multiply(a, b, panels, out, n, m) },
                     // SAFETY: as above.
                     #[cfg(target_arch = "aarch64")]
-                    Simd::Neon => unsafe { vector::neon::$module::multiply(a, b, out, n, m) },
+                    Simd::Neon => unsafe { vector::neon::$module::multiply(a, b, panels, out, n, m) },
+                }
+            }
+            #[cfg_attr(
+                not(any(target_arch = "x86_64", target_arch = "aarch64")),
+                expect(unused_variables)
+            )]
+            fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<Box<Panels>> {
+                match simd {
+                    // SAFETY: `Simd::available` found the instructions.
+                    #[cfg(target_arch = "x86_64")]
+                    Simd::Avx2 => unsafe { vector::avx2::$module::pack_all(b, n, m) },
+                    // SAFETY: as above.
+                    #[cfg(target_arch = "x86_64")]
+                    Simd::Avx512 => unsafe { vector::avx512::$module::pack_all(b, n, m) },
+                    // SAFETY: as above.
+                    #[cfg(target_arch = "aarch64")]
+                    Simd::Neon => unsafe { vector::neon::$module::pack_all(b, n, m) },
                 }
             }
         }
@@ -170,6 +194,18 @@ fn run<T: Float, M: Matrix<T>>(
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
     dims: MatmulDims,
+) -> Result<(), TensorError> {
+    run_with::<T, M>(lhs, rhs, output, dims, M::multiply)
+}
+
+/// Splits a batch into products and computes each with `multiply`, which is
+/// used like `Matrix::multiply`.
+fn run_with<T: Float, M: Matrix<T>>(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+    dims: MatmulDims,
+    multiply: impl Fn(&[T], &[M], &mut [MaybeUninit<T>], usize, usize) -> Result<(), TensorError>,
 ) -> Result<(), TensorError> {
     let rows = output.rows;
     let a = lhs.data.as_slice::<T>()?;
@@ -187,9 +223,9 @@ fn run<T: Float, M: Matrix<T>>(
 
     match (lhs.is_constant, rhs.is_constant) {
         // Stacking the left rows gives one [rows * k, n] × [n, m] product.
-        (false, true) => M::multiply(a, b, out, n, m)?,
+        (false, true) => multiply(a, b, out, n, m)?,
         (true, true) => {
-            M::multiply(a, b, &mut out[..out_len], n, m)?;
+            multiply(a, b, &mut out[..out_len], n, m)?;
             for row in 1..rows {
                 out.copy_within(..out_len, row * out_len);
             }
@@ -197,7 +233,7 @@ fn run<T: Float, M: Matrix<T>>(
         (lhs_constant, false) => {
             for row in 0..rows {
                 let a_start = if lhs_constant { 0 } else { row * a_len };
-                M::multiply(
+                multiply(
                     &a[a_start..a_start + a_len],
                     &b[row * b_len..(row + 1) * b_len],
                     &mut out[row * out_len..(row + 1) * out_len],
@@ -213,7 +249,7 @@ fn run<T: Float, M: Matrix<T>>(
 /// Dense `[_, n] × [n, m]`. Initializes all of `out`. `m` must not be 0.
 fn kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
     match Simd::best() {
-        Some(simd) => T::vector_kernel(simd, a, b, out, n, m),
+        Some(simd) => T::vector_kernel(simd, a, b, None, out, n, m),
         None => portable_kernel(a, b, out, n, m),
     }
 }
@@ -251,7 +287,7 @@ mod tests {
         let rows = a.len() / n;
         let mut out = Box::new_uninit_slice(rows * m);
         match simd {
-            Some(simd) => T::vector_kernel(simd, a, b, &mut out, n, m),
+            Some(simd) => T::vector_kernel(simd, a, b, None, &mut out, n, m),
             None => portable_kernel(a, b, &mut out, n, m),
         }
         // SAFETY: kernels initialize all of `out`. Miri checks this claim.
@@ -327,6 +363,14 @@ mod tests {
                     .collect();
                 let all = multiply(simd, &a, &b, n, m);
                 assert_eq!(all, single, "{simd:?} {rows} {n} {m}");
+                if let Some(simd) = simd {
+                    let panels = f32::pack(simd, &b, n, m).unwrap();
+                    let mut out = vec![MaybeUninit::new(f32::NAN); rows * m];
+                    f32::vector_kernel(simd, &a, &b, Some(&*panels), &mut out, n, m);
+                    // SAFETY: all elements were initialized above.
+                    let kept: Vec<f32> = out.iter().map(|y| unsafe { y.assume_init() }).collect();
+                    assert_eq!(kept, single, "{simd:?} {rows} {n} {m} packed");
+                }
                 results.push(single);
             }
             // Nor does it matter which vector instructions there are.

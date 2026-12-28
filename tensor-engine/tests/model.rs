@@ -212,6 +212,47 @@ fn one_model_in_many_threads() {
     });
 }
 
+/// With this many rows the first calls also make the copies of the weights.
+#[test]
+fn first_calls_with_many_rows_in_many_threads() {
+    let model = &valid();
+    let x: Vec<f32> = (0..40).flat_map(|i| [i as f32, 1.0]).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let (mut sums, mut largest) = ([0.0f32; 120], [9u32; 40]);
+                let input = te_batch {
+                    descriptor: descriptor(1, &[2]),
+                    data: x.as_ptr().cast(),
+                    byte_len: 320,
+                    rows: 40,
+                    is_constant: 0,
+                    cache_key: null(),
+                };
+                let output = |dtype, shape, data, byte_len| te_batch_output {
+                    descriptor: descriptor(dtype, shape),
+                    data,
+                    byte_len,
+                    rows: 40,
+                };
+                let outputs = [
+                    output(1, &[3], sums.as_mut_ptr().cast(), 480),
+                    output(3, &[1], largest.as_mut_ptr().cast(), 160),
+                ];
+                // SAFETY: all pointers are valid.
+                let code = with_error(|e| unsafe {
+                    te_model_execute(model.0, &input, 1, outputs.as_ptr(), 2, e)
+                });
+                assert_eq!(code, 0);
+                for (i, y) in sums.as_chunks::<3>().0.iter().enumerate() {
+                    let i = i as f32;
+                    assert_eq!(*y, [i + 4.0, 2.0 * i + 5.0, 3.0 * i - 94.0]);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn load_errors_have_the_specified_codes() {
     let (w, b) = (shared_input(&[2, 3], &W), shared_input(&[3], &B));

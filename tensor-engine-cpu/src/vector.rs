@@ -4,21 +4,26 @@
 //! Many rows are multiplied in tiles of several rows and two vectors of
 //! columns, which stay in registers for the whole sum. `b` is first copied
 //! into panels as wide as a tile, so that a tile reads it in order. For a few
-//! rows the copy does not pay off, and rows of `b` are added up instead.
+//! rows the copy does not pay off, and rows of `b` are added up instead. A copy
+//! of all of `b` can be kept and used for several products.
 //!
 //! Every product is fused with its addition, in the same order, so that all
 //! instructions give the same result to the last bit.
 
+use std::any::Any;
 use std::mem::MaybeUninit;
 
 /// Rows of the largest tile that is used for the last rows.
 const MAX_REST_ROWS: usize = 6;
 /// The number of rows from which on copying `b` pays off.
-const MIN_PACKED_ROWS: usize = 12;
+pub(crate) const MIN_PACKED_ROWS: usize = 12;
 /// Rows of `b` that are added to the output at once.
 const GROUP: usize = 8;
 /// The copied part of `b` should fit into the L2 cache.
 const MAX_PACKED_BYTES: usize = 1 << 20;
+
+/// All panels of a matrix. The type of a panel depends on the kernel.
+pub(crate) type Panels = dyn Any + Send + Sync;
 
 /// Instructions for vectors of floating-point numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,11 +116,24 @@ macro_rules! kernel {
 
             $($rest)*
 
-            /// Dense `[_, n] × [n, m]`. Initializes all of `out`.
+            /// Copies all of `b`, an `[n, m]` matrix, into panels. Returns `None`
+            /// without memory for them.
+            #[target_feature(enable = $features)]
+            pub(crate) fn pack_all(b: &[$t], n: usize, m: usize) -> Option<Box<Panels>> {
+                assert!(b.len() == n * m);
+                let mut packed: Vec<Panel> = Vec::new();
+                packed.try_reserve_exact(n * m.div_ceil(WIDTH)).ok()?;
+                pack(b, m, 0, m, &mut packed);
+                Some(Box::new(packed))
+            }
+
+            /// Dense `[_, n] × [n, m]`. Initializes all of `out`. `all` is the
+            /// result of `pack_all` for `b`, if there is one.
             #[target_feature(enable = $features)]
             pub(crate) fn multiply(
                 a: &[$t],
                 b: &[$t],
+                all: Option<&Panels>,
                 out: &mut [MaybeUninit<$t>],
                 n: usize,
                 m: usize,
@@ -127,11 +145,19 @@ macro_rules! kernel {
                     return;
                 }
 
-                let mut packed: Vec<Panel> = Vec::new();
+                let all = all.map(|all| {
+                    let all = all.downcast_ref::<Vec<Panel>>();
+                    let all = all.expect("panels of another kernel");
+                    assert!(all.len() == n * m.div_ceil(WIDTH));
+                    all
+                });
+                let mut part: Vec<Panel> = Vec::new();
                 let max_panels = (MAX_PACKED_BYTES / (n * size_of::<Panel>())).max(1);
                 let panels = m.div_ceil(WIDTH).min(max_panels);
                 // Without memory for the copy, the result is only slower.
-                if rows < MIN_PACKED_ROWS || packed.try_reserve_exact(n * panels).is_err() {
+                if rows < MIN_PACKED_ROWS
+                    || all.is_none() && part.try_reserve_exact(n * panels).is_err()
+                {
                     for (a, out) in a.chunks_exact(n).zip(out.chunks_exact_mut(m)) {
                         multiply_row(a, b, out);
                     }
@@ -140,7 +166,15 @@ macro_rules! kernel {
 
                 for first in (0..m).step_by(panels * WIDTH) {
                     let end = m.min(first + panels * WIDTH);
-                    pack(b, m, first, end, &mut packed);
+                    let packed = match all {
+                        Some(all) => {
+                            &all[first / WIDTH * n..][..(end - first).div_ceil(WIDTH) * n]
+                        }
+                        None => {
+                            pack(b, m, first, end, &mut part);
+                            &part
+                        }
+                    };
                     let mut row = 0;
                     while row < rows {
                         let tile_rows = match rows - row {
