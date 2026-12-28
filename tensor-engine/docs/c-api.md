@@ -99,6 +99,7 @@ model and the state of a recurrent network are such values.
 
 1. Make the first inputs with `te_tensor_create`, which copies one tensor.
 2. Call `te_model_run`. It allocates its outputs, so no resolve step is needed.
+   Without a loop, pass `NULL` for `is_cancelled` and `context`.
 3. Pass an output to the next call, of the same model or another one.
 4. Use `te_tensor_type` and `te_tensor_read` for the results that you need.
 5. Release every tensor once with `te_tensor_release`. An output can share
@@ -107,6 +108,16 @@ model and the state of a recurrent network are such values.
 Tensors are immutable and work without a device too. A tensor from a device
 that is no longer selected is copied when a later call uses it. The memory of
 tensors is not part of the limits below.
+
+### Run a loop
+
+`te_model_run` also runs graphs with a
+[loop](../../tensor-engine-ir/docs/graph-language.md#loops). They are the
+fastest way to generate a sequence, since the states never leave the engine.
+The number of steps can depend on the data, so `te_model_resolve` and
+`te_model_execute` reject such models. Check with `te_model_has_loop`.
+Pass a function as `is_cancelled` to end a long loop early. The call then returns
+`TE_CANCELLED`.
 
 Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
 same value for the same contents. The device may reuse its copy of an input

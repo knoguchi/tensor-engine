@@ -77,7 +77,7 @@ CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selecte
 The backend has kernels for every operator on `Float32`, for products with
 `Int8` and Q8_0 matrices, and for `gather` and `dequantize` on `Int8`. They
 accept view offsets, broadcasts and many rows. `Float64`, `gather` and
-`dequantize` on Q8_0, and `top_k` with k above 64 use the CPU. A product with
+`dequantize` on Q8_0, `contains`, and `top_k` with k above 64 use the CPU. A product with
 an 8-bit matrix gives the same result as on the CPU up to the order in which
 the CPU adds.
 
