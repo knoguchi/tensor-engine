@@ -131,6 +131,22 @@ graph. A larger budget can move that prefix back on the next step.
 Head widths above 256 use the host cache. `reset()` releases KV storage
 and keeps cached weights. See the [Granite results](../benchmarks/granite/README.md#resident-kv-and-cuda-attention).
 
+## CUDA routing and token selection
+
+For up to 32 experts, `Granite::cuda_session` uses one warp per token.
+`RouteTopK` ranks the router logits in descending order. Equal values
+prefer the lower index and NaNs follow all numbers. `RouteWeights`
+reads the selected logits in rank order and applies stable softmax.
+The projections and residual kernel can consume the indices and
+probabilities on the same stream. Wider routers use the portable graph.
+
+At the end of a step, `LastRow` copies the last hidden row on the device.
+`TokenTop1` reduces the vocabulary logits to one UInt32 prediction with
+the same tie rules. With resident KV and enough space for these operations,
+the session only downloads the four-byte prediction. The planner checks
+each replacement separately and can retain the portable operations under
+memory pressure. See the [routing measurements](../benchmarks/granite/README.md#cuda-routing-and-token-selection).
+
 ## Grouped expert products
 
 For a multi-token step, `Granite::cuda_session` considers the gate, up
@@ -184,9 +200,9 @@ scale and adds the input from before feed-forward normalization.
 The kernel reads the original choice order produced by either expert
 product path. It needs the residual, down projections, routing weights
 and result on the device. It uses no additional global workspace. With
-resident inputs, only the routing probabilities computed by the CPU
-need uploading. A CPU projection under memory pressure can also require
-uploading the down output. If the full operation cannot fit, the runtime
+resident inputs and CUDA routing, this step needs no host transfers.
+CPU routing or a CPU projection can require uploading probabilities
+or the down output. If the full operation cannot fit, the runtime
 uses the portable graph expansion. The C graph keeps its original nodes.
 
 See the [transfer and timing comparison](../benchmarks/granite/README.md#expert-weighting-and-residual-addition)

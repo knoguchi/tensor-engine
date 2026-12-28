@@ -582,3 +582,47 @@ The profile includes synchronization per operation. Throughput runs use
 [ordered execution](../../tensor-engine-runtime/docs/memory-management.md#ordered-device-execution)
 and can submit consecutive kernels without a host wait. These profiles
 cannot isolate the savings from queueing or measure physical DRAM bandwidth.
+
+## CUDA routing and token selection
+
+We measured only [PR 15](../performance/history/granite-after-routing.json.gz)
+(`0e2c16c`) on black with an RTX 4070 Ti SUPER, Core i7-14700KF and
+a 6 GiB Tensor Engine budget. We reused [PR 14](../performance/history/granite-after-decode-stream.json.gz)
+(`f4d78b5`) and the [saved controls](../performance/history/granite-after-grouped.json.gz)
+from `2220f95`. All rates are medians of five passes after one warmup
+using the same Granite 3.1 1B A400M prompt and continuation of 128 tokens
+each. llama.cpp `d3178706c` used CUDA on 25/25 layers, F32 KV and flash
+attention disabled.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Tensor Engine PR 14 F32 (saved) | 6764.64 | 183.27 |
+| Tensor Engine PR 15 F32 | 7794.51 | 200.48 |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
+
+Prefill improved by 15.2% and decode by 9.4%. Median first-token latency
+fell from 18.92 to 16.42 ms and decode p95 from 5.59 to 5.14 ms.
+The runs took place at different times. Decode ranged from 183.09 to
+183.40 tok/s in PR 14 and 200.33 to 200.62 tok/s in PR 15.
+All 129 predictions matched PR 14 and both F32 references. The saved
+Q8_0 run differed in two positions.
+
+The [PR 14 profile](../performance/history/granite-after-decode-stream.csv.gz)
+and [PR 15 profile](../performance/history/granite-after-routing.csv.gz)
+count runtime transfers during separate warm passes. Each row covers
+the full phase. The profiler synchronizes after each operation, while
+the throughput runs use ordered submission.
+
+| Phase | CPU → GPU bytes, PR 14 → PR 15 | GPU → CPU bytes, PR 14 → PR 15 |
+| --- | ---: | ---: |
+| Prefill | 757,760 → 557,056 | 1,114,124 → 0 |
+| Decode | 1,277,952 → 557,056 | 26,084,864 → 0 |
+
+[CUDA routing](../../tensor-engine-llm/README.md#cuda-routing-and-token-selection)
+keeps the selected expert IDs and probabilities on the device across
+24 layers. Each decode step eliminates 24 router downloads, one hidden
+state download and one vocabulary download. The final four-byte prediction
+transfer per step falls outside the node profile. The remaining profiled
+uploads carry input embeddings and rotary tables. The profile excludes
+backend-internal copies and does not count synchronization calls.
