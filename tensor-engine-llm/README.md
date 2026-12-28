@@ -370,6 +370,27 @@ The parallel F32 sums can change close scores. Ties still prefer lower
 expert indices, and NaNs rank after numbers. Smaller embeddings, F32
 models and multi-row FFN batches keep the original routing path.
 
+## CUDA prefill dense products
+
+On the Q8_1 path, Q, K, V and attention output projections share
+activation and weight data across eight warps per block. Each stage
+loads 128 signed codes and four FP16 scales per row. INT8 Tensor Core
+products cover 32 codes before rescaling and accumulating in F32.
+The block reuses shared memory after all warps finish each stage.
+
+| Query rows | Output tile | Shared memory per block |
+| ---: | ---: | ---: |
+| 2–128 | 32 × 32 | 9 KiB |
+| 129–512 | 32 × 64 | 13.5 KiB |
+| 513 and above | 64 × 128 | 27 KiB |
+
+The smaller tiles keep more blocks available for short prompts. A
+projection with an output width divisible by 64 but not 128 uses the
+32 × 64 tile for long prompts. A partial final row tile repeats the
+last input row for aligned loads and suppresses invalid stores. Inner
+widths that cannot fill a 128-code stage use the original dense kernel.
+Single-token decode and the final vocabulary projection retain DP4A.
+
 ## CUDA prefill expert products
 
 With Q8_1 activations, each block of eight warps computes a 64-row
@@ -386,7 +407,6 @@ columns of each warp hold gate and the other 32 hold up. The warp
 computes SwiGLU and reuses shared memory to pack the result into Q8_1
 blocks. Down reads those blocks directly. No separate gate or up matrix
 is written to global memory. Down also supports a final 64-column tail.
-Dense projections keep their original tiles.
 
 The packed session returns a prediction for the last row. Once every
 prompt row has updated the last layer's KV cache, the last FFN only needs

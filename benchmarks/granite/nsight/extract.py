@@ -17,6 +17,8 @@ def group(name, x, y, following, long_prefill=False):
         op, gx, gy = following[:3]
         if (op == "mul_mat_q" and gx in expert_grids) or (op == "mul_mat_vec_q" and gy == 8):
             return "expert"
+    if name.startswith("q81_dense_"):
+        return "dense"
     if name == "q81_matrix":
         return "expert" if y > 1 else "dense"
     if name == "mul_mat_q":
