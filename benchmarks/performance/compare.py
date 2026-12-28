@@ -78,6 +78,8 @@ def compare(reports):
     for i, report in enumerate(reports):
         meta = report["metadata"]
         label = meta.get("version", "Granite") + "@" + meta["revision"][:10]
+        if "reference_revision" in meta:
+            label += " (CPU and llama.cpp from " + meta["reference_revision"][:10] + ")"
         if meta["dirty"]:
             label += " (dirty)"
         changed = [k for k in ("platform", "rustc", "nvcc", "cxx", "numpy", "gguf")

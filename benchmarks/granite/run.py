@@ -1,5 +1,6 @@
 """Compare the Granite example with CPU or CUDA libllama on the same token stream."""
 import argparse
+import gzip
 import hashlib
 import json
 from importlib.metadata import version
@@ -66,13 +67,26 @@ def compare(results):
             for key in ("prefill_tok_s", "decode_tok_s")}
 
 
-def engine_results(text, budgets, prompt, decode, repeats):
+def references(report, meta):
+    """Reuse only CPU and llama.cpp controls from a matching full run."""
+    source = report["metadata"]
+    if source["dirty"] or "reference_revision" in source:
+        raise ValueError("use a clean full run for reference measurements")
+    for key in ("sha256", "tokens", "prompt", "decode", "repeats", "warmups",
+                "threads", "kv", "cpu", "gpu", "cuda_mib", "llama_backend", "llama", "ggml"):
+        if source[key] != meta[key]:
+            raise ValueError(f"reference mismatch for {key}")
+    return {name: report["results"][name] for name in ("engine", "f32", "native")}
+
+
+def engine_results(text, budgets, prompt, decode, repeats, *, cuda_only=False):
     rows = text.splitlines()
     count = repeats * (decode + 1)
-    if len(rows) != count * (1 + len(budgets)):
+    series = budgets if cuda_only else [0, *budgets]
+    if len(rows) != count * len(series):
         raise ValueError("unexpected sample count")
     results = {}
-    for i, mib in enumerate([0, *budgets]):
+    for i, mib in enumerate(series):
         samples = [row.split() for row in rows[i * count:(i + 1) * count]]
         result = summarize("\n".join(f"{ns} {token}" for ns, token, _ in samples),
                            prompt, decode, repeats)
@@ -91,7 +105,7 @@ def offloaded_layers(log):
     return int(match[1])
 
 
-def measure(model, ids, prompt, repeats, work, binary, budgets, profile):
+def measure(model, ids, prompt, repeats, work, binary, budgets, profile, controls):
     args = list(map(str, [repeats, prompt, *ids]))
     export = [sys.executable, EXPORT, model, work]
     subprocess.run([*export, "--metadata-only"], check=True)
@@ -99,6 +113,9 @@ def measure(model, ids, prompt, repeats, work, binary, budgets, profile):
     env = os.environ.copy()
     env.pop("GRANITE_CUDA_MIB", None)
     env.pop("GRANITE_PROFILE", None)
+    env.pop("GRANITE_CUDA_ONLY", None)
+    if controls:
+        env["GRANITE_CUDA_ONLY"] = "1"
     if profile:
         env["GRANITE_PROFILE"] = str(profile)
     if budgets:
@@ -113,7 +130,9 @@ def measure(model, ids, prompt, repeats, work, binary, budgets, profile):
         if weights.wait():
             raise RuntimeError("weight export failed")
     decode = len(ids) - prompt
-    results = engine_results(output, budgets, prompt, decode, repeats)
+    results = engine_results(output, budgets, prompt, decode, repeats, cuda_only=bool(controls))
+    if controls:
+        return {**controls, **results}
     for mode in ("f32", "native"):
         print("Measuring llama.cpp", mode, file=sys.stderr)
         backend = "cuda-" + mode if budgets else mode
@@ -131,6 +150,8 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--cuda-mib", nargs="+", type=int, default=[],
                         help="run these device budgets plus CPU and full CUDA llama.cpp")
+    parser.add_argument("--reuse-reference", type=Path,
+                        help="measure only Tensor Engine CUDA, reusing CPU and llama.cpp from a full report")
     parser.add_argument("--profile", type=Path, help="new per-node CSV for separate CPU and CUDA passes")
     parser.add_argument("--llama-build", type=Path, help="local llama.cpp CMake build directory")
     parser.add_argument("--prompt", type=int, default=128)
@@ -205,21 +226,37 @@ def main():
                              capture_output=True, text=True)
         if cpu.returncode == 0:
             meta["cpu"] = cpu.stdout.strip()
+    controls = None
+    if args.reuse_reference:
+        if not args.cuda_mib:
+            parser.error("--reuse-reference requires --cuda-mib")
+        reader = gzip.open if args.reuse_reference.suffix == ".gz" else open
+        with reader(args.reuse_reference, "rt") as stream:
+            previous = json.load(stream)
+        try:
+            controls = references(previous, meta)
+        except (KeyError, ValueError) as exc:
+            parser.error(f"invalid reference report: {exc}")
+        meta["reference_revision"] = previous["metadata"]["revision"]
+        print("Reusing CPU and llama.cpp from", meta["reference_revision"], file=sys.stderr)
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "tensor-engine-llm",
                     "--example", "granite", *features], cwd=ROOT, check=True)
     workspace = json.loads(capture("cargo", "metadata", "--no-deps", "--format-version", "1"))
     target = Path(workspace["target_directory"])
     with tempfile.TemporaryDirectory(dir=target) as directory:
         work = Path(directory)
-        subprocess.run(["c++", "-std=c++17", "-O3", HERE / "llama.cpp", *flags,
-                        "-o", work / "llama"], check=True)
+        if not controls:
+            subprocess.run(["c++", "-std=c++17", "-O3", HERE / "llama.cpp", *flags,
+                            "-o", work / "llama"], check=True)
         results = measure(args.model, ids, args.prompt, args.repeats, work,
-                          target / "release/examples/granite", args.cuda_mib, args.profile)
+                          target / "release/examples/granite", args.cuda_mib, args.profile, controls)
     report = {"metadata": meta, "engine_over_llama_f32": compare(results), "results": results}
     with args.output.open("x") as output:
         json.dump(report, output, indent=2)
         output.write("\n")
     for name, result in results.items():
+        if controls and name in controls:
+            continue
         print(f"{name:8} prefill {result['prefill_tok_s']:7.2f} tok/s  "
               f"decode {result['decode_tok_s']:7.2f} tok/s  "
               f"p95 {result['decode_p95_ms']:6.2f} ms  "

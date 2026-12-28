@@ -1,7 +1,7 @@
 import unittest
 
 from ops import aggregate
-from run import compare, engine_results, offloaded_layers, summarize
+from run import compare, engine_results, offloaded_layers, references, summarize
 
 
 class SummaryTest(unittest.TestCase):
@@ -36,6 +36,22 @@ class SummaryTest(unittest.TestCase):
         groups = aggregate([row, row, dict(row, phase="prefill"), dict(row, device="CPU")])
         self.assertEqual(len(groups), 3)
         self.assertEqual(groups[16, "decode", "CUDA", "MatMul"], [4, 14, 16, 0])
+
+    def test_reference_reuses_only_controls_and_checks_conditions(self):
+        meta = dict(sha256="model", tokens=[1, 2], prompt=1, decode=1, repeats=1,
+                    warmups=1, threads=1, kv="f32", cpu="cpu", gpu="gpu", cuda_mib=[1],
+                    llama_backend="cuda", llama="revision", ggml="ggml", dirty=False)
+        report = dict(metadata=meta, results={"engine": {}, "f32": {}, "native": {}, "gpu-1MiB": {}})
+        self.assertEqual(set(references(report, meta)), {"engine", "f32", "native"})
+        for key in ("tokens", "sha256", "gpu", "cuda_mib", "llama"):
+            with self.assertRaisesRegex(ValueError, key):
+                references(report, {**meta, key: None})
+        for changes in (dict(dirty=True), dict(reference_revision="other")):
+            with self.assertRaises(ValueError):
+                references(dict(report, metadata={**meta, **changes}), meta)
+        gpu = engine_results("90 1 100\n70 3 100\n", [1], 1, 1, 1, cuda_only=True)
+        self.assertEqual(list(gpu), ["gpu-1MiB"])
+        self.assertEqual(gpu["gpu-1MiB"]["top1"], [1, 3])
 
     def test_require_full_cuda_offload(self):
         self.assertEqual(offloaded_layers("load_tensors: offloaded 25/25 layers to GPU"), 25)
