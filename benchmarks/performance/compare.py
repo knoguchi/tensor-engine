@@ -48,13 +48,27 @@ def summarize(report):
     return result
 
 
+def granite_rates(reports):
+    print("\n| Series | Run | Prefill tok/s | Decode tok/s | Δ prefill vs 1 | Δ decode vs 1 | Top-1 differences vs CPU |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
+    for name, first in reports[0]["results"].items():
+        for i, report in enumerate(reports):
+            data = report["results"][name]
+            prefill = data["prefill_tok_s"]
+            decode = data["decode_tok_s"]
+            differences = len(data.get("top1_mismatches", []))
+            print(f"| {name} | {i+1} | {prefill:.2f} | {decode:.2f} "
+                  f"| {prefill / first['prefill_tok_s'] - 1:+.1%} "
+                  f"| {decode / first['decode_tok_s'] - 1:+.1%} | {differences} |")
+
+
 def compare(reports):
     base = reports[0]["metadata"]
     summaries = []
     for report in reports:
         meta = report["metadata"]
         for field in ("profile", "cpu", "gpu", "env", "mode", "warmup", "warmups", "repeats",
-                      "sha256", "prompt", "decode", "tokens", "kv", "threads", "llama", "ggml"):
+                      "cuda_mib", "llama_backend", "sha256", "prompt", "decode", "tokens", "kv", "threads", "llama", "ggml"):
             if meta.get(field) != base.get(field):
                 raise ValueError(f"cannot compare different {field}")
         summary = summarize(report)
@@ -69,6 +83,8 @@ def compare(reports):
         changed = [k for k in ("platform", "rustc", "nvcc", "cxx", "numpy", "gguf")
                    if meta.get(k) != base.get(k)]
         print(f'{i+1}. {label}' + (f' — changed {", ".join(changed)}' if changed else ""))
+    if "results" in reports[0]:
+        granite_rates(reports)
     print("\n| Workload | Run | Median ms | p95 ms | H→D bytes | D→H bytes | Δ median vs 1 |")
     print("|---|---:|---:|---:|---:|---:|---:|")
     for key in summaries[0]:

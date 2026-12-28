@@ -1,6 +1,6 @@
 import unittest
 
-from run import compare, summarize
+from run import compare, engine_results, offloaded_layers, summarize
 
 
 class SummaryTest(unittest.TestCase):
@@ -28,6 +28,24 @@ class SummaryTest(unittest.TestCase):
         for rows in ("10 1", "10 1\n20 2\n10 1\n20 3", "10 1\n0 2\n10 1\n20 2"):
             with self.assertRaises(ValueError):
                 summarize(rows, 1, 1, 2)
+
+    def test_require_full_cuda_offload(self):
+        self.assertEqual(offloaded_layers("load_tensors: offloaded 25/25 layers to GPU"), 25)
+        for log in ["", "offloaded 1/25 layers to GPU", "offloaded 0/0 layers to GPU"]:
+            with self.assertRaises(RuntimeError):
+                offloaded_layers(log)
+
+    def test_budget_phases_have_separate_predictions_and_cache_sizes(self):
+        cpu = "100 1 0\n80 2 0\n"
+        gpu = "90 1 1048576\n70 3 512\n"
+        results = engine_results(cpu + gpu, [1], 1, 1, 1)
+        self.assertEqual(results["engine"]["top1"], [1, 2])
+        self.assertEqual(results["gpu-1MiB"]["top1"], [1, 3])
+        self.assertEqual(results["gpu-1MiB"]["cached_bytes"], [1048576, 512])
+        with self.assertRaises(ValueError):
+            engine_results(cpu + gpu.replace("1048576", "1048577"), [1], 1, 1, 1)
+        with self.assertRaises(ValueError):
+            engine_results(cpu, [1], 1, 1, 1)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ mod granite;
 mod ir;
 mod weights;
 
-pub use granite::{Granite, Session};
+pub use granite::{DeviceGranite, Granite, Session};
 pub use ir::Op;
 
 #[cfg(doctest)]

@@ -7,7 +7,7 @@ and runtime. The generic crates do not depend on this crate.
 `Op::lower` expands RMS normalization, SiLU times up, rotary position
 embeddings and grouped-query attention into the existing F32 graph language.
 The output of `Granite::graph` can be serialized and loaded through the C ABI.
-Execution uses the CPU runtime. Each successful step replaces the full KV
+The default session runs on CPU. Each successful step replaces the full KV
 cache, so the cost of copying that cache grows with the sequence.
 
 ## Run Granite
@@ -47,6 +47,46 @@ sequence. An unsuccessful step leaves its previous state intact.
 Run `cargo test --locked -p tensor-engine-llm` for the small model tests.
 The [llama.cpp comparison](../benchmarks/granite/README.md) streams weights
 into memory and replays fixed tokens.
+
+## Run with a device budget
+
+On Linux with CUDA, use the same exported directory and pass a budget
+in MiB. The first step includes weight uploads.
+
+```bash
+cargo run --release --locked -p tensor-engine-llm --features cuda --example granite -- \
+    --cuda-mib 512 model 40 1318 18926 432 971
+```
+
+Use `Granite::device_session` to run supported graph operations on a
+device such as `tensor_engine_cuda::Device`. The budget covers retained
+weights, temporary device buffers and workspace. A zero budget clears
+device weights and runs the step on the CPU.
+
+```rust
+use tensor_engine_llm::Granite;
+use tensor_engine_runtime::Device;
+use tensor_engine_core::TensorError;
+
+fn predict_on<D: Device>(model: &Granite, gpu: &mut D) -> Result<u32, TensorError> {
+    let mut session = model.device_session(gpu);
+    let budget = 512 * 1024 * 1024;
+    let first = session.step(&[1318, 18926, 432, 971], budget)?;
+    session.step(&[first], budget)
+}
+```
+
+The device session binds one immutable model to one device. Only the
+weight inputs have cache keys. Tokens, angles, masks, positions and the
+KV cache change between calls. Use `reset()` to start another sequence
+with empty KV state and keep resident weights. Inspect `cached_bytes()`
+between calls. A failed step preserves sequence state but may clear
+the device cache.
+
+CUDA handles supported dense operations. The CPU still runs selected
+expert products, reductions, softmax and other unsupported steps.
+The [CUDA comparison](../benchmarks/granite/README.md#cuda-budget-sweep)
+measures this mixed execution path.
 
 ## License
 

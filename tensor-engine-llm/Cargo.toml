@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+cuda = ["dep:tensor-engine-cuda"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tensor-engine-cuda = { workspace = true, optional = true }
+
 [dependencies]
 tensor-engine-core.workspace = true
 tensor-engine-ir.workspace = true

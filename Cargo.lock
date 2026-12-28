@@ -157,6 +157,7 @@ name = "tensor-engine-llm"
 version = "0.3.0"
 dependencies = [
  "tensor-engine-core",
+ "tensor-engine-cuda",
  "tensor-engine-ir",
  "tensor-engine-runtime",
 ]
