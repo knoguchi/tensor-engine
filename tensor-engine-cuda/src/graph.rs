@@ -7,6 +7,12 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 pub struct GraphBuffer(CudaSlice<f32>);
 
+impl Drop for GraphBuffer {
+    fn drop(&mut self) {
+        crate::prepare_to_free(self.0.stream());
+    }
+}
+
 impl GraphBuffer {
     /// Read an allocation for a custom kernel on the graph stream.
     pub fn values(&self) -> &CudaSlice<f32> {

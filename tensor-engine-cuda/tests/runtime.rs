@@ -281,6 +281,35 @@ fn forgotten_constant_is_uploaded_again() {
     assert_eq!(first, third);
 }
 
+/// A thread that has not used CUDA yet can free the copy of a constant. The
+/// memory is freed, and no later product gets an error for it.
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -p tensor-engine-cuda -- --ignored"]
+fn another_thread_can_forget_a_constant() {
+    let mut device = CachedDevice::new().unwrap();
+    let (x, w) = ([1.0f32, 2.0], [1.0f32, 0.0, 0.0, 1.0]);
+    let batch = |shape: &[usize], data| TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, shape.to_vec()),
+        data: BufferView::from_slice(data),
+        rows: 1,
+        is_constant: true,
+    };
+    for i in 0..3 {
+        let identity = [i; 16];
+        let mut y = [0.0f32; 2];
+        let output = &mut TensorBatchOutput {
+            descriptor: TensorDescriptor::new(DType::Float32, [2]),
+            data: MutableBufferView::from_slice(&mut y),
+            rows: 1,
+        };
+        let (lhs, rhs) = (batch(&[2], &x), batch(&[2, 2], &w));
+        assert!(device.matmul(&identity, &lhs, &rhs, output).unwrap());
+        assert_eq!(y, x);
+        std::thread::scope(|scope| scope.spawn(|| device.forget(&identity)).join()).unwrap();
+        assert_eq!(device.cached_bytes(), 0);
+    }
+}
+
 #[test]
 #[ignore = "requires CUDA and cuBLAS"]
 fn dense_graph_dispatch_respects_shape_and_budget() {
