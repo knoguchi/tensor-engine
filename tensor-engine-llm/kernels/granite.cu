@@ -42,71 +42,130 @@ extern "C" __global__ void rope(const float *x, const float *c, const float *s,
     out[2*i+1] = b * c[j] + a * s[j];
 }
 
-// One block owns one expert and 128 output columns in a chunk of 1024
-// (token, choice) pairs. Only row indices are packed. Each GEMM tile
-// reads X in routed order and scatters Y straight to its original rows.
+// Within a 1024-route chunk every block must agree on the row order:
+// different blocks own different 32-row tiles of the same expert.
 extern "C" __global__ void grouped_expert_gemm(
     const float *x, const float *bank, const float *index_bits, float *out,
     unsigned pairs, unsigned divisor, unsigned k, unsigned n)
 {
-    const unsigned tx = threadIdx.x, ty = threadIdx.y;
-    const unsigned tid = ty * 32 + tx;
+    const unsigned lane = threadIdx.x, warp = threadIdx.y;
+    const unsigned tid = warp * 32 + lane;
     const unsigned expert = blockIdx.y;
-    const unsigned col = blockIdx.x * 128 + tx;
-    __shared__ unsigned count, rows[1024];
-    __shared__ float a[32][17], b[16][128];
+    const unsigned chunk = blockIdx.z * 1024;
+    // Neighboring blocks reuse the same weights for four disjoint row tiles.
+    const unsigned column_tile = blockIdx.x / 4;
+    const unsigned col = column_tile * 64 + lane;
+    __shared__ unsigned masks[32], rows[1024];
+    __shared__ __align__(16) float a[32][16], b[16][64];
 
-    if (tid == 0) count = 0;
+    // One bit per route, followed by a warp-wide prefix sum of popcounts.
+    for (unsigned j = tid; j < 1024; j += 128) {
+        const unsigned pair = chunk + j;
+        const bool match = pair < pairs && __float_as_uint(index_bits[pair]) == expert;
+        const unsigned bits = __ballot_sync(0xffffffff, match);
+        if (lane == 0) masks[j / 32] = bits;
+    }
     __syncthreads();
-    for (unsigned j = tid; j < 1024; j += 256) {
-        const unsigned pair = blockIdx.z * 1024 + j;
-        if (pair < pairs && __float_as_uint(index_bits[pair]) == expert)
-            rows[atomicAdd(&count, 1u)] = pair;
+    unsigned prefix = __popc(masks[lane]);
+    for (unsigned d = 1; d < 32; d *= 2) {
+        const unsigned prev = __shfl_up_sync(0xffffffff, prefix, d);
+        if (lane >= d) prefix += prev;
+    }
+    const unsigned count = __shfl_sync(0xffffffff, prefix, 31);
+    const unsigned tile = blockIdx.x % 4 * 32;
+    if (tile >= count) return;
+    for (unsigned j = warp; j < 32; j += 4) {
+        const unsigned bits = masks[j];
+        const unsigned end = __shfl_sync(0xffffffff, prefix, j);
+        if (bits & (1u << lane))
+            rows[end - __popc(bits >> lane)] = chunk + 32*j + lane;
     }
     __syncthreads();
 
     const float *w = bank + (size_t)expert * k * n;
-    for (unsigned first = 0; first < count; first += 32) {
-        float sum[4][4] = {};
+    for (unsigned first = tile; first < count; first += 128) {
+        float sum[8][2] = {};
+        const unsigned row = first + tid/4;
+        const size_t src = row < count ? (size_t)(rows[row] / divisor) * k : 0;
         for (size_t base = 0; base < k; base += 16) {
-            // Gate and up share X across choices. Down has one row per pair.
-            #pragma unroll
-            for (unsigned i = 0; i < 2; ++i) {
-                const unsigned r = tid / 16 + i * 16;
-                const unsigned c = tid % 16;
-                a[r][c] = first + r < count && base + c < k
-                    ? x[(size_t)(rows[first + r] / divisor) * k + base + c] : 0.f;
+            const unsigned c = tid % 4 * 4;
+            if (k % 4 == 0) {
+                float4 v = {};
+                if (row < count && base+c < k)
+                    v = *reinterpret_cast<const float4 *>(x + src + base+c);
+                *reinterpret_cast<float4 *>(&a[tid/4][c]) = v;
+            } else {
+                #pragma unroll
+                for (unsigned i = 0; i < 4; ++i)
+                    a[tid/4][c+i] = row < count && base+c+i < k ? x[src+base+c+i] : 0.f;
             }
             #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) {
-                const unsigned r = tid / 128 + i * 2;
-                const unsigned c = tid % 128;
-                const unsigned dst = blockIdx.x * 128 + c;
-                b[r][c] = base + r < k && dst < n ? w[(base + r) * n + dst] : 0.f;
+            for (unsigned i = 0; i < 2; ++i) {
+                const unsigned r = tid/16 + i*8;
+                const unsigned j = tid%16 * 4;
+                const unsigned dst = column_tile * 64 + j;
+                if (n % 4 == 0) {
+                    float4 v = {};
+                    if (base+r < k && dst < n)
+                        v = *reinterpret_cast<const float4 *>(w + (base+r)*n + dst);
+                    *reinterpret_cast<float4 *>(&b[r][j]) = v;
+                } else {
+                    #pragma unroll
+                    for (unsigned p = 0; p < 4; ++p)
+                        b[r][j+p] = base+r < k && dst+p < n ? w[(base+r)*n+dst+p] : 0.f;
+                }
             }
             __syncthreads();
             #pragma unroll
             for (unsigned z = 0; z < 16; ++z) {
                 #pragma unroll
-                for (unsigned i = 0; i < 4; ++i) {
-                    const float v = a[ty + i * 8][z];
-                    #pragma unroll
-                    for (unsigned j = 0; j < 4; ++j)
-                        sum[i][j] = fmaf(v, b[z][tx + 32 * j], sum[i][j]);
+                for (unsigned i = 0; i < 8; ++i) {
+                    const float v = a[warp + i * 4][z];
+                    sum[i][0] = fmaf(v, b[z][lane], sum[i][0]);
+                    sum[i][1] = fmaf(v, b[z][lane+32], sum[i][1]);
                 }
             }
             __syncthreads();
         }
         #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
-            const unsigned r = first + ty + i * 8;
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned r = first + warp + i * 4;
             if (r < count) {
                 const size_t offset = (size_t)rows[r] * n + col;
-                #pragma unroll
-                for (unsigned j = 0; j < 4; ++j)
-                    if (col + 32 * j < n) out[offset + 32 * j] = sum[i][j];
+                if (col < n) out[offset] = sum[i][0];
+                if (col + 32 < n) out[offset + 32] = sum[i][1];
             }
         }
+    }
+}
+
+// Single-token TopK routes. Keep eight independent warp streams and
+// expose a full group of loads before the dependent FMAs.
+extern "C" __global__ void selected_expert_gemv(
+    const float *x, const float *bank, const float *index_bits, float *out,
+    unsigned experts, unsigned divisor, unsigned k, unsigned n)
+{
+    const unsigned pair = blockIdx.y;
+    const unsigned expert = __float_as_uint(index_bits[pair]);
+    if (expert >= experts) return;
+    const unsigned col = blockIdx.x * 32 + threadIdx.x;
+    x += (size_t)(pair / divisor) * k;
+    const float *w = bank + (size_t)expert * k * n + col;
+    float sum = 0.f;
+    for (size_t base = 0; base < k; base += 64) {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const size_t i = base + threadIdx.y + 8*j;
+            sum = fmaf(x[i], w[i*n], sum);
+        }
+    }
+    __shared__ float partial[8][32];
+    partial[threadIdx.y][threadIdx.x] = sum;
+    __syncthreads();
+    if (threadIdx.y == 0) {
+        #pragma unroll
+        for (unsigned j = 1; j < 8; ++j) sum += partial[j][threadIdx.x];
+        out[(size_t)pair*n + col] = sum;
     }
 }
 
