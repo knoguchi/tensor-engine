@@ -1,39 +1,59 @@
-# Threads and call size
+# Thread affinity
 
-The engine runs each CPU call on the thread of its caller. The host therefore
-decides how many threads work, where they run and how many rows each call gets.
-For the best throughput on the CPU:
+The engine runs each CPU call on the thread of its caller and never makes
+threads. To use all CPUs, split a batch by rows and call the engine from several
+threads. For the best throughput, do both of the following:
 
-- Call the engine from one thread per logical CPU.
-- Keep these threads between batches, and pin each to one CPU.
+- **Keep the threads** between batches, for example in a thread pool.
+- **Pin each thread** to its own CPU, so that the system does not move it.
 
-The programs in this directory show the effect of each choice on your machine.
-The figures below are examples from an Intel Core i7-14700KF with 28 logical
-CPUs. All programs use Float32 rows of width 1,024 and 1,024 × 1,024 matrices.
+## Pin a thread
 
-## Run the programs
+On Linux, call this function once at the start of each thread:
 
-Use Linux and run each program alone on an idle machine:
+```c
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+
+int pin_to_cpu(int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+}
+```
+
+It returns zero on success. Use a different CPU for each thread. `lscpu -e` lists
+the CPUs and shows which of them share a core. Pin threads only if your program
+has these CPUs to itself. A pinned thread cannot move away from a busy CPU.
+
+## Effect
+
+This example multiplies 8,192 Float32 rows of width 1,024 by a 1,024 × 1,024
+matrix. It uses 28 threads and 128 rows per call on an Intel Core i7-14700KF,
+which has 28 logical CPUs. A move means that a thread runs on another CPU than
+after its previous call.
+
+| Threads | Pinned | Median ms | GFLOPS | Moves per batch |
+| --- | --- | ---: | ---: | ---: |
+| New for each batch | No | 14.4 | 1,191 | 6 |
+| New for each batch | Yes | 14.5 | 1,189 | 0 |
+| Kept | No | 14.1 | 1,223 | 21 |
+| Kept | Yes | 11.1 | 1,555 | 0 |
+
+Kept and pinned threads are about 30% faster. Neither helps much alone. The
+likely reason is that a thread works best on a CPU whose caches already hold its
+data. Kept threads lose this when they move, and new threads never have it.
+
+## Measure your machine
+
+Run the benchmark on Linux while the machine is idle:
 
 ```bash
 cd benchmarks/scaling
-cargo run --release --bin c_api
-cargo run --release --bin affinity
+CPUS=0,1,2,3 cargo run --release --bin affinity
 ```
 
-`affinity` pins its threads to the CPUs of an i7-14700KF. List the CPUs of
-another machine in `CPUS`, for example `CPUS=0,1,2,3`.
-
-## Call from several threads
-
-`c_api` calls `te_model_execute` and `te_matmul` from 1, 8 and 28 threads at
-once, without a device. In the example, 28 threads reach about nine times the
-throughput of one. The [C API guide](../../tensor-engine/docs/c-api.md) lists
-the rules for calls from several threads.
-
-## Keep and pin the threads
-
-`affinity` makes new threads for each batch or keeps them, and lets them move
-between CPUs or pins each to one. In the example, threads that are both kept and
-pinned are about 30% faster than the other three combinations. Neither helps
-much alone.
+`CPUS` lists the CPUs to use, with one thread for each. Without it, the program
+uses the 28 CPUs of an i7-14700KF. It prints three rounds of the table above.
