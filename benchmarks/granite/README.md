@@ -342,3 +342,48 @@ in decode. Selected expert products still read a different matrix for
 each token and choice. They accounted for 38.4% of prefill time and
 27.0% of decode time after the change. CPU transposes accounted for
 another 15.8% of decode time.
+
+## Grouped expert products
+
+We repeated the [dense CUDA benchmark](#dense-cuda-products) on the same
+RTX 4070 Ti SUPER and Core i7-14700KF with Granite 3.1 1B A400M Instruct.
+Use the command above on [860805a](../performance/history/granite-before-grouped.json.gz)
+and [2220f95](../performance/history/granite-after-grouped.json.gz).
+Each result is the median of five passes after one warmup, with the same
+128 prompt and 128 fixed continuation tokens. Tensor Engine used a 6 GiB
+logical device budget. llama.cpp `d3178706c` offloaded 25/25 layers with
+F32 KV and flash attention disabled.
+
+| Implementation | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Tensor Engine CPU F32 | 34.93 | 36.53 | 17.71 | 17.93 |
+| Tensor Engine mixed F32 | 903.84 | 1123.72 | 83.14 | 83.50 |
+| llama.cpp CUDA F32 | 9202.38 | 9210.99 | 280.95 | 281.02 |
+| llama.cpp CUDA Q8_0 | 18401.65 | 18490.71 | 615.82 | 615.64 |
+
+Mixed prefill throughput increased by 24.3%. Median prompt time fell
+from 141.62 to 113.91 ms. Decode still uses the selected vector kernel.
+All F32 predictions matched across both revisions and both engines
+at all 129 positions. Native Q8_0 differed at positions 11 and 110.
+At F32, llama.cpp remained 8.2× faster for prefill and 3.4× faster for decode.
+
+### Expert projection times
+
+The [before profile](../performance/history/granite-before-grouped.csv.gz)
+and [after profile](../performance/history/granite-after-grouped.csv.gz)
+cover separate warm passes. These wall times include routing within the
+kernel, placement, transfers and synchronization. Each projection counts
+once regardless of how many experts receive rows.
+
+| Phase | Projections | Before (ms) | After (ms) | Implementation after |
+| --- | ---: | ---: | ---: | --- |
+| Prefill | 72 | 53.651 | 26.527 | GroupedExpertGEMM |
+| Decode | 9,216 | 396.191 | 392.069 | SelectedMatMul |
+
+Grouping cut the prefill projection time by 50.6%. Each layer routed
+1,024 pairs across 32 experts, averaging 32 rows per expert. The
+[grouped kernel](../../tensor-engine-llm/README.md#grouped-expert-products)
+reuses weight tiles across rows. The runtime recorded the same 66.7 MiB
+of uploads and 163.1 MiB of downloads in both prefill profiles. These
+counts measure transfers between host and device. They do not measure
+reads of resident weights from GPU memory.

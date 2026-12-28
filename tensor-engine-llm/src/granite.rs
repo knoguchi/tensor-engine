@@ -177,6 +177,12 @@ mod cuda;
 #[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
 enum Kernel {
     Composite(Op),
+    Expert {
+        x: ValueId,
+        bank: ValueId,
+        indices: ValueId,
+        broadcast: bool,
+    },
     Residual(ValueId, ValueId, f32),
 }
 
@@ -304,6 +310,28 @@ impl Builder<'_> {
         Ok((result, new))
     }
 
+    fn expert_product(
+        &mut self,
+        x: ValueId,
+        name: &str,
+        indices: ValueId,
+        broadcast: bool,
+    ) -> Result<ValueId> {
+        let bank = self.weight(name);
+        let matrices = self.graph.gather(bank, indices, 0)?;
+        let product = self.graph.matmul(x, matrices)?;
+        self.kernels.push((
+            product,
+            Kernel::Expert {
+                x,
+                bank,
+                indices,
+                broadcast,
+            },
+        ));
+        Ok(product)
+    }
+
     /// Mixture of experts. `x` is [tokens, embedding].
     fn experts(&mut self, layer: usize, x: ValueId) -> Result<ValueId> {
         let used = self.model.size("experts_used");
@@ -322,17 +350,11 @@ impl Builder<'_> {
         let x = self
             .graph
             .reshape(x, [Dim::Same(0), one, one, Dim::Same(1)])?;
-        let mut expert = |x, kind| {
-            let matrices = self.weight(&name(kind));
-            let matrices = self.graph.gather(matrices, selected, 0)?;
-            self.graph.matmul(x, matrices)
-        };
-        let (gate, up) = (expert(x, "gate_exps")?, expert(x, "up_exps")?);
+        let gate = self.expert_product(x, &name("gate_exps"), selected, true)?;
+        let up = self.expert_product(x, &name("up_exps"), selected, true)?;
         let hidden = self.composite(Op::SiluMul { gate, up })?;
-        let matrices = self.weight(&name("down_exps"));
+        let down = self.expert_product(hidden, &name("down_exps"), selected, false)?;
         let g = &mut self.graph;
-        let matrices = g.gather(matrices, selected, 0)?;
-        let down = g.matmul(hidden, matrices)?;
         let weighted = g.binary(Mul, down, shares)?;
         let sum = g.reduce_sum(weighted, 1)?;
         g.reshape(sum, [Dim::Same(0), Dim::Infer])

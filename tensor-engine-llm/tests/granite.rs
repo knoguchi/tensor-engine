@@ -219,3 +219,39 @@ fn incremental_kv_matches_full_prompt_with_two_kv_heads() {
         assert_eq!(seq.tokens(), prompt.len());
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn grouped_prefill_respects_routing_threshold_and_budget() {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = model.cuda_session(&mut gpu).unwrap();
+    session.set_profiling(true);
+    let mut cpu = model.session();
+    for (count, budget, grouped) in [
+        (7, 65536, false),
+        (8, 65536, true),
+        (1, 65536, false),
+        (33, 64, false),
+        (35, 65536, true),
+    ] {
+        let tokens: Vec<_> = (0..count).map(|i| i % 8).collect();
+        assert_eq!(
+            session.step(&tokens, budget).unwrap(),
+            cpu.step(&tokens).unwrap()
+        );
+        let groups = session
+            .profile()
+            .iter()
+            .filter(|event| event.on_device && event.fused == Some("GroupedExpertGEMM"))
+            .count();
+        let selected = session
+            .profile()
+            .iter()
+            .filter(|event| event.selected)
+            .count();
+        assert_eq!((groups, selected), if grouped { (6, 0) } else { (0, 6) });
+        assert!(session.cached_bytes() <= budget);
+    }
+}

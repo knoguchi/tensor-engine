@@ -23,6 +23,7 @@ pub(super) struct Kernels<'a> {
     silu: CudaFunction,
     residual: CudaFunction,
     rope: CudaFunction,
+    grouped: CudaFunction,
 }
 
 impl<'a> Kernels<'a> {
@@ -41,6 +42,9 @@ impl<'a> Kernels<'a> {
                 Kernel::Composite(Op::RmsNorm { x, weight, .. }) => ("RmsNorm", vec![x, weight]),
                 Kernel::Composite(Op::SiluMul { gate, up }) => ("SiluMul", vec![gate, up]),
                 Kernel::Composite(Op::Rope { x, cos, sin, .. }) => ("RoPE", vec![x, cos, sin]),
+                Kernel::Expert {
+                    x, bank, indices, ..
+                } => ("GroupedExpertGEMM", vec![x, bank, indices]),
                 Kernel::Residual(x, h, _) => ("Residual", vec![x, h]),
                 _ => continue,
             };
@@ -66,6 +70,7 @@ impl<'a> Kernels<'a> {
             rms: module.load_function("rms").map_err(error)?,
             silu: module.load_function("silu_mul").map_err(error)?,
             residual: module.load_function("residual").map_err(error)?,
+            grouped: module.load_function("grouped_expert_gemm").map_err(error)?,
             rope: module.load_function("rope").map_err(error)?,
         })
     }
@@ -82,6 +87,25 @@ impl Fusion<Device> for Kernels<'_> {
             || matches!(kernel,Kernel::Composite(Op::RmsNorm{width,..}) if n as usize/width>i32::MAX as usize)
         {
             return None;
+        }
+        if let Kernel::Expert { bank, indices, .. } = *kernel {
+            let &[experts, k, cols] = graph.descriptor(bank)?.shape.as_slice() else {
+                return None;
+            };
+            let &[tokens, choices] = graph.descriptor(indices)?.shape.as_slice() else {
+                return None;
+            };
+            // Short prompts and decode use the existing selected vector path.
+            let pairs = tokens.checked_mul(choices)?;
+            if experts > 65535
+                || k > u32::MAX as usize
+                || cols > u32::MAX as usize
+                || pairs.div_ceil(1024) > 65535
+                || tokens <= 1
+                || pairs < 8 * experts
+            {
+                return None;
+            }
         }
         Some(spec.clone())
     }
@@ -172,9 +196,128 @@ impl Fusion<Device> for Kernels<'_> {
                 // SAFETY: both kernels bound indices by n and only residual takes a scale.
                 unsafe { launch.launch(cfg) }.map_err(error)?;
             }
+            (Kernel::Expert { broadcast, .. }, [x, bank, ids]) => {
+                let &[experts, k, cols] = op.operands[1].descriptor.shape.as_slice() else {
+                    return Err(bad());
+                };
+                let &[tokens, choices] = op.operands[2].descriptor.shape.as_slice() else {
+                    return Err(bad());
+                };
+                let pairs = tokens * choices;
+                let divisor = if broadcast { choices } else { 1 };
+                if divisor == 0
+                    || len(x) != pairs / divisor * k
+                    || len(bank) != experts * k * cols
+                    || len(ids) != pairs
+                    || pairs * cols != n as usize
+                {
+                    return Err(bad());
+                }
+                let (pairs, divisor, k, cols) =
+                    (pairs as u32, divisor as u32, k as u32, cols as u32);
+                cfg.grid_dim = (cols.div_ceil(128), experts as u32, pairs.div_ceil(1024));
+                cfg.block_dim = (32, 8, 1);
+                let mut launch = stream.launch_builder(&self.grouped);
+                launch
+                    .arg(x.values())
+                    .arg(bank.values())
+                    .arg(ids.values())
+                    .arg(&mut output)
+                    .arg(&pairs)
+                    .arg(&divisor)
+                    .arg(&k)
+                    .arg(&cols);
+                // SAFETY: the model's TopK produces indices into this bank. Only
+                // blockIdx.y addresses weights. Each chunk compacts at most 1024
+                // distinct pair positions and the checked buffers cover all tiles.
+                unsafe { launch.launch(cfg) }.map_err(error)?;
+            }
             _ => return Err(bad()),
         }
         stream.synchronize().map_err(error)?;
         Ok(GraphBuffer::from_values(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensor_engine_core::{DType, TensorDescriptor};
+    use tensor_engine_runtime::Operand;
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn grouped_products_scatter_every_pair_including_partial_tiles() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let mut device = Device::new().unwrap();
+        let kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        // Cross the 1024-pair chunk boundary, leave one expert idle and
+        // heavily skew the remaining groups. K and N both have tails.
+        let (tokens, choices, experts, k, n) = (347, 3, 5, 19, 137);
+        let pairs = tokens * choices;
+        let ids: Vec<_> = (0..pairs)
+            .map(|i| match i % 3 {
+                0 => 0,
+                1 => 1,
+                _ => 2 + (i % 5 == 2) as usize,
+            })
+            .collect();
+        let bank: Vec<_> = (0..experts * k * n).map(|i| (i % 17) as f32 - 8.).collect();
+        let upload = |v: &[f32]| GraphBuffer::from_values(stream.clone_htod(v).unwrap());
+        let weights = upload(&bank);
+        let indices = upload(
+            &ids.iter()
+                .map(|&i| f32::from_bits(i as u32))
+                .collect::<Vec<_>>(),
+        );
+        for broadcast in [true, false] {
+            let divisor = if broadcast { choices } else { 1 };
+            let data: Vec<_> = (0..pairs / divisor * k)
+                .map(|i| (i % 13) as f32 - 6.)
+                .collect();
+            let x = upload(&data);
+            let types = [
+                TensorDescriptor::new(DType::Float32, [pairs / divisor, k]),
+                TensorDescriptor::new(DType::Float32, [experts, k, n]),
+                TensorDescriptor::new(DType::UInt32, [tokens, choices]),
+            ];
+            let operands = types.each_ref().map(|descriptor| Operand {
+                descriptor,
+                offset: 0,
+                is_constant: true,
+            });
+            let id = model
+                .kernels
+                .iter()
+                .find_map(|&(id, op)| {
+                    matches!(op,Kernel::Expert{broadcast:b,..} if b==broadcast).then_some(id)
+                })
+                .unwrap();
+            let op = DeviceOp {
+                id,
+                node: model.session_graph().node(id),
+                operands: &operands,
+                output: &TensorDescriptor::new(DType::Float32, [tokens, choices, 1, n]),
+                rows: 1,
+            };
+            let result = kernels
+                .compute(&mut device, &op, &[&x, &weights, &indices])
+                .unwrap();
+            let got = stream.clone_dtoh(result.values()).unwrap();
+            for (pair, &expert) in ids.iter().enumerate() {
+                for col in 0..n {
+                    let dot: f32 = (0..k)
+                        .map(|i| data[pair / divisor * k + i] * bank[(expert * k + i) * n + col])
+                        .sum();
+                    assert_eq!(
+                        got[pair * n + col],
+                        dot,
+                        "pair={pair} col={col} broadcast={broadcast}"
+                    );
+                }
+            }
+        }
     }
 }
