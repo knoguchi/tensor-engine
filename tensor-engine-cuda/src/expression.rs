@@ -530,8 +530,8 @@ impl<'a> Builder<'a> {
             let from = axes - 1 - axis;
             expression.dims[axis] = dims[from];
             expression.out_steps[axis] = out_steps[from];
-            for leaf in 0..steps.leaves.len() {
-                expression.leaf[leaf].steps[axis] = leaf_steps[leaf][from];
+            for (leaf, steps) in expression.leaf.iter_mut().zip(&leaf_steps) {
+                leaf.steps[axis] = steps[from];
             }
         }
         self.parts.push(Part { expression, inputs });
