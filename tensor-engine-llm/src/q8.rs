@@ -16,6 +16,7 @@ pub struct GraniteQ8 {
 pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
+    pub pair: CudaFunction,
     pub swiglu: CudaFunction,
     pub qkv: CudaFunction,
     pub routes: CudaFunction,
@@ -154,6 +155,7 @@ impl GraniteQ8 {
                 Some(ActivationKernels {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
+                    pair: kernel("q81_expert_pair")?,
                     swiglu: kernel("swiglu_q81")?,
                     qkv: kernel("q81_qkv")?,
                     routes: kernel("q81_routes")?,
@@ -184,6 +186,16 @@ impl GraniteQ8 {
             budget,
             bytes: self.bytes,
         })
+    }
+}
+
+// One warp per 16 rows and 64 columns. Each descriptor has two
+// independently scheduled row halves, including the final partial tile.
+pub(super) fn expert_tiles(cols: u32, experts: u32, chunks: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (cols / 64 * 2, 32 + experts, chunks),
+        block_dim: (32, 1, 1),
+        shared_mem_bytes: 0,
     }
 }
 
@@ -329,111 +341,149 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
 
-    let (pairs, k, n, experts) = (1026usize, 128usize, 64usize, 3usize);
-    let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
-    let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
-    // Poison tail slots to catch stale descriptors after a partial chunk.
-    words.resize(route_words(pairs, experts), u32::MAX);
-    let mut routes = stream.clone_htod(&words).unwrap();
-    let prepare = module.load_function("q81_routes").unwrap();
-    let len = pairs as u32;
-    let mut prepare_call = stream.launch_builder(&prepare);
-    prepare_call.arg(&mut routes).arg(&len);
-    // SAFETY: one block per expert per 1024-route chunk, including
-    // descriptor storage for inactive experts and a partial last chunk.
-    unsafe {
-        prepare_call.launch(LaunchConfig {
-            grid_dim: (1, experts as u32, 2),
-            block_dim: (32, 4, 1),
-            shared_mem_bytes: 0,
-        })
-    }
-    .unwrap();
-    let size = experts * n * k;
-    let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
-    for i in 0..size / 32 {
-        packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
-    }
-    let bank = stream.clone_htod(&packed).unwrap();
-    for integer in [false, true] {
-        let product = module
-            .load_function(if integer { "q81_matrix" } else { "q8_matrix" })
-            .unwrap();
-        for divisor in [1usize, 2] {
-            let data: Vec<_> = (0..pairs / divisor * k)
-                .map(|i| {
-                    if integer && i % 32 == 0 {
-                        127.
-                    } else {
-                        (i % 7) as f32 - 3.
+    for (pairs, k) in [(1026usize, 128usize), (70, 64), (70, 512), (70, 1024)] {
+        let (n, experts) = (128usize, 3usize);
+        let chunks = pairs.div_ceil(1024) as u32;
+        let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
+        let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
+        // Poison tail slots to catch stale descriptors after a partial chunk.
+        words.resize(route_words(pairs, experts), u32::MAX);
+        let mut routes = stream.clone_htod(&words).unwrap();
+        let prepare = module.load_function("q81_routes").unwrap();
+        let len = pairs as u32;
+        let mut prepare_call = stream.launch_builder(&prepare);
+        prepare_call.arg(&mut routes).arg(&len);
+        // SAFETY: one block per expert per 1024-route chunk, including
+        // descriptor storage for inactive experts and a partial last chunk.
+        unsafe {
+            prepare_call.launch(LaunchConfig {
+                grid_dim: (1, experts as u32, chunks),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        let size = experts * n * k;
+        let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
+        for i in 0..size / 32 {
+            packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
+        }
+        let bank = stream.clone_htod(&packed).unwrap();
+        for integer in [false, true] {
+            let product = module
+                .load_function(if integer { "q81_matrix" } else { "q8_matrix" })
+                .unwrap();
+            for divisor in [1usize, 2] {
+                let data: Vec<_> = (0..pairs / divisor * k)
+                    .map(|i| {
+                        if integer && i % 32 == 0 {
+                            127.
+                        } else {
+                            (i % 7) as f32 - 3.
+                        }
+                    })
+                    .collect();
+                let input = stream.clone_htod(&data).unwrap();
+                let x = if integer {
+                    let pack = module.load_function("quantize_q81").unwrap();
+                    let mut x = stream.alloc_zeros::<f32>(data.len() / 32 * 9).unwrap();
+                    let len = data.len() as u32;
+                    let width = k as u32;
+                    let mut call = stream.launch_builder(&pack);
+                    call.arg(&input).arg(&mut x).arg(&len).arg(&width);
+                    // SAFETY: full blocks with 36 bytes per 32 values. Each maximum
+                    // is 127 so scale one preserves every integer input exactly.
+                    unsafe {
+                        call.launch(LaunchConfig {
+                            grid_dim: (len.div_ceil(256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
                     }
-                })
-                .collect();
-            let input = stream.clone_htod(&data).unwrap();
-            let x = if integer {
-                let pack = module.load_function("quantize_q81").unwrap();
-                let mut x = stream.alloc_zeros::<f32>(data.len() / 32 * 9).unwrap();
-                let len = data.len() as u32;
-                let width = k as u32;
-                let mut call = stream.launch_builder(&pack);
-                call.arg(&input).arg(&mut x).arg(&len).arg(&width);
-                // SAFETY: full blocks with 36 bytes per 32 values. Each maximum
-                // is 127 so scale one preserves every integer input exactly.
+                    .unwrap();
+                    x
+                } else {
+                    input
+                };
+                let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+                let args = [pairs, divisor, k, n].map(|v| v as u32);
+                let mut call = stream.launch_builder(&product);
+                call.arg(&x)
+                    .arg(&bank)
+                    .arg(&routes)
+                    .arg(&mut out)
+                    .arg(&args[0])
+                    .arg(&args[1])
+                    .arg(&args[2])
+                    .arg(&args[3]);
+                // SAFETY: two 64-column tiles, three experts, padded final chunk.
+                // Both divisors divide pairs and all IDs are within the packed bank.
                 unsafe {
-                    call.launch(LaunchConfig {
-                        grid_dim: (len.div_ceil(256), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
+                    call.launch(if integer {
+                        expert_tiles(n as u32, experts as u32, chunks)
+                    } else {
+                        LaunchConfig {
+                            grid_dim: (8, experts as u32, chunks),
+                            block_dim: (32, 4, 1),
+                            shared_mem_bytes: 0,
+                        }
                     })
                 }
                 .unwrap();
-                x
-            } else {
-                input
-            };
-            let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
-            let args = [pairs, divisor, k, n].map(|v| v as u32);
-            let mut call = stream.launch_builder(&product);
-            call.arg(&x)
-                .arg(&bank)
-                .arg(&routes)
-                .arg(&mut out)
-                .arg(&args[0])
-                .arg(&args[1])
-                .arg(&args[2])
-                .arg(&args[3]);
-            // SAFETY: 64 columns, three experts, two chunks of at most 1024 routes.
-            // Both divisors divide pairs and all IDs are within the packed bank.
-            unsafe {
-                call.launch(LaunchConfig {
-                    grid_dim: if integer {
-                        (1, 32 + experts as u32, 2)
-                    } else {
-                        (4, experts as u32, 2)
-                    },
-                    block_dim: (32, 4, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .unwrap();
-            for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
-                let row = i / n;
-                let start = (ids[row] * n + i % n) * k;
-                let expected: f32 = (0..k)
-                    .map(|j| {
-                        let scale = if ((start + j) / 32).is_multiple_of(3) {
-                            -1.
-                        } else {
-                            0.5
-                        };
-                        data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
-                    })
-                    .sum();
-                assert_eq!(y, expected, "pair {row}, column {}", i % n);
+                if integer {
+                    // Different banks catch swapped outputs and indexing errors.
+                    let mut negative = packed.clone();
+                    for sign in negative[size..].iter_mut().skip(1).step_by(2) {
+                        *sign ^= 0x80;
+                    }
+                    let up = stream.clone_htod(&negative).unwrap();
+                    let pair = module.load_function("q81_expert_pair").unwrap();
+                    let mut gate_out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+                    let mut up_out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+                    let mut call = stream.launch_builder(&pair);
+                    call.arg(&x)
+                        .arg(&bank)
+                        .arg(&up)
+                        .arg(&routes)
+                        .arg(&mut gate_out)
+                        .arg(&mut up_out);
+                    for arg in &args {
+                        call.arg(arg);
+                    }
+                    // SAFETY: twice the single-bank grid covers both full outputs.
+                    unsafe { call.launch(expert_tiles(2 * n as u32, experts as u32, chunks)) }
+                        .unwrap();
+                    let expected = stream.clone_dtoh(&out).unwrap();
+                    assert_eq!(stream.clone_dtoh(&gate_out).unwrap(), expected);
+                    for (got, value) in stream
+                        .clone_dtoh(&up_out)
+                        .unwrap()
+                        .into_iter()
+                        .zip(expected)
+                    {
+                        assert_eq!(got, -value);
+                    }
+                }
+                for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
+                    let row = i / n;
+                    let start = (ids[row] * n + i % n) * k;
+                    let expected: f32 = (0..k)
+                        .map(|j| {
+                            let scale = if ((start + j) / 32).is_multiple_of(3) {
+                                -1.
+                            } else {
+                                0.5
+                            };
+                            data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
+                        })
+                        .sum();
+                    assert_eq!(y, expected, "pair {row}, column {}", i % n);
+                }
             }
         }
     }
 }
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires a CUDA GPU"]

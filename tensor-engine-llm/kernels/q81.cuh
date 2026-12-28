@@ -157,7 +157,11 @@ __device__ __forceinline__ void q81_product(
     const signed char *x, const signed char *w, float *out, const unsigned *rows,
     unsigned first, unsigned count, unsigned col, unsigned divisor,
     unsigned k, unsigned n, unsigned expert, unsigned experts) {
-    if (k%128 == 0)
+    // Constant inner dimensions let NVCC schedule loads and MMA across
+    // successive scale groups in common 16 x 64 expert tiles.
+    if (strips == 8 && k == 1024)
+        q81_tile<strips,4>(x,w,out,rows,first,count,col,divisor,1024,n,expert,experts);
+    else if (k%128 == 0)
         q81_tile<strips,4>(x,w,out,rows,first,count,col,divisor,k,n,expert,experts);
     else
         q81_tile<strips,1>(x,w,out,rows,first,count,col,divisor,k,n,expert,experts);
@@ -207,9 +211,9 @@ extern "C" __global__ void q81_matrix(const signed char *x, const signed char *w
         return;
     }
     const Q81Tile &tile = reinterpret_cast<const Q81Tile *>(ids+pairs)[blockIdx.z*gridDim.y+blockIdx.y];
-    const unsigned first = warp/2*16;
+    const unsigned first = blockIdx.x%2*16;
     if (first < tile.count)
-        q81_product<4>(x,w,out,tile.rows,first,tile.count,blockIdx.x*64+warp%2*32,
+        q81_product<8>(x,w,out,tile.rows,first,tile.count,blockIdx.x/2*64,
                        divisor,k,n,tile.expert,gridDim.y-32);
 }
 
@@ -224,4 +228,16 @@ extern "C" __global__ void q81_qkv(const signed char *x, const signed char *wq,
     float *out = query ? q : key ? k : v;
     const float value = q81_dot(x,w,(size_t)(query ? e : stride)*e,(size_t)col*e,e);
     if (!threadIdx.x) out[col] = value;
+}
+
+// Schedule gate and up tiles together, keeping each warp on one bank.
+extern "C" __global__ void q81_expert_pair(const signed char *x, const signed char *gate,
+    const signed char *up, const unsigned *ids, float *g, float *u, unsigned pairs,
+    unsigned divisor, unsigned k, unsigned n) {
+    const Q81Tile &tile = reinterpret_cast<const Q81Tile *>(ids+pairs)[blockIdx.z*gridDim.y+blockIdx.y];
+    const unsigned first = blockIdx.x%2*16;
+    const bool second = (blockIdx.x/2)%2;
+    if (first < tile.count)
+        q81_product<8>(x,second ? up : gate,second ? u : g,tile.rows,first,tile.count,
+                       blockIdx.x/4*64,divisor,k,n,tile.expert,gridDim.y-32);
 }
