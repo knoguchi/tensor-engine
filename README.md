@@ -4,8 +4,8 @@
 
 Tensor Engine evaluates dense tensors in batches. Multiply rows by a shared
 matrix or describe a computation as a typed graph. The caller supplies input
-and output buffers and schedules synchronous calls. Rust programs can split
-a graph between the CPU and one CUDA or Metal device.
+and output buffers and schedules synchronous calls. A graph can use the CPU and
+one GPU together: CUDA from Rust and C, or Metal from Rust.
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
 

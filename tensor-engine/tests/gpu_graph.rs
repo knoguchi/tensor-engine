@@ -9,7 +9,7 @@ use tensor_engine_core::{
 use tensor_engine_cuda::Device as Gpu;
 use tensor_engine_ir::{
     BinaryOp::{Add, Mul},
-    Cardinality, Graph, GraphBuilder, ShapeConstraint, TensorType,
+    Cardinality, Graph, GraphBuilder, Node, ShapeConstraint, TensorType,
     UnaryOp::{Exp, Reciprocal, Sqrt},
     ValueId,
 };
@@ -28,6 +28,10 @@ impl Device for Trace {
     type Buffer = <Gpu as Device>::Buffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        // Not every device has a kernel for it.
+        if matches!(op.node, Node::ReduceSum { .. }) {
+            return None;
+        }
         self.gpu.workspace(op)
     }
 

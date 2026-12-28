@@ -622,6 +622,21 @@ pub fn top_k_indices(
     dispatch_float!(input.descriptor.dtype, run(input, output))
 }
 
+/// For each element of `input`, 1 if `set` has it, and 0 otherwise.
+pub fn contains(
+    set: &TensorBatch<'_>,
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    let (set, input) = (Rows::<u32>::new(set)?, Rows::<u32>::new(input)?);
+    for_each_row(output, |row, out| {
+        for (x, y) in input.row(row).iter().zip(out) {
+            y.write(u32::from(set.row(row).contains(x)));
+        }
+        Ok(())
+    })
+}
+
 fn top_k<T: Float, R: Element>(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,

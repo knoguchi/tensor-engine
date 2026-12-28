@@ -1,5 +1,5 @@
-use tensor_engine_core::{DType, ErrorCode, TensorError};
-use tensor_engine_ir::{Cardinality, Graph, ShapeConstraint};
+use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_ir::{Cardinality, Graph, Limit, Loop, Program, ShapeConstraint, Source};
 
 const EVERY_OPERATOR: &str = "\
 (graph
@@ -157,4 +157,84 @@ fn structure_is_checked() {
     }
     let error = error("(graph (shared x Float32 (1 1 1 1 1 1 1 1 1)) (output (exp x)))");
     assert_eq!(error.code(), ErrorCode::UnsupportedRank);
+}
+
+#[test]
+fn slices_depend_on_the_sizes_of_inputs() {
+    let text = "\
+(graph
+  (per_row t0 Float32)
+  (per_row t1 UInt32)
+  (let* ((t2 (slice t0 0 (sub (size t1 0) 1) (add (size t0 1) 2)))
+         (t3 (contains t1 t1)))
+    (output t2 t3)))
+";
+    let graph: Graph = text.parse().unwrap();
+    assert_eq!(graph.to_string(), text);
+    let resolve = |rows, len| {
+        let x = TensorDescriptor::new(DType::Float32, [rows, 3]);
+        let indices = TensorDescriptor::new(DType::UInt32, [len]);
+        let resolved = graph.resolve(&[x, indices]);
+        resolved.map(|resolved| resolved.output_descriptors()[0].shape.clone())
+    };
+    assert_eq!(resolve(9, 5).unwrap(), [5, 3]);
+    assert_eq!(resolve(9, 6).unwrap_err().code(), ErrorCode::ShapeMismatch);
+    assert_eq!(resolve(9, 0).unwrap_err().code(), ErrorCode::ShapeMismatch);
+
+    for value in [
+        "(slice x 0 (size y 0) 1)",
+        "(slice x 0 (size (exp x) 0) 1)",
+        "(slice x 0 (mul 1 1) 1)",
+        "(slice x 0 (add 1) 1)",
+    ] {
+        let text = format!("(graph (per_row x Float32) (let* ((y (exp x))) (output {value})))");
+        assert_eq!(error(&text).code(), ErrorCode::InvalidGraph, "{value}");
+    }
+}
+
+#[test]
+fn a_loop_describes_its_steps() {
+    let text = "(graph (per_row n UInt32) (shared w Float32) (per_row x Float32)
+      (loop n ((a x) (b x))
+        (let* ((c (matmul a w))) (next c a) (until (contains n n)) (collect c (exp b)))))";
+    let program: Program = text.parse().unwrap();
+    assert_eq!(program.input_count(), 2);
+    assert_eq!(program.graph.inputs().len(), 5);
+    assert_eq!(program.graph.outputs().len(), 3);
+    let expected = Loop {
+        limit: Limit::Input(0),
+        states: vec![1, 1],
+        next: vec![Source::Output(1), Source::Input(2)],
+        until: Some(0),
+        collect: vec![1, 2],
+    };
+    assert_eq!(program.repeat, Some(expected));
+    assert_eq!(error(text).code(), ErrorCode::InvalidGraph);
+
+    let plain: Program = "(graph (per_row x Float32) (output (exp x)))"
+        .parse()
+        .unwrap();
+    assert_eq!((plain.repeat, plain.graph.outputs().len()), (None, 1));
+
+    for body in [
+        "loop x ((a x)) (next a) (collect (exp a))",
+        "loop -1 ((a x)) (next a) (collect (exp a))",
+        "loop 1 ((a w)) (next a) (collect (exp a))",
+        "loop 1 ((a (exp x))) (next a) (collect (exp a))",
+        "loop 1 ((a x) (b a)) (next a b) (collect (exp a))",
+        "loop 1 ((x x)) (next x) (collect (exp x))",
+        "loop 1 ((a x)) (next) (collect (exp a))",
+        "loop 1 ((a x)) (next i) (collect (exp a))",
+        "loop 1 ((a x)) (next w) (collect (exp a))",
+        "loop 1 ((a x)) (next a) (collect)",
+        "loop 1 ((a x)) (next a) (collect a)",
+        "loop 1 ((a x)) (next a)",
+        "loop 1 ((a x)) (next a) (until (exp a)) (collect (exp a))",
+        "loop 1 ((a x)) (let* ((y (exp a))) (next y)) (collect y)",
+    ] {
+        let text =
+            format!("(graph (per_row x Float32) (shared w Float32) (per_row i UInt32) ({body}))");
+        let error = text.parse::<Program>().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidGraph, "{body}: {error}");
+    }
 }

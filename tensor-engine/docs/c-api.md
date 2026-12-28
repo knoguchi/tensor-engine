@@ -90,16 +90,56 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 
 The crate README includes a complete classifier using this lifecycle.
 
+### Keep results between calls
+
+`te_model_run` takes and returns `te_tensor` handles instead of the caller's
+memory. With a device, the results stay in its memory, so a value that goes
+from step to step is never copied to the host. A key-value cache of a language
+model and the state of a recurrent network are such values.
+
+1. Make the first inputs with `te_tensor_create`, which copies one tensor.
+2. Call `te_model_run`. It allocates its outputs, so no resolve step is needed.
+   Without a loop, pass `NULL` for `is_cancelled` and `context`.
+3. Pass an output to the next call, of the same model or another one.
+4. Use `te_tensor_type` and `te_tensor_read` for the results that you need.
+5. Release every tensor once with `te_tensor_release`. An output can share
+   memory with an input, which is freed with the last of them.
+
+Tensors are immutable and work without a device too. A tensor from a device
+that is no longer selected is copied when a later call uses it. The memory of
+tensors is not part of the limits below.
+
+### Run a loop
+
+`te_model_run` also runs graphs with a
+[loop](../../tensor-engine-ir/docs/graph-language.md#loops). They are the
+fastest way to generate a sequence, since the states never leave the engine.
+The number of steps can depend on the data, so `te_model_resolve` and
+`te_model_execute` reject such models. Check with `te_model_has_loop`.
+Pass a function as `is_cancelled` to end a long loop early. The call then returns
+`TE_CANCELLED`.
+
+## Select a GPU
+
+On Linux, build the library with `--features cuda`. A model with shared inputs
+then runs on the device as a whole. Its shared inputs stay there until the
+model is released, or until other models need the space. Operators on `Float64`,
+and gathers from Q8_0, run on the CPU, and the values that they need move
+between the memories. For one row, chains of elementwise operators are
+[computed together](../../docs/backends.md).
+
+`te_matmul`, and models without shared inputs or with `Float64` ones, use the
+device only for products with a constant that has a cache key.
+
 Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
 same value for the same contents. The device may reuse its copy of an input
 whose key it has seen, so equal keys must mean equal contents. The key is read
 only during the call. Pass `NULL` when there is none. The product then runs on
-the CPU and nothing is cached.
+the CPU and nothing is cached. Call `te_forget_constant` with a key to drop the
+copy when its contents are no longer needed.
 
-## Select a GPU
-
-On Linux, build the library with `--features cuda` to accelerate eligible
-matrix products. Other graph operations run on the CPU.
+Models use up to 4 GiB of device memory, and constants with a cache key another
+4 GiB.
 
 `te_gpu_set_device` chooses the device for the whole process. Pass a
 negative index to return to the CPU. Without CUDA support, or when the driver
@@ -107,9 +147,8 @@ is missing, the call fails and the device stays as it was, so the CPU path
 keeps working. `te_gpu_set_stream` does the same on a CUDA stream that the
 caller owns. Its stream must outlive the device selection.
 
-Products on the device run one at a time. Products on the CPU run on the
-calling threads at the same time. A new selection applies to every product
-that has not started, also in calls that are already running.
+Models and products on the device run one at a time. Work on the CPU runs on the
+calling threads at the same time. A new selection waits for the running one.
 
 ## Memory and errors
 

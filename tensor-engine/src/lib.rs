@@ -2,12 +2,20 @@
 // The names match the C header.
 #![allow(non_camel_case_types)]
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+mod gpu;
 mod model;
+mod tensor;
 
 pub use model::{
-    TE_MAX_RANK, te_model, te_model_execute, te_model_input_count, te_model_input_dtype,
-    te_model_load, te_model_output_count, te_model_output_dtype, te_model_release,
-    te_model_resolve, te_model_result, te_shared,
+    TE_MAX_RANK, te_model, te_model_execute, te_model_has_loop, te_model_input_count,
+    te_model_input_dtype, te_model_load, te_model_output_count, te_model_output_dtype,
+    te_model_release, te_model_resolve, te_model_result, te_shared,
+};
+
+pub use tensor::{
+    te_cancel, te_model_run, te_tensor, te_tensor_create, te_tensor_read, te_tensor_release,
+    te_tensor_type,
 };
 
 use std::any::Any;
@@ -21,11 +29,12 @@ use tensor_engine_core::{
     TensorBatchOutput, TensorDescriptor, TensorError, infer_matmul,
 };
 use tensor_engine_cpu::matmul;
+use tensor_engine_ir::ResolvedGraph;
 
-/// The device for products with constant inputs, set by `te_gpu_set_device`.
+/// The device for graphs and products with constant inputs, set by `te_gpu_set_device`.
 /// `None` means the CPU computes everything.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-static DEVICE: Mutex<Option<tensor_engine_cuda::CachedDevice>> = Mutex::new(None);
+static DEVICE: Mutex<Option<gpu::Gpu>> = Mutex::new(None);
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 static DEVICE: Mutex<Option<NoDevice>> = Mutex::new(None);
 
@@ -47,6 +56,49 @@ impl MatmulAccelerator for NoDevice {
         _: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
         match *self {}
+    }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+impl NoDevice {
+    fn release(&mut self, _: u64) {
+        match *self {}
+    }
+
+    fn execute(
+        &mut self,
+        _: u64,
+        _: &ResolvedGraph<'_>,
+        _: &[TensorBatch<'_>],
+        _: &[Option<[u8; 16]>],
+        _: &mut [TensorBatchOutput<'_>],
+    ) -> Result<(), TensorError> {
+        match *self {}
+    }
+}
+
+/// Runs a graph of `model` on the selected device. Returns false if none is
+/// selected. Graphs take turns, because they share the memory of the device.
+pub(crate) fn execute_on_device(
+    model: u64,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    cache_keys: &[Option<[u8; 16]>],
+    outputs: &mut [TensorBatchOutput<'_>],
+) -> Result<bool, TensorError> {
+    let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(device) = device.as_mut() else {
+        return Ok(false);
+    };
+    device.execute(model, graph, inputs, cache_keys, outputs)?;
+    Ok(true)
+}
+
+/// Frees what the device keeps for a model.
+pub(crate) fn release_on_device(model: u64) {
+    let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(device) = device.as_mut() {
+        device.release(model);
     }
 }
 
@@ -81,18 +133,16 @@ impl MatmulAccelerator for SharedDevice {
 
 /// Opens the device with the given ordinal, from 0.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-fn open_device(ordinal: usize) -> Result<tensor_engine_cuda::CachedDevice, TensorError> {
-    tensor_engine_cuda::CachedDevice::with_ordinal(ordinal)
+fn open_device(ordinal: usize) -> Result<gpu::Gpu, TensorError> {
+    tensor_engine_cuda::CachedDevice::with_ordinal(ordinal).map(gpu::Gpu::new)
 }
 
 /// Opens the device with the given ordinal, from 0, on the caller's stream.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-fn open_device_on_stream(
-    ordinal: usize,
-    cu_stream: *mut c_void,
-) -> Result<tensor_engine_cuda::CachedDevice, TensorError> {
+fn open_device_on_stream(ordinal: usize, cu_stream: *mut c_void) -> Result<gpu::Gpu, TensorError> {
     // SAFETY: `te_gpu_set_stream` makes the caller guarantee that the stream belongs to the device and outlives it.
     unsafe { tensor_engine_cuda::CachedDevice::with_external_stream(ordinal, cu_stream as _) }
+        .map(gpu::Gpu::new)
 }
 
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -159,8 +209,9 @@ pub struct te_error {
     pub message: [c_char; 256],
 }
 
-/// Uses the CUDA device with the given ordinal, from 0, for products with
-/// constant inputs, or the CPU only if `index` is negative. The previous
+/// Uses the CUDA device with the given ordinal, from 0, for models with shared
+/// inputs and for products with constant inputs, or the CPU only if `index` is
+/// negative. The previous
 /// device, with its cached shared inputs, is dropped.
 ///
 /// # Safety

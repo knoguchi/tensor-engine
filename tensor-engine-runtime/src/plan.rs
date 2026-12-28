@@ -1,6 +1,6 @@
 use super::internal;
 use tensor_engine_core::{TensorBatch, TensorError};
-use tensor_engine_ir::{Cardinality, Node, ResolvedGraph, ValueId};
+use tensor_engine_ir::{Cardinality, Extent, Node, ResolvedGraph, ValueId};
 
 /// How the operators of a graph map to calls of the backend.
 pub(super) struct Plan<'g> {
@@ -43,7 +43,10 @@ impl<'g> Plan<'g> {
             // Check before planning dependent slice offsets or writing any output.
             // Reducing an empty axis can give a nonempty, oversized result.
             let bytes = if let Node::Input { index } = *node {
-                inputs[index].data.byte_len()
+                let input = &inputs[index];
+                input
+                    .descriptor
+                    .byte_size(if input.is_constant { 1 } else { rows })?
             } else if ir.is_required(id) {
                 graph
                     .descriptor(id)
@@ -53,10 +56,13 @@ impl<'g> Plan<'g> {
                 0
             };
             plan.byte_len.push(bytes);
-            let part = match *node {
+            let part = match *graph.node(id) {
                 Node::Reshape { input, .. } => Some((input, plan.start[input.index()])),
                 Node::Slice {
-                    input, axis, start, ..
+                    input,
+                    axis,
+                    start: Extent::Fixed(start),
+                    ..
                 } if one_row => plan
                     .start_of_slice(input, axis, start)
                     .map(|start| (input, Some(start))),

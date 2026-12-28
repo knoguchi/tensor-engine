@@ -2,8 +2,8 @@
 
 Tensor Engine runs dense tensor computations over batches of rows. A host such as
 ClickHouse decides which rows to read, how to schedule the work, and where to store
-the result. Calls are synchronous. CPU kernels use one thread per call. Rust
-callers can also [place operations on a GPU](backends.md).
+the result. Calls are synchronous. CPU kernels use one thread per call. Operations
+can also [run on a GPU](backends.md).
 
 ## Choose an entry point
 
@@ -14,6 +14,7 @@ callers can also [place operations on a GPU](backends.md).
 | Prepare a graph | Parse a `Graph` or use `GraphBuilder` | `te_model_load` with shared weights |
 | Determine output shapes | `Graph::resolve` | `te_model_resolve` |
 | Evaluate a batch | `tensor_engine_runtime::execute` | `te_model_execute` |
+| Keep results between calls, or run a loop | Not in the Rust API | `te_model_run` |
 | Release a graph | Drop the Rust value | `te_model_release` |
 
 A direct product needs no graph. Use a graph for chained operations, shared
@@ -80,7 +81,14 @@ The host can reuse a graph, immutable weights and compatible output allocations.
 The runtime's scratch pool lasts for one execution. A C model borrows its weights
 until release. It holds no generation history.
 
-For token generation, make the KV cache a graph input and the updated cache an
-output. The host decides whether to run another step and which cache to use.
-See [ClickHouse integration](clickhouse-integration.md) for an example of a
-recursive query driving this loop and [the roadmap](roadmap.md) for experiments.
+Token generation needs a KV cache that goes from step to step. There are two ways
+to keep it:
+
+- **Loop in the graph.** A [loop](../tensor-engine-ir/docs/graph-language.md#loops)
+  runs all steps in one call of `te_model_run`. The cache is a state of the loop
+  and stays in the engine, on the GPU if there is one. This is the faster way.
+- **Loop in the host.** Make the cache a graph input and the updated cache an
+  output. The host decides whether to run another step and which cache to use.
+
+[ClickHouse integration](clickhouse-integration.md#run-a-loop) shows both.
+[The roadmap](roadmap.md) lists experiments.

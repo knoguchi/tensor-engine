@@ -64,6 +64,51 @@ at one, so `data[1]` reads the first index. The graph numbers classes from zero.
 See the [graph language](../tensor-engine-ir/docs/graph-language.md) for the
 shape and type rules.
 
+## Run a loop
+
+A graph can contain a [loop](../tensor-engine-ir/docs/graph-language.md#loops).
+`tensor_run` then runs all steps in one call. This one doubles a vector as often
+as `steps` says and collects the result of each step.
+
+```sql
+CREATE TABLE doubling (position UInt32, tensor Tensor(Float32))
+ENGINE = MergeTree ORDER BY position;
+
+INSERT INTO doubling VALUES (0, ([2, 2], [2, 0, 0, 2]));
+
+WITH
+    '(graph
+       (shared w Float32 (2 2))
+       (per_row x Float32)
+       (per_row steps UInt32)
+       (loop steps ((state x))
+         (let* ((new (matmul state w)))
+           (next new)
+           (collect new))))' AS graph
+SELECT
+    number AS id,
+    tensor_run(
+        graph,
+        'doubling',
+        ([1, 2], [1, 3])::Tensor(Float32),
+        ([1], [number])::Tensor(UInt32)
+    ).1.data AS result
+FROM numbers(1, 3)
+ORDER BY id;
+```
+
+| id | result |
+| --- | --- |
+| 1 | [2, 6] |
+| 2 | [2, 6, 4, 12] |
+| 3 | [2, 6, 4, 12, 8, 24] |
+
+The number of steps can differ between rows, so ClickHouse computes the rows of
+such a graph one by one. A query can be cancelled between steps.
+
+In SQL alone, a recursive CTE does the same with one call of `tensor_run` per
+step. Each step then copies the state to a column and back, which is slower.
+
 ## Batch compatible rows
 
 A host adapter groups compatible input shapes into a batch, resolves output
@@ -82,5 +127,6 @@ requires neither loader.
 In the [recursive query](https://github.com/knoguchi/clickhouse-llm/blob/tensor-run/sql/tensor.sql),
 the first call takes the prompt and an empty KV cache. Each subsequent call
 takes the previous token and cache. The recursive CTE controls termination.
+This project does not use a [loop in the graph](#run-a-loop) yet.
 The KV cache belongs to one sequence. The immutable model weights can be
 shared across queries.

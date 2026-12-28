@@ -4,7 +4,7 @@ use tensor_engine_core::{
     DType, ErrorCode, TensorDescriptor, TensorError, infer_matmul, infer_matmul_dtype,
 };
 
-use crate::{Dim, MAX_RANK, Node, ShapeConstraint, TensorType};
+use crate::{Dim, Extent, MAX_RANK, Node, ShapeConstraint, TensorType};
 
 /// Checks everything that is known about the operands of `node`, and returns
 /// the result type. The shape is unknown if any operand shape is.
@@ -19,7 +19,10 @@ pub(crate) fn infer_type(node: &Node, operands: &[&TensorType]) -> Result<Tensor
             ShapeConstraint::Unknown => None,
         })
         .collect();
-    let shape = match fixed {
+    // Other extents are known only with the shapes of the inputs.
+    let is_dynamic = matches!(node, Node::Slice { start, len, .. }
+        if !matches!((start, len), (Extent::Fixed(_), Extent::Fixed(_))));
+    let shape = match fixed.filter(|_| !is_dynamic) {
         Some(shapes) => {
             check_selection(node, dtype, &shapes)?;
             ShapeConstraint::Fixed(infer_shape(node, &shapes)?)
@@ -107,6 +110,15 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
                 format!("{node:?} of {other:?}"),
             )),
         },
+        Node::Contains { .. } => {
+            if operands != [DType::UInt32; 2] {
+                return Err(TensorError::new(
+                    ErrorCode::DTypeMismatch,
+                    format!("{node:?} of {operands:?}, expected UInt32"),
+                ));
+            }
+            Ok(DType::UInt32)
+        }
         Node::Gather { .. } => {
             if operands[1] != DType::UInt32 {
                 return Err(TensorError::new(
@@ -146,6 +158,7 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
         Node::Input { .. } | Node::Scalar { .. } => Ok(Vec::new()),
         Node::MatMul { .. } => infer_matmul_shape(operands[0], operands[1]),
         Node::Unary { .. } | Node::Dequantize { .. } => Ok(operands[0].to_vec()),
+        Node::Contains { .. } => Ok(operands[1].to_vec()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]).ok_or_else(mismatch),
         Node::ReduceSum { axis, .. } => {
             let mut shape = operands[0].to_vec();
@@ -168,7 +181,10 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
             Ok(shape)
         }
         Node::Slice {
-            axis, start, len, ..
+            axis,
+            start: Extent::Fixed(start),
+            len: Extent::Fixed(len),
+            ..
         } => {
             let mut shape = operands[0].to_vec();
             let dim = shape.get_mut(*axis).ok_or_else(mismatch)?;
@@ -178,6 +194,7 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
             *dim = *len;
             Ok(shape)
         }
+        Node::Slice { .. } => Err(mismatch()),
         Node::Reshape { dims, .. } => reshape(operands[0], dims).ok_or_else(mismatch),
         Node::Transpose { permutation, .. } => {
             let mut sorted = permutation.clone();

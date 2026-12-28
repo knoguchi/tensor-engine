@@ -19,8 +19,11 @@
 
 #![cfg(target_os = "linux")]
 
+mod expression;
 mod graph;
 mod product;
+mod strided;
+pub use expression::{Cones, Expressions};
 pub use graph::GraphBuffer;
 
 use std::collections::HashMap;
@@ -68,6 +71,18 @@ pub struct Device {
     quantize: CudaFunction,
     kernel_i8: CudaFunction,
     kernel_q8: CudaFunction,
+    strided: strided::Functions,
+    expression: expression::Functions,
+    /// Set to 1 by a kernel that finds an index out of range.
+    status: CudaSlice<u32>,
+    /// Whether a kernel that writes `status` was queued since the last check.
+    check_status: bool,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        prepare_to_free(self.status.stream());
+    }
 }
 
 /// The default limit of the device memory that `CachedDevice` keeps for
@@ -138,6 +153,11 @@ impl CachedDevice {
             limit,
             clock: 0,
         })
+    }
+
+    /// The device, to run whole graphs on it.
+    pub fn device_mut(&mut self) -> &mut Device {
+        &mut self.device
     }
 
     /// Device bytes of the constant matrices kept now.
@@ -224,6 +244,27 @@ enum Buffer {
     Q8(CudaSlice<u8>),
 }
 
+impl Drop for DeviceMatrix {
+    fn drop(&mut self) {
+        prepare_to_free(match &self.buffer {
+            Buffer::F32(values) => values.stream(),
+            Buffer::F64(values) => values.stream(),
+            Buffer::I8(values) => values.stream(),
+            Buffer::Q8(values) => values.stream(),
+        });
+    }
+}
+
+/// Makes the context of a buffer current on this thread, which may not have
+/// used it yet. `CudaSlice` does not do so when it frees its memory. The free
+/// then fails, and the next operation on the device reports the error.
+pub(crate) fn prepare_to_free(stream: &CudaStream) {
+    let context = stream.context();
+    // `bind_to_thread` would first return an error from before, and not bind.
+    // SAFETY: the buffer keeps its context alive.
+    context.record_err(unsafe { cudarc::driver::result::ctx::set_current(context.cu_ctx()) });
+}
+
 impl DeviceMatrix {
     /// Descriptor of one matrix, with shape `[n, m]`.
     pub fn descriptor(&self) -> &TensorDescriptor {
@@ -303,7 +344,14 @@ impl Device {
                 .load_function(name)
                 .map_err(|e| driver_error("find a kernel", &e))
         };
+        let status = stream
+            .alloc_zeros::<u32>(1)
+            .map_err(|e| driver_error("allocate index status", &e))?;
         Ok(Self {
+            strided: strided::Functions::load(&module)?,
+            expression: expression::Functions::load(&module)?,
+            status,
+            check_status: false,
             blas: product::open_blas(&stream),
             stream,
             graph_kernel: None,

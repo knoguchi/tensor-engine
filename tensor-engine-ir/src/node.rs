@@ -27,6 +27,51 @@ pub enum Dim {
     Infer,
 }
 
+/// A position or length that can depend on the shapes of graph inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Fixed(usize),
+    /// The size of an axis of a graph input.
+    Size {
+        input: ValueId,
+        axis: usize,
+    },
+    Add(Box<Extent>, Box<Extent>),
+    Sub(Box<Extent>, Box<Extent>),
+}
+
+impl Extent {
+    /// `None` if an axis is unknown, or the result is negative or too large.
+    pub(crate) fn evaluate(
+        &self,
+        size: &impl Fn(ValueId, usize) -> Option<usize>,
+    ) -> Option<usize> {
+        match self {
+            Extent::Fixed(value) => Some(*value),
+            Extent::Size { input, axis } => size(*input, *axis),
+            Extent::Add(a, b) => a.evaluate(size)?.checked_add(b.evaluate(size)?),
+            Extent::Sub(a, b) => a.evaluate(size)?.checked_sub(b.evaluate(size)?),
+        }
+    }
+
+    pub(crate) fn inputs(&self, visit: &mut impl FnMut(ValueId)) {
+        match self {
+            Extent::Fixed(_) => (),
+            Extent::Size { input, .. } => visit(*input),
+            Extent::Add(a, b) | Extent::Sub(a, b) => {
+                a.inputs(visit);
+                b.inputs(visit);
+            }
+        }
+    }
+}
+
+impl From<usize> for Extent {
+    fn from(value: usize) -> Self {
+        Extent::Fixed(value)
+    }
+}
+
 /// An operator and its operands. Operators act on the tensor of one row.
 ///
 /// Axes count from 0, the slowest-varying one.
@@ -70,11 +115,12 @@ pub enum Node {
         rhs: ValueId,
         axis: usize,
     },
+    /// The extents of a node of a resolved graph are fixed.
     Slice {
         input: ValueId,
         axis: usize,
-        start: usize,
-        len: usize,
+        start: Extent,
+        len: Extent,
     },
     Reshape {
         input: ValueId,
@@ -106,6 +152,12 @@ pub enum Node {
         input: ValueId,
         k: usize,
     },
+    /// For each element of `input`, 1 if it is an element of `set`, and 0
+    /// otherwise. All are `UInt32`.
+    Contains {
+        set: ValueId,
+        input: ValueId,
+    },
 }
 
 impl Node {
@@ -115,6 +167,7 @@ impl Node {
             Node::MatMul { lhs, rhs }
             | Node::Binary { lhs, rhs, .. }
             | Node::Concat { lhs, rhs, .. } => (Some(lhs), Some(rhs)),
+            Node::Contains { set, input } => (Some(set), Some(input)),
             Node::Gather { input, indices, .. } => (Some(input), Some(indices)),
             Node::Unary { input, .. }
             | Node::ReduceSum { input, .. }

@@ -77,6 +77,53 @@ static void test_model(void) {
     free(w);
 }
 
+static int32_t stop_at_second_step(void *context) {
+    return ++*(int *)context == 2;
+}
+
+/* A state goes from step to step in the engine. */
+static void test_loop(void) {
+    static const char graph[] =
+        "(graph (per_row x Float32) (loop 3 ((y x))"
+        " (let* ((z (add y y))) (next z) (collect z))))";
+    const uint64_t shape[] = {1};
+    const float x = 1;
+    float y[3];
+    int calls = 0;
+    te_batch value;
+    te_model *model = NULL;
+    te_tensor *input = NULL, *output = NULL;
+    te_model_result type;
+    te_error error;
+
+    CHECK(te_model_load(graph, sizeof graph - 1, NULL, 0, &model, &error) == TE_OK);
+    CHECK(te_model_has_loop(model) == 1 && te_model_has_loop(NULL) == 0);
+    value.descriptor.dtype = TE_FLOAT32;
+    value.descriptor.rank = 1;
+    value.descriptor.shape = shape;
+    value.data = &x;
+    value.byte_len = sizeof x;
+    value.rows = 1;
+    value.is_constant = 0;
+    value.cache_key = NULL;
+    CHECK(te_tensor_create(&value, &input, &error) == TE_OK);
+    CHECK(te_model_run(model, (const te_tensor *const *)&input, 1, &output, 1,
+                       stop_at_second_step, &calls, &error) == TE_CANCELLED);
+    CHECK(output == NULL);
+    CHECK(te_model_run(model, (const te_tensor *const *)&input, 1, &output, 1,
+                       NULL, NULL, &error) == TE_OK);
+    te_model_release(model);
+    te_tensor_release(input);
+
+    type = te_tensor_type(output);
+    CHECK(type.dtype == TE_FLOAT32 && type.rank == 1 && type.shape[0] == 3);
+    CHECK(type.byte_len == sizeof y);
+    CHECK(te_tensor_read(output, y, sizeof y, &error) == TE_OK);
+    CHECK(y[0] == 2 && y[1] == 4 && y[2] == 8);
+    te_tensor_release(output);
+    te_tensor_release(NULL);
+}
+
 int main(void) {
     const uint64_t vector[] = {2}, matrix[] = {2, 3};
     const float features[] = {1, 2, 3, 4};
@@ -136,5 +183,6 @@ int main(void) {
 
     free(out);
     test_model();
+    test_loop();
     return 0;
 }
