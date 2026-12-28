@@ -13,6 +13,8 @@ class ProfileTest(unittest.TestCase):
     def test_assignments(self):
         for name in ("attention_split", "attention_merge"):
             self.assertEqual(group(name, 16, 16, None), "attention")
+        for name in ("router_partial", "router_select"):
+            self.assertEqual(group(name, 32, 1, None), "router")
         self.assertEqual(group("q81_matrix", 8, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 16, 1, None), "dense")
         self.assertEqual(group("Kernel2", 2, 1, ("splitKreduce_kernel",)), "router")
@@ -61,3 +63,15 @@ class ProfileTest(unittest.TestCase):
                 self.assertNotIn("causal_attention", attention)
             else:
                 self.assertEqual(attention["causal_attention"], 24)
+
+    def test_router_profile(self):
+        profile = PROFILE.parent / "granite-pr21"
+        data = steps(profile)
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = [r for r in csv.DictReader(f) if r["group"] == "router"]
+        for step in range(129):
+            self.assertEqual(data["engine", step]["calls"], 365 if step else 461)
+            expected = (["router_partial", "router_select"] if step
+                        else ["router_product", "route_topk", "route_weights"])
+            self.assertEqual({r["kernel"]: int(r["calls"]) for r in rows
+                              if int(r["step"]) == step}, dict.fromkeys(expected, 24))
