@@ -2,7 +2,7 @@ use tensor_engine_core::{BufferView, TensorError};
 use tensor_engine_cuda::Device as Cuda;
 use tensor_engine_runtime::{Device, DeviceOp};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Counts {
     pub uploads: usize,
     pub downloads: usize,

@@ -8,7 +8,7 @@ use tensor_engine_ir::{
     BinaryOp::{Add, Mul},
     Cardinality, GraphBuilder, ShapeConstraint, TensorType,
 };
-use tensor_engine_runtime::{execute, execute_on};
+use tensor_engine_runtime::{DeviceSession, execute};
 
 #[path = "../common/meter.rs"]
 mod meter;
@@ -23,16 +23,18 @@ pub fn run() -> Result<(), TensorError> {
         gpu: Cuda::new()?,
         counts: Counts::default(),
     };
+    let residency = std::env::args().nth(1).as_deref() == Some("--residency");
+    let extra = if residency { ",phase,cached_bytes" } else { "" };
     println!(
-        "rows,budget_bytes,sample,gpu_ops,uploads,downloads,h2d_bytes,d2h_bytes,elapsed_ns,max_abs_error"
+        "rows,budget_bytes,sample,gpu_ops,uploads,downloads,h2d_bytes,d2h_bytes,elapsed_ns,max_abs_error{extra}"
     );
     for rows in [1, 64, 1024] {
-        measure(&mut meter, rows)?;
+        measure(&mut meter, rows, residency)?;
     }
     Ok(())
 }
 
-fn measure(meter: &mut Meter, rows: usize) -> Result<(), TensorError> {
+fn measure(meter: &mut Meter, rows: usize, residency: bool) -> Result<(), TensorError> {
     let mut g = GraphBuilder::new();
     let mut seed = 42_u32;
     let mut values = Vec::new();
@@ -97,36 +99,62 @@ fn measure(meter: &mut Meter, rows: usize) -> Result<(), TensorError> {
     let t = size_of_val(actual.as_slice());
     let w = WIDTH * WIDTH * size_of::<f32>();
     let mut budgets = vec![0, 2 * t, 3 * t, w + 2 * t, w + 3 * t, 64 * 1024 * 1024];
+    if residency {
+        budgets.push(2 * w + 3 * t);
+        budgets.sort_unstable();
+        // Include the first budget that holds both weights and the live branch.
+    }
     budgets.dedup();
+    let mut session = DeviceSession::new(meter);
+    let keys = [None, Some([1; 16]), None, Some([2; 16])];
     for round in 0..WARMUP + SAMPLES {
         budgets.rotate_left(1);
         for &budget in &budgets {
-            actual.fill(f32::NAN);
-            let mut outputs = [output(&mut actual, rows)];
-            meter.counts = Counts::default();
-            let start = Instant::now();
-            execute_on(&resolved, &inputs, &mut outputs, meter, budget)?;
-            let ns = start.elapsed().as_nanos();
-            let mut max_error = 0f32;
-            for (&cpu, &gpu) in expected.iter().zip(&actual) {
-                let error = (cpu - gpu).abs();
-                assert!(
-                    error <= 1e-5 * cpu.abs().max(1.),
-                    "rows={rows} budget={budget} CPU={cpu} GPU={gpu}"
-                );
-                max_error = max_error.max(error);
-            }
-            if round >= WARMUP {
-                let s = &meter.counts;
-                println!(
-                    "{rows},{budget},{},{},{},{},{},{},{ns},{max_error}",
-                    round - WARMUP + 1,
-                    s.kernels,
-                    s.uploads,
-                    s.downloads,
-                    s.h2d,
-                    s.d2h
-                );
+            // Keep the cold/warm pair together and alternate the control.
+            let phases: &[&str] = if !residency {
+                &["control"]
+            } else if round % 2 == 0 {
+                &["control", "cold", "warm"]
+            } else {
+                &["cold", "warm", "control"]
+            };
+            for &phase in phases {
+                if phase != "warm" {
+                    session.clear();
+                }
+                let cache_keys: &[_] = if phase == "control" { &[] } else { &keys };
+                actual.fill(f32::NAN);
+                let mut outputs = [output(&mut actual, rows)];
+                let before = session.device().counts;
+                let start = Instant::now();
+                session.execute(&resolved, &inputs, cache_keys, &mut outputs, budget)?;
+                let ns = start.elapsed().as_nanos();
+                let mut max_error = 0f32;
+                for (&cpu, &gpu) in expected.iter().zip(&actual) {
+                    let error = (cpu - gpu).abs();
+                    assert!(
+                        error <= 1e-5 * cpu.abs().max(1.),
+                        "rows={rows} budget={budget} CPU={cpu} GPU={gpu}"
+                    );
+                    max_error = max_error.max(error);
+                }
+                if round >= WARMUP {
+                    let s = &session.device().counts;
+                    let extra = if residency {
+                        format!(",{phase},{}", session.cached_bytes())
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{rows},{budget},{},{},{},{},{},{},{ns},{max_error}{extra}",
+                        round - WARMUP + 1,
+                        s.kernels - before.kernels,
+                        s.uploads - before.uploads,
+                        s.downloads - before.downloads,
+                        s.h2d - before.h2d,
+                        s.d2h - before.d2h
+                    );
+                }
             }
         }
     }

@@ -6,7 +6,7 @@ mod placement;
 mod plan;
 mod scratch;
 
-pub use device::{Device, DeviceOp, Operand, execute_on};
+pub use device::{Device, DeviceOp, DeviceSession, Operand, execute_on};
 use plan::Plan;
 use scratch::{Pool, Scratch};
 use std::cell::RefCell;

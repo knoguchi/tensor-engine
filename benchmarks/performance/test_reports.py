@@ -54,3 +54,14 @@ class Reports(unittest.TestCase):
         for row in self.report["samples"]:
             row.update(kind="budget", budget_bytes=1024)
         self.assertEqual(summarize(self.report)["budget rows=3 bytes=1024"][1], (12, 4))
+
+    def test_residency_groups_phases_separately(self):
+        samples = read_samples(
+            "rows,budget_bytes,phase,h2d_bytes,d2h_bytes,elapsed_ns,cached_bytes\n"
+            "1,16,cold,8,4,100,4\n1,16,warm,4,4,80,4\n"
+        )
+        self.report["samples"] = [dict(s, kind="residency") for s in samples]
+        self.report["metadata"]["repeats"] = 1
+        result = summarize(self.report)
+        self.assertEqual(result["residency rows=1 bytes=16 warm"], ([80], (4, 4)))
+        self.assertEqual(len(result), 2)

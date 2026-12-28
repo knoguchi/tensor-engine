@@ -46,10 +46,10 @@ impl<'a, B> Placement<'a, B> {
         debug_assert!(self.used <= self.budget);
     }
 
-    pub fn remove(&mut self, id: ValueId) {
-        if self.resident.remove(&id.index()).is_some() {
-            self.used -= self.sizes[id.index()];
-        }
+    pub fn remove(&mut self, id: ValueId) -> Option<B> {
+        let (_, buffer) = self.resident.remove(&id.index())?;
+        self.used -= self.sizes[id.index()];
+        Some(buffer)
     }
 
     pub fn consumed(&mut self, owner: ValueId, step: ValueId) {
