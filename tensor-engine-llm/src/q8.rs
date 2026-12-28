@@ -250,3 +250,69 @@ impl Q8Session<'_> {
         Ok(result[0].to_bits())
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn grouped_q8_matches_each_dot_across_route_chunks() {
+    let device = Device::new().unwrap();
+    let stream = device.graph_stream();
+    let module = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
+        .unwrap();
+    let product = module.load_function("q8_matrix").unwrap();
+    let (pairs, k, n, experts) = (1026usize, 128usize, 64usize, 3usize);
+    let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
+    let routes = stream
+        .clone_htod(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>())
+        .unwrap();
+    let size = experts * n * k;
+    let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
+    for i in 0..size / 32 {
+        packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
+    }
+    let bank = stream.clone_htod(&packed).unwrap();
+    for divisor in [1usize, 2] {
+        let data: Vec<_> = (0..pairs / divisor * k)
+            .map(|i| (i % 7) as f32 - 3.)
+            .collect();
+        let x = stream.clone_htod(&data).unwrap();
+        let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+        let args = [pairs, divisor, k, n].map(|v| v as u32);
+        let mut call = stream.launch_builder(&product);
+        call.arg(&x)
+            .arg(&bank)
+            .arg(&routes)
+            .arg(&mut out)
+            .arg(&args[0])
+            .arg(&args[1])
+            .arg(&args[2])
+            .arg(&args[3]);
+        // SAFETY: 64 columns, three experts, two chunks of at most 1024 routes.
+        // Both divisors divide pairs and all IDs are within the packed bank.
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (4, 3, 2),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
+            let row = i / n;
+            let start = (ids[row] * n + i % n) * k;
+            let expected: f32 = (0..k)
+                .map(|j| {
+                    let scale = if ((start + j) / 32).is_multiple_of(3) {
+                        -1.
+                    } else {
+                        0.5
+                    };
+                    data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
+                })
+                .sum();
+            assert_eq!(y, expected, "pair {row}, column {}", i % n);
+        }
+    }
+}

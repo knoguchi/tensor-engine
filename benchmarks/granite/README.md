@@ -676,3 +676,52 @@ replay, so the position is a kernel argument in that trace. For timed
 the decode payload above is calculated from the two UInt32 inputs per
 launch, including the position. Both paths return one four-byte prediction
 per step. These figures exclude driver traffic and device-local copies.
+
+## Resident Q8_0 weights
+
+On black, [PR 17](../performance/history/granite-after-q8.json.gz)
+(`279f36e`) reduced cached weights by **73.4%** and nearly doubled
+decode throughput. Prefill slowed by **27.8%**. Only the PR 17 row
+was measured in this run. The [PR 16 report](../performance/history/granite-after-cuda-graphs.json.gz)
+and [llama.cpp controls](../performance/history/granite-after-grouped.json.gz)
+come from earlier runs. PR 17 includes changes through `develop` at
+`939a074`, so these measurements cannot isolate quantization alone.
+
+| Implementation | Prefill tok/s | Decode tok/s | Cached weights |
+| --- | ---: | ---: | ---: |
+| Tensor Engine PR 16 F32 (saved) | 8524.96 | 246.40 | 4.97 GiB |
+| Tensor Engine PR 17 Q8_0 | 6157.61 | 477.62 | 1.32 GiB |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 | — |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 | — |
+
+Granite 3.1 1B A400M ran on an RTX 4070 Ti SUPER with a Core i7-14700KF.
+The Tensor Engine budget was 6 GiB. Each pass replayed 128 prompt tokens
+and 128 fixed decode inputs. Rates are medians of five passes after one
+warmup. All runs used F32 KV. llama.cpp `d3178706c` offloaded all 25
+layers with flash attention disabled.
+
+Median first-token latency rose from 15.01 to 20.79 ms. Decode p95 fell
+from 4.21 to 2.25 ms. The five measured sequences captured five graphs
+and launched them 640 times. Cached model weights stayed at 1,420,500,160
+bytes throughout, down from 5,338,513,408 bytes. This excludes KV,
+scratch and driver allocations. All 129 top-1 predictions matched PR 16
+and both F32 controls. Native llama.cpp Q8_0 differed at positions 11 and 110.
+
+PR 17 reached 33.3% of native llama.cpp Q8_0 prefill and 77.6% of its
+decode rate. The [packed kernels](../../tensor-engine-llm/README.md#resident-q8_0-weights)
+read fewer bytes per weight in decode. During prefill each row tile
+applies the scales again and accumulates in F32. A kernel profile would
+be needed to quantify the cost of that work versus other differences.
+
+Use a matching full reference report for the CUDA-only benchmark. The
+runner checks the model, inputs, hardware, budgets and llama.cpp version.
+The packed session does not support per-node CSV profiling.
+
+```bash
+python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
+    --cuda-mib 6144 --prompt 128 --decode 128 --repeats 5 --q8 \
+    --reuse-reference benchmarks/performance/history/granite-after-grouped.json.gz \
+    --output granite-q8.json
+python3 benchmarks/performance/compare.py \
+    benchmarks/performance/history/granite-after-cuda-graphs.json.gz granite-q8.json
+```
