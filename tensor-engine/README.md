@@ -116,6 +116,9 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_input_dtype`, `te_model_output_dtype` | return their element types |
 | `te_model_resolve` | returns the types and sizes of the outputs |
 | `te_model_execute` | computes the outputs |
+| `te_model_run` | computes the outputs, or runs a loop, with tensors that the engine keeps |
+| `te_model_has_loop` | tells whether only `te_model_run` accepts the model |
+| `te_tensor_create`, `te_tensor_type`, `te_tensor_read`, `te_tensor_release` | copy, describe, read and free such a tensor |
 | `te_model_release` | frees the model |
 | `te_gpu_set_device` | selects the CUDA device for products with shared inputs, or the CPU with a negative index |
 | `te_gpu_set_stream` | like `te_gpu_set_device`, but runs those products on a CUDA stream the caller owns |

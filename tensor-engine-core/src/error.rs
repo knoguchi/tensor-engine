@@ -19,6 +19,7 @@ pub enum ErrorCode {
     InvalidGraph = 11,
     InputMismatch = 12,
     IndexOutOfRange = 13,
+    Cancelled = 14,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

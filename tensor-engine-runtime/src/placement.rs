@@ -39,6 +39,11 @@ impl<'a, B> Placement<'a, B> {
         self.resident.get(&id.index()).map(|(_, buffer)| buffer)
     }
 
+    /// Whether `id` fits in addition to what is resident.
+    pub fn has_room(&self, id: ValueId) -> bool {
+        self.sizes[id.index()] <= self.budget.saturating_sub(self.used)
+    }
+
     pub fn insert(&mut self, id: ValueId, buffer: B) {
         let previous = self.resident.insert(id.index(), (id, buffer));
         debug_assert!(previous.is_none());

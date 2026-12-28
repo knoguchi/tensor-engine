@@ -8,7 +8,8 @@ mod plan;
 mod scratch;
 
 pub use device::{
-    Device, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement, execute_on,
+    Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
+    execute_on,
 };
 pub use packed::PackedInputs;
 use plan::Plan;
@@ -16,10 +17,11 @@ use scratch::{Pool, Scratch};
 use std::cell::RefCell;
 
 use tensor_engine_core::{
-    BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
+    BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    TensorError,
 };
 use tensor_engine_cpu::{matmul, matmul_packed, ops};
-use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
+use tensor_engine_ir::{BinaryOp, Cardinality, Extent, Node, ResolvedGraph, UnaryOp, ValueId};
 
 /// Computes the graph outputs for every row.
 ///
@@ -83,7 +85,7 @@ fn run(
     packed: Option<&PackedInputs>,
 ) -> Result<(), TensorError> {
     let rows = check_outputs(graph, outputs)?;
-    check_inputs(graph, inputs, rows)?;
+    check_inputs::<()>(graph, inputs, &[], rows)?;
 
     if rows == 0 {
         return Ok(());
@@ -114,6 +116,8 @@ struct State<'a, 'd> {
     accelerator: RefCell<Option<&'d mut dyn MatmulAccelerator>>,
     packed: Option<&'a PackedInputs>,
     results: Vec<Option<Scratch>>,
+    /// Inputs without data on the host. Copies of them are in `results`.
+    is_on_device: Vec<bool>,
     rows: usize,
 }
 
@@ -133,8 +137,15 @@ impl<'a, 'd> State<'a, 'd> {
             accelerator: RefCell::new(accelerator),
             packed,
             results: (0..graph.graph().nodes().count()).map(|_| None).collect(),
+            is_on_device: Vec::new(),
             rows,
         }
+    }
+
+    fn descriptor(&self, id: ValueId) -> Result<&TensorDescriptor, TensorError> {
+        self.graph
+            .descriptor(id)
+            .ok_or_else(|| internal(id, "has no type"))
     }
 
     fn release(&mut self, id: ValueId, pool: &mut Pool) {
@@ -230,7 +241,7 @@ impl<'a, 'd> State<'a, 'd> {
     ) -> Result<(), TensorError> {
         debug_assert!(rows == 1 || rows == self.rows);
         let get = |id| self.operand(id, plan, rows);
-        match *self.graph.graph().node(id) {
+        match *self.graph.node(id) {
             Node::MatMul { lhs, rhs: rhs_id } => {
                 if let Some((matrices, indices)) = plan.selection(rhs_id) {
                     let selection = get(indices)?;
@@ -283,7 +294,10 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Softmax { input } => ops::softmax(&get(input)?, output),
             Node::Concat { lhs, rhs, axis } => ops::concat(&get(lhs)?, &get(rhs)?, axis, output),
             Node::Slice {
-                input, axis, start, ..
+                input,
+                axis,
+                start: Extent::Fixed(start),
+                ..
             } => ops::slice(&get(input)?, axis, start, output),
             Node::Transpose {
                 input,
@@ -297,6 +311,7 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Dequantize { input } => ops::dequantize(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
+            Node::Contains { set, input } => ops::contains(&get(set)?, &get(input)?, output),
             _ => Err(internal(id, "is not computed by the backend")),
         }
     }
@@ -312,7 +327,10 @@ impl<'a, 'd> State<'a, 'd> {
         let ir = self.graph.graph();
         let storage = plan.storage[id.index()];
         let (data, is_constant): (BufferView<'_>, bool) = match *ir.node(storage) {
-            Node::Input { index } => (self.inputs[index].data, self.inputs[index].is_constant),
+            Node::Input { index } => match &self.results[storage.index()] {
+                Some(copy) => (copy.view(), self.inputs[index].is_constant),
+                None => (self.inputs[index].data, self.inputs[index].is_constant),
+            },
             _ => match &self.results[storage.index()] {
                 Some(result) => (
                     result.view(),
@@ -380,9 +398,11 @@ fn check_outputs(
     Ok(rows)
 }
 
-fn check_inputs(
+/// Inputs that are on a device have no data to check.
+fn check_inputs<B>(
     graph: &ResolvedGraph<'_>,
     inputs: &[TensorBatch<'_>],
+    on_device: &[Option<B>],
     rows: usize,
 ) -> Result<(), TensorError> {
     let ir = graph.graph();
@@ -414,7 +434,9 @@ fn check_inputs(
                 format!("input {index} has {} rows, output has {rows}", batch.rows),
             ));
         }
-        batch.check(&format!("input {index}"))?;
+        if !on_device.get(index).is_some_and(Option::is_some) {
+            batch.check(&format!("input {index}"))?;
+        }
     }
     Ok(())
 }
