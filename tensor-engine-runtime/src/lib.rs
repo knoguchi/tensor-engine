@@ -8,7 +8,8 @@ mod plan;
 mod scratch;
 
 pub use device::{
-    Device, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement, execute_on,
+    Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
+    execute_on,
 };
 pub use packed::PackedInputs;
 use plan::Plan;

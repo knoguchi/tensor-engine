@@ -1,27 +1,54 @@
 use super::{BLOCK, Device, driver_error, error};
-use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use crate::strided::Call;
+use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
-pub struct GraphBuffer(CudaSlice<f32>);
+/// Elements of any type are stored in whole 32-bit words.
+pub struct GraphBuffer {
+    words: CudaSlice<f32>,
+    bytes: usize,
+}
 
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
-        crate::prepare_to_free(self.0.stream());
+        crate::prepare_to_free(self.words.stream());
     }
 }
 
 impl GraphBuffer {
     /// Read an allocation for a custom kernel on the graph stream.
     pub fn values(&self) -> &CudaSlice<f32> {
-        &self.0
+        &self.words
     }
 
     /// Wrap a result initialized in order on the graph stream.
     pub fn from_values(values: CudaSlice<f32>) -> Self {
-        Self(values)
+        let bytes = values.len() * 4;
+        Self {
+            words: values,
+            bytes,
+        }
+    }
+
+    /// Memory for a result, which the next kernel must initialize.
+    pub(crate) fn uninit(stream: &Arc<CudaStream>, bytes: usize) -> Result<Self, TensorError> {
+        // SAFETY: the caller queues a kernel that writes all of it before
+        // anything reads it. A failed launch discards the allocation.
+        let words = unsafe { stream.alloc::<f32>(bytes.div_ceil(4).max(1)) }
+            .map_err(|e| driver_error("allocate graph output", &e))?;
+        Ok(Self { words, bytes })
+    }
+
+    pub(crate) fn values_mut(&mut self) -> &mut CudaSlice<f32> {
+        &mut self.words
+    }
+
+    /// Without the padding of the last word.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -48,10 +75,28 @@ fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
 }
 
 impl Device {
-    fn finish_graph_step(&self) -> Result<(), TensorError> {
+    fn finish_graph_step(&mut self) -> Result<(), TensorError> {
         self.stream
             .synchronize()
-            .map_err(|e| driver_error("complete graph step", &e))
+            .map_err(|e| driver_error("complete graph step", &e))?;
+        if !std::mem::take(&mut self.check_status) {
+            return Ok(());
+        }
+        let mut status = [0u32];
+        self.stream
+            .memcpy_dtoh(&self.status, &mut status[..])
+            .and_then(|()| self.stream.synchronize())
+            .map_err(|e| driver_error("read index status", &e))?;
+        if status[0] == 0 {
+            return Ok(());
+        }
+        self.stream
+            .memset_zeros(&mut self.status)
+            .map_err(|e| driver_error("reset index status", &e))?;
+        Err(error(
+            ErrorCode::IndexOutOfRange,
+            "index is out of range on the device",
+        ))
     }
 }
 
@@ -59,7 +104,9 @@ impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        select(op).map(|_| 0)
+        select(op)
+            .map(|_| 0)
+            .or_else(|| Call::select(op).map(|call| call.workspace()))
     }
 
     fn last_kernel(&self) -> Option<&'static str> {
@@ -67,27 +114,41 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        Selected::select(op).map(|_| size_of::<u32>())
+        Selected::select(op)
+            .map(|_| size_of::<u32>())
+            .or_else(|| Call::select(op).map(|call| call.workspace()))
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
-        // Transfers preserve the bit pattern of every 32-bit word. The
-        // selected kernel reads UInt32 indices with __float_as_uint.
-        let buffer = self.upload_values(data.as_slice::<f32>()?)?;
+        // Transfers preserve the bit pattern. The selected kernel reads
+        // UInt32 indices with __float_as_uint.
+        let bytes = data.as_slice::<i8>()?;
+        let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
+        if !bytes.is_empty() {
+            // SAFETY: the allocation has at least `bytes.len()` bytes.
+            let mut target = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
+                .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
+            self.stream
+                .memcpy_htod(bytes, &mut target)
+                .map_err(|e| driver_error("copy to the device", &e))?;
+        }
         self.finish_graph_step()?;
-        Ok(GraphBuffer(buffer))
+        Ok(buffer)
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
-        if !Arc::ptr_eq(buffer.0.stream(), &self.stream) || buffer.0.len() * 4 != data.len() {
+        if !Arc::ptr_eq(buffer.words.stream(), &self.stream) || buffer.bytes != data.len() {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "invalid CUDA graph download",
             ));
         }
-        // SAFETY: all bytes of the f32 allocation are initialized and the
-        // borrowed byte view covers exactly the same allocation.
-        let bytes = unsafe { buffer.0.transmute::<u8>(data.len()) }
+        if data.is_empty() {
+            return self.finish_graph_step();
+        }
+        // SAFETY: a producer initialized all of these bytes, and the
+        // allocation has at least as many.
+        let bytes = unsafe { buffer.words.transmute::<u8>(data.len()) }
             .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
         self.stream
             .memcpy_dtoh(&bytes, data)
@@ -116,7 +177,7 @@ impl tensor_engine_runtime::Device for Device {
     ) -> Result<GraphBuffer, TensorError> {
         if inputs
             .iter()
-            .any(|b| !Arc::ptr_eq(b.0.stream(), &self.stream))
+            .any(|b| !Arc::ptr_eq(b.words.stream(), &self.stream))
         {
             return Err(error(
                 ErrorCode::InvalidBuffer,
@@ -124,10 +185,13 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         self.graph_kernel = None;
-        if op.operands.len() == 3 {
+        if op.operands.len() == 3 && Selected::select(op).is_some() {
             return self.selected_product(op, inputs);
         }
-        let kernel = Kernel::bind(op, inputs.iter().map(|b| b.0.len() * 4))?;
+        if select(op).is_none() {
+            return self.strided(op, inputs);
+        }
+        let kernel = Kernel::bind(op, inputs.iter().map(|b| b.bytes))?;
         if let Kernel::Scalar(value) = kernel {
             return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
         }
@@ -145,8 +209,8 @@ impl tensor_engine_runtime::Device for Device {
                 lhs_period,
             } => {
                 self.graph_kernel = Some(self.product(
-                    &inputs[0].0,
-                    &inputs[1].0,
+                    &inputs[0].words,
+                    &inputs[1].words,
                     &mut out,
                     super::product::Shape {
                         rows,
@@ -171,8 +235,8 @@ impl tensor_engine_runtime::Device for Device {
                 let b = inputs.get(1).copied().unwrap_or(inputs[0]);
                 let mut launch = self.stream.launch_builder(&self.elementwise);
                 launch
-                    .arg(&inputs[0].0)
-                    .arg(&b.0)
+                    .arg(&inputs[0].words)
+                    .arg(&b.words)
                     .arg(&mut out)
                     .arg(&count)
                     .arg(&code)
@@ -188,7 +252,7 @@ impl tensor_engine_runtime::Device for Device {
             }
             Kernel::Scalar(_) => unreachable!(),
         }
-        Ok(GraphBuffer(out))
+        Ok(GraphBuffer::from_values(out))
     }
 }
 
@@ -252,7 +316,7 @@ impl Selected {
 
 impl Device {
     fn selected_product(
-        &self,
+        &mut self,
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
@@ -265,7 +329,7 @@ impl Device {
             ));
         }
         for (buffer, operand) in inputs.iter().zip(op.operands) {
-            if buffer.0.len() < operand.descriptor.byte_size(1)? / 4 {
+            if buffer.words.len() < operand.descriptor.byte_size(1)? / 4 {
                 return Err(error(
                     ErrorCode::InvalidBuffer,
                     "short selected product operand",
@@ -276,10 +340,7 @@ impl Device {
             .stream
             .alloc_zeros::<f32>(op.output.byte_size(1)? / 4)
             .map_err(|e| driver_error("allocate selected product", &e))?;
-        let mut invalid = self
-            .stream
-            .alloc_zeros::<u32>(1)
-            .map_err(|e| driver_error("allocate index status", &e))?;
+        self.check_status = true;
         let cfg = LaunchConfig {
             grid_dim: (dims.n.div_ceil(32), dims.pairs, 1),
             block_dim: (32, 8, 1),
@@ -287,11 +348,11 @@ impl Device {
         };
         let mut launch = self.stream.launch_builder(&self.selected_f32);
         launch
-            .arg(&inputs[0].0)
-            .arg(&inputs[1].0)
-            .arg(&inputs[2].0)
+            .arg(&inputs[0].words)
+            .arg(&inputs[1].words)
+            .arg(&inputs[2].words)
             .arg(&mut out)
-            .arg(&mut invalid)
+            .arg(&mut self.status)
             .arg(&dims.matrices)
             .arg(&dims.choices)
             .arg(&dims.k)
@@ -300,17 +361,6 @@ impl Device {
         // SAFETY: shapes and allocation lengths were checked above. The kernel
         // checks every UInt32 index before addressing the matrix bank.
         unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch selected product", &e))?;
-        let mut status = [0u32];
-        self.stream
-            .memcpy_dtoh(&invalid, &mut status[..])
-            .map_err(|e| driver_error("read index status", &e))?;
-        self.finish_graph_step()?;
-        if status[0] != 0 {
-            return Err(error(
-                ErrorCode::IndexOutOfRange,
-                "selected matrix index out of range",
-            ));
-        }
-        Ok(GraphBuffer(out))
+        Ok(GraphBuffer::from_values(out))
     }
 }

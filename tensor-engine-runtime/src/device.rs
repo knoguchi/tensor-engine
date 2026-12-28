@@ -141,6 +141,29 @@ pub struct OpProfile {
     pub downloaded: usize,
 }
 
+/// Shared graph inputs on a device, by position. [DeviceSession::with_cache]
+/// takes them over from an earlier session with the same device.
+pub struct DeviceCache<B> {
+    weights: std::collections::BTreeMap<usize, Weight<B>>,
+    bytes: usize,
+}
+
+impl<B> Default for DeviceCache<B> {
+    fn default() -> Self {
+        Self {
+            weights: Default::default(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<B> DeviceCache<B> {
+    /// Logical bytes held on the device.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 struct Weight<B> {
     key: [u8; 16],
     descriptor: TensorDescriptor,
@@ -153,22 +176,31 @@ struct Weight<B> {
 pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
-    weights: std::collections::BTreeMap<usize, Weight<D::Buffer>>,
-    cached_bytes: usize,
+    cache: DeviceCache<D::Buffer>,
     profile: Option<Vec<OpProfile>>,
     host_inputs: std::collections::BTreeSet<usize>,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
     pub fn new(device: &'d mut D) -> Self {
+        Self::with_cache(device, DeviceCache::default())
+    }
+
+    /// Continue with the inputs that [Self::into_cache] returned. They must
+    /// come from a session of the same device.
+    pub fn with_cache(device: &'d mut D, cache: DeviceCache<D::Buffer>) -> Self {
         Self {
             device,
             fusion: None,
-            weights: Default::default(),
-            cached_bytes: 0,
+            cache,
             profile: None,
             host_inputs: Default::default(),
         }
+    }
+
+    /// End the session and keep its shared inputs on the device.
+    pub fn into_cache(self) -> DeviceCache<D::Buffer> {
+        self.cache
     }
 
     /// Install optional single-row kernels for subsequent executions.
@@ -182,8 +214,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     pub fn set_host_inputs(&mut self, inputs: impl IntoIterator<Item = usize>) {
         self.host_inputs = inputs.into_iter().collect();
         for index in &self.host_inputs {
-            if let Some(old) = self.weights.remove(index) {
-                self.cached_bytes -= old.descriptor.byte_size(1).expect("validated shared input");
+            if let Some(old) = self.cache.weights.remove(index) {
+                self.cache.bytes -= old.descriptor.byte_size(1).expect("validated shared input");
             }
         }
     }
@@ -206,17 +238,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// Borrow an immutable cached graph input by slot. The next execution
     /// or placement change may evict it or replace its storage.
     pub fn cached_input(&self, slot: usize) -> Option<&D::Buffer> {
-        self.weights.get(&slot).map(|w| &w.buffer)
+        self.cache.weights.get(&slot).map(|w| &w.buffer)
     }
 
     /// Logical bytes held between calls.
     pub fn cached_bytes(&self) -> usize {
-        self.cached_bytes
+        self.cache.bytes
     }
 
     pub fn clear(&mut self) {
-        self.weights.clear();
-        self.cached_bytes = 0;
+        self.cache.weights.clear();
+        self.cache.bytes = 0;
     }
 
     /// Like [execute_on], with content keys in graph input order.
@@ -238,7 +270,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }
-        if budget == 0 || self.cached_bytes > budget {
+        if budget == 0 || self.cache.bytes > budget {
             self.clear();
         }
         let result = self.run(graph, inputs, cache_keys, outputs, budget);
@@ -312,7 +344,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         };
         for (id, index, key) in weights() {
             if ir.is_required(id)
-                && let Some(old) = self.weights.remove(&index)
+                && let Some(old) = self.cache.weights.remove(&index)
                 && old.key == key
                 && old.descriptor == inputs[index].descriptor
             {
@@ -321,8 +353,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         // Drop stale or unused entries before allocating anything. Cached inputs
         // now participate in exactly the same victim selection as fresh uploads.
-        self.weights.clear();
-        self.cached_bytes = 0;
+        self.cache.weights.clear();
+        self.cache.bytes = 0;
         let device = &mut *self.device;
         for (id, node) in ir.nodes() {
             if !ir.is_required(id) || plan.skip[id.index()] {
@@ -482,8 +514,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         host.finish(&plan, outputs)?;
         for (id, index, key) in weights() {
             if let Some(buffer) = placement.remove(id) {
-                self.cached_bytes += plan.byte_len[id.index()];
-                self.weights.insert(
+                self.cache.bytes += plan.byte_len[id.index()];
+                self.cache.weights.insert(
                     index,
                     Weight {
                         key,

@@ -2,17 +2,20 @@
 
 use std::ffi::{c_char, c_void};
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensor_engine_core::{
-    BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+    BufferView, DType, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{Cardinality, Graph, MAX_RANK, ResolvedGraph, ValueId};
 use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
-    SharedDevice, catch, descriptor, input, output_batch, report, size, te_batch, te_batch_output,
-    te_descriptor, te_error,
+    SharedDevice, catch, descriptor, execute_on_device, input, output_batch, release_on_device,
+    report, size, te_batch, te_batch_output, te_descriptor, te_error,
 };
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub const TE_MAX_RANK: usize = MAX_RANK;
 
@@ -36,6 +39,8 @@ pub struct te_model_result {
 /// A graph with its shared inputs.
 #[derive(Debug)]
 pub struct te_model {
+    /// Names the model on the device.
+    id: u64,
     graph: Graph,
     /// Bound to the shared inputs, in order. The lifetime is really that of
     /// the model: the caller of `te_model_load` keeps the data until then.
@@ -47,7 +52,21 @@ pub struct te_model {
     packed: PackedInputs,
 }
 
+impl Drop for te_model {
+    fn drop(&mut self) {
+        release_on_device(self.id);
+    }
+}
+
 impl te_model {
+    /// Whether a device should run the whole graph. Without shared inputs, only
+    /// products with constants are worth the transfer, and the kernels for
+    /// graphs do not support `Float64`.
+    fn runs_on_device(&self) -> bool {
+        !self.shared_inputs.is_empty()
+            && (self.shared_inputs.iter()).all(|input| input.descriptor.dtype != DType::Float64)
+    }
+
     fn input_count(&self) -> usize {
         self.graph.inputs().len() - self.shared_inputs.len()
     }
@@ -178,6 +197,7 @@ pub unsafe extern "C" fn te_model_load(
         let cache_keys = shared_inputs.iter().map(|_| random_cache_key()).collect();
         let packed = PackedInputs::new(&graph);
         let value = Box::into_raw(Box::new(te_model {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             graph,
             shared_inputs,
             cache_keys,
@@ -374,6 +394,11 @@ pub unsafe extern "C" fn te_model_execute(
         };
         let bound = model.bind(shared_input, inputs)?;
         let cache_keys = model.bind(|index, _| Some(model.cache_keys[index]), call_cache_keys)?;
+        if model.runs_on_device()
+            && execute_on_device(model.id, &resolved, &bound, &cache_keys, &mut outputs)?
+        {
+            return Ok(());
+        }
         execute_packed(
             &resolved,
             &bound,
