@@ -29,6 +29,7 @@ shares the same weights and bias across all rows.
   Without a shape, it comes from the data.
 - **`let*`** gives names to results, so that they can be used more than once. Each name can use the names before it.
 - **`output`** lists the results.
+- **`loop`** runs the graph step by step, for example once per generated token. See [Loops](docs/graph-language.md#loops).
 - A comment starts with `;` and ends with the line.
 
 The types are `Float32`, `Float64`, `UInt32`, `Int8` and `Q8_0`.

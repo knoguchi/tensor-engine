@@ -119,12 +119,6 @@ The number of steps can depend on the data, so `te_model_resolve` and
 Pass a function as `is_cancelled` to end a long loop early. The call then returns
 `TE_CANCELLED`.
 
-Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
-same value for the same contents. The device may reuse its copy of an input
-whose key it has seen, so equal keys must mean equal contents. The key is read
-only during the call. Pass `NULL` when there is none. The product then runs on
-the CPU and nothing is cached.
-
 ## Select a GPU
 
 On Linux, build the library with `--features cuda`. A model with shared inputs
@@ -136,6 +130,13 @@ between the memories. For one row, chains of elementwise operators are
 
 `te_matmul`, and models without shared inputs or with `Float64` ones, use the
 device only for products with a constant that has a cache key.
+
+Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
+same value for the same contents. The device may reuse its copy of an input
+whose key it has seen, so equal keys must mean equal contents. The key is read
+only during the call. Pass `NULL` when there is none. The product then runs on
+the CPU and nothing is cached. Call `te_forget_constant` with a key to drop the
+copy when its contents are no longer needed.
 
 Models use up to 4 GiB of device memory, and constants with a cache key another
 4 GiB.

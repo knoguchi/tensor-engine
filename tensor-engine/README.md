@@ -25,7 +25,7 @@ To expose the C functions through an existing Rust library, add the dependency a
 
 ```toml
 [dependencies]
-tensor-engine = "0.1"
+tensor-engine = { git = "https://github.com/knoguchi/tensor-engine", branch = "develop" }
 ```
 
 ```rust
@@ -121,9 +121,10 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_tensor_create`, `te_tensor_type`, `te_tensor_read`, `te_tensor_release` | copy, describe, read and free such a tensor |
 | `te_model_release` | frees the model |
 | `te_gpu_set_device` | selects the CUDA device for products with shared inputs, or the CPU with a negative index |
+| `te_forget_constant` | drops the device copy of a constant with a cache key |
 | `te_gpu_set_stream` | like `te_gpu_set_device`, but runs those products on a CUDA stream the caller owns |
 
-Load, resolve and execute return `TE_OK` or an error code and accept an optional `te_error`.
+Functions that can fail return `TE_OK` or an error code and accept an optional `te_error`.
 The version, count and dtype accessors return values directly.
 
 The language of the graphs is described in [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir).
