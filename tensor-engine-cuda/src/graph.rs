@@ -42,6 +42,34 @@ impl GraphBuffer {
         Ok(Self { words, bytes })
     }
 
+    /// Whether kernels of `device` can use this buffer.
+    pub fn is_on(&self, device: &Device) -> bool {
+        Arc::ptr_eq(self.words.stream(), &device.stream)
+    }
+
+    /// Copies all bytes to the host, after the kernels that write them. Works
+    /// on any thread, also when the device is in use or was closed.
+    pub fn read(&self, data: &mut [u8]) -> Result<(), TensorError> {
+        if self.bytes != data.len() {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid CUDA graph download",
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: a producer initialized all of these bytes, and the
+        // allocation has at least as many.
+        let bytes = unsafe { self.words.transmute::<u8>(data.len()) }
+            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
+        let stream = self.words.stream();
+        stream
+            .memcpy_dtoh(&bytes, data)
+            .and_then(|()| stream.synchronize())
+            .map_err(|e| driver_error("download graph value", &e))
+    }
+
     pub(crate) fn values_mut(&mut self) -> &mut CudaSlice<f32> {
         &mut self.words
     }
@@ -137,22 +165,13 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
-        if !Arc::ptr_eq(buffer.words.stream(), &self.stream) || buffer.bytes != data.len() {
+        if !buffer.is_on(self) {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "invalid CUDA graph download",
             ));
         }
-        if data.is_empty() {
-            return self.finish_graph_step();
-        }
-        // SAFETY: a producer initialized all of these bytes, and the
-        // allocation has at least as many.
-        let bytes = unsafe { buffer.words.transmute::<u8>(data.len()) }
-            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
-        self.stream
-            .memcpy_dtoh(&bytes, data)
-            .map_err(|e| driver_error("download graph value", &e))?;
+        buffer.read(data)?;
         self.finish_graph_step()
     }
 
@@ -175,10 +194,7 @@ impl tensor_engine_runtime::Device for Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
-        if inputs
-            .iter()
-            .any(|b| !Arc::ptr_eq(b.words.stream(), &self.stream))
-        {
+        if inputs.iter().any(|b| !b.is_on(self)) {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "graph buffer belongs to a different stream",

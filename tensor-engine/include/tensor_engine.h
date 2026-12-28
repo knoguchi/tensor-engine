@@ -125,6 +125,12 @@ typedef struct {
 /* A graph with its shared inputs. Immutable. */
 typedef struct te_model te_model;
 
+/*
+ * One tensor that the engine keeps, in host memory or on the device that
+ * computed it. Immutable, so several threads may use it at once.
+ */
+typedef struct te_tensor te_tensor;
+
 /* NUL-terminated UTF-8, truncated if necessary. */
 typedef struct {
     char message[256];
@@ -134,26 +140,23 @@ typedef struct {
 uint32_t te_abi_version(void);
 
 /*
- * Uses the CUDA device with the given ordinal, from 0, for products with
- * constant inputs, or the CPU only if `index` is negative. Builds without
- * CUDA support, and platforms other than Linux, fail. Returns 0 on success.
+ * Uses the CUDA device with the given ordinal, from 0, for models with shared
+ * inputs and for products with constant inputs, or the CPU only if `index` is
+ * negative. Builds without CUDA support, and platforms other than Linux, fail.
+ * Returns 0 on success.
  *
- * Calls that are running are not interrupted. Their products that have not
- * started yet use the new device.
+ * Waits for a graph that is running on the previous device.
  */
 int32_t te_gpu_set_device(int32_t index, te_error *error);
 
 /*
- * Like te_gpu_set_device, but the products with constant inputs run on
- * `cu_stream`, a CUstream of the primary context of the device `index`, which
+ * Like te_gpu_set_device, but the work runs on `cu_stream`, a CUstream of the primary context of the device `index`, which
  * the caller owns. Work queued on the stream before a product runs before it,
  * in stream order. The stream must stay valid until the device is replaced by
  * another call to te_gpu_set_device or te_gpu_set_stream, or until the process
  * exits. A negative `index` is an error here: use te_gpu_set_device with -1 to
- * return to the CPU. Returns 0 on success.
- *
- * Calls that are running are not interrupted. Their products that have not
- * started yet use the new device.
+ * return to the CPU. Release tensors that te_model_run made on the stream
+ * before destroying it. Returns 0 on success.
  */
 int32_t te_gpu_set_stream(int32_t index, void *cu_stream, te_error *error);
 
@@ -258,6 +261,48 @@ int32_t te_model_execute(const te_model *model,
                          const te_batch_output *outputs,
                          uint64_t output_count,
                          te_error *error);
+
+/*
+ * Copies one tensor from the caller. `value->rows` must be 1. Release the
+ * result with te_tensor_release.
+ *
+ * Returns TE_OK, or another code on failure. `*tensor` is then unwritten.
+ */
+int32_t te_tensor_create(const te_batch *value,
+                         te_tensor **tensor,
+                         te_error *error);
+
+/* Type, shape and size of a tensor. All fields are 0 for NULL. */
+te_model_result te_tensor_type(const te_tensor *tensor);
+
+/*
+ * Copies the elements to `data`, which has room for `byte_len` bytes, the
+ * exact size of the tensor. Waits for the device if the tensor is there.
+ */
+int32_t te_tensor_read(const te_tensor *tensor,
+                       void *data,
+                       uint64_t byte_len,
+                       te_error *error);
+
+/* Frees a tensor that no call is using. NULL is ignored. */
+void te_tensor_release(te_tensor *tensor);
+
+/*
+ * Like te_model_execute for one row, with tensors that the engine keeps.
+ * Writes `output_count` new tensors, which the caller releases.
+ *
+ * With a device, the outputs stay in its memory. Passing one to a later call,
+ * of this or another model, copies nothing. This suits values that go from
+ * step to step and that the caller does not look at.
+ *
+ * Returns TE_OK, or another code on failure. `outputs` is then unwritten.
+ */
+int32_t te_model_run(const te_model *model,
+                     const te_tensor *const *inputs,
+                     uint64_t input_count,
+                     te_tensor **outputs,
+                     uint64_t output_count,
+                     te_error *error);
 
 /* Frees a model that no call is using. NULL is ignored. */
 void te_model_release(te_model *model);

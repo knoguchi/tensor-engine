@@ -70,6 +70,26 @@ bank, left input, indices, output and a four-byte error flag. Invalid indices
 fail the call. Unsupported layouts, Metal and insufficient budgets use the
 CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selected-expert-products).
 
+### Any operator on CUDA
+
+The backend has kernels for every operator on `Float32`, for products with
+`Int8` and Q8_0 matrices, and for `gather` and `dequantize` on `Int8`. They
+accept view offsets, broadcasts and many rows. `Float64`, `gather` and
+`dequantize` on Q8_0, and `top_k` with k above 64 use the CPU. A product with
+an 8-bit matrix gives the same result as on the CPU up to the order in which
+the CPU adds.
+
+### Expressions on CUDA
+
+Small operations take longer to launch than to compute. `Expressions` finds
+chains of elementwise operators in any graph and computes each result element
+in one launch. It reads through `reshape`, `slice` and `transpose`, writes the
+parts of nested `concat` in place, and takes in the operand of `reduce_sum`.
+An operator joins a chain only if nothing else reads its result. Results are
+the same as without fusion, except that sums over 64 elements or more are added
+in a different order. It needs a single logical row. The C API uses it for all
+models, and Rust callers register it with `DeviceSession::set_fusion`.
+
 ### Granite CUDA fusion
 
 The [LLM crate](../tensor-engine-llm/README.md#run-with-a-device-budget)
@@ -86,9 +106,9 @@ The portable IR and serialized model stay unchanged.
 ## C and C++ callers
 
 Build with `cargo build --release -p tensor-engine --features cuda` on Linux.
-The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) selects the CUDA
-matrix accelerator. Other operations stay on the CPU. Use Rust for
-whole-graph placement or Metal.
+The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) runs whole models on
+the device, and can [keep results there](../tensor-engine/docs/c-api.md#keep-results-between-calls)
+between calls. Use Rust for Metal.
 
 ## Check a device
 

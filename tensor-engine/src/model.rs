@@ -40,16 +40,16 @@ pub struct te_model_result {
 #[derive(Debug)]
 pub struct te_model {
     /// Names the model on the device.
-    id: u64,
+    pub(crate) id: u64,
     graph: Graph,
     /// Bound to the shared inputs, in order. The lifetime is really that of
     /// the model: the caller of `te_model_load` keeps the data until then.
     shared_inputs: Vec<TensorBatch<'static>>,
     /// Identity of each shared input, generated at load. The shared inputs do not change
     /// while the model exists, so the cache_key stays valid.
-    cache_keys: Vec<[u8; 16]>,
+    pub(crate) cache_keys: Vec<[u8; 16]>,
     /// Copies of the shared inputs for products on the CPU, made on first use.
-    packed: PackedInputs,
+    pub(crate) packed: PackedInputs,
 }
 
 impl Drop for te_model {
@@ -62,7 +62,7 @@ impl te_model {
     /// Whether a device should run the whole graph. Without shared inputs, only
     /// products with constants are worth the transfer, and the kernels for
     /// graphs do not support `Float64`.
-    fn runs_on_device(&self) -> bool {
+    pub(crate) fn runs_on_device(&self) -> bool {
         !self.shared_inputs.is_empty()
             && (self.shared_inputs.iter()).all(|input| input.descriptor.dtype != DType::Float64)
     }
@@ -72,7 +72,7 @@ impl te_model {
     }
 
     /// Merges shared inputs and inputs into the order of the graph inputs.
-    fn bind<T>(
+    pub(crate) fn bind<T>(
         &self,
         shared_input: impl Fn(usize, &TensorBatch<'static>) -> T,
         inputs: Vec<T>,
@@ -102,7 +102,10 @@ impl te_model {
         Ok(bound.collect())
     }
 
-    fn resolve(&self, inputs: Vec<TensorDescriptor>) -> Result<ResolvedGraph<'_>, TensorError> {
+    pub(crate) fn resolve(
+        &self,
+        inputs: Vec<TensorDescriptor>,
+    ) -> Result<ResolvedGraph<'_>, TensorError> {
         self.graph
             .resolve(&self.bind(|_, shared_input| shared_input.descriptor.clone(), inputs)?)
     }
@@ -430,7 +433,11 @@ pub unsafe extern "C" fn te_model_release(model: *mut te_model) {
 /// # Safety
 ///
 /// `data` must be null or point to `len` readable values for all of `'a`.
-unsafe fn array<'a, T>(data: *const T, len: u64, name: &str) -> Result<&'a [T], TensorError> {
+pub(crate) unsafe fn array<'a, T>(
+    data: *const T,
+    len: u64,
+    name: &str,
+) -> Result<&'a [T], TensorError> {
     if len == 0 {
         Ok(&[])
     } else if data.is_null() {
@@ -441,7 +448,7 @@ unsafe fn array<'a, T>(data: *const T, len: u64, name: &str) -> Result<&'a [T], 
     }
 }
 
-fn null(name: &str) -> TensorError {
+pub(crate) fn null(name: &str) -> TensorError {
     TensorError::new(ErrorCode::InvalidBuffer, format!("{name} is null"))
 }
 

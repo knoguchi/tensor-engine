@@ -43,7 +43,10 @@ impl<'g> Plan<'g> {
             // Check before planning dependent slice offsets or writing any output.
             // Reducing an empty axis can give a nonempty, oversized result.
             let bytes = if let Node::Input { index } = *node {
-                inputs[index].data.byte_len()
+                let input = &inputs[index];
+                input
+                    .descriptor
+                    .byte_size(if input.is_constant { 1 } else { rows })?
             } else if ir.is_required(id) {
                 graph
                     .descriptor(id)

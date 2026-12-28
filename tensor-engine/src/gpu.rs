@@ -1,8 +1,11 @@
 //! Whole graphs on the device that `te_gpu_set_device` selects.
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use tensor_engine_core::{MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError};
-use tensor_engine_cuda::{CachedDevice, Cones, DEFAULT_CACHE_BYTES, Expressions, GraphBuffer};
+use tensor_engine_cuda::{
+    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, Expressions, GraphBuffer,
+};
 use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_runtime::{DeviceCache, DeviceSession};
 
@@ -49,6 +52,38 @@ impl Gpu {
         cache_keys: &[Option<[u8; 16]>],
         outputs: &mut [TensorBatchOutput<'_>],
     ) -> Result<(), TensorError> {
+        self.with_session(model, graph, inputs, cache_keys, |session, budget| {
+            session.execute(graph, inputs, cache_keys, outputs, budget)
+        })
+    }
+
+    /// Runs a graph for one row. A buffer replaces the data of its input. The
+    /// outputs stay on the device.
+    pub fn run(
+        &mut self,
+        model: u64,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        buffers: &[Option<Arc<GraphBuffer>>],
+        cache_keys: &[Option<[u8; 16]>],
+    ) -> Result<Vec<Arc<GraphBuffer>>, TensorError> {
+        self.with_session(model, graph, inputs, cache_keys, |session, budget| {
+            session.execute_resident(graph, inputs, buffers, cache_keys, budget)
+        })
+    }
+
+    pub fn has(&mut self, buffer: &GraphBuffer) -> bool {
+        buffer.is_on(self.products.device_mut())
+    }
+
+    fn with_session<R>(
+        &mut self,
+        model: u64,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        cache_keys: &[Option<[u8; 16]>],
+        run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
+    ) -> Result<R, TensorError> {
         self.clock += 1;
         let (cones, cache) = match self.models.remove(&model) {
             Some(model) => (model.cones, model.cache),
@@ -72,10 +107,9 @@ impl Gpu {
             };
             self.models.remove(&oldest);
         };
-        let device = self.products.device_mut();
-        let mut session = DeviceSession::with_cache(device, cache);
+        let mut session = DeviceSession::with_cache(self.products.device_mut(), cache);
         session.set_fusion(Expressions::new(&cones));
-        let result = session.execute(graph, inputs, cache_keys, outputs, budget);
+        let result = run(&mut session, budget);
         let cache = session.into_cache();
         let last_use = self.clock;
         self.models.insert(

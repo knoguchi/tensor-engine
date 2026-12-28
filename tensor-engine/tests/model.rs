@@ -13,7 +13,8 @@ use tensor_engine::{
     te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant, te_gpu_set_stream,
     te_model, te_model_execute, te_model_input_count, te_model_input_dtype, te_model_load,
     te_model_output_count, te_model_output_dtype, te_model_release, te_model_resolve,
-    te_model_result, te_shared,
+    te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create, te_tensor_read,
+    te_tensor_release, te_tensor_type,
 };
 
 /// The shared inputs surround an input, to test the order of binding:
@@ -425,4 +426,130 @@ fn gpu_request_falls_back_to_the_cpu() {
     let code = with_error(|e| unsafe { te_gpu_set_device(0, e) });
     assert_ne!(code, 0);
     check_execution(&model);
+}
+
+/// Counts how often it ran, and doubles its state.
+const LOOP: &str = "(graph
+  (shared w Float32 (2 2))
+  (per_row state Float32)
+  (per_row old Float32)
+  (let* ((new (matmul state w)))
+    (output new (concat old new 0) (slice old 0 0 0))))";
+
+struct Tensor(*mut te_tensor);
+
+impl Drop for Tensor {
+    fn drop(&mut self) {
+        // SAFETY: it was made by the engine and is released once.
+        unsafe { te_tensor_release(self.0) };
+    }
+}
+
+fn tensor(shape: &[u64], data: &[f32]) -> Tensor {
+    let value = te_batch {
+        descriptor: descriptor(1, shape),
+        data: data.as_ptr().cast(),
+        byte_len: size_of_val(data) as u64,
+        rows: 1,
+        is_constant: 0,
+        cache_key: null(),
+    };
+    let mut tensor = null_mut();
+    // SAFETY: all pointers are valid.
+    let code = with_error(|error| unsafe { te_tensor_create(&value, &mut tensor, error) });
+    assert_eq!(code, 0);
+    Tensor(tensor)
+}
+
+fn read(tensor: &Tensor) -> (Vec<u64>, Vec<f32>) {
+    // SAFETY: the tensor is valid.
+    let ty = unsafe { te_tensor_type(tensor.0) };
+    assert_eq!(ty.dtype, 1);
+    let mut data = vec![f32::NAN; ty.byte_len as usize / 4];
+    let to = data.as_mut_ptr().cast();
+    // SAFETY: the memory has the size of the tensor.
+    let code = with_error(|error| unsafe { te_tensor_read(tensor.0, to, ty.byte_len, error) });
+    assert_eq!(code, 0);
+    (ty.shape[..ty.rank as usize].to_vec(), data)
+}
+
+fn run<const N: usize>(model: &Model, inputs: &[&Tensor]) -> Result<[Tensor; N], i32> {
+    let inputs: Vec<_> = inputs.iter().map(|x| x.0.cast_const()).collect();
+    let mut outputs = [null_mut(); N];
+    let code = with_error(|error| {
+        let (count, to) = (inputs.len() as u64, outputs.as_mut_ptr());
+        // SAFETY: all pointers are valid.
+        unsafe { te_model_run(model.0, inputs.as_ptr(), count, to, N as u64, error) }
+    });
+    if code == 0 {
+        Ok(outputs.map(Tensor))
+    } else {
+        assert!(outputs.iter().all(|output| output.is_null()));
+        Err(code)
+    }
+}
+
+/// Runs a few steps. `between` is called after each.
+fn check_loop(mut between: impl FnMut(usize)) {
+    let twice = [2.0, 0.0, 0.0, 2.0];
+    let model = load(LOOP.as_bytes(), &[shared_input(&[2, 2], &twice)]).unwrap();
+    let mut state = tensor(&[1, 2], &[1.0, -3.0]);
+    let mut history = tensor(&[0, 2], &[]);
+    let mut expected = Vec::new();
+    for step in 1..=5 {
+        let [new, longer, empty] = run(&model, &[&state, &history]).unwrap();
+        between(step);
+        let scale = (1 << step) as f32;
+        assert_eq!(read(&new), (vec![1, 2], vec![scale, -3.0 * scale]));
+        expected.extend([scale, -3.0 * scale]);
+        assert_eq!(read(&longer), (vec![step as u64, 2], expected.clone()));
+        assert_eq!(read(&empty), (vec![0, 2], vec![]));
+        // The inputs of a step can go before its results are used.
+        (state, history) = (new, longer);
+    }
+    drop(model);
+    assert_eq!(read(&history).1, expected);
+}
+
+#[test]
+fn tensors_go_from_step_to_step() {
+    check_loop(|_| ());
+}
+
+#[test]
+fn tensor_errors_have_the_specified_codes() {
+    let model = valid();
+    let x = tensor(&[2], &[1.0, 0.0]);
+    assert_eq!(run::<1>(&model, &[&x]).err(), Some(5), "output count");
+    assert_eq!(run::<2>(&model, &[&x, &x]).err(), Some(12), "input count");
+    let wrong = tensor(&[3], &[0.0; 3]);
+    assert_eq!(run::<2>(&model, &[&wrong]).err(), Some(4), "shape");
+    let missing = Tensor(null_mut());
+    assert_eq!(run::<2>(&model, &[&missing]).err(), Some(8), "null input");
+    let mut data = [0.0f32; 3];
+    let to = data.as_mut_ptr().cast();
+    // SAFETY: the memory has the size that is passed.
+    let code = with_error(|error| unsafe { te_tensor_read(x.0, to, 12, error) });
+    assert_eq!(code, 8, "size");
+    // SAFETY: null is allowed.
+    assert_eq!(unsafe { te_tensor_type(null()) }.dtype, 0);
+}
+
+/// Tensors stay valid when the device is replaced, or when there is none.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
+fn tensors_go_from_step_to_step_on_any_device() {
+    // SAFETY: the error is null, which is allowed.
+    let select = |index| assert_eq!(unsafe { te_gpu_set_device(index, null_mut()) }, 0);
+    select(0);
+    check_loop(|_| ());
+    select(0);
+    check_loop(|step| match step {
+        2 => select(-1),
+        3 => select(0),
+        4 => select(0),
+        _ => (),
+    });
+    select(-1);
 }

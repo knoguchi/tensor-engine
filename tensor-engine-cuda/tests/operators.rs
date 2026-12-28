@@ -387,3 +387,72 @@ fn chains_of_operations_are_fused() {
     let count = steps(one, &chain, &[&[3, 7]]);
     assert!((2..60).contains(&count), "{count} steps");
 }
+
+/// With little memory, values move to the host and back, also those that the
+/// caller keeps on the device.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn resident_values_survive_any_budget() {
+    let graph: Graph = "(graph (per_row x Float32) (per_row y Float32) (shared w Float32)
+        (let* ((a (matmul x w)) (b (add a y)) (c (transpose (mul b b) 1 0)))
+        (output c (slice b 0 1 1) (softmax (mul y 2.0)) (reshape b _))))"
+        .parse()
+        .unwrap();
+    let inputs = [
+        Input::f32(&[4, 8], 1, false),
+        Input::f32(&[4, 16], 1, false),
+        Input::f32(&[8, 16], 1, true),
+    ];
+    let batches: Vec<_> = inputs.iter().map(|input| input.batch(1)).collect();
+    let types: Vec<_> = batches.iter().map(|x| x.descriptor.clone()).collect();
+    let resolved = graph.resolve(&types).unwrap();
+    let mut device = Device::new().unwrap();
+    let cones = Cones::new(&graph);
+    let y = tensor_engine_runtime::Device::upload(&mut device, batches[1].data).unwrap();
+    let on_device = [None, Some(std::sync::Arc::new(y)), None];
+    // The data of an input on the device is not used.
+    let mut without_y = batches.clone();
+    without_y[1].data = BufferView::from_slice::<f32>(&[]);
+
+    let mut data = vec![0f32; 64 + 16 + 64 + 64];
+    let mut rest = data.as_mut_slice();
+    let mut outputs: Vec<_> = resolved
+        .output_descriptors()
+        .iter()
+        .map(|ty| {
+            let (part, tail) = std::mem::take(&mut rest).split_at_mut(ty.byte_size(1).unwrap() / 4);
+            rest = tail;
+            TensorBatchOutput {
+                descriptor: ty.clone(),
+                data: MutableBufferView::from_slice(part),
+                rows: 1,
+            }
+        })
+        .collect();
+    execute(&resolved, &batches, &mut outputs).unwrap();
+    drop(outputs);
+    for budget in [1 << 20, 1500, 1100, 700, 300, 1] {
+        let mut session = DeviceSession::new(&mut device);
+        session.set_fusion(Expressions::new(&cones));
+        let keys = [None, None, Some([1; 16])];
+        for _ in 0..2 {
+            let results = session
+                .execute_resident(&resolved, &without_y, &on_device, &keys, budget)
+                .unwrap();
+            let results: Vec<_> = results
+                .iter()
+                .zip(resolved.output_descriptors())
+                .map(|(buffer, ty)| {
+                    let mut data = vec![0u8; ty.byte_size(1).unwrap()];
+                    buffer.read(&mut data).unwrap();
+                    let words = data.as_chunks::<4>().0.iter();
+                    words.map(|&x| f32::from_ne_bytes(x)).collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(results.iter().flatten().count(), 64 + 16 + 64 + 64);
+            for (x, y) in data.iter().zip(results.iter().flatten()) {
+                assert!((x - y).abs() <= 1e-5 * x.abs().max(1.), "{budget}: {x} {y}");
+            }
+        }
+    }
+}
