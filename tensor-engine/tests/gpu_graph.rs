@@ -198,3 +198,53 @@ fn spill_and_restore_a_live_branch() {
     assert_eq!(trace.kernels, [a, b, c, d, sum]);
     assert_eq!((trace.uploads, trace.downloads), (2, 1));
 }
+
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "needs a CUDA GPU")]
+fn shared_matrix_stays_within_the_graph_budget() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let w = input(&mut g, Cardinality::Shared);
+    let y = g.matmul(x, w).unwrap();
+    let graph = g.finish([y]).unwrap();
+    let mut trace = Trace {
+        gpu: Gpu::new().unwrap(),
+        uploads: 0,
+        downloads: 0,
+        kernels: vec![],
+    };
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut trace);
+    let x = batch(&[2], &[1., 2., 3., 4., 5., 6.], false);
+    let w = batch(&[2, 1], &[1., 2.], true);
+    let resolved = graph
+        .resolve(&[x.descriptor.clone(), w.descriptor.clone()])
+        .unwrap();
+    // 24 input + 8 weight + 12 output bytes. One byte less forces CPU.
+    for (budget, uploads, downloads) in [
+        (44, 2, 1),
+        (44, 3, 2),
+        (43, 3, 2),
+        (44, 4, 3),
+        (0, 4, 3),
+        (44, 6, 4),
+    ] {
+        let mut data = [0f32; 3];
+        session
+            .execute(
+                &resolved,
+                &[x.clone(), w.clone()],
+                &[None, Some([1; 16])],
+                &mut [TensorBatchOutput {
+                    descriptor: resolved.output_descriptors()[0].clone(),
+                    rows: 3,
+                    data: MutableBufferView::from_slice(&mut data),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert_eq!(data, [5., 11., 17.]);
+        assert_eq!(session.cached_bytes(), if budget == 0 { 0 } else { 8 });
+        assert_eq!(session.device().uploads, uploads);
+        assert_eq!(session.device().downloads, downloads);
+    }
+}

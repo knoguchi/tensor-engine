@@ -96,7 +96,9 @@ Use `execute_on` with a synchronous `Device` implementation and a device
 memory budget in bytes. The runtime can keep intermediate results on the
 device across consecutive operations and run unsupported operations on
 the CPU. See [memory management](docs/memory-management.md#placement-on-one-device)
-for the placement rules. Use `execute_with` for a matrix accelerator such
+for the placement rules. For repeated batches, use a
+[DeviceSession](docs/memory-management.md#keep-weights-across-calls)
+to keep immutable shared inputs within the same device budget. Use `execute_with` for a matrix accelerator such
 as the CUDA weight cache.
 
 ## License

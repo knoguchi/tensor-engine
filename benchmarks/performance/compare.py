@@ -27,7 +27,9 @@ def summarize(report):
         raise ValueError("unknown report format")
     grouped = defaultdict(list)
     for s in report["samples"]:
-        if s["kind"] == "budget":
+        if s["kind"] == "residency":
+            key = f'residency rows={s["rows"]} bytes={s["budget_bytes"]} {s["phase"]}'
+        elif s["kind"] == "budget":
             key = f'budget rows={s["rows"]} bytes={s["budget_bytes"]}'
         else:
             key = (f'{s["kind"]} {s["rows"]}×{s["k"]}×{s["width"]} tiles={s["tiles"]} '

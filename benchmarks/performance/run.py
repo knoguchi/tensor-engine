@@ -62,7 +62,10 @@ def environment(mode):
 def read_samples(text):
     samples = []
     for row in csv.DictReader(io.StringIO(text)):
+        phase = row.pop("phase", None)
         sample = {k: float(v) if k == "max_abs_error" else int(v) for k, v in row.items()}
+        if phase is not None:
+            sample["phase"] = phase
         if sample["elapsed_ns"] <= 0:
             raise ValueError("invalid timer")
         samples.append(sample)
@@ -73,7 +76,7 @@ def read_samples(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["smoke", "release", "large", "budget"])
+    parser.add_argument("profile", choices=["smoke", "release", "large", "budget", "residency"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--repeats", type=int)
@@ -83,9 +86,9 @@ def main():
         parser.error("run on Linux with the CUDA backend")
     if args.output.exists():
         parser.error("choose a new output file")
-    budget = args.profile == "budget"
+    budget = args.profile in ("budget", "residency")
     if budget and (args.cpu_only or args.repeats is not None or args.warmup is not None):
-        parser.error("budget has fixed sampling and requires CUDA")
+        parser.error(f"{args.profile} has fixed sampling and requires CUDA")
     warmup, repeats = {"smoke": (1, 3), "large": (1, 5)}.get(args.profile, (5, 31))
     if args.repeats is not None:
         repeats = args.repeats
@@ -101,7 +104,9 @@ def main():
     command = ["cargo", "run", "--quiet", "--locked", "--release", "-p", "tensor-engine-cuda",
                "--example", example, "--"]
     if budget:
-        report["samples"] = [dict(kind="budget", **s) for s in read_samples(capture(*command))]
+        if args.profile == "residency":
+            command.append("--residency")
+        report["samples"] = [dict(kind=args.profile, **s) for s in read_samples(capture(*command))]
     else:
         for kind, rows, k, width, tiles in cases(args.profile):
             print(kind, rows, k, width, tiles, file=sys.stderr)

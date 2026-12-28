@@ -470,3 +470,118 @@ fn implicit_matrix_selection_reads_the_real_storage_on_the_host() {
         ]
     );
 }
+
+#[test]
+fn session_reuses_only_matching_shared_inputs() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = g.binary(Add, x, w).unwrap();
+    let graph = g.finish([y]).unwrap();
+    let mut device = Mock {
+        workspace: 4,
+        ..Mock::default()
+    };
+    let live = device.live.clone();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut device);
+    let mut call = |w: &[f32], x: &[f32], key, budget, expected_uploads, cached| {
+        let rows = x.len() / w.len();
+        let inputs = [batch(w, rows, true), batch(x, rows, false)];
+        let resolved = graph
+            .resolve(&[inputs[0].descriptor.clone(), inputs[1].descriptor.clone()])
+            .unwrap();
+        let mut data = vec![f32::NAN; x.len()];
+        let offset = session.device().events.len();
+        session
+            .execute(
+                &resolved,
+                &inputs,
+                &[key, Some([9; 16])],
+                &mut [TensorBatchOutput {
+                    descriptor: inputs[1].descriptor.clone(),
+                    rows,
+                    data: MutableBufferView::from_slice(&mut data),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert_eq!(
+            session.device().events[offset..]
+                .iter()
+                .filter(|e| matches!(e, Upload(_)))
+                .count(),
+            expected_uploads
+        );
+        assert_eq!(session.cached_bytes(), cached);
+        assert_eq!(live.get(), cached);
+        for (i, v) in data.iter().enumerate() {
+            assert_eq!(*v, x[i] + w[i % w.len()]);
+        }
+    };
+    let key = Some([1; 16]);
+    call(&[5.], &[1.], key, 16, 2, 4);
+    call(&[5.], &[2., 3.], key, 24, 1, 4);
+    call(&[6.], &[4.], Some([2; 16]), 16, 2, 4);
+    call(&[6.], &[4.], None, 16, 2, 0);
+    call(&[5., 4.], &[1., 2.], key, 28, 2, 8);
+    call(&[5.], &[3.], key, 16, 2, 4);
+    // Even a hit cannot make the output and workspace fit.
+    call(&[5.], &[3.], key, 15, 0, 4);
+    call(&[5.], &[3.], key, 3, 0, 0);
+    call(&[5.], &[3.], key, 16, 2, 4);
+    call(&[5.], &[3.], key, 0, 0, 0);
+    assert_eq!(session.device().peak, 28);
+}
+
+#[test]
+fn retained_weights_yield_to_workspace_and_release_on_failure() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, w).unwrap();
+    let b = g.binary(Add, a, a).unwrap();
+    let c = g.binary(Add, a, b).unwrap();
+    let graph = g.finish([c]).unwrap();
+    let inputs = [batch(&[2.], 1, true), batch(&[1.], 1, false)];
+    let desc = inputs[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    let mut device = Mock {
+        workspace: 4,
+        ..Mock::default()
+    };
+    let live = device.live.clone();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut device);
+    let mut data = [0f32];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: desc,
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    }];
+    let mut peak = 0;
+    for (budget, retained) in [(16, 0), (20, 4), (16, 0), (20, 4)] {
+        session
+            .execute(&resolved, &inputs, &[Some([3; 16])], &mut outputs, budget)
+            .unwrap();
+        assert_eq!(live.get(), retained);
+        assert_eq!(session.cached_bytes(), retained);
+        peak = peak.max(budget);
+        assert_eq!(session.device().peak, peak);
+    }
+    assert!(
+        session
+            .execute(&resolved, &[], &[], &mut outputs, 20)
+            .is_err()
+    );
+    assert_eq!(live.get(), 0);
+    session
+        .execute(&resolved, &inputs, &[Some([3; 16])], &mut outputs, 20)
+        .unwrap();
+    session.clear();
+    assert_eq!(live.get(), 0);
+    session
+        .execute(&resolved, &inputs, &[Some([3; 16])], &mut outputs, 20)
+        .unwrap();
+    drop(session);
+    assert_eq!(live.get(), 0);
+    assert_eq!(data, [9.]);
+}

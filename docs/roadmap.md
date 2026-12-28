@@ -17,9 +17,9 @@ that baseline to additional graphs and backends.
 - Check shapes, output order, rounding error and non-finite values against
   CPU execution before comparing speed.
 
-Use those measurements to decide when to retain shared inputs across calls.
-A persistent cache needs an identity for immutable data, an eviction policy
-and a rule for when the host can release the original buffer.
+The [weight residency benchmark](../benchmarks/cuda-budget/README.md#weight-residency)
+measures keyed shared inputs across batches. Next, compare eviction policies
+when several active models compete for the same device.
 
 ## Test model-specific optimizations
 

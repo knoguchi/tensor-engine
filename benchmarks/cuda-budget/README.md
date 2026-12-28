@@ -93,8 +93,59 @@ At 64 rows the extra 256 KiB of budget from 4,608 to 4,864 KiB removes
 512 KiB of transfers. At 1,024 rows the same change in placement saves
 8 MiB. Increasing the budget beyond that point leaves traffic unchanged.
 
-Every call uploads both matrices when both products run on CUDA. Even
-a single row then incurs 8 MiB of weight uploads. A useful next experiment
-is to retain immutable weights across calls and measure the batch size at
-which GPU execution becomes faster. These results apply to this graph and
-hardware. They do not measure the separate CUDA matrix cache or LLM inference.
+Without a session, each CUDA product uploads its weight matrix on every
+call. Even a single row incurs 8 MiB of weight uploads across the two
+products. These results exclude the separate CUDA matrix cache and LLM
+inference.
+
+## Weight residency
+
+Use a [DeviceSession](../../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls)
+and a different stable key for each matrix. The benchmark creates an empty
+cache for the cold call and repeats the same workload immediately with the
+same keys. The control uses no keys. Each round alternates whether the
+control runs before or after the pair. Cache clearing between pairs and
+output validation are outside the timer.
+
+```bash
+python3 benchmarks/performance/run.py residency target/residency.json.gz
+python3 benchmarks/performance/compare.py \
+    benchmarks/performance/history/0.3.0-dev-residency.json.gz target/residency.json.gz
+```
+
+On the same RTX 4070 Ti SUPER, we reran the [previous implementation](pre-residency.csv.gz)
+at `7c8d0a9` immediately before the [session implementation](../performance/history/0.3.0-dev-residency.json.gz)
+at `8596f4c`. The new sweep adds a budget of 2W + 3T for each batch size.
+Those budgets have an unkeyed control in the new build only. All 527 previous
+and 1,860 new measured calls matched the CPU output exactly for these inputs.
+
+The table shows median milliseconds over 31 samples after five warmups.
+Upload columns compare the control and warm calls. Downloads were identical
+across phases. All sizes are KiB per call except the budget, also in KiB.
+
+| Rows | Budget | Previous | Control | Cold | Warm | Upload control | Upload warm | Download |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4104 | 0.6417 | 0.6344 | 0.6351 | 0.6338 | 8204 | 8204 | 8 |
+| 1 | 4108 | 0.6312 | 0.6234 | 0.6228 | 0.6245 | 8200 | 8200 | 4 |
+| 1 | 8204 | - | 0.6234 | 0.6227 | 0.0812 | 8200 | 8 | 4 |
+| 1 | 65536 | 0.6316 | 0.6238 | 0.6239 | 0.0813 | 8200 | 8 | 4 |
+| 64 | 4608 | 0.8787 | 0.874 | 0.8738 | 0.873 | 8960 | 8960 | 512 |
+| 64 | 4864 | 0.802 | 0.7945 | 0.7936 | 0.7965 | 8704 | 8704 | 256 |
+| 64 | 8960 | - | 0.7916 | 0.7944 | 0.2525 | 8704 | 512 | 256 |
+| 64 | 65536 | 0.8084 | 0.7893 | 0.7945 | 0.2516 | 8704 | 512 | 256 |
+| 1024 | 12288 | 5.136 | 4.7381 | 5.0982 | 4.4658 | 20480 | 20480 | 8192 |
+| 1024 | 16384 | 3.7132 | 3.6349 | 3.6391 | 3.3296 | 16384 | 12288 | 4096 |
+| 1024 | 20480 | - | 3.6444 | 3.6245 | 3.0268 | 16384 | 8192 | 4096 |
+| 1024 | 65536 | 3.655 | 3.6444 | 3.6403 | 3.023 | 16384 | 8192 | 4096 |
+
+At 64 MiB all three batches save exactly 8 MiB of uploads per warm call.
+The one-row case falls from 0.6316 to 0.0813 ms. Larger batches spend
+more time computing and transferring activations, so the relative gain
+decreases.
+
+At 1,024 rows, 12 MiB leaves no cached matrix. The timing difference
+there cannot be attributed to reuse. At 16 MiB the second matrix survives
+the first product of the next call, saving 4 MiB. At 20 MiB both matrices
+survive. At 64 rows and a 4,864 KiB budget one matrix remains at the end
+but must be evicted before the first product of the next call. Check actual
+upload bytes as well as retained bytes when sizing a session.

@@ -112,3 +112,44 @@ and matrix products with implicit gather selections. A transfer or kernel
 failure ends the call. The runtime never retries a failed kernel on the CPU.
 The caller receives host outputs, and all per-call device buffers are
 released on return.
+
+## Keep weights across calls
+
+Use one `DeviceSession` per device to reuse immutable shared inputs.
+Provide the host buffers on every call so the CPU can still run a step.
+Give each shared input a 16-byte content key in graph input order. Use
+`None` for mutable data. Change the key when bytes change, even when
+reusing the same allocation or switching graphs. The runtime checks the
+input position, key, shape and dtype. It trusts the caller to identify
+contents and never hashes the weights. Per-row inputs are never cached.
+
+This example assumes the graph declares features first and weights second.
+The caller supplies a unique weight revision and a fresh batch each time.
+
+```rust
+use tensor_engine_core::{TensorBatch, TensorBatchOutput, TensorError};
+use tensor_engine_ir::ResolvedGraph;
+use tensor_engine_runtime::{Device, DeviceSession};
+
+fn run_batch<D: Device>(
+    session: &mut DeviceSession<'_, D>,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    outputs: &mut [TensorBatchOutput<'_>],
+    weight_revision: [u8; 16],
+) -> Result<(), TensorError> {
+    let keys = [None, Some(weight_revision)];
+    session.execute(graph, inputs, &keys, outputs, 64 * 1024 * 1024)
+}
+```
+
+Create the session with `DeviceSession::new(&mut device)` outside the
+batch loop. Weights enter the cache only on device use. Their bytes count
+against the same budget as intermediate results, inputs and workspace.
+A finished weight can yield its space to the next operation. Retention at
+the end of a call does not guarantee a hit on the next call.
+
+Inspect `session.cached_bytes()` between calls. A budget smaller than the
+retained total clears the cache before placement. A zero budget, an error,
+`session.clear()` or dropping the session releases all retained buffers.
+The original `execute_on` remains a single-call API.
