@@ -277,6 +277,47 @@ projection share the same allocation.
 See the [Granite benchmark](../benchmarks/granite/README.md#resident-q8_0-weights)
 for throughput, weight memory and prediction comparisons.
 
+### Integer matrix products
+
+Use `GraniteQ8::cuda_session_q81` with the same packed export and budget
+to quantize matrix inputs on the GPU. The example selects this option
+when `GRANITE_Q81` is set. Leave it unset for the FP16 prefill path.
+
+```bash
+GRANITE_Q81=1 cargo run --release -p tensor-engine-llm --features cuda \
+    --example granite -- --cuda-mib 6144 granite-q8 40 1318 18926 432 971
+```
+
+Each group of 32 activations uses the maximum absolute value divided by
+127 as its scale. A zero block produces zero codes and scale. Each row
+stores signed bytes followed by FP16 pairs of scale and scaled code sum.
+The symmetric Q8_0 weights only require the scale. Packing shares one
+budgeted scratch allocation across layers. RMSNorm packs the projection
+input and retains the F32 values for routing. KV storage stays F32.
+
+Dense and grouped prefill products use signed INT8 Tensor Core instructions.
+Decode uses DP4A and computes Q, K and V in a single launch. The final
+vocabulary projection also uses DP4A because it only reads the last row.
+Integer partial sums are rescaled and accumulated in F32. Quantization
+may change routing and predictions. See the [fixed-token comparison](../benchmarks/granite/README.md#q8_1-activations).
+
+### Shared activation kernels
+
+The CUDA header `kernels/activations.cuh` contains row operations shared
+by dense and routed feed-forward layers. These internal kernels take
+contiguous matrices and sizes. They require no model configuration,
+expert IDs or tokenizer. A caller may flatten batch and token dimensions
+into rows, or use one row per token and expert choice.
+
+Use `swiglu_q81` when the next matrix product consumes Q8_1. It computes
+`SiLU(gate) * up` from two F32 inputs with identical shape and packs the
+result directly. Each row has a multiple of 32 columns. Allocate 36 bytes
+per 32 columns, with signed codes followed by scale and sum pairs in each
+row. For a consumer that requires F32, use `silu_mul`. The CUDA tests
+compare the fused output byte by byte with `silu_mul` and `quantize_q81`.
+These are internal LLM building blocks. The portable tensor IR and C ABI
+are unchanged.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

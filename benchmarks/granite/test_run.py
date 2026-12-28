@@ -10,6 +10,8 @@ class SummaryTest(unittest.TestCase):
         prompt = [("q8_embed",), ("q8_matrix",), ("token_top1",)]
         decode = [("q8_embed",), ("q8_vector",), ("token_top1",)]
         self.assertEqual(list(prefill(prompt + decode + prompt)), [prompt, prompt])
+        integer = [("q8_embed",), ("q81_matrix",), ("token_top1",)]
+        self.assertEqual(list(prefill(integer + decode)), [integer])
         with self.assertRaises(ValueError):
             list(prefill(prompt[:-1]))
 

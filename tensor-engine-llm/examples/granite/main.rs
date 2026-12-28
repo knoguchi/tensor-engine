@@ -44,7 +44,11 @@ fn benchmark(
                 .parse::<usize>()?
                 .checked_mul(1024 * 1024)
                 .ok_or("budget overflow")?;
-            let mut session = model.cuda_session(&device, budget)?;
+            let mut session = if std::env::var_os("GRANITE_Q81").is_some() {
+                model.cuda_session_q81(&device, budget)?
+            } else {
+                model.cuda_session(&device, budget)?
+            };
             replay(repeats, prompt, &tokens, |reset, batch| {
                 if reset {
                     session.reset();
@@ -183,7 +187,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             fs::File::open(format!("{directory}/weights.bin"))?,
         )?;
         let device = tensor_engine_cuda::Device::new()?;
-        let mut session = model.cuda_session(&device, budget)?;
+        let mut session = if std::env::var_os("GRANITE_Q81").is_some() {
+            model.cuda_session_q81(&device, budget)?
+        } else {
+            model.cuda_session(&device, budget)?
+        };
         return generate(tokens, count, |batch| session.step(batch));
     }
     let model = Granite::read(

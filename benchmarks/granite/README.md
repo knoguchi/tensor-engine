@@ -787,3 +787,77 @@ GRANITE_CUDA_MIB=6144 GRANITE_CUDA_ONLY=1 nsys profile --sample=none \
     target/release/examples/granite --benchmark "$PACKED" 2 128 $IDS < "$PACKED/weights.bin"
 python3 benchmarks/granite/q8_profile.py trace.sqlite > kernels.csv
 ```
+
+## Q8_1 activations
+
+[PR 18](../performance/history/granite-after-q81-swiglu.json.gz) (`bacb514`)
+improved prefill by **20.9%** and decode by **5.7%** over
+[PR 17](../performance/history/granite-after-q8-mma.json.gz). Only the
+new path was timed on black. The [llama.cpp controls](../performance/history/granite-after-grouped.json.gz)
+use revision `d3178706c` with 25/25 CUDA layers, flash attention disabled
+and F32 KV. All runs used the same Granite 3.1 1B A400M GGUF, RTX 4070 Ti
+SUPER and fixed 128 prompt plus 128 decode tokens. The rates are medians
+of five passes after one warmup. Tensor Engine had a 6 GiB budget.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| PR 17 Q8_0 (saved) | 12895.17 | 477.58 |
+| PR 18 before tile reuse | 13978.47 | 504.99 |
+| PR 18 Q8_0 × Q8_1 with tile reuse | 15311.44 | 504.71 |
+| PR 18 with tile reuse and fused SwiGLU packing | 15584.01 | 504.98 |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
+
+The new path reached 84.3% of native llama.cpp Q8_0 prefill and 82.0%
+of its decode rate. First-token latency fell from 9.93 to 8.21 ms and
+decode p95 from 2.25 to 2.13 ms. Each measured pass captured one graph
+and launched it 128 times. Cached weights remained at 1,420,500,160 bytes.
+The additional reusable activation workspace takes 576 KiB for this
+prompt and 4.5 KiB for one decode step. The prompt also needs 8.5 KiB
+for routing tiles. These figures exclude the KV
+cache, other scratch and driver allocations.
+
+Predictions were stable across all five passes. At position 11 PR 18
+predicted token 326 and PR 17 predicted 544. At position 110 PR 18
+predicted 31 and native llama.cpp predicted 4253. Each comparison matched
+128 of 129 predictions. Fixed-input agreement does not measure perplexity
+or free-running generation quality.
+
+Following the [ggml CUDA row mapping approach](https://github.com/ggml-org/llama.cpp/blob/d3178706c44cca43ac5f4c37b60715f9aa254938/ggml/src/ggml-cuda/mmid.cu#L74-L88),
+PR 18 builds a compact list of rows for each expert once per layer.
+Gate, up and down share 32-row tile descriptors within each chunk of
+1,024 routes. This is an independent implementation inside
+`tensor-engine-llm`. It has no ggml dependency. Compared with the
+[initial PR 18 run](../performance/history/granite-after-q81.json.gz),
+tile reuse improved prefill by 9.5% with identical predictions.
+
+The [tile reuse kernel trace](../performance/history/granite-q81-tiles.csv.gz)
+shows 0.872 ms for dense projections, 4.586 ms for expert products
+and 0.053 ms for route preparation. The [initial trace](../performance/history/granite-q81.csv.gz)
+recorded 5.420 ms for expert products including repeated route scans.
+[PR 17](../performance/history/granite-q8-mma.csv.gz) took 5.834 ms.
+These are means of two profiled prompts after warmup. The remaining
+gap to llama.cpp cannot be attributed to one kernel from end-to-end
+controls alone.
+
+The final version fuses SwiGLU with Q8_1 packing. Compared with
+[tile reuse alone](../performance/history/granite-after-q81-tiles.json.gz),
+prefill rose another 1.8% and all predictions matched. The trace above
+predates this fusion. It eliminates one launch per layer and the
+1024 × 512 F32 intermediate, saving 2 MiB of reusable scratch and
+96 MiB of logical writes and reads across 24 layers per prompt.
+This calculation excludes the effects of hardware caching.
+
+Use the same packed weights as PR 17. The runner selects the
+[integer session](../../tensor-engine-llm/README.md#integer-matrix-products)
+with `--q81`. For the separate Nsight command above set
+`GRANITE_Q81=1` and group `q81_matrix` by `grid_y`.
+
+```bash
+python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
+    --cuda-mib 6144 --prompt 128 --decode 128 --repeats 5 --q81 \
+    --reuse-reference benchmarks/performance/history/granite-after-grouped.json.gz \
+    --output granite-q81.json
+python3 benchmarks/performance/compare.py \
+    benchmarks/performance/history/granite-after-q8-mma.json.gz granite-q81.json
+```

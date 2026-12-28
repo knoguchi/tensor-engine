@@ -503,4 +503,19 @@ fn packed_q8_matches_expanded_cpu_through_growth_and_reset() {
         }
     }
     assert_eq!(session.graph_counts().1, 8);
+    // Q8_1 changes rounding. Compare matrix prefill to token-at-a-time
+    // DP4A over the same prompt with both 64- and 128-wide inputs.
+    let mut quant = model.cuda_session_q81(&gpu, 1 << 23).unwrap();
+    let prompt: Vec<_> = (0..35).map(|i| i % 8).collect();
+    let first = quant.step(&prompt).unwrap();
+    let next = quant.step(&[3]).unwrap();
+    assert_eq!(quant.cached_bytes(), packed.len());
+    quant.reset();
+    let mut id = 0;
+    for token in prompt {
+        id = quant.step(&[token]).unwrap();
+    }
+    assert_eq!(id, first);
+    assert_eq!(quant.step(&[3]).unwrap(), next);
+    assert_eq!(quant.graph_counts().1, 37);
 }

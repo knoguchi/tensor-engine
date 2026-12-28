@@ -278,13 +278,49 @@ impl<D: Backend> Decoder<'_, D> {
             block_dim: (32, 4, 1),
             shared_mem_bytes: 0,
         };
+        let quantized = q8.and_then(|ops| ops.quantize.as_ref());
+        let (extra, packed) = extra.split_at_mut(extra.len() - usize::from(quantized.is_some()));
+        // Reuse one packed activation across projections with identical inputs.
+        macro_rules! activation {
+            ($dst:ident,$src:ident,$count:expr,$width:expr) => {
+                let $dst = if let Some(ops) = quantized {
+                    let len = $count;
+                    launch!(ops.pack, flat(len), &*$src, &mut packed[0], &len, &$width);
+                    &packed[0]
+                } else {
+                    &*$src
+                };
+            };
+        }
+        macro_rules! normalize {
+            ($dst:ident,$src:expr,$weight:expr,$rows:expr) => {
+                let cfg = block($rows, 1, 256, 1);
+                let $dst = if let Some(ops) = quantized {
+                    launch!(
+                        ops.rms,
+                        cfg,
+                        $src,
+                        $weight,
+                        &mut *norm,
+                        &e,
+                        &epsilon,
+                        &mut packed[0]
+                    );
+                    &packed[0]
+                } else {
+                    launch!(f.rms, cfg, $src, $weight, &mut *norm, &e, &epsilon);
+                    &*norm
+                };
+            };
+        }
+        let warps = if quantized.is_none() { 8 } else { 4 };
         macro_rules! gemv {
             ($batch:expr,$a:ident,$b:expr,$out:ident,$k:expr,$n:expr) => {
                 if let Some(ops) = q8 {
                     if $batch == 1 {
                         launch!(
                             ops.vector,
-                            block($n.div_ceil(8), 1, 32, 8),
+                            block($n.div_ceil(warps), 1, 32, warps),
                             &*$a,
                             $b,
                             &mut *$out,
@@ -341,18 +377,27 @@ impl<D: Backend> Decoder<'_, D> {
         );
         for layer in 0..m.size("layers") {
             let w = |kind: &str| weights[format!("blk.{layer}.{kind}.weight").as_str()];
-            launch!(
-                f.rms,
-                block(rows, 1, 256, 1),
-                &*x,
-                w("attn_norm"),
-                &mut *norm,
-                &e,
-                &epsilon
-            );
-            gemv!(rows, norm, w("attn_q"), q, e, e);
-            gemv!(rows, norm, w("attn_k"), k, e, stride);
-            gemv!(rows, norm, w("attn_v"), v, e, stride);
+            normalize!(attn, &*x, w("attn_norm"), rows);
+            if let Some(ops) = quantized.filter(|_| rows == 1) {
+                // Both widths are multiples of 64, so every warp has a column.
+                launch!(
+                    ops.qkv,
+                    block((e + 2 * stride) / warps, 1, 32, warps),
+                    attn,
+                    w("attn_q"),
+                    w("attn_k"),
+                    w("attn_v"),
+                    &mut *q,
+                    &mut *k,
+                    &mut *v,
+                    &e,
+                    &stride
+                );
+            } else {
+                gemv!(rows, attn, w("attn_q"), q, e, e);
+                gemv!(rows, attn, w("attn_k"), k, e, stride);
+                gemv!(rows, attn, w("attn_v"), v, e, stride);
+            }
             let offset = layer * 2 * plane;
             let mut cache = data.slice_mut(offset..offset + 2 * plane);
             launch!(
@@ -381,7 +426,8 @@ impl<D: Backend> Decoder<'_, D> {
                 &plane_arg,
                 &kv.scale
             );
-            gemv!(rows, mixed, w("attn_output"), proj, e, e);
+            activation!(context, mixed, count, e);
+            gemv!(rows, context, w("attn_output"), proj, e, e);
             launch!(
                 f.residual,
                 flat(count),
@@ -391,15 +437,7 @@ impl<D: Backend> Decoder<'_, D> {
                 &count,
                 &scale
             );
-            launch!(
-                f.rms,
-                block(rows, 1, 256, 1),
-                &*residual,
-                w("ffn_norm"),
-                &mut *norm,
-                &e,
-                &epsilon
-            );
+            normalize!(ffn, &*residual, w("ffn_norm"), rows);
             let (experts, h) = if let Some(ops) = q8 {
                 let (experts, h) = ops.dims[layer];
                 launch!(
@@ -435,15 +473,29 @@ impl<D: Backend> Decoder<'_, D> {
                 &experts,
                 &used
             );
+
             if rows > 1 {
                 let ops = q8.expect("multi-row Q8");
-                let [gate, up] = extra else { unreachable!() };
+                let gate = &mut *hidden;
+                let [up, rest @ ..] = extra else {
+                    unreachable!()
+                };
                 let routes = rows * used;
-                let cfg = |cols: u32| tile(cols.div_ceil(64) * 4, experts, routes.div_ceil(1024));
+                let chunks = routes.div_ceil(1024);
+                if let Some(q) = quantized {
+                    launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
+                }
+                let cfg = |cols: u32| {
+                    if quantized.is_some() {
+                        tile(cols / 64, 32 + experts, chunks)
+                    } else {
+                        tile(cols / 64 * 4, experts, chunks)
+                    }
+                };
                 launch!(
                     ops.matrix,
                     cfg(h),
-                    &*norm,
+                    ffn,
                     w("ffn_gate_exps"),
                     &*ids,
                     &mut *gate,
@@ -455,7 +507,7 @@ impl<D: Backend> Decoder<'_, D> {
                 launch!(
                     ops.matrix,
                     cfg(h),
-                    &*norm,
+                    ffn,
                     w("ffn_up_exps"),
                     &*ids,
                     &mut *up,
@@ -465,11 +517,17 @@ impl<D: Backend> Decoder<'_, D> {
                     &h
                 );
                 let len = routes * h;
-                launch!(f.silu, flat(len), &*gate, &*up, &mut *hidden, &len);
+                let activated = if let Some(q) = quantized {
+                    launch!(q.swiglu, flat(len), &*gate, &*up, &mut packed[0], &len, &h);
+                    &packed[0]
+                } else {
+                    launch!(f.silu, flat(len), &*gate, &*up, &mut rest[0], &len);
+                    &rest[0]
+                };
                 launch!(
                     ops.matrix,
                     cfg(e),
-                    &*hidden,
+                    activated,
                     w("ffn_down_exps"),
                     &*ids,
                     &mut *down,
@@ -479,11 +537,11 @@ impl<D: Backend> Decoder<'_, D> {
                     &e
                 );
             } else {
-                let columns = if q8.is_some() { 8 } else { 32 };
+                let columns = if q8.is_some() { warps } else { 32 };
                 launch!(
                     f.gate_up,
-                    block(h / columns, used, 32, 8),
-                    &*norm,
+                    block(h / columns, used, 32, warps),
+                    ffn,
                     w("ffn_gate_exps"),
                     w("ffn_up_exps"),
                     &*ids,
@@ -492,10 +550,11 @@ impl<D: Backend> Decoder<'_, D> {
                     &e,
                     &h
                 );
+                activation!(activated, hidden, used * h, h);
                 launch!(
                     f.selected,
-                    block(e / columns, used, 32, 8),
-                    &*hidden,
+                    block(e / columns, used, 32, warps),
+                    activated,
                     w("ffn_down_exps"),
                     &*ids,
                     &mut *down,
@@ -519,16 +578,8 @@ impl<D: Backend> Decoder<'_, D> {
             );
         }
         let last = x.slice((count - e) as usize..);
-        launch!(
-            f.rms,
-            flat(1),
-            &last,
-            weights["output_norm.weight"],
-            &mut *norm,
-            &e,
-            &epsilon
-        );
-        gemv!(1, norm, embedding, logits, e, vocab);
+        normalize!(last_norm, &last, weights["output_norm.weight"], 1);
+        gemv!(1, last_norm, embedding, logits, e, vocab);
         launch!(f.token_top1, block(1, 1, 1024, 1), &*logits, output, &vocab);
         Ok(())
     }

@@ -13,7 +13,16 @@ pub struct GraniteQ8 {
     dims: Vec<(u32, u32)>,
 }
 
+pub(super) struct ActivationKernels {
+    pub pack: CudaFunction,
+    pub rms: CudaFunction,
+    pub swiglu: CudaFunction,
+    pub qkv: CudaFunction,
+    pub routes: CudaFunction,
+}
+
 pub(super) struct Q8Ops {
+    pub quantize: Option<ActivationKernels>,
     pub vector: CudaFunction,
     pub matrix: CudaFunction,
     pub router: CudaFunction,
@@ -47,7 +56,8 @@ impl GraniteQ8 {
         )?;
         let e = model.size("embedding");
         let width = e / model.size("heads");
-        if !e.is_multiple_of(64)
+        if e > i32::MAX as usize / 3
+            || !e.is_multiple_of(64)
             || width > 256
             || !(width * model.size("kv_heads")).is_multiple_of(64)
         {
@@ -101,6 +111,24 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
+        self.session(device, budget, false)
+    }
+
+    /// Quantize matrix inputs to Q8_1 for integer Tensor Core and DP4A products.
+    pub fn cuda_session_q81(
+        &self,
+        device: &Device,
+        budget: usize,
+    ) -> Result<Q8Session<'_>, TensorError> {
+        self.session(device, budget, true)
+    }
+
+    fn session(
+        &self,
+        device: &Device,
+        budget: usize,
+        q81: bool,
+    ) -> Result<Q8Session<'_>, TensorError> {
         if budget < self.bytes {
             return Err(exhausted());
         }
@@ -114,12 +142,25 @@ impl GraniteQ8 {
             .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
             .map_err(error)?;
         let kernel = |name: &str| module.load_function(name).map_err(error);
+        let product =
+            |suffix: &str| kernel(&format!("{}_{suffix}", if q81 { "q81" } else { "q8" }));
         decoder.kernels.embed = kernel("q8_embed")?;
-        decoder.kernels.gate_up = kernel("q8_gate_up")?;
-        decoder.kernels.selected = kernel("q8_selected")?;
+        decoder.kernels.gate_up = product("gate_up")?;
+        decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
-            vector: kernel("q8_vector")?,
-            matrix: kernel("q8_matrix")?,
+            quantize: if q81 {
+                Some(ActivationKernels {
+                    pack: kernel("quantize_q81")?,
+                    rms: kernel("rms_q81")?,
+                    swiglu: kernel("swiglu_q81")?,
+                    qkv: kernel("q81_qkv")?,
+                    routes: kernel("q81_routes")?,
+                })
+            } else {
+                None
+            },
+            vector: product("vector")?,
+            matrix: product("matrix")?,
             router: kernel("router_product")?,
             dims: self.dims.clone(),
         };
@@ -140,6 +181,12 @@ impl GraniteQ8 {
             bytes: self.bytes,
         })
     }
+}
+
+// Append the tile map to the ID buffer. Each 1024-route chunk owns
+// 32 full tiles and at most one extra per expert, each with 34 words.
+fn route_words(pairs: usize, experts: usize) -> usize {
+    pairs + pairs.div_ceil(1024) * (32 + experts) * 34
 }
 
 impl Q8Session<'_> {
@@ -185,6 +232,14 @@ impl Q8Session<'_> {
         {
             return Err(exhausted());
         }
+        let id_words = if t > 1 && self.ops.quantize.is_some() {
+            route_words(
+                t * used,
+                self.ops.dims.iter().map(|d| d.0 as usize).max().unwrap(),
+            )
+        } else {
+            t * used
+        };
         let mut sizes = vec![
             t * e,
             t * e,
@@ -195,7 +250,7 @@ impl Q8Session<'_> {
             t * e,
             t * e,
             t * 32,
-            t * used,
+            id_words,
             t * used,
             t * used * h,
             t * used * e,
@@ -203,7 +258,15 @@ impl Q8Session<'_> {
             t * kv.width + 1,
         ];
         if t > 1 {
-            sizes.extend([t * used * h; 2]);
+            // The fused path reuses hidden for gate, with only up separate.
+            sizes.push(t * used * h);
+            if self.ops.quantize.is_none() {
+                sizes.push(t * used * h);
+            }
+        }
+        if self.ops.quantize.is_some() {
+            // One shared scratch bank, nine 32-bit words per block of 32 inputs.
+            sizes.push(t * e.max(used * h) / 32 * 9);
         }
         let work = (sizes.iter().sum::<usize>() + t + 2) * 4;
         let available = self.budget - self.bytes;
@@ -261,62 +324,112 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
-    let product = module.load_function("q8_matrix").unwrap();
+
     let (pairs, k, n, experts) = (1026usize, 128usize, 64usize, 3usize);
     let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
-    let routes = stream
-        .clone_htod(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>())
-        .unwrap();
+    let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
+    // Poison tail slots to catch stale descriptors after a partial chunk.
+    words.resize(route_words(pairs, experts), u32::MAX);
+    let mut routes = stream.clone_htod(&words).unwrap();
+    let prepare = module.load_function("q81_routes").unwrap();
+    let len = pairs as u32;
+    let mut prepare_call = stream.launch_builder(&prepare);
+    prepare_call.arg(&mut routes).arg(&len);
+    // SAFETY: one block per expert per 1024-route chunk, including
+    // descriptor storage for inactive experts and a partial last chunk.
+    unsafe {
+        prepare_call.launch(LaunchConfig {
+            grid_dim: (1, experts as u32, 2),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .unwrap();
     let size = experts * n * k;
     let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
     for i in 0..size / 32 {
         packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
     }
     let bank = stream.clone_htod(&packed).unwrap();
-    for divisor in [1usize, 2] {
-        let data: Vec<_> = (0..pairs / divisor * k)
-            .map(|i| (i % 7) as f32 - 3.)
-            .collect();
-        let x = stream.clone_htod(&data).unwrap();
-        let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
-        let args = [pairs, divisor, k, n].map(|v| v as u32);
-        let mut call = stream.launch_builder(&product);
-        call.arg(&x)
-            .arg(&bank)
-            .arg(&routes)
-            .arg(&mut out)
-            .arg(&args[0])
-            .arg(&args[1])
-            .arg(&args[2])
-            .arg(&args[3]);
-        // SAFETY: 64 columns, three experts, two chunks of at most 1024 routes.
-        // Both divisors divide pairs and all IDs are within the packed bank.
-        unsafe {
-            call.launch(LaunchConfig {
-                grid_dim: (4, 3, 2),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .unwrap();
-        for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
-            let row = i / n;
-            let start = (ids[row] * n + i % n) * k;
-            let expected: f32 = (0..k)
-                .map(|j| {
-                    let scale = if ((start + j) / 32).is_multiple_of(3) {
-                        -1.
+    for integer in [false, true] {
+        let product = module
+            .load_function(if integer { "q81_matrix" } else { "q8_matrix" })
+            .unwrap();
+        for divisor in [1usize, 2] {
+            let data: Vec<_> = (0..pairs / divisor * k)
+                .map(|i| {
+                    if integer && i % 32 == 0 {
+                        127.
                     } else {
-                        0.5
-                    };
-                    data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
+                        (i % 7) as f32 - 3.
+                    }
                 })
-                .sum();
-            assert_eq!(y, expected, "pair {row}, column {}", i % n);
+                .collect();
+            let input = stream.clone_htod(&data).unwrap();
+            let x = if integer {
+                let pack = module.load_function("quantize_q81").unwrap();
+                let mut x = stream.alloc_zeros::<f32>(data.len() / 32 * 9).unwrap();
+                let len = data.len() as u32;
+                let width = k as u32;
+                let mut call = stream.launch_builder(&pack);
+                call.arg(&input).arg(&mut x).arg(&len).arg(&width);
+                // SAFETY: full blocks with 36 bytes per 32 values. Each maximum
+                // is 127 so scale one preserves every integer input exactly.
+                unsafe {
+                    call.launch(LaunchConfig {
+                        grid_dim: (len.div_ceil(256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+                x
+            } else {
+                input
+            };
+            let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+            let args = [pairs, divisor, k, n].map(|v| v as u32);
+            let mut call = stream.launch_builder(&product);
+            call.arg(&x)
+                .arg(&bank)
+                .arg(&routes)
+                .arg(&mut out)
+                .arg(&args[0])
+                .arg(&args[1])
+                .arg(&args[2])
+                .arg(&args[3]);
+            // SAFETY: 64 columns, three experts, two chunks of at most 1024 routes.
+            // Both divisors divide pairs and all IDs are within the packed bank.
+            unsafe {
+                call.launch(LaunchConfig {
+                    grid_dim: if integer {
+                        (1, 32 + experts as u32, 2)
+                    } else {
+                        (4, experts as u32, 2)
+                    },
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .unwrap();
+            for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
+                let row = i / n;
+                let start = (ids[row] * n + i % n) * k;
+                let expected: f32 = (0..k)
+                    .map(|j| {
+                        let scale = if ((start + j) / 32).is_multiple_of(3) {
+                            -1.
+                        } else {
+                            0.5
+                        };
+                        data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
+                    })
+                    .sum();
+                assert_eq!(y, expected, "pair {row}, column {}", i % n);
+            }
         }
     }
 }
-
 #[cfg(test)]
 #[test]
 #[ignore = "requires a CUDA GPU"]
@@ -382,4 +495,199 @@ fn dense_q8_fractional_inputs_match_f32_within_half_rounding_error() {
         norm += reference * reference;
     }
     assert!((squared / norm).sqrt() < 0.0005);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn q81_codes_scales_sums_and_integer_products() {
+    let device = Device::new().unwrap();
+    let stream = device.graph_stream();
+    let module = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
+        .unwrap();
+    let pack = module.load_function("quantize_q81").unwrap();
+    let matrix = module.load_function("q81_matrix").unwrap();
+    let vector = module.load_function("q81_vector").unwrap();
+    // Exercise the short-width fallback and the four-scale vector path.
+    for k in [64usize, 256] {
+        let (m, n) = (35usize, 64usize);
+        let mut data = vec![0f32; m * k];
+        let mut codes = vec![0i8; m * k];
+        for (i, x) in data.iter_mut().enumerate() {
+            if i / k != 1 {
+                *x = match i % 32 {
+                    0 => 63.5,
+                    1 => -0.25,
+                    2 => 0.25,
+                    _ => ((i * 17 + i / k) % 21) as f32 - 10.,
+                };
+                codes[i] = (2. * *x).round() as i8;
+            }
+        }
+        let input = stream.clone_htod(&data).unwrap();
+        let stride = k / 32 * 36;
+        let mut packed = stream.alloc_zeros::<u8>(m * stride).unwrap();
+        let count = (m * k) as u32;
+        let width = k as u32;
+        let mut call = stream.launch_builder(&pack);
+        call.arg(&input).arg(&mut packed).arg(&count).arg(&width);
+        // SAFETY: full warps cover 32 elements each with 36 bytes of output.
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (count.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        let bytes = stream.clone_dtoh(&packed).unwrap();
+        for (r, row) in bytes.chunks_exact(stride).enumerate() {
+            for i in 0..k {
+                assert_eq!(row[i] as i8, codes[r * k + i]);
+            }
+            for (j, ds) in row[k..].as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(
+                    u16::from_le_bytes([ds[0], ds[1]]),
+                    if r == 1 { 0 } else { 0x3800 }
+                );
+                let start = r * k + j * 32;
+                let sum = codes[start..start + 32]
+                    .iter()
+                    .map(|&v| v as i32)
+                    .sum::<i32>();
+                // Each nonzero block sums to a positive, exactly representable half.
+                let bits = (sum as f32 * 0.5).to_bits();
+                let expected = if sum == 0 {
+                    0
+                } else {
+                    ((bits >> 13) - ((127 - 15) << 10)) as u16
+                };
+                assert_eq!(u16::from_le_bytes([ds[2], ds[3]]), expected);
+            }
+        }
+        let mut bank: Vec<_> = (0..k * n).map(|i| (i * 23 + i / 11) as u8).collect();
+        for i in 0..k * n / 32 {
+            bank.extend(if i % 2 == 0 { 0x3800u16 } else { 0xbc00u16 }.to_le_bytes());
+        }
+        let weights = stream.clone_htod(&bank).unwrap();
+        let mut out = stream.alloc_zeros::<f32>(m * n).unwrap();
+        let (rows, cols) = (m as u32, n as u32);
+        let mut call = stream.launch_builder(&matrix);
+        call.arg(&packed)
+            .arg(&weights)
+            .arg(&0u64)
+            .arg(&mut out)
+            .arg(&rows)
+            .arg(&1u32)
+            .arg(&width)
+            .arg(&cols);
+        // SAFETY: dense 32x32 tiles cover all rows with a partial final tile.
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (2, 1, 2),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        let result = stream.clone_dtoh(&out).unwrap();
+        for (i, &v) in result.iter().enumerate() {
+            let expected: f32 = (0..k)
+                .map(|j| {
+                    let sw = if j / 32 % 2 == 0 { 0.5 } else { -1. };
+                    codes[i / n * k + j] as f32 * 0.5 * bank[i % n * k + j] as i8 as f32 * sw
+                })
+                .sum();
+            assert_eq!(v, expected);
+        }
+        let mut out = stream.alloc_zeros::<f32>(n).unwrap();
+        let mut call = stream.launch_builder(&vector);
+        call.arg(&packed)
+            .arg(&weights)
+            .arg(&mut out)
+            .arg(&width)
+            .arg(&cols);
+        // SAFETY: one warp per column computes the first row only.
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (16, 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        assert_eq!(&stream.clone_dtoh(&out).unwrap()[..n], &result[..n]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn swiglu_q81_matches_separate_kernels_byte_for_byte() {
+    let device = Device::new().unwrap();
+    let stream = device.graph_stream();
+    let module = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
+        .unwrap();
+    let silu = module.load_function("silu_mul").unwrap();
+    let pack = module.load_function("quantize_q81").unwrap();
+    let fused = module.load_function("swiglu_q81").unwrap();
+    for (rows, width) in [(1u32, 32u32), (7, 96), (35, 512), (128, 1024)] {
+        let count = rows * width;
+        let gate: Vec<_> = (0..count).map(|i| (i % 53) as f32 / 3. - 8.).collect();
+        let up: Vec<_> = (0..count)
+            .map(|i| {
+                if i / 32 == 1 {
+                    0.
+                } else {
+                    (i % 37) as f32 - 19.
+                }
+            })
+            .collect();
+        let a = stream.clone_htod(&gate).unwrap();
+        let b = stream.clone_htod(&up).unwrap();
+        let mut tmp = stream.alloc_zeros::<f32>(count as usize).unwrap();
+        let mut expected = stream.alloc_zeros::<u8>(count as usize / 32 * 36).unwrap();
+        let mut actual = stream.alloc_zeros::<u8>(expected.len()).unwrap();
+        let cfg = LaunchConfig {
+            grid_dim: (count.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: contiguous full warps, with 36 bytes per block and
+        // disjoint source and destination allocations on a single stream.
+        unsafe {
+            stream
+                .launch_builder(&silu)
+                .arg(&a)
+                .arg(&b)
+                .arg(&mut tmp)
+                .arg(&count)
+                .launch(cfg)
+                .unwrap();
+            stream
+                .launch_builder(&pack)
+                .arg(&tmp)
+                .arg(&mut expected)
+                .arg(&count)
+                .arg(&width)
+                .launch(cfg)
+                .unwrap();
+            stream
+                .launch_builder(&fused)
+                .arg(&a)
+                .arg(&b)
+                .arg(&mut actual)
+                .arg(&count)
+                .arg(&width)
+                .launch(cfg)
+                .unwrap();
+        }
+        let expected = stream.clone_dtoh(&expected).unwrap();
+        let actual = stream.clone_dtoh(&actual).unwrap();
+        assert!(actual == expected, "shape {rows} x {width}");
+    }
 }
