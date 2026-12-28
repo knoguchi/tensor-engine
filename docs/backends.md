@@ -36,10 +36,12 @@ products with a constant right matrix, and the elementwise operators
 `add`, `mul`, `exp`, `sqrt` and `reciprocal`. An elementwise input may
 repeat a contiguous suffix of the output shape, such as a bias vector.
 
+CUDA has [kernels for the other operators](#any-operator-on-cuda) too.
+
 For example, the classifier can keep the product on the GPU for the bias
-addition. The CPU needs the scores for softmax, so the runtime copies them
-back. Empty tensors, nonzero view offsets and unsupported broadcasts also
-use the CPU. Each operation completes synchronously.
+addition. On Metal, the CPU needs the scores for softmax, so the runtime copies
+them back, and empty tensors, nonzero view offsets and other broadcasts also
+use the CPU.
 
 When memory runs low, the runtime can evict a live tensor and upload it
 again on demand. If an operation cannot fit, the CPU runs it. A failed
