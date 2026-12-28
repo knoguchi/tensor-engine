@@ -1,4 +1,8 @@
-//! Shared parts of the scaling benchmarks. The README says how to run them.
+//! Shared parts of the scaling benchmarks.
+//!
+//! Run a program from `benchmarks/scaling` on Linux with
+//! `cargo run --release --bin c_api`. `gpu_export` also needs `--features cuda`
+//! and nvcc. `CPUS=0,1,2,3` lists the CPUs for the programs that pin threads.
 
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};

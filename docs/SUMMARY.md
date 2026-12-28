@@ -34,7 +34,7 @@
 
 - [Evaluation plan](../benchmarks/performance/README.md)
 - [CUDA memory budget](../benchmarks/cuda-budget/README.md)
-- [Threads and call size](../benchmarks/scaling/README.md)
+- [Thread affinity](../benchmarks/scaling/README.md)
 
 # Language models
 
