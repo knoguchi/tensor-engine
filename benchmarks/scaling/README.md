@@ -50,14 +50,36 @@ Kept and pinned threads are about 30% faster. Neither helps much alone. The
 likely reason is that a thread works best on a CPU whose caches already hold its
 data. Kept threads lose this when they move, and new threads never have it.
 
+## Keep the packed weights
+
+A CPU product with 12 rows or more first copies a floating-point weight matrix
+into panels. Keep these copies, so that only the first call makes them:
+
+- In C, load the model once with `te_model_load` and use it for all calls and
+  threads. `te_model_execute` keeps the copies in the model.
+- In Rust, make one `PackedInputs` for each graph and pass it to
+  `execute_packed` in all calls and threads.
+
+The copies take up to as much memory as the weights. The [memory guide](../../tensor-engine-runtime/docs/memory-management.md#keep-packed-weights-on-the-cpu)
+lists the rules.
+
+## Choose the rows of each call
+
+Start with 32 rows per call if you keep the packed weights. On the i7-14700KF
+this was the fastest size or within 3% of it, for graphs of 1, 4 and 16 layers
+of width 1,024. If you do not keep them, use 64 rows or more, because each call
+copies the weights again.
+
 ## Measure your machine
 
-Run the benchmark on Linux while the machine is idle:
+Run the benchmarks on Linux while the machine is idle:
 
 ```bash
 cd benchmarks/scaling
 CPUS=0,1,2,3 cargo run --release --bin affinity
+CPUS=0,1,2,3 cargo run --release --bin rows_per_call
 ```
 
-`CPUS` lists the CPUs to use, with one thread for each. Without it, the program
-uses the 28 CPUs of an i7-14700KF. It prints three rounds of the table above.
+`CPUS` lists the CPUs to use, with one thread for each. Without it, the programs
+use the 28 CPUs of an i7-14700KF. `affinity` prints three rounds of the table
+above. `rows_per_call` prints the time of a batch for 16 to 128 rows per call.
