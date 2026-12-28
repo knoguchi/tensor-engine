@@ -31,6 +31,7 @@ pub(super) struct Kernels<'a> {
     append: CudaFunction,
     attention: CudaFunction,
     prefill: CudaFunction,
+    flash: CudaFunction,
     split: CudaFunction,
     merge: CudaFunction,
     operations: Arc<HashMap<ValueId, (Kernel, Replacement)>>,
@@ -56,7 +57,9 @@ impl<'a> Kernels<'a> {
         heads: u32,
         width: u32,
     ) -> (&CudaFunction, LaunchConfig, u32) {
-        let (kernel, blocks, threads, size) = if rows > 1 && width == 64 {
+        let (kernel, blocks, threads, size) = if rows >= 64 && width == 64 {
+            (&self.flash, rows.div_ceil(64) * heads, 128, rows)
+        } else if rows > 1 && width == 64 {
             (&self.prefill, rows.div_ceil(4) * heads, 128, rows)
         } else {
             (&self.attention, rows * heads, 256, width)
@@ -131,6 +134,7 @@ impl<'a> Kernels<'a> {
             append: module.load_function("append_kv").map_err(error)?,
             split: module.load_function("attention_split").map_err(error)?,
             merge: module.load_function("attention_merge").map_err(error)?,
+            flash: module.load_function("flash_prefill").map_err(error)?,
             prefill: module.load_function("prefill_attention").map_err(error)?,
             attention: module.load_function("causal_attention").map_err(error)?,
 
@@ -941,7 +945,12 @@ mod tests {
         for (old, tokens, groups, width) in [
             (0, 2, 1, 64),
             (0, 3, 4, 64),
+            (0, 63, 2, 64),
+            (0, 64, 1, 64),
+            (0, 65, 2, 64),
             (0, 128, 2, 64),
+            (35, 71, 4, 64),
+            (127, 129, 2, 64),
             (62, 7, 2, 64),
             (127, 5, 1, 64),
             (255, 4, 2, 64),
@@ -983,6 +992,10 @@ mod tests {
         if tokens == 3 {
             // Any contribution from a masked future row poisons the result.
             v[2 * stride..].fill(f32::NAN);
+        } else if tokens == 65 {
+            v[33 * stride] = f32::NAN;
+            v[63 * stride + 3] = f32::NAN;
+            v[64 * stride + 3] = f32::NAN;
         }
         let upload = |v: &[f32]| GraphBuffer::from_values(stream.clone_htod(v).unwrap());
         let inputs = [upload(&q), upload(&k), upload(&v)];
@@ -1039,8 +1052,14 @@ mod tests {
                     .sum::<f32>()
                     / sum;
                 let actual = got[i * width + col];
+                // Flash rounds rotated Q/K, V and softmax weights to half.
+                let tolerance = if tokens >= 64 && width == 64 {
+                    1e-3
+                } else {
+                    1e-5
+                };
                 assert!(
-                    (actual - expected).abs() < 1e-5 || (actual.is_nan() && expected.is_nan()),
+                    (actual - expected).abs() < tolerance || (actual.is_nan() && expected.is_nan()),
                     "prefix {old} tokens {tokens} width {width} query {i} col {col}: {actual} vs {expected}"
                 );
             }
