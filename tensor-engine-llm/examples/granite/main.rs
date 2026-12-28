@@ -35,15 +35,20 @@ fn benchmark(
     }
     let metadata = fs::read_to_string(format!("{directory}/model.txt"))?;
     let model = Granite::read(&metadata, std::io::stdin().lock())?;
-    let mut cpu = model.session();
-    replay(repeats, prompt, &tokens, |reset, batch| {
-        if reset {
-            cpu = model.session();
-        }
-        let start = Instant::now();
-        let id = cpu.step(batch)?;
-        Ok((start.elapsed().as_nanos(), id, 0))
-    })?;
+    let cuda_only = cfg!(all(target_os = "linux", feature = "cuda"))
+        && std::env::var_os("GRANITE_CUDA_ONLY").is_some()
+        && std::env::var_os("GRANITE_CUDA_MIB").is_some();
+    if !cuda_only {
+        let mut cpu = model.session();
+        replay(repeats, prompt, &tokens, |reset, batch| {
+            if reset {
+                cpu = model.session();
+            }
+            let start = Instant::now();
+            let id = cpu.step(batch)?;
+            Ok((start.elapsed().as_nanos(), id, 0))
+        })?;
+    }
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     if let Ok(budgets) = std::env::var("GRANITE_CUDA_MIB") {
         let mut device = tensor_engine_cuda::Device::new()?;
@@ -66,6 +71,9 @@ fn benchmark(
         }
         if let Some(path) = std::env::var_os("GRANITE_PROFILE") {
             let file = fs::File::create_new(path)?;
+            if !cuda_only {
+                sizes.insert(0, 0);
+            }
             profile::write(file, &model, &mut device, &sizes, prompt, &tokens)?;
         }
     }

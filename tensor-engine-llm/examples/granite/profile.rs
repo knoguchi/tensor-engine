@@ -50,7 +50,7 @@ pub fn write(
         out,
         "budget_bytes,phase,node,op,device,calls,elapsed_ns,h2d_bytes,d2h_bytes"
     )?;
-    for &budget in std::iter::once(&0).chain(budgets) {
+    for &budget in budgets {
         let mut session = model.cuda_session(gpu)?;
         session.step(&tokens[..prompt], budget)?;
         session.reset();

@@ -183,6 +183,12 @@ enum Kernel {
         indices: ValueId,
         broadcast: bool,
     },
+    ExpertResidual {
+        residual: ValueId,
+        down: ValueId,
+        shares: ValueId,
+        factor: f32,
+    },
     Residual(ValueId, ValueId, f32),
 }
 
@@ -332,8 +338,14 @@ impl Builder<'_> {
         Ok(product)
     }
 
-    /// Mixture of experts. `x` is [tokens, embedding].
-    fn experts(&mut self, layer: usize, x: ValueId) -> Result<ValueId> {
+    /// Mixture of experts and the skip connection around the feed-forward block.
+    fn experts(
+        &mut self,
+        layer: usize,
+        x: ValueId,
+        residual: ValueId,
+        factor: f64,
+    ) -> Result<ValueId> {
         let used = self.model.size("experts_used");
         let name = |kind| format!("blk.{layer}.ffn_{kind}.weight");
 
@@ -357,7 +369,19 @@ impl Builder<'_> {
         let g = &mut self.graph;
         let weighted = g.binary(Mul, down, shares)?;
         let sum = g.reduce_sum(weighted, 1)?;
-        g.reshape(sum, [Dim::Same(0), Dim::Infer])
+        let sum = g.reshape(sum, [Dim::Same(0), Dim::Infer])?;
+        let scaled = scale(g, sum, factor)?;
+        let result = g.binary(Add, residual, scaled)?;
+        self.kernels.push((
+            result,
+            Kernel::ExpertResidual {
+                residual,
+                down,
+                shares,
+                factor: factor as f32,
+            },
+        ));
+        Ok(result)
     }
 }
 
@@ -437,8 +461,7 @@ fn build(model: &Model, incremental: bool, kernels: &mut Vec<(ValueId, Kernel)>)
         let (h, new) = b.attention(layer, h, old, mask, &angles)?;
         x = b.residual(x, h, residual_scale)?;
         let h = b.rms_norm(x, &format!("blk.{layer}.ffn_norm.weight"))?;
-        let h = b.experts(layer, h)?;
-        x = b.residual(x, h, residual_scale)?;
+        x = b.experts(layer, h, x, residual_scale)?;
         for part in [new.0, new.1] {
             if incremental {
                 new_parts.push(part);

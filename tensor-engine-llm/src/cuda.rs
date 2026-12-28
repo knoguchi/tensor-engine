@@ -22,6 +22,7 @@ pub(super) struct Kernels<'a> {
     rms: CudaFunction,
     silu: CudaFunction,
     residual: CudaFunction,
+    expert_residual: CudaFunction,
     rope: CudaFunction,
     grouped: CudaFunction,
 }
@@ -45,6 +46,12 @@ impl<'a> Kernels<'a> {
                 Kernel::Expert {
                     x, bank, indices, ..
                 } => ("GroupedExpertGEMM", vec![x, bank, indices]),
+                Kernel::ExpertResidual {
+                    residual,
+                    down,
+                    shares,
+                    ..
+                } => ("ExpertResidual", vec![residual, down, shares]),
                 Kernel::Residual(x, h, _) => ("Residual", vec![x, h]),
                 _ => continue,
             };
@@ -69,6 +76,7 @@ impl<'a> Kernels<'a> {
             operations,
             rms: module.load_function("rms").map_err(error)?,
             silu: module.load_function("silu_mul").map_err(error)?,
+            expert_residual: module.load_function("expert_residual").map_err(error)?,
             residual: module.load_function("residual").map_err(error)?,
             grouped: module.load_function("grouped_expert_gemm").map_err(error)?,
             rope: module.load_function("rope").map_err(error)?,
@@ -87,6 +95,12 @@ impl Fusion<Device> for Kernels<'_> {
             || matches!(kernel,Kernel::Composite(Op::RmsNorm{width,..}) if n as usize/width>i32::MAX as usize)
         {
             return None;
+        }
+        if let Kernel::ExpertResidual { down, .. } = *kernel {
+            let &[_, choices, 1, _] = graph.descriptor(down)?.shape.as_slice() else {
+                return None;
+            };
+            u32::try_from(choices).ok()?;
         }
         if let Kernel::Expert { bank, indices, .. } = *kernel {
             let &[experts, k, cols] = graph.descriptor(bank)?.shape.as_slice() else {
@@ -194,6 +208,39 @@ impl Fusion<Device> for Kernels<'_> {
                     launch.arg(&scale);
                 }
                 // SAFETY: both kernels bound indices by n and only residual takes a scale.
+                unsafe { launch.launch(cfg) }.map_err(error)?;
+            }
+            (Kernel::ExpertResidual { factor, .. }, [residual, down, shares]) => {
+                let &[tokens, width] = op.output.shape.as_slice() else {
+                    return Err(bad());
+                };
+                let &[t, choices, 1, w] = op.operands[1].descriptor.shape.as_slice() else {
+                    return Err(bad());
+                };
+                if t != tokens
+                    || w != width
+                    || width == 0
+                    || choices == 0
+                    || len(residual) != n as usize
+                    || tokens.checked_mul(choices) != Some(len(shares))
+                    || len(shares).checked_mul(width) != Some(len(down))
+                {
+                    return Err(bad());
+                }
+                let width = u32::try_from(width).map_err(|_| bad())?;
+                let choices = u32::try_from(choices).map_err(|_| bad())?;
+                let mut launch = stream.launch_builder(&self.expert_residual);
+                launch
+                    .arg(residual.values())
+                    .arg(down.values())
+                    .arg(shares.values())
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&width)
+                    .arg(&choices)
+                    .arg(&factor);
+                // SAFETY: checked one share per (token, choice) and a full row
+                // of down features for each share. The kernel guards the last tile.
                 unsafe { launch.launch(cfg) }.map_err(error)?;
             }
             (Kernel::Expert { broadcast, .. }, [x, bank, ids]) => {
@@ -318,6 +365,74 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn expert_residual_matches_ordered_f32_reduction() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let mut device = Device::new().unwrap();
+        let kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        let upload = |v: &[f32]| GraphBuffer::from_values(stream.clone_htod(v).unwrap());
+        let (id, scale) = model
+            .kernels
+            .iter()
+            .find_map(|&(id, op)| match op {
+                Kernel::ExpertResidual { factor, .. } => Some((id, factor)),
+                _ => None,
+            })
+            .unwrap();
+        // Cover decode, multiple tokens, a partial block and non-power-of-two routing.
+        for (tokens, choices, width) in [(1, 1, 17), (1, 8, 1024), (5, 3, 257)] {
+            let values = |size: usize, prime: usize| {
+                (0..size)
+                    .map(|i| (i % prime) as f32 / prime as f32 - 0.3)
+                    .collect::<Vec<_>>()
+            };
+            let residual = values(tokens * width, 13);
+            let down = values(tokens * choices * width, 19);
+            let shares: Vec<f32> = (0..tokens * choices)
+                .map(|i| ((i * 7) % 11) as f32 / 11.)
+                .collect();
+            let types = [
+                TensorDescriptor::new(DType::Float32, [tokens, width]),
+                TensorDescriptor::new(DType::Float32, [tokens, choices, 1, width]),
+                TensorDescriptor::new(DType::Float32, [tokens, choices]),
+            ];
+            let operands = types.each_ref().map(|descriptor| Operand {
+                descriptor,
+                offset: 0,
+                is_constant: true,
+            });
+            let op = DeviceOp {
+                id,
+                node: model.session_graph().node(id),
+                operands: &operands,
+                output: &types[0],
+                rows: 1,
+            };
+            let x = upload(&residual);
+            let h = upload(&down);
+            let w = upload(&shares);
+            let result = kernels.compute(&mut device, &op, &[&x, &h, &w]).unwrap();
+            let got = stream.clone_dtoh(result.values()).unwrap();
+            for (i, value) in got.iter().enumerate() {
+                let first = i / width * choices;
+                let mut sum = 0f32;
+                for j in first..first + choices {
+                    sum += shares[j] * down[j * width + i % width];
+                }
+                assert_eq!(*value, residual[i] + scale * sum, "feature {i}");
+            }
+            let short = upload(&shares[..shares.len() - 1]);
+            assert!(
+                kernels
+                    .compute(&mut device, &op, &[&x, &h, &short])
+                    .is_err()
+            );
         }
     }
 }

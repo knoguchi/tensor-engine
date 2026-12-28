@@ -131,6 +131,25 @@ Check `OpProfile::fused` for `GroupedExpertGEMM` or inspect the
 [Granite profiles](../benchmarks/granite/README.md#grouped-expert-products).
 A profile entry covers one projection including routing and scatter.
 
+## Expert weighting and residual addition
+
+On CUDA, `Granite::cuda_session` can combine the MoE output in a single
+`ExpertResidual` operation during both prefill and decode. Each thread
+computes one feature for one token. It multiplies each down projection
+by its routing probability, sums in choice order, applies the residual
+scale and adds the input from before feed-forward normalization.
+
+The kernel reads the original choice order produced by either expert
+product path. It needs the residual, down projections, routing weights
+and result on the device. It uses no additional global workspace. With
+resident inputs, only the routing probabilities computed by the CPU
+need uploading. A CPU projection under memory pressure can also require
+uploading the down output. If the full operation cannot fit, the runtime
+uses the portable graph expansion. The C graph keeps its original nodes.
+
+See the [transfer and timing comparison](../benchmarks/granite/README.md#expert-weighting-and-residual-addition)
+for the effect on a full Granite sequence.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

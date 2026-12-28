@@ -108,3 +108,19 @@ extern "C" __global__ void grouped_expert_gemm(
         }
     }
 }
+
+// One thread owns one output feature. Consecutive lanes read adjacent
+// features of the same choice. Preserve the portable graph's F32 order.
+extern "C" __global__ void expert_residual(
+    const float *residual, const float *down, const float *shares,
+    float *out, unsigned count, unsigned width, unsigned choices, float scale)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const size_t first = (size_t)(i / width) * choices;
+    const unsigned col = i % width;
+    float sum = 0.f;
+    for (unsigned j = 0; j < choices; ++j)
+        sum += down[(first + j) * width + col] * shares[first + j];
+    out[i] = residual[i] + scale * sum;
+}
