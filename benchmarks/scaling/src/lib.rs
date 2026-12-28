@@ -1,4 +1,9 @@
 //! Shared parts of the scaling benchmarks.
+//!
+//! Run a program from `benchmarks/scaling` on Linux with
+//! `cargo run --release --bin c_api`. `gpu_export` also needs `--features cuda`
+//! and nvcc. The threads are pinned to the CPUs of an i7-14700KF. List those of
+//! another machine in `CPUS`, for example `CPUS=0,1,2,3`.
 
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
