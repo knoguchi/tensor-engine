@@ -455,3 +455,46 @@ It copies the controls into the report and records their source in
 Use a clean full report as the source to avoid chaining copied results.
 Omit `--reuse-reference` to refresh the controls when the workload or
 reference implementation changes.
+
+## Resident KV and CUDA attention
+
+We measured only [PR 12](../performance/history/granite-after-attention.json.gz)
+(`330db32`) on black with an RTX 4070 Ti SUPER, Core i7-14700KF and
+6 GiB Tensor Engine budget. We compared the [PR 11 report](../performance/history/granite-after-expert-residual.json.gz)
+(`2d1c538`) and [saved controls](../performance/history/granite-after-grouped.json.gz)
+(`2220f95`). Each rate is the median of five passes after one warmup
+with the same 128 prompt and 128 continuation tokens. llama.cpp
+`d3178706c` offloaded 25/25 layers with F32 KV and flash attention
+disabled. F32 uses expanded weights. Q8_0 keeps the original quantization.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Tensor Engine PR 11 F32 (saved) | 1515.40 | 84.92 |
+| Tensor Engine PR 12 F32 | 3473.71 | 134.50 |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
+
+Prefill improved by 129.2% and decode by 58.4% over PR 11. Decode p95
+fell from 12.81 to 7.59 ms. All 129 top-1 predictions matched PR 11,
+CPU and llama.cpp F32. The saved Q8_0 run differed in two positions.
+These comparisons span separate runs on the same machine.
+
+The [resident cache](../../tensor-engine-llm/README.md#resident-kv-and-cuda-attention)
+uses 12 MiB at 128 tokens and 24 MiB at 256. The first decode step
+copies the prompt prefix once on the GPU when capacity doubles.
+The [PR 11 profile](../performance/history/granite-after-expert-residual.csv.gz)
+and [PR 12 profile](../performance/history/granite-after-attention.csv.gz)
+count runtime transfers over separate warm passes. They exclude cache
+management outside graph execution and device-to-device copies.
+
+| Phase | Host to device, MiB (PR 11 → PR 12) | Device to host, MiB (PR 11 → PR 12) |
+| --- | ---: | ---: |
+| Prefill | 54.79 → 0.72 | 67.06 → 1.06 |
+| Decode | 67.41 → 1.22 | 102.97 → 24.88 |
+
+`CudaAttention` ran 24 times in prefill (1.327 ms) and 3072 times in
+decode (98.842 ms), with no downloads attributed to those calls.
+The largest remaining costs were grouped expert products in prefill
+(72.1% of profiled time) and selected expert products plus dense GEMV
+in decode (44.5% and 26.2%). CPU top-k selection accounted for 24.38 MiB
+of decode downloads.

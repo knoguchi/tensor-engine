@@ -9,7 +9,7 @@ embeddings and grouped-query attention into the existing F32 graph language.
 The output of `Granite::graph` can be serialized and loaded through the C ABI.
 That graph retains the original full-cache input and output for C callers.
 
-Rust sessions use `Granite::session_graph`. Each layer stores keys and
+CPU and generic device sessions use `Granite::session_graph`. Each layer stores keys and
 values separately in token order on the host. A step returns just the
 new slices with shape `[new tokens, KV heads, head width]`. After all
 outputs succeed, the session appends those slices to growable buffers.
@@ -97,7 +97,7 @@ between calls. A failed step preserves sequence state but may clear
 the device cache.
 
 CUDA handles supported dense operations and selected expert products.
-Budget for the full bank of weights for each expert projection. Reductions,
+Budget for the full bank of weights for each expert projection. Standalone reductions,
 softmax and other unsupported steps run on the CPU.
 Multi-token steps can stream banks through the cache. Single-token steps
 prioritize dense weights, then assign complete gate, up and down groups in
@@ -108,6 +108,28 @@ per-node times, transfer counts and placement. Look up IDs in
 `session_graph()` and use `OpProfile::fused` for the replacement name.
 The [CUDA comparison](../benchmarks/granite/README.md#granite-fusion-and-kv-updates)
 measures this mixed execution path.
+
+## Resident KV and CUDA attention
+
+On Linux, `cuda_session` reserves F32 KV storage before placing weights.
+Use `kv_bytes()` for the allocated capacity and `cached_bytes()` for
+weights. Each token needs two vectors per layer and KV head. Capacity
+grows to a power of two when the budget permits. Growth copies the
+committed prefix on the device or stages it through host memory if the
+two allocations cannot coexist.
+
+Each layer rotates and appends new keys and stores new values. The
+`CudaAttention` profile entry covers that launch and a second launch
+that rotates queries, reads the visible prefix and combines 256-key
+tiles with online softmax. Query heads share KV heads. The session
+advances the sequence only after every layer succeeds. It returns
+only the prediction and skips the host mask and KV outputs.
+
+If the cache and attention operands cannot fit together, the session
+copies the committed prefix to the host and uses the ordinary session
+graph. A larger budget can move that prefix back on the next step.
+Head widths above 256 use the host cache. `reset()` releases KV storage
+and keeps cached weights. See the [Granite results](../benchmarks/granite/README.md#resident-kv-and-cuda-attention).
 
 ## Grouped expert products
 

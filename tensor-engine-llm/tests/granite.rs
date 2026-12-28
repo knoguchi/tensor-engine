@@ -159,9 +159,11 @@ fn fused_session_switches_budgets_and_preserves_history() {
             session.step(tokens, budget).unwrap(),
             cpu.step(tokens).unwrap()
         );
+        assert_eq!(session.kv_bytes() > 0, budget >= 1400);
+        assert!(session.cached_bytes() + session.kv_bytes() <= budget);
         for (name, count) in [
             ("RmsNorm", 5),
-            ("RoPE", 4),
+            ("CudaAttention", 2),
             ("SiluMul", 2),
             ("Residual", 2),
             ("ExpertResidual", 2),
@@ -182,7 +184,24 @@ fn fused_session_switches_budgets_and_preserves_history() {
     assert!(session.step(&[8], 4096).is_err());
     assert_eq!(session.tokens(), old);
     assert_eq!(session.step(&[1], 4096).unwrap(), cpu.step(&[1]).unwrap());
+    // Cross a capacity boundary on the device, then spill and restore.
+    for budget in [65536, 0, 65536] {
+        let tokens = [1, 3, 0, 2, 6, 4, 7];
+        assert_eq!(
+            session.step(&tokens, budget).unwrap(),
+            cpu.step(&tokens).unwrap()
+        );
+        assert_eq!(
+            session.kv_bytes(),
+            if budget == 0 {
+                0
+            } else {
+                session.tokens().next_power_of_two() * 32
+            }
+        );
+    }
     session.reset();
+    assert_eq!(session.kv_bytes(), 0);
     assert_eq!(session.step(&[0, 2, 6], 4096).unwrap(), 3);
 }
 

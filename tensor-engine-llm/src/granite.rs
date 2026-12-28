@@ -24,6 +24,8 @@ pub struct Granite {
     graph: Graph,
     execution: Graph,
     #[cfg(all(target_os = "linux", feature = "cuda"))]
+    resident: Graph,
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
     kernels: Vec<(ValueId, Kernel)>,
 }
 
@@ -32,10 +34,12 @@ impl Granite {
     /// produced by the Granite exporter.
     pub fn read(metadata: &str, weights: impl Read) -> Result<Self, Box<dyn Error>> {
         let model = Model::read(metadata, weights)?;
-        let graph = build(&model, false, &mut Vec::new())?;
+        let graph = build(&model, Output::Full, &mut Vec::new())?;
         let mut kernels = Vec::new();
-        let execution = build(&model, true, &mut kernels)?;
+        let execution = build(&model, Output::Delta, &mut kernels)?;
         Ok(Self {
+            #[cfg(all(target_os = "linux", feature = "cuda"))]
+            resident: build(&model, Output::Resident, &mut Vec::new())?,
             model,
             graph,
             execution,
@@ -55,6 +59,8 @@ impl Granite {
         DeviceGranite {
             sequence: self.session(),
             placement: None,
+            #[cfg(all(target_os = "linux", feature = "cuda"))]
+            kv: None,
             device: DeviceSession::new(device),
             // This private session never changes models. A slot identifies
             // immutable contents for its full lifetime. Dynamic inputs follow
@@ -73,6 +79,7 @@ impl Granite {
     ) -> Result<DeviceGranite<'a, tensor_engine_cuda::Device>> {
         let fusion = cuda::Kernels::new(self, device)?;
         let mut session = self.device_session(device);
+        session.kv = Some(fusion.kv.clone());
         session.device.set_fusion(fusion);
         Ok(session)
     }
@@ -101,7 +108,13 @@ impl Session<'_> {
     /// Append a nonempty prompt or continuation and predict the next token.
     /// A failed step leaves the previous cache intact.
     pub fn step(&mut self, tokens: &[u32]) -> Result<u32> {
-        step(self.granite, tokens, &mut self.cache, execute)
+        step(
+            &self.granite.model,
+            &self.granite.execution,
+            tokens,
+            &mut self.cache,
+            execute,
+        )
     }
 
     /// Number of tokens processed by successful steps.
@@ -114,6 +127,8 @@ impl Session<'_> {
 pub struct DeviceGranite<'a, D: Device> {
     sequence: Session<'a>,
     placement: Option<(usize, bool)>,
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    kv: Option<kv::Kv>,
     device: DeviceSession<'a, D>,
     keys: Vec<Option<[u8; 16]>>,
 }
@@ -121,6 +136,27 @@ pub struct DeviceGranite<'a, D: Device> {
 impl<D: Device> DeviceGranite<'_, D> {
     /// Run one step with the given byte budget. Zero selects CPU execution.
     pub fn step(&mut self, tokens: &[u32], budget: usize) -> Result<u32> {
+        let granite = self.sequence.granite;
+        let graph = &granite.execution;
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        let (graph, budget) = if let Some(kv) = &self.kv
+            && !tokens.is_empty()
+        {
+            let reserved = kv.prepare(
+                &mut self.sequence.cache,
+                tokens.len(),
+                budget,
+                self.device.cached_bytes(),
+                || self.device.clear(),
+            )?;
+            if reserved > 0 {
+                (&granite.resident, budget - reserved)
+            } else {
+                (graph, budget)
+            }
+        } else {
+            (graph, budget)
+        };
         // Prefill can amortize a whole matrix upload across many tokens.
         // On decode, avoid rotating the entire expert set through a small cache.
         let decode = tokens.len() == 1;
@@ -135,12 +171,18 @@ impl<D: Device> DeviceGranite<'_, D> {
             self.placement = Some((budget, decode));
         }
         step(
-            self.sequence.granite,
+            &granite.model,
+            graph,
             tokens,
             &mut self.sequence.cache,
             |graph, inputs, outputs| {
                 self.device
-                    .execute(graph, inputs, &self.keys, outputs, budget)
+                    .execute(graph, inputs, &self.keys, outputs, budget)?;
+                #[cfg(all(target_os = "linux", feature = "cuda"))]
+                if let Some(kv) = &self.kv {
+                    kv.verify()?;
+                }
+                Ok(())
             },
         )
     }
@@ -148,6 +190,10 @@ impl<D: Device> DeviceGranite<'_, D> {
     /// Forget the sequence while keeping the weight cache.
     pub fn reset(&mut self) {
         self.sequence.cache = Cache::default();
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        if let Some(kv) = &self.kv {
+            kv.reset();
+        }
     }
 
     pub fn tokens(&self) -> usize {
@@ -163,6 +209,15 @@ impl<D: Device> DeviceGranite<'_, D> {
         self.device.profile()
     }
 
+    /// Allocated device KV capacity in bytes, separate from cached weights.
+    pub fn kv_bytes(&self) -> usize {
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        if let Some(kv) = &self.kv {
+            return kv.bytes();
+        }
+        0
+    }
+
     /// Logical bytes of weights held between steps.
     pub fn cached_bytes(&self) -> usize {
         self.device.cached_bytes()
@@ -172,11 +227,18 @@ impl<D: Device> DeviceGranite<'_, D> {
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 #[path = "cuda.rs"]
 mod cuda;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[path = "kv.rs"]
+mod kv;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
 enum Kernel {
     Composite(Op),
+    Attention {
+        layer: usize,
+        inputs: [ValueId; 5],
+    },
     Expert {
         x: ValueId,
         bank: ValueId,
@@ -254,6 +316,7 @@ impl Builder<'_> {
 
         // [kv_heads, groups, tokens, head]
         let q = self.graph.matmul(x, self.weight(&name("q")))?;
+        let query = q;
         let q = self.graph.reshape(
             q,
             [
@@ -267,18 +330,20 @@ impl Builder<'_> {
         let q = self.rope(q, 4, angles)?;
 
         // [kv_heads, tokens, head]
-        let mut split_heads = |kind| {
-            let x = self.graph.matmul(x, self.weight(&name(kind)))?;
-            let x = self
-                .graph
-                .reshape(x, [Dim::Same(0), Dim::Fixed(kv_heads), Dim::Infer])?;
-            if self.incremental && kind == "v" {
-                Ok(x)
-            } else {
-                self.graph.transpose(x, [1, 0, 2])
-            }
+        let key = self.graph.matmul(x, self.weight(&name("k")))?;
+        let k = self
+            .graph
+            .reshape(key, [Dim::Same(0), Dim::Fixed(kv_heads), Dim::Infer])?;
+        let k = self.graph.transpose(k, [1, 0, 2])?;
+        let value = self.graph.matmul(x, self.weight(&name("v")))?;
+        let v = self
+            .graph
+            .reshape(value, [Dim::Same(0), Dim::Fixed(kv_heads), Dim::Infer])?;
+        let v = if self.incremental {
+            v
+        } else {
+            self.graph.transpose(v, [1, 0, 2])?
         };
-        let (k, v) = (split_heads("k")?, split_heads("v")?);
         let k = self.rope(k, 3, angles)?;
         let g = &mut self.graph;
         let scale = self.model.parameter("attention_scale");
@@ -311,6 +376,13 @@ impl Builder<'_> {
             )
         };
         let mixed = g.transpose(mixed, [2, 0, 1, 3])?;
+        self.kernels.push((
+            mixed,
+            Kernel::Attention {
+                layer,
+                inputs: [query, key, value, angles.cos, angles.sin],
+            },
+        ));
         let mixed = g.reshape(mixed, [Dim::Same(0), Dim::Infer])?;
         let result = g.matmul(mixed, self.weights[name("output").as_str()])?;
         Ok((result, new))
@@ -391,13 +463,23 @@ struct Angles {
     minus_sin: ValueId,
 }
 
+// Resident and delta graphs keep identical node IDs for profiling and fusion.
+// Only the resident session owns its KV updates outside the graph outputs.
+#[derive(PartialEq)]
+enum Output {
+    Full,
+    Delta,
+    Resident,
+}
+
 /// Inputs: the weights in file order, tokens [n], cos and sin [n, head / 2,
 /// 1], mask [n, all tokens], position of the last token [1], and the cache
 /// [2 * layers, kv_heads, old tokens, head], with the keys and the values of
 /// every layer in turn.
 ///
 /// Outputs: the next token [1, 1], and the cache for all tokens.
-fn build(model: &Model, incremental: bool, kernels: &mut Vec<(ValueId, Kernel)>) -> Result<Graph> {
+fn build(model: &Model, output: Output, kernels: &mut Vec<(ValueId, Kernel)>) -> Result<Graph> {
+    let incremental = output != Output::Full;
     let mut graph = GraphBuilder::new();
     let weights = model
         .weights
@@ -477,6 +559,9 @@ fn build(model: &Model, incremental: bool, kernels: &mut Vec<(ValueId, Kernel)>)
     let logits = b.graph.matmul(x, embeddings)?;
     let next = b.graph.top_k_indices(logits, 1)?;
 
+    if output == Output::Resident {
+        return b.graph.finish([next]);
+    }
     if incremental {
         new_parts.insert(0, next);
         return b.graph.finish(new_parts);
@@ -502,7 +587,8 @@ struct Cache {
 }
 
 fn step(
-    granite: &Granite,
+    model: &Model,
+    graph: &Graph,
     tokens: &[u32],
     cache: &mut Cache,
     run: impl FnOnce(
@@ -517,11 +603,7 @@ fn step(
             "empty token sequence",
         ));
     }
-    let Granite {
-        model,
-        execution: graph,
-        ..
-    } = granite;
+    let resident = graph.outputs().len() == 1;
     let kv_heads = model.size("kv_heads");
     let head = model.size("embedding") / model.size("heads");
     let (n, old) = (tokens.len(), cache.tokens);
@@ -535,8 +617,14 @@ fn step(
         .collect();
     let cos: Vec<_> = angles.iter().map(|angle| angle.cos() as f32).collect();
     let sin: Vec<_> = angles.iter().map(|angle| angle.sin() as f32).collect();
-    let mask: Vec<_> = (old..all)
-        .flat_map(|to| (0..all).map(move |from| if from <= to { 0.0 } else { f32::NEG_INFINITY }))
+    // The resident kernel reads the prefix from the device and enforces
+    // causality itself. Bind empty prefix views and a broadcast mask so
+    // graph resolution needs no host history or quadratic mask allocation.
+    let (mask_rows, mask_cols) = if resident { (1, 1) } else { (n, all) };
+    let mask: Vec<_> = (old..old + mask_rows)
+        .flat_map(|to| {
+            (0..mask_cols).map(move |from| if from <= to { 0.0 } else { f32::NEG_INFINITY })
+        })
         .collect();
     let last = [n as u32 - 1];
 
@@ -567,13 +655,18 @@ fn step(
             DType::Float32,
             BufferView::from_slice(&sin),
         ),
-        input(&[n, all], DType::Float32, BufferView::from_slice(&mask)),
+        input(
+            &[mask_rows, mask_cols],
+            DType::Float32,
+            BufferView::from_slice(&mask),
+        ),
         input(&[1], DType::UInt32, BufferView::from_slice(&last)),
     ]);
     cache.parts.resize_with(2 * model.size("layers"), Vec::new);
+    let prefix = if resident { 0 } else { old };
     for part in &cache.parts {
         inputs.push(input(
-            &[old, kv_heads, head],
+            &[prefix, kv_heads, head],
             DType::Float32,
             BufferView::from_slice(part),
         ));
@@ -584,7 +677,9 @@ fn step(
         .collect();
     let resolved = graph.resolve(&types)?;
     let mut next = [0u32];
-    let mut delta = vec![vec![0f32; n * kv_heads * head]; cache.parts.len()];
+    let mut delta: Vec<_> = (1..graph.outputs().len())
+        .map(|_| vec![0f32; n * kv_heads * head])
+        .collect();
     let mut outputs: Vec<_> = std::iter::once(MutableBufferView::from_slice(&mut next))
         .chain(
             delta
