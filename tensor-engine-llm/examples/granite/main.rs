@@ -46,7 +46,7 @@ fn benchmark(
             }
             let start = Instant::now();
             let id = cpu.step(batch)?;
-            Ok((start.elapsed().as_nanos(), id, 0))
+            Ok((start.elapsed().as_nanos(), id, 0, (0, 0)))
         })?;
     }
     #[cfg(all(target_os = "linux", feature = "cuda"))]
@@ -64,9 +64,17 @@ fn benchmark(
                 if reset {
                     session.reset();
                 }
+                let before = session.graph_counts();
                 let start = Instant::now();
                 let id = session.step(batch, budget)?;
-                Ok((start.elapsed().as_nanos(), id, session.cached_bytes()))
+                let ns = start.elapsed().as_nanos();
+                let after = session.graph_counts();
+                Ok((
+                    ns,
+                    id,
+                    session.cached_bytes(),
+                    (after.0 - before.0, after.1 - before.1),
+                ))
             })?;
         }
         if let Some(path) = std::env::var_os("GRANITE_PROFILE") {
@@ -80,11 +88,13 @@ fn benchmark(
     Ok(())
 }
 
+type Sample = (u128, u32, usize, (usize, usize));
+
 fn replay(
     repeats: usize,
     prompt: usize,
     tokens: &[u32],
-    mut step: impl FnMut(bool, &[u32]) -> Result<(u128, u32, usize), Box<dyn Error>>,
+    mut step: impl FnMut(bool, &[u32]) -> Result<Sample, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     for run in 0..=repeats {
         let mut samples = Vec::new();
@@ -92,12 +102,11 @@ fn replay(
             .chain(tokens[prompt..].chunks(1))
             .enumerate()
         {
-            let (ns, next, cached) = step(i == 0, batch)?;
-            samples.push((ns, next, cached));
+            samples.push(step(i == 0, batch)?);
         }
         if run != 0 {
-            for (ns, id, cached) in samples {
-                println!("{ns} {id} {cached}");
+            for (ns, id, cached, (captures, launches)) in samples {
+                println!("{ns} {id} {cached} {captures} {launches}");
             }
         }
     }

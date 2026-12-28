@@ -203,6 +203,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.device
     }
 
+    /// Borrow an immutable cached graph input by slot. The next execution
+    /// or placement change may evict it or replace its storage.
+    pub fn cached_input(&self, slot: usize) -> Option<&D::Buffer> {
+        self.weights.get(&slot).map(|w| &w.buffer)
+    }
+
     /// Logical bytes held between calls.
     pub fn cached_bytes(&self) -> usize {
         self.cached_bytes

@@ -11,6 +11,7 @@ pub(super) struct Kv {
     pub kv_heads: usize,
     pub width: usize,
     pub scale: f32,
+    pub base: f64,
     layers: usize,
     stream: Arc<CudaStream>,
     pub state: Rc<RefCell<Storage>>,
@@ -20,6 +21,7 @@ pub(super) struct Kv {
 pub(super) struct Storage {
     // [layer, key/value, capacity, kv_heads, width]
     pub data: Option<CudaSlice<f32>>,
+    pub table: Option<CudaSlice<f32>>,
     pub capacity: usize,
     pub old: usize,
     pub written: usize,
@@ -33,10 +35,15 @@ impl Kv {
             kv_heads: model.size("kv_heads"),
             width: model.size("embedding") / heads,
             layers: model.size("layers"),
+            base: model.parameter("rope_base"),
             scale: model.parameter("attention_scale") as f32,
             stream,
             state: Default::default(),
         }
+    }
+
+    pub fn table_bytes(&self, tokens: usize) -> usize {
+        (1 + self.width * tokens) * 4
     }
 
     pub fn bytes(&self) -> usize {
@@ -102,7 +109,8 @@ impl Kv {
         let embedding = self.heads * self.width;
         let work = n
             .saturating_mul(2 * embedding + 2 * stride + self.width)
-            .saturating_mul(4);
+            .saturating_mul(4)
+            .saturating_add(4);
         let limit = budget.saturating_sub(work) / bytes_per_token;
         if total > limit
             || self.width > 256
@@ -135,7 +143,9 @@ impl Kv {
             let mut state = self.state.borrow_mut();
             let len = cache.tokens * stride;
             if len > 0 {
-                for (i, part) in cache.parts.iter().enumerate() {
+                // Captured steps do not bind host input placeholders, so
+                // cache.parts can be empty during device-to-device growth.
+                for i in 0..2 * self.layers {
                     let start = i * capacity * stride;
                     let mut dst = data.slice_mut(start..start + len);
                     if let Some(old) = &state.data {
@@ -144,6 +154,14 @@ impl Kv {
                             .memcpy_dtod(&old.slice(from..from + len), &mut dst)
                             .map_err(error)?;
                     } else {
+                        let part =
+                            cache
+                                .parts
+                                .get(i)
+                                .filter(|v| v.len() == len)
+                                .ok_or_else(|| {
+                                    TensorError::new(ErrorCode::Internal, "missing host KV prefix")
+                                })?;
                         self.stream.memcpy_htod(part, &mut dst).map_err(error)?;
                     }
                 }

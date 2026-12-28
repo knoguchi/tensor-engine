@@ -162,6 +162,7 @@ fn fused_session_switches_budgets_and_preserves_history() {
         assert_eq!(session.kv_bytes() > 0, budget >= 1400);
         assert!(session.cached_bytes() + session.kv_bytes() <= budget);
         for (name, count) in [
+            ("Embedding", 1),
             ("RmsNorm", 5),
             ("CudaAttention", 2),
             ("RouteTopK", 2),
@@ -257,12 +258,17 @@ fn aligned_decode_selects_all_three_projections_per_layer() {
         for (tokens, budget, expected) in [
             (&[1, 3][..], 1 << 20, 0),
             (&[2], 1 << 20, 2),
+            (&[5], 1 << 20, 2),
+            (&[3], 1 << 20, 2),
+            (&[7], 1 << 20, 2),
             (&[4], 0, 0),
             (&[1], 1 << 20, 2),
         ] {
             assert_eq!(
                 session.step(tokens, budget).unwrap(),
-                cpu.step(tokens).unwrap()
+                cpu.step(tokens).unwrap(),
+                "profile={profile} tokens={tokens:?} counts={:?}",
+                session.graph_counts()
             );
             for name in ["ExpertGateUp", "SelectedMatMul"] {
                 assert_eq!(
@@ -276,7 +282,39 @@ fn aligned_decode_selects_all_three_projections_per_layer() {
                 );
             }
         }
+        assert_eq!(
+            session.graph_counts(),
+            if profile { (0, 0) } else { (2, 4) }
+        );
     }
+    session.reset();
+    let mut cpu = model.session();
+    for (tokens, budget, counts) in [
+        (&[1, 2, 3][..], 1 << 20, (2, 4)),
+        (&[2], 1 << 20, (3, 5)),
+        (&[3], 1 << 20, (4, 6)),
+        (&[0], 2 << 20, (5, 7)),
+        (&[2, 5], 2 << 20, (5, 7)),
+    ] {
+        assert_eq!(
+            session.step(tokens, budget).unwrap(),
+            cpu.step(tokens).unwrap()
+        );
+        assert_eq!(session.graph_counts(), counts);
+        let old = session.tokens();
+        assert!(session.step(&[8], budget).is_err());
+        assert_eq!(session.tokens(), old);
+    }
+    session.set_profiling(true);
+    assert_eq!(
+        session.step(&[6], 1 << 20).unwrap(),
+        cpu.step(&[6]).unwrap()
+    );
+    assert_eq!(session.graph_counts(), (5, 7));
+    assert_eq!(
+        session.profile().iter().map(|e| e.uploaded).sum::<usize>(),
+        4
+    );
 }
 
 #[test]

@@ -16,13 +16,20 @@ pub(super) fn error(e: DriverError) -> TensorError {
     TensorError::new(ErrorCode::Internal, format!("Granite CUDA fusion: {e:?}"))
 }
 
+#[path = "decode.rs"]
+mod decode;
+pub(super) use decode::Decoder;
+
+#[derive(Clone)]
 pub(super) struct Kernels<'a> {
     graph: &'a Graph,
     resident: &'a Graph,
     pub(super) kv: Kv,
+    embed: CudaFunction,
+    rotary: CudaFunction,
     append: CudaFunction,
     attention: CudaFunction,
-    operations: HashMap<ValueId, (Kernel, Replacement)>,
+    operations: Arc<HashMap<ValueId, (Kernel, Replacement)>>,
     rms: CudaFunction,
     silu: CudaFunction,
     residual: CudaFunction,
@@ -49,6 +56,7 @@ impl<'a> Kernels<'a> {
         let mut operations = HashMap::new();
         for &(id, kernel) in &model.kernels {
             let (name, inputs) = match kernel {
+                Kernel::Embedding(w, ids, _) => ("Embedding", vec![w, ids]),
                 Kernel::RouteTopK(logits) => ("RouteTopK", vec![logits]),
                 Kernel::RouteWeights(logits, ids) => ("RouteWeights", vec![logits, ids]),
                 Kernel::LastRow(hidden) => ("LastRow", vec![hidden]),
@@ -87,9 +95,11 @@ impl<'a> Kernels<'a> {
             .map_err(error)?;
         Ok(Self {
             graph,
-            operations,
+            operations: Arc::new(operations),
             resident: &model.resident,
             kv: Kv::new(&model.model, device.graph_stream().clone()),
+            embed: module.load_function("embed").map_err(error)?,
+            rotary: module.load_function("rotary_table").map_err(error)?,
             append: module.load_function("append_kv").map_err(error)?,
             attention: module.load_function("causal_attention").map_err(error)?,
 
@@ -127,6 +137,12 @@ impl Fusion<Device> for Kernels<'_> {
             return None;
         }
         match *kernel {
+            Kernel::Embedding(w, _, _) => {
+                let &[_, vocab] = graph.descriptor(w)?.shape.as_slice() else {
+                    return None;
+                };
+                u32::try_from(vocab).ok()?;
+            }
             Kernel::RouteTopK(logits) | Kernel::RouteWeights(logits, _) => {
                 let &[rows, experts] = graph.descriptor(logits)?.shape.as_slice() else {
                     return None;
@@ -302,7 +318,27 @@ impl Fusion<Device> for Kernels<'_> {
                 // SAFETY: exactly 32 warps share 32 partials and write one ID.
                 unsafe { launch.launch(cfg) }.map_err(error)?;
             }
-            (Kernel::Attention { layer, .. }, [q, k, v, cos, sin]) => {
+            (Kernel::Embedding(_, _, scale), [w, ids]) => {
+                let &[width, vocab] = op.operands[0].descriptor.shape.as_slice() else {
+                    return Err(bad());
+                };
+                if width == 0 || len(w) != width * vocab || len(ids) * width != n as usize {
+                    return Err(bad());
+                }
+                let (width, vocab) = (width as u32, vocab as u32);
+                let mut launch = stream.launch_builder(&self.embed);
+                launch
+                    .arg(w.values())
+                    .arg(ids.values())
+                    .arg(&mut output)
+                    .arg(&n)
+                    .arg(&width)
+                    .arg(&vocab)
+                    .arg(&scale);
+                // SAFETY: step validates all IDs and the kernel checks bounds.
+                unsafe { launch.launch(cfg) }.map_err(error)?;
+            }
+            (Kernel::Attention { layer, .. }, [q, k, v]) => {
                 let kv = &self.kv;
                 let mut state = kv.state.borrow_mut();
                 let width = kv.width;
@@ -318,15 +354,36 @@ impl Fusion<Device> for Kernels<'_> {
                     || len(q) != tokens * embedding
                     || len(k) != tokens * stride
                     || len(v) != len(k)
-                    || len(cos) != tokens * (width / 2)
-                    || len(sin) != len(cos)
                     || width > 256
                     || !width.is_multiple_of(2)
                 {
                     return Err(bad());
                 }
                 let old = state.old as u32;
-                let data = state.data.as_mut().ok_or_else(bad)?;
+                if layer == 0 {
+                    let mut table = stream
+                        .alloc_zeros::<f32>(kv.table_bytes(tokens) / 4)
+                        .map_err(error)?;
+                    let pairs = (tokens * width / 2) as u32;
+                    let half = (width / 2) as u32;
+                    let null = 0u64;
+                    let mut launch = stream.launch_builder(&self.rotary);
+                    launch
+                        .arg(&null)
+                        .arg(&mut table)
+                        .arg(&old)
+                        .arg(&pairs)
+                        .arg(&half)
+                        .arg(&kv.base);
+                    cfg.grid_dim.0 = pairs.div_ceil(256);
+                    // SAFETY: a null step selects the scalar position. The table
+                    // holds the position and two floats for every rotary pair.
+                    unsafe { launch.launch(cfg) }.map_err(error)?;
+                    state.table = Some(table);
+                }
+                let super::kv::Storage { data, table, .. } = &mut *state;
+                let table = table.as_ref().ok_or_else(bad)?;
+                let data = data.as_mut().ok_or_else(bad)?;
                 let mut cache = data
                     .try_slice_mut(offset..offset + 2 * plane)
                     .ok_or_else(bad)?;
@@ -343,11 +400,9 @@ impl Fusion<Device> for Kernels<'_> {
                 append
                     .arg(k.values())
                     .arg(v.values())
-                    .arg(cos.values())
-                    .arg(sin.values())
+                    .arg(table)
                     .arg(&mut cache)
                     .arg(&pairs)
-                    .arg(&old)
                     .arg(&stride)
                     .arg(&width)
                     .arg(&plane);
@@ -359,11 +414,9 @@ impl Fusion<Device> for Kernels<'_> {
                 let cache = cache.as_view();
                 launch
                     .arg(q.values())
-                    .arg(cos.values())
-                    .arg(sin.values())
+                    .arg(table)
                     .arg(&cache)
                     .arg(&mut output)
-                    .arg(&old)
                     .arg(&heads)
                     .arg(&kv_heads)
                     .arg(&width)
@@ -765,13 +818,7 @@ mod tests {
         let mut k = values(tokens * stride, 17);
         let v = values(tokens * stride, 31);
         let upload = |v: &[f32]| GraphBuffer::from_values(stream.clone_htod(v).unwrap());
-        let inputs = [
-            upload(&q),
-            upload(&k),
-            upload(&v),
-            upload(&vec![0.; tokens * width / 2]),
-            upload(&vec![1.; tokens * width / 2]),
-        ];
+        let inputs = [upload(&q), upload(&k), upload(&v)];
         let id = model
             .kernels
             .iter()
@@ -789,16 +836,15 @@ mod tests {
             .unwrap();
         let got = stream.clone_dtoh(result.values()).unwrap();
 
-        // A quarter turn for all new queries and keys. Prefix keys are already rotated.
-        for pair in q
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .chain(k.as_chunks_mut::<2>().0)
-        {
-            let a = pair[0];
-            pair[0] = -pair[1];
-            pair[1] = a;
+        // Reference rotation at absolute positions across a tile boundary.
+        for (data, count) in [(&mut q, heads), (&mut k, groups)] {
+            for (i, pair) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let pos = old + i / (count * width / 2);
+                let power = (i % (width / 2)) as f64 / (width / 2) as f64;
+                let (s, c) = (pos as f64 * kernels.kv.base.powf(-power)).sin_cos();
+                let [a, b] = *pair;
+                *pair = [a * c as f32 - b * s as f32, b * c as f32 + a * s as f32];
+            }
         }
         cache[old * stride..plane].copy_from_slice(&k);
         cache[plane + old * stride..].copy_from_slice(&v);
