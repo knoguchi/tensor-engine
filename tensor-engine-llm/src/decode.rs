@@ -538,39 +538,43 @@ impl<D: Backend> Decoder<'_, D> {
             }
             if rows > 1 {
                 let ops = q8.expect("multi-row Q8");
-                let gate = &mut *hidden;
-                let [up, rest @ ..] = extra else {
-                    unreachable!()
-                };
                 let routes = rows * used;
-                let chunks = routes.div_ceil(1024);
-                let cfg = |cols: u32| {
-                    if quantized.is_some() {
-                        q8::expert_tiles(cols, experts, chunks)
-                    } else {
-                        tile(cols / 64 * 4, experts, chunks)
-                    }
-                };
-                let len = routes * h;
-                let activated = if let Some(q) = quantized {
+                if let Some(q) = quantized {
+                    let chunks = routes.div_ceil(8192);
                     launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
+                    // The normalized input still occupies packed[0]. Write
+                    // Q8_1 GLU blocks into hidden until Down consumes them.
                     launch!(
-                        q.pair,
-                        cfg(h * 2),
+                        q.glu,
+                        q8::expert_tiles(h * 2, experts, chunks),
                         ffn,
                         w("ffn_gate_exps"),
                         w("ffn_up_exps"),
                         &*ids,
-                        &mut *gate,
-                        &mut *up,
+                        &mut *hidden,
                         &routes,
                         &used,
                         &e,
                         &h
                     );
-                    launch!(q.swiglu, flat(len), &*gate, &*up, &mut packed[0], &len, &h);
-                    &packed[0]
+                    launch!(
+                        q.down,
+                        q8::expert_tiles(e, experts, chunks),
+                        &*hidden,
+                        w("ffn_down_exps"),
+                        &*ids,
+                        &mut *down,
+                        &routes,
+                        &1u32,
+                        &h,
+                        &e
+                    );
                 } else {
+                    let cfg = |cols| tile(cols / 64 * 4, experts, routes.div_ceil(1024));
+                    let gate = &mut *hidden;
+                    let [up, activated] = extra else {
+                        unreachable!()
+                    };
                     for (name, out) in [("ffn_gate_exps", &mut *gate), ("ffn_up_exps", &mut *up)] {
                         launch!(
                             ops.matrix,
@@ -585,21 +589,21 @@ impl<D: Backend> Decoder<'_, D> {
                             &h
                         );
                     }
-                    launch!(f.silu, flat(len), &*gate, &*up, &mut rest[0], &len);
-                    &rest[0]
-                };
-                launch!(
-                    ops.matrix,
-                    cfg(e),
-                    activated,
-                    w("ffn_down_exps"),
-                    &*ids,
-                    &mut *down,
-                    &routes,
-                    &1u32,
-                    &h,
-                    &e
-                );
+                    let len = routes * h;
+                    launch!(f.silu, flat(len), &*gate, &*up, &mut *activated, &len);
+                    launch!(
+                        ops.matrix,
+                        cfg(e),
+                        &*activated,
+                        w("ffn_down_exps"),
+                        &*ids,
+                        &mut *down,
+                        &routes,
+                        &1u32,
+                        &h,
+                        &e
+                    );
+                }
             } else {
                 let columns = if q8.is_some() { warps } else { 32 };
                 launch!(

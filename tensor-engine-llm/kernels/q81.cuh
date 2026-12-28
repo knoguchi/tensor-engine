@@ -157,64 +157,18 @@ __device__ __forceinline__ void q81_product(
     const signed char *x, const signed char *w, float *out, const unsigned *rows,
     unsigned first, unsigned count, unsigned col, unsigned divisor,
     unsigned k, unsigned n, unsigned expert, unsigned experts) {
-    // Constant inner dimensions let NVCC schedule loads and MMA across
-    // successive scale groups in common 16 x 64 expert tiles.
-    if (strips == 8 && k == 1024)
-        q81_tile<strips,4>(x,w,out,rows,first,count,col,divisor,1024,n,expert,experts);
-    else if (k%128 == 0)
+    if (k%128 == 0)
         q81_tile<strips,4>(x,w,out,rows,first,count,col,divisor,k,n,expert,experts);
     else
         q81_tile<strips,1>(x,w,out,rows,first,count,col,divisor,k,n,expert,experts);
-}
-
-// Like ggml CUDA's mmid, build a compact per-expert row list and a
-// bounded set of tile descriptors. Gate, up and down share this map.
-// Each 1024-route chunk has 32 full tiles plus one seam per expert.
-struct Q81Tile {
-    unsigned expert, count, rows[32];
-};
-static_assert(sizeof(Q81Tile) == 34*sizeof(unsigned));
-
-extern "C" __global__ void q81_routes(unsigned *ids, unsigned pairs) {
-    const unsigned expert = blockIdx.y;
-    const unsigned tid = threadIdx.y*32 + threadIdx.x;
-    const unsigned base = blockIdx.z*1024;
-    __shared__ unsigned rows[1024], masks[32], prefix[4];
-    unsigned lower = 0;
-    for (unsigned i = base+tid; i < min(pairs,base+1024); i += 128)
-        lower += ids[i] < expert;
-    #pragma unroll
-    for (int d = 16; d; d >>= 1) lower += __shfl_down_sync(0xffffffff,lower,d);
-    if (!threadIdx.x) prefix[threadIdx.y] = lower;
-    __syncthreads();
-    lower = prefix[0]+prefix[1]+prefix[2]+prefix[3];
-    const unsigned count = route_rows(reinterpret_cast<const float *>(ids),pairs,rows,masks);
-    Q81Tile *tiles = reinterpret_cast<Q81Tile *>(ids+pairs) + blockIdx.z*(32+gridDim.y);
-    const unsigned start = lower/32 + expert;
-    // Adjacent experts own disjoint ranges. Clear unused slots on every layer.
-    const unsigned end = expert+1 == gridDim.y ? 32+gridDim.y : (lower+count)/32+expert+1;
-    if (start+tid < end) {
-        tiles[start+tid].expert = expert;
-        tiles[start+tid].count = min(32u, count-min(count,tid*32));
-    }
-    for (unsigned i = tid; i < count; i += 128)
-        tiles[start+i/32].rows[i%32] = rows[i];
 }
 
 extern "C" __global__ void q81_matrix(const signed char *x, const signed char *w,
                                       const unsigned *ids, float *out, unsigned pairs,
                                       unsigned divisor, unsigned k, unsigned n) {
     const unsigned warp = threadIdx.y;
-    if (!ids) {
-        q81_product<2>(x,w,out,nullptr,blockIdx.z*32 + warp/2*16,pairs,
-                       blockIdx.x*32 + warp%2*16,1,k,n,0,1);
-        return;
-    }
-    const Q81Tile &tile = reinterpret_cast<const Q81Tile *>(ids+pairs)[blockIdx.z*gridDim.y+blockIdx.y];
-    const unsigned first = blockIdx.x%2*16;
-    if (first < tile.count)
-        q81_product<8>(x,w,out,tile.rows,first,tile.count,blockIdx.x/2*64,
-                       divisor,k,n,tile.expert,gridDim.y-32);
+    q81_product<2>(x,w,out,nullptr,blockIdx.z*32 + warp/2*16,pairs,
+                   blockIdx.x*32 + warp%2*16,1,k,n,0,1);
 }
 
 // Decode's small K and V projections share the Q launch and input row.
@@ -228,16 +182,4 @@ extern "C" __global__ void q81_qkv(const signed char *x, const signed char *wq,
     float *out = query ? q : key ? k : v;
     const float value = q81_dot(x,w,(size_t)(query ? e : stride)*e,(size_t)col*e,e);
     if (!threadIdx.x) out[col] = value;
-}
-
-// Schedule gate and up tiles together, keeping each warp on one bank.
-extern "C" __global__ void q81_expert_pair(const signed char *x, const signed char *gate,
-    const signed char *up, const unsigned *ids, float *g, float *u, unsigned pairs,
-    unsigned divisor, unsigned k, unsigned n) {
-    const Q81Tile &tile = reinterpret_cast<const Q81Tile *>(ids+pairs)[blockIdx.z*gridDim.y+blockIdx.y];
-    const unsigned first = blockIdx.x%2*16;
-    const bool second = (blockIdx.x/2)%2;
-    if (first < tile.count)
-        q81_product<8>(x,second ? up : gate,second ? u : g,tile.rows,first,tile.count,
-                       blockIdx.x/4*64,divisor,k,n,tile.expert,gridDim.y-32);
 }
