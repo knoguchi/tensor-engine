@@ -30,6 +30,7 @@ pub(super) struct Kernels<'a> {
     rope: CudaFunction,
     grouped: CudaFunction,
     selected: CudaFunction,
+    gate_up: CudaFunction,
 }
 
 impl<'a> Kernels<'a> {
@@ -89,6 +90,7 @@ impl<'a> Kernels<'a> {
             silu: module.load_function("silu_mul").map_err(error)?,
             expert_residual: module.load_function("expert_residual").map_err(error)?,
             residual: module.load_function("residual").map_err(error)?,
+            gate_up: module.load_function("expert_gate_up").map_err(error)?,
             selected: module
                 .load_function("selected_expert_gemv")
                 .map_err(error)?,
@@ -113,6 +115,39 @@ impl Fusion<Device> for Kernels<'_> {
             || matches!(kernel,Kernel::Composite(Op::RmsNorm{width,..}) if n as usize/width>i32::MAX as usize)
         {
             return None;
+        }
+        // Only fuse the two projections from the same TopK and token.
+        // The stored replacement inputs already point to storage owners.
+        if matches!(kernel, Kernel::Composite(Op::SiluMul { .. }))
+            && let [gate, up] = spec.inputs.as_slice()
+            && let Some((
+                Kernel::Expert {
+                    broadcast: true, ..
+                },
+                g,
+            )) = self.operations.get(gate)
+            && let Some((
+                Kernel::Expert {
+                    broadcast: true, ..
+                },
+                u,
+            )) = self.operations.get(up)
+            && let ([x, a, ids], [y, b, other]) = (g.inputs.as_slice(), u.inputs.as_slice())
+            && x == y
+            && ids == other
+            && let &[1, choices] = graph.descriptor(*ids)?.shape.as_slice()
+            && let &[experts, k, cols] = graph.descriptor(*a)?.shape.as_slice()
+            && graph.descriptor(*a)? == graph.descriptor(*b)?
+            && choices <= 65535
+            && experts <= 65535
+            && k <= u32::MAX as usize
+            && k.is_multiple_of(64)
+            && cols.is_multiple_of(32)
+        {
+            return Some(Replacement {
+                name: "ExpertGateUp",
+                inputs: vec![*x, *a, *b, *ids],
+            });
         }
         if let Kernel::ExpertResidual { down, .. } = *kernel {
             let &[_, choices, 1, _] = graph.descriptor(down)?.shape.as_slice() else {
@@ -150,6 +185,17 @@ impl Fusion<Device> for Kernels<'_> {
     }
 
     fn compute(
+        &self,
+        device: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        let result = self.enqueue(device, op, inputs)?;
+        device.graph_stream().synchronize().map_err(error)?;
+        Ok(result)
+    }
+
+    fn enqueue(
         &self,
         device: &mut Device,
         op: &DeviceOp<'_>,
@@ -285,6 +331,41 @@ impl Fusion<Device> for Kernels<'_> {
                 // SAFETY: each pair fits x and output. Angle indices wrap at both tables' length.
                 unsafe { launch.launch(cfg) }.map_err(error)?;
             }
+            (Kernel::Composite(Op::SiluMul { .. }), [x, gate, up, ids]) => {
+                let &[experts, k, cols] = op.operands[1].descriptor.shape.as_slice() else {
+                    return Err(bad());
+                };
+                let choices = len(ids);
+                if choices == 0
+                    || choices > 65535
+                    || experts > 65535
+                    || k > u32::MAX as usize
+                    || !k.is_multiple_of(64)
+                    || !cols.is_multiple_of(32)
+                    || len(x) != k
+                    || len(gate) != experts * k * cols
+                    || len(up) != len(gate)
+                    || choices * cols != n as usize
+                {
+                    return Err(bad());
+                }
+                let (experts, k, cols) = (experts as u32, k as u32, cols as u32);
+                cfg.grid_dim = (cols / 32, choices as u32, 1);
+                cfg.block_dim = (32, 8, 1);
+                let mut launch = stream.launch_builder(&self.gate_up);
+                launch
+                    .arg(x.values())
+                    .arg(gate.values())
+                    .arg(up.values())
+                    .arg(ids.values())
+                    .arg(&mut output)
+                    .arg(&experts)
+                    .arg(&k)
+                    .arg(&cols);
+                // SAFETY: both banks have the same checked shape, the kernel
+                // bounds expert IDs and every block owns 32 complete columns.
+                unsafe { launch.launch(cfg) }.map_err(error)?;
+            }
             (Kernel::Composite(Op::SiluMul { .. }) | Kernel::Residual(..), [x, y])
                 if len(x) == n as usize && len(y) == n as usize =>
             {
@@ -391,7 +472,6 @@ impl Fusion<Device> for Kernels<'_> {
             }
             _ => return Err(bad()),
         }
-        stream.synchronize().map_err(error)?;
         Ok(GraphBuffer::from_values(output))
     }
 }
@@ -401,6 +481,72 @@ mod tests {
     use super::*;
     use tensor_engine_core::{DType, TensorDescriptor};
     use tensor_engine_runtime::Operand;
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn fused_gate_up_matches_separate_projections_and_activation() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let mut device = Device::new().unwrap();
+        let kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        let (experts, k, n) = (5, 128, 96);
+        let routes = [4usize, 0, 2];
+        let values = |count: usize, m: usize| {
+            (0..count)
+                .map(|i| ((i * m % 31) as f32 - 15.) / 32.)
+                .collect::<Vec<_>>()
+        };
+        let x = values(k, 7);
+        let gate = values(experts * k * n, 11);
+        let up = values(experts * k * n, 17);
+        let upload = |data: &[f32]| GraphBuffer::from_values(stream.clone_htod(data).unwrap());
+        let inputs = [
+            upload(&x),
+            upload(&gate),
+            upload(&up),
+            upload(&routes.map(|i| f32::from_bits(i as u32))),
+        ];
+        let types = [
+            TensorDescriptor::new(DType::Float32, [1, k]),
+            TensorDescriptor::new(DType::Float32, [experts, k, n]),
+            TensorDescriptor::new(DType::Float32, [experts, k, n]),
+            TensorDescriptor::new(DType::UInt32, [1, routes.len()]),
+        ];
+        let operands = types.each_ref().map(|descriptor| Operand {
+            descriptor,
+            offset: 0,
+            is_constant: true,
+        });
+        let id = model
+            .kernels
+            .iter()
+            .find_map(|&(id, k)| matches!(k, Kernel::Composite(Op::SiluMul { .. })).then_some(id))
+            .unwrap();
+        let op = DeviceOp {
+            id,
+            node: model.session_graph().node(id),
+            operands: &operands,
+            output: &TensorDescriptor::new(DType::Float32, [1, routes.len(), 1, n]),
+            rows: 1,
+        };
+        let result = kernels
+            .compute(&mut device, &op, &inputs.each_ref())
+            .unwrap();
+        let got = stream.clone_dtoh(result.values()).unwrap();
+        for (pair, expert) in routes.into_iter().enumerate() {
+            for col in 0..n {
+                let dot = |bank: &[f32]| {
+                    (0..k)
+                        .map(|i| x[i] * bank[(expert * k + i) * n + col])
+                        .sum::<f32>()
+                };
+                let g = dot(&gate);
+                let expected = g * (1. / (1. + (-g).exp())) * dot(&up);
+                assert!((got[pair * n + col] - expected).abs() < 1e-6);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a CUDA GPU"]

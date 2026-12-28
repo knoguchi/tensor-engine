@@ -273,3 +273,37 @@ extern "C" __global__ void causal_attention(
         out[start+t] = value / denominator;
     }
 }
+
+// Gate and up share a token, expert index and reduction order. Keep both
+// accumulators in registers and write only the activated hidden vector.
+extern "C" __global__ void expert_gate_up(
+    const float *x, const float *gate, const float *up, const float *index_bits,
+    float *out, unsigned experts, unsigned k, unsigned n)
+{
+    const unsigned pair = blockIdx.y;
+    const unsigned expert = __float_as_uint(index_bits[pair]);
+    if (expert >= experts) return;
+    const unsigned lane = threadIdx.x, warp = threadIdx.y;
+    const unsigned col = blockIdx.x * 32 + lane;
+    const size_t start = (size_t)expert * k * n + col;
+    float g = 0.f, u = 0.f;
+    for (size_t base = 0; base < k; base += 32) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const size_t i = base + warp + 8*j;
+            g = fmaf(x[i], gate[start + i*n], g);
+            u = fmaf(x[i], up[start + i*n], u);
+        }
+    }
+    __shared__ float2 partial[8][32];
+    partial[warp][lane] = make_float2(g, u);
+    __syncthreads();
+    if (warp == 0) {
+        #pragma unroll
+        for (unsigned j = 1; j < 8; ++j) {
+            g += partial[j][lane].x;
+            u += partial[j][lane].y;
+        }
+        out[(size_t)pair*n + col] = g * (1.f / (1.f + expf(-g))) * u;
+    }
+}

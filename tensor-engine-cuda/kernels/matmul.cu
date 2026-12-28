@@ -190,7 +190,19 @@ __device__ __forceinline__ void vector_product(
     const unsigned int col = blockIdx.x * 32 + threadIdx.x;
     float sum = 0.0f;
     if (col < n) {
-        for (size_t i = threadIdx.y; i < k; i += 8)
+        // Issue independent coalesced weight loads ahead of the FMA chain.
+        // Retain the original reduction order, including the final short tile.
+        size_t i = threadIdx.y;
+        for (; i + 56 < k; i += 64) {
+            float weights[8];
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j)
+                weights[j] = w[(i + j*8) * n + col];
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j)
+                sum = fmaf(x[i + j*8], weights[j], sum);
+        }
+        for (; i < k; i += 8)
             sum = fmaf(x[i], w[i * n + col], sum);
     }
     __shared__ float sums[8][32];
