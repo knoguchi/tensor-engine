@@ -34,6 +34,7 @@
 
 - [Evaluation plan](../benchmarks/performance/README.md)
 - [CUDA memory budget](../benchmarks/cuda-budget/README.md)
+- [Runtime optimization](../benchmarks/scaling/README.md)
 
 # Language models
 
