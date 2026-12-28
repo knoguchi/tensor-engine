@@ -205,18 +205,14 @@ fn fused_session_switches_budgets_and_preserves_history() {
     assert_eq!(session.step(&[0, 2, 6], 4096).unwrap(), 3);
 }
 
-#[test]
-fn incremental_kv_matches_full_prompt_with_two_kv_heads() {
-    // Widen both K and V projections to use distinct heads.
+fn reshape_model(mut edit: impl FnMut(&mut [String])) -> Granite {
     let mut metadata = String::new();
     let mut offset = 0;
     for line in MODEL.lines() {
         let mut words: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+        edit(&mut words);
         if words[0] == "tensor" {
             words[2] = offset.to_string();
-            if words[1].contains("attn_k.") || words[1].contains("attn_v.") {
-                words[4] = "4".into();
-            }
             offset += words[3..]
                 .iter()
                 .map(|v| v.parse::<usize>().unwrap())
@@ -226,11 +222,62 @@ fn incremental_kv_matches_full_prompt_with_two_kv_heads() {
         metadata.push('\n');
     }
     let data: Vec<_> = weights().into_iter().cycle().take(offset * 4).collect();
-    let model = Granite::read(
-        &metadata.replace("kv_heads 1", "kv_heads 2"),
-        data.as_slice(),
-    )
-    .unwrap();
+    Granite::read(&metadata, data.as_slice()).unwrap()
+}
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn aligned_decode_selects_all_three_projections_per_layer() {
+    let model = reshape_model(|words| {
+        if words[1] == "embedding" {
+            words[2] = "64".into();
+        } else if words[0] == "tensor" {
+            let kv = words[1].contains("attn_k.") || words[1].contains("attn_v.");
+            for dim in &mut words[3..] {
+                if dim == "4" || dim == "6" {
+                    *dim = "64".into();
+                }
+            }
+            if kv {
+                words[4] = "32".into();
+            }
+        }
+    });
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = model.cuda_session(&mut gpu).unwrap();
+    let mut cpu = model.session();
+    session.set_profiling(true);
+    for (tokens, budget, expected) in [
+        (&[1, 3][..], 1 << 20, 0),
+        (&[2], 1 << 20, 6),
+        (&[4], 0, 0),
+        (&[1], 1 << 20, 6),
+    ] {
+        assert_eq!(
+            session.step(tokens, budget).unwrap(),
+            cpu.step(tokens).unwrap()
+        );
+        assert_eq!(
+            session
+                .profile()
+                .iter()
+                .filter(|e| e.on_device && e.fused == Some("SelectedMatMul"))
+                .count(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn incremental_kv_matches_full_prompt_with_two_kv_heads() {
+    let model = reshape_model(|words| {
+        if words[1] == "kv_heads" {
+            words[2] = "2".into();
+        } else if words[1].contains("attn_k.") || words[1].contains("attn_v.") {
+            words[4] = "4".into();
+        }
+    });
     assert_eq!(model.graph().outputs().len(), 2);
     assert_eq!(model.session_graph().outputs().len(), 5);
     let mut seq = model.session();

@@ -498,3 +498,44 @@ The largest remaining costs were grouped expert products in prefill
 (72.1% of profiled time) and selected expert products plus dense GEMV
 in decode (44.5% and 26.2%). CPU top-k selection accounted for 24.38 MiB
 of decode downloads.
+
+## Expert kernel optimization
+
+We measured [PR 13](../performance/history/granite-after-fast-experts.json.gz)
+(`d2f57e7`) on black with an RTX 4070 Ti SUPER, Core i7-14700KF and
+a 6 GiB Tensor Engine budget. We reused [PR 12](../performance/history/granite-after-attention.json.gz)
+(`330db32`) and the [llama.cpp controls](../performance/history/granite-after-grouped.json.gz)
+from `2220f95`. All rates are medians of five passes after one warmup,
+with the same 128 prompt and 128 continuation tokens. llama.cpp
+`d3178706c` offloaded 25/25 layers with F32 KV and flash attention
+disabled. Q8_0 uses quantized weights and differs from F32 in two
+predictions.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Tensor Engine PR 12 F32 (saved) | 3473.71 | 134.50 |
+| Tensor Engine PR 13 F32 | 6215.56 | 146.76 |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
+
+Prefill improved by 78.9% and decode by 9.1%. Median first-token latency
+fell from 36.85 to 20.59 ms. Decode p95 fell from 7.59 to 6.96 ms.
+All 129 top-1 predictions matched PR 12, CPU and llama.cpp F32.
+The runs took place at different times. Decode ranged from 134.26 to
+134.66 tok/s in PR 12 and 146.54 to 147.02 tok/s in PR 13.
+
+The [PR 12 profile](../performance/history/granite-after-attention.csv.gz)
+and [PR 13 profile](../performance/history/granite-after-fast-experts.csv.gz)
+cover separate warm passes. Times include runtime placement, transfers
+and synchronization. Call counts stayed the same.
+
+| Phase | Operation | Calls | PR 12 ms | PR 13 ms | Time saved |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Prefill | GroupedExpertGEMM | 72 | 26.111 | 10.027 | 61.6% |
+| Decode | SelectedMatMul | 9216 | 401.830 | 324.005 | 19.4% |
+
+The [grouped kernel](../../tensor-engine-llm/README.md#grouped-expert-products)
+shares work on busy experts across more blocks. It still accounts for
+50.1% of profiled prefill. The specialized decode kernel unrolls loads
+and avoids a host index status check per projection. Selected products
+and dense GEMV account for 39.2% and 28.8% of profiled decode.

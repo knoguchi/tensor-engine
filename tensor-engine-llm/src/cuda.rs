@@ -29,6 +29,7 @@ pub(super) struct Kernels<'a> {
     expert_residual: CudaFunction,
     rope: CudaFunction,
     grouped: CudaFunction,
+    selected: CudaFunction,
 }
 
 impl<'a> Kernels<'a> {
@@ -88,6 +89,9 @@ impl<'a> Kernels<'a> {
             silu: module.load_function("silu_mul").map_err(error)?,
             expert_residual: module.load_function("expert_residual").map_err(error)?,
             residual: module.load_function("residual").map_err(error)?,
+            selected: module
+                .load_function("selected_expert_gemv")
+                .map_err(error)?,
             grouped: module.load_function("grouped_expert_gemm").map_err(error)?,
             rope: module.load_function("rope").map_err(error)?,
         })
@@ -123,15 +127,22 @@ impl Fusion<Device> for Kernels<'_> {
             let &[tokens, choices] = graph.descriptor(indices)?.shape.as_slice() else {
                 return None;
             };
-            // Short prompts and decode use the existing selected vector path.
+            // Short prompts and irregular vectors keep the generic checked path.
             let pairs = tokens.checked_mul(choices)?;
             if experts > 65535
                 || k > u32::MAX as usize
                 || cols > u32::MAX as usize
                 || pairs.div_ceil(1024) > 65535
-                || tokens <= 1
-                || pairs < 8 * experts
             {
+                return None;
+            }
+            if tokens == 1 && k.is_multiple_of(64) && cols.is_multiple_of(32) && choices <= 65535 {
+                return Some(Replacement {
+                    name: "SelectedMatMul",
+                    inputs: spec.inputs.clone(),
+                });
+            }
+            if tokens <= 1 || pairs < 8 * experts {
                 return None;
             }
         }
@@ -348,21 +359,34 @@ impl Fusion<Device> for Kernels<'_> {
                 }
                 let (pairs, divisor, k, cols) =
                     (pairs as u32, divisor as u32, k as u32, cols as u32);
-                cfg.grid_dim = (cols.div_ceil(128), experts as u32, pairs.div_ceil(1024));
-                cfg.block_dim = (32, 8, 1);
-                let mut launch = stream.launch_builder(&self.grouped);
+                let decode = tokens == 1;
+                let experts = experts as u32;
+                let function = if decode {
+                    if !k.is_multiple_of(64) || !cols.is_multiple_of(32) || pairs > 65535 {
+                        return Err(bad());
+                    }
+                    cfg.grid_dim = (cols / 32, pairs, 1);
+                    cfg.block_dim = (32, 8, 1);
+                    &self.selected
+                } else {
+                    cfg.grid_dim = (cols.div_ceil(64) * 4, experts, pairs.div_ceil(1024));
+                    cfg.block_dim = (32, 4, 1);
+                    &self.grouped
+                };
+                let limit = if decode { experts } else { pairs };
+                let mut launch = stream.launch_builder(function);
                 launch
                     .arg(x.values())
                     .arg(bank.values())
                     .arg(ids.values())
                     .arg(&mut output)
-                    .arg(&pairs)
+                    .arg(&limit)
                     .arg(&divisor)
                     .arg(&k)
                     .arg(&cols);
-                // SAFETY: the model's TopK produces indices into this bank. Only
-                // blockIdx.y addresses weights. Each chunk compacts at most 1024
-                // distinct pair positions and the checked buffers cover all tiles.
+                // SAFETY: model validation matches the router width to the bank.
+                // TopK produces in-range IDs. Decode covers full 64x32 tiles,
+                // grouped blocks bound their accesses and rank at most 1024 rows.
                 unsafe { launch.launch(cfg) }.map_err(error)?;
             }
             _ => return Err(bad()),
@@ -480,14 +504,26 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA GPU"]
     fn grouped_products_scatter_every_pair_including_partial_tiles() {
+        // Cross a chunk boundary with skewed routes, one idle expert and tails.
+        check_experts(347, 19, 137);
+        // Vector loads with partial row and column tiles.
+        check_experts(128, 68, 100);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn selected_vectors_match_both_input_layouts() {
+        check_experts(1, 1024, 512);
+        check_experts(1, 512, 1024);
+    }
+
+    fn check_experts(tokens: usize, k: usize, n: usize) {
         let model =
             Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
         let mut device = Device::new().unwrap();
         let kernels = Kernels::new(&model, &device).unwrap();
         let stream = device.graph_stream().clone();
-        // Cross the 1024-pair chunk boundary, leave one expert idle and
-        // heavily skew the remaining groups. K and N both have tails.
-        let (tokens, choices, experts, k, n) = (347, 3, 5, 19, 137);
+        let (choices, experts) = (3, 5);
         let pairs = tokens * choices;
         let ids: Vec<_> = (0..pairs)
             .map(|i| match i % 3 {

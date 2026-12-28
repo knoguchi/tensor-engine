@@ -138,20 +138,33 @@ and down projections separately. It uses the grouped F32 kernel when
 the average number of routes per expert is at least eight and the
 dimensions fit the CUDA grid. This threshold is a heuristic. With
 32 experts and eight choices per token it starts at 32 tokens.
-Shorter steps, including decode, keep the selected vector path.
-The runtime can still place products on the CPU under memory pressure.
+Shorter multi-token steps use the generic selected product. The runtime
+can still place products on the CPU under memory pressure.
 
-Each CUDA block handles one expert, 128 output columns and up to 1,024
-(token, choice) pairs. It collects matching row indices in shared memory,
-then multiplies tiles of up to 32 rows by the same expert weights.
+Each group of four CUDA blocks handles one expert and 64 output columns
+in a chunk of up to 1,024 (token, choice) pairs. Each block builds the
+same ordered list of matching rows using warp ballots and prefix sums.
+The blocks divide 32-row tiles among themselves, so a heavily used
+expert can run several tiles concurrently. Aligned rows use four-float
+loads. Scalar loads handle irregular widths.
+
 Gate and up read the input token row. Down reads the corresponding
 choice's hidden row. Each result goes directly to its original position.
 The operation needs the full weight bank but no additional global
 buffer for sorting, packed activations or reordered outputs.
 
-Check `OpProfile::fused` for `GroupedExpertGEMM` or inspect the
-[Granite profiles](../benchmarks/granite/README.md#grouped-expert-products).
-A profile entry covers one projection including routing and scatter.
+For single-token decode, the Granite kernel handles matrices whose input
+width is a multiple of 64 and output width is a multiple of 32. Eight
+warps split the dot products across 32 adjacent columns. The model loader
+checks the router width against each bank and TopK supplies the indices.
+The kernel guards the index on the device without reading a status flag
+back to the host. Other shapes use the generic checked implementation.
+
+Check `OpProfile::fused` for `GroupedExpertGEMM` or `SelectedMatMul`.
+The CSV keeps the same operation names for comparisons with
+[previous runs](../benchmarks/granite/README.md#expert-kernel-optimization).
+The generic selected implementation also appears as `SelectedMatMul`
+in the CSV.
 
 ## Expert weighting and residual addition
 
