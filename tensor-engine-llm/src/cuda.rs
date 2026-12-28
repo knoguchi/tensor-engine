@@ -215,7 +215,7 @@ impl Fusion<Device> for Kernels<'_> {
                 }
                 let (pairs, divisor, k, cols) =
                     (pairs as u32, divisor as u32, k as u32, cols as u32);
-                cfg.grid_dim = (cols.div_ceil(64), experts as u32, pairs.div_ceil(1024));
+                cfg.grid_dim = (cols.div_ceil(128), experts as u32, pairs.div_ceil(1024));
                 cfg.block_dim = (32, 8, 1);
                 let mut launch = stream.launch_builder(&self.grouped);
                 launch
@@ -255,7 +255,7 @@ mod tests {
         let stream = device.graph_stream().clone();
         // Cross the 1024-pair chunk boundary, leave one expert idle and
         // heavily skew the remaining groups. K and N both have tails.
-        let (tokens, choices, experts, k, n) = (347, 3, 5, 19, 67);
+        let (tokens, choices, experts, k, n) = (347, 3, 5, 19, 137);
         let pairs = tokens * choices;
         let ids: Vec<_> = (0..pairs)
             .map(|i| match i % 3 {

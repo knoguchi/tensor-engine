@@ -41,7 +41,7 @@ extern "C" __global__ void rope(const float *x, const float *c, const float *s,
     out[2*i+1] = b * c[j] + a * s[j];
 }
 
-// One block owns one expert and 64 output columns in a chunk of 1024
+// One block owns one expert and 128 output columns in a chunk of 1024
 // (token, choice) pairs. Only row indices are packed. Each GEMM tile
 // reads X in routed order and scatters Y straight to its original rows.
 extern "C" __global__ void grouped_expert_gemm(
@@ -51,9 +51,9 @@ extern "C" __global__ void grouped_expert_gemm(
     const unsigned tx = threadIdx.x, ty = threadIdx.y;
     const unsigned tid = ty * 32 + tx;
     const unsigned expert = blockIdx.y;
-    const unsigned col = blockIdx.x * 64 + tx;
+    const unsigned col = blockIdx.x * 128 + tx;
     __shared__ unsigned count, rows[1024];
-    __shared__ float a[32][17], b[16][64];
+    __shared__ float a[32][17], b[16][128];
 
     if (tid == 0) count = 0;
     __syncthreads();
@@ -66,7 +66,7 @@ extern "C" __global__ void grouped_expert_gemm(
 
     const float *w = bank + (size_t)expert * k * n;
     for (unsigned first = 0; first < count; first += 32) {
-        float sum[4][2] = {};
+        float sum[4][4] = {};
         for (size_t base = 0; base < k; base += 16) {
             // Gate and up share X across choices. Down has one row per pair.
             #pragma unroll
@@ -77,10 +77,10 @@ extern "C" __global__ void grouped_expert_gemm(
                     ? x[(size_t)(rows[first + r] / divisor) * k + base + c] : 0.f;
             }
             #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                const unsigned r = tid / 64 + i * 4;
-                const unsigned c = tid % 64;
-                const unsigned dst = blockIdx.x * 64 + c;
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned r = tid / 128 + i * 2;
+                const unsigned c = tid % 128;
+                const unsigned dst = blockIdx.x * 128 + c;
                 b[r][c] = base + r < k && dst < n ? w[(base + r) * n + dst] : 0.f;
             }
             __syncthreads();
@@ -89,8 +89,9 @@ extern "C" __global__ void grouped_expert_gemm(
                 #pragma unroll
                 for (unsigned i = 0; i < 4; ++i) {
                     const float v = a[ty + i * 8][z];
-                    sum[i][0] = fmaf(v, b[z][tx], sum[i][0]);
-                    sum[i][1] = fmaf(v, b[z][tx + 32], sum[i][1]);
+                    #pragma unroll
+                    for (unsigned j = 0; j < 4; ++j)
+                        sum[i][j] = fmaf(v, b[z][tx + 32 * j], sum[i][j]);
                 }
             }
             __syncthreads();
@@ -100,8 +101,9 @@ extern "C" __global__ void grouped_expert_gemm(
             const unsigned r = first + ty + i * 8;
             if (r < count) {
                 const size_t offset = (size_t)rows[r] * n + col;
-                if (col < n) out[offset] = sum[i][0];
-                if (col + 32 < n) out[offset + 32] = sum[i][1];
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j)
+                    if (col + 32 * j < n) out[offset + 32 * j] = sum[i][j];
             }
         }
     }
