@@ -387,3 +387,71 @@ reuses weight tiles across rows. The runtime recorded the same 66.7 MiB
 of uploads and 163.1 MiB of downloads in both prefill profiles. These
 counts measure transfers between host and device. They do not measure
 reads of resident weights from GPU memory.
+
+## Expert weighting and residual addition
+
+We measured [2d1c538](../performance/history/granite-after-expert-residual.json.gz)
+on the RTX 4070 Ti SUPER and Core i7-14700KF. The GPU budget was 6 GiB.
+We used the [saved grouped run](../performance/history/granite-after-grouped.json.gz)
+from `2220f95` for the previous Tensor Engine rate and the CPU and llama.cpp
+controls. Rates are medians of five passes after one warmup with 128
+prompt tokens and 128 fixed continuation tokens. The reference used
+llama.cpp `d3178706c` with 25/25 layers on CUDA, F32 KV and flash attention
+disabled.
+
+| Implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Tensor Engine CPU F32 (saved) | 36.53 | 17.93 |
+| Tensor Engine mixed F32 before (saved) | 1123.72 | 83.50 |
+| Tensor Engine mixed F32 after | 1515.40 | 84.92 |
+| llama.cpp CUDA F32 (saved) | 9210.99 | 281.02 |
+| llama.cpp CUDA Q8_0 (saved) | 18490.71 | 615.64 |
+
+Prefill improved by 34.9% and median prompt time fell from 113.91 to
+84.47 ms. Decode changed by 1.7%. Individual decode rates ranged from
+83.34 to 83.71 tok/s before and 83.63 to 85.84 after. The ranges overlap,
+and the runs were taken at different times. All 129 top-1 predictions
+matched the saved F32 CPU and llama.cpp results.
+
+The [original profile](../performance/history/granite-after-grouped.csv.gz)
+measured CPU Mul and ReduceSum followed by the CUDA feed-forward Residual.
+The [new profile](../performance/history/granite-after-expert-residual.csv.gz)
+records these together as [ExpertResidual](../../tensor-engine-llm/README.md#expert-weighting-and-residual-addition).
+The table sums just those operations across the 24 layers and excludes
+the attention residual. The profiles cover separate warm passes and
+include placement, synchronization and runtime transfers.
+
+| Phase | Calls before → after | Time before → after | Host to device | Device to host |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill | 72 → 24 | 26.112 → 0.373 ms | 12 MiB → 96 KiB | 96 MiB → 0 |
+| Decode | 9216 → 3072 | 82.379 → 37.403 ms | 12 MiB → 96 KiB | 96 MiB → 0 |
+
+For the entire graph, device-to-host traffic fell from 163.06 to 67.06 MiB
+in prefill and from 198.97 to 102.97 MiB in decode. The fused kernel
+uploads only the routing probabilities when the down projection and
+residual are already on the device.
+
+### Reuse saved controls
+
+For CUDA-only changes, use the [CUDA setup](#cuda-budget-sweep) with a
+matching full report. The following command measures the changed Tensor
+Engine GPU path and collects its profile. It skips CPU and llama.cpp
+execution. Use the latest saved GPU report as the comparison baseline
+and a full report as the source of the controls.
+
+```bash
+REF=benchmarks/performance/history/granite-after-grouped.json.gz
+python3 benchmarks/granite/run.py "$MODEL" --llama-build "$BUILD" \
+    --cuda-mib 6144 --prompt 128 --decode 128 --repeats 5 \
+    --reuse-reference "$REF" --profile expert.csv --output expert.json
+python3 benchmarks/performance/compare.py "$REF" expert.json
+python3 benchmarks/granite/ops.py expert.csv
+```
+
+The runner checks the model hash, token IDs, lengths, repeats, warmups,
+hardware, budget, thread count, KV type and llama.cpp build identifiers.
+It copies the controls into the report and records their source in
+`metadata.reference_revision`. The comparison prints that revision.
+Use a clean full report as the source to avoid chaining copied results.
+Omit `--reuse-reference` to refresh the controls when the workload or
+reference implementation changes.
