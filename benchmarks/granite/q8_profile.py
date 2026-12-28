@@ -20,7 +20,7 @@ def prefill(rows):
         elif batch:
             batch.append(row)
             if name == "token_top1":
-                if any(item[0] == "q8_matrix" for item in batch):
+                if any(item[0] in ("q8_matrix", "q81_matrix") for item in batch):
                     yield batch
                 batch = []
     if batch:

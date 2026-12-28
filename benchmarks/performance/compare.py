@@ -60,6 +60,8 @@ def granite_rates(reports):
             label = name
             if name.startswith("gpu-"):
                 label += " " + report["metadata"].get("gpu_weights", "F32")
+            if name.startswith("gpu-") and "gpu_activations" in report["metadata"]:
+                label += " × " + report["metadata"]["gpu_activations"]
             print(f"| {label} | {i+1} | {prefill:.2f} | {decode:.2f} "
                   f"| {prefill / first['prefill_tok_s'] - 1:+.1%} "
                   f"| {decode / first['decode_tok_s'] - 1:+.1%} | {differences} |")

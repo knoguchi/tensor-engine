@@ -8,6 +8,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=kernels/granite.cu");
     println!("cargo:rerun-if-changed=kernels/q8.cuh");
+    println!("cargo:rerun-if-changed=kernels/q81.cuh");
     println!("cargo:rerun-if-env-changed=NVCC");
     let nvcc = env::var_os("NVCC")
         .map(PathBuf::from)

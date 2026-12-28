@@ -114,7 +114,7 @@ def offloaded_layers(log):
     return int(match[1])
 
 
-def measure(model, ids, prompt, repeats, work, binary, budgets, profile, controls, q8=False):
+def measure(model, ids, prompt, repeats, work, binary, budgets, profile, controls, q8=False, q81=False):
     args = list(map(str, [repeats, prompt, *ids]))
     export = [sys.executable, EXPORT, model, work]
     if q8:
@@ -122,6 +122,9 @@ def measure(model, ids, prompt, repeats, work, binary, budgets, profile, control
     subprocess.run([*export, "--metadata-only"], check=True)
     print("Measuring Tensor Engine", "Q8_0" if q8 else "F32", file=sys.stderr)
     env = os.environ.copy()
+    env.pop("GRANITE_Q81", None)
+    if q81:
+        env["GRANITE_Q81"] = "1"
     env.pop("GRANITE_CUDA_MIB", None)
     env.pop("GRANITE_PROFILE", None)
     env.pop("GRANITE_CUDA_ONLY", None)
@@ -163,6 +166,7 @@ def main():
                         help="run these device budgets plus CPU and full CUDA llama.cpp")
     parser.add_argument("--reuse-reference", type=Path,
                         help="measure only Tensor Engine CUDA, reusing CPU and llama.cpp from a full report")
+    parser.add_argument("--q81", action="store_true", help="quantize Q8_0 matrix inputs to Q8_1")
     parser.add_argument("--q8", action="store_true", help="keep GGUF Q8_0 weights packed on CUDA")
     parser.add_argument("--profile", type=Path, help="new per-node CSV for separate CPU and CUDA passes")
     parser.add_argument("--llama-build", type=Path, help="local llama.cpp CMake build directory")
@@ -175,6 +179,8 @@ def main():
     if args.cuda_mib and (sys.platform != "linux" or min(args.cuda_mib) <= 0 or
                           len(set(args.cuda_mib)) != len(args.cuda_mib)):
         parser.error("CUDA requires Linux and distinct positive MiB budgets")
+    if args.q81:
+        args.q8 = True
     if args.q8 and (not args.reuse_reference or args.profile):
         parser.error("--q8 requires --reuse-reference and does not support --profile")
     if args.profile and (not args.cuda_mib or args.profile.exists() or
@@ -226,6 +232,8 @@ def main():
         "prompt": args.prompt, "decode": args.decode, "repeats": args.repeats,
         "tokens": ids, "threads": 1, "kv": "f32", "warmups": 1,
     }
+    if args.q81:
+        meta["gpu_activations"] = "Q8_1"
     features = []
     if args.cuda_mib:
         features = ["--features", "cuda"]
@@ -263,7 +271,7 @@ def main():
             subprocess.run(["c++", "-std=c++17", "-O3", HERE / "llama.cpp", *flags,
                             "-o", work / "llama"], check=True)
         results = measure(args.model, ids, args.prompt, args.repeats, work,
-                          target / "release/examples/granite", args.cuda_mib, args.profile, controls, args.q8)
+                          target / "release/examples/granite", args.cuda_mib, args.profile, controls, args.q8, args.q81)
     report = {"metadata": meta, "engine_over_llama_f32": compare(results), "results": results}
     with args.output.open("x") as output:
         json.dump(report, output, indent=2)

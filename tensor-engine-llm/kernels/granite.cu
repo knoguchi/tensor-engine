@@ -1,7 +1,6 @@
 #include <math.h>
 // No contraction across the original F32 arithmetic boundaries.
-extern "C" __global__ void rms(const float *x, const float *weight, float *out,
-                              unsigned width, float epsilon) {
+__device__ __forceinline__ float rms_factor(const float *x, unsigned width, float epsilon) {
     const unsigned lane = threadIdx.x;
     const size_t offset = (size_t)blockIdx.x * width;
     __shared__ float sums[256];
@@ -16,7 +15,14 @@ extern "C" __global__ void rms(const float *x, const float *weight, float *out,
         if (lane < d) sums[lane] += sums[lane + d];
         __syncthreads();
     }
-    const float factor = 1.f / sqrtf(sums[0] * (1.f / width) + epsilon);
+    return 1.f / sqrtf(sums[0] * (1.f / width) + epsilon);
+}
+
+extern "C" __global__ void rms(const float *x, const float *weight, float *out,
+                              unsigned width, float epsilon) {
+    const unsigned lane = threadIdx.x;
+    const size_t offset = (size_t)blockIdx.x * width;
+    const float factor = rms_factor(x,width,epsilon);
     for (size_t j = lane; j < width; j += blockDim.x)
         out[offset + j] = x[offset + j] * factor * weight[j];
 }
@@ -73,6 +79,7 @@ __device__ __forceinline__ unsigned route_rows(const float *index_bits, unsigned
 }
 
 #include "q8.cuh"
+#include "q81.cuh"
 
 // Within a 1024-route chunk every block must agree on the row order:
 // different blocks own different 32-row tiles of the same expert.
