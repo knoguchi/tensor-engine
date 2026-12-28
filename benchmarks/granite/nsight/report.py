@@ -34,6 +34,9 @@ def compare(data, indices, reference):
         print(f"{name:12} {a:10.2f} {b:10.2f} {a-b:+10.2f}")
 
 
+STALLS = ("long_scoreboard", "barrier", "wait", "mio_throttle", "short_scoreboard")
+
+
 def counters(path, cache):
     with gzip.open(path / "counters.csv.gz", "rt") as f:
         rows = csv.DictReader(f)
@@ -48,7 +51,10 @@ def counters(path, cache):
                   row["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"],
                   row["gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed"],
                   row["lts__t_sector_hit_rate.pct"],
-                  row["smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio"])
+                  *(row.get(f"smsp__average_warps_issue_stalled_{name}_per_issue_active.ratio", "-")
+                    for name in STALLS),
+                  row.get("derived__local_spilling_requests", "-"),
+                  row.get("derived__shared_spilling_requests", "-"))
 
 
 if __name__ == "__main__":
@@ -67,5 +73,6 @@ if __name__ == "__main__":
         print(f"{title:12}     engine {label:>10}      delta")
         compare(samples, indices, reference)
     if args.counters:
-        print("backend phase kernel grid registers occupancy% tensor% DRAM% L2-hit% long-scoreboard")
+        print("backend phase kernel grid registers occupancy% tensor% DRAM% L2-hit%",
+              *STALLS, "local-spills shared-spills")
         counters(args.profile, args.counters)

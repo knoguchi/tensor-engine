@@ -181,3 +181,25 @@ class ProfileTest(unittest.TestCase):
                       if r["Kernel Name"] in fused}
         self.assertEqual(set(active), {(op, cache) for op in fused for cache in ("all", "none")})
         self.assertGreater(min(active.values()), 0)
+
+    def test_multiwarp_dense(self):
+        profile = PROFILE.parent / "granite-pr28"
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", 0)})
+        self.assertEqual(data["engine", 0]["calls"], 412)
+        for tile in ("32x32", "32x64", "64x128"):
+            self.assertEqual(group("q81_dense_" + tile, 8, 1, None, True), "dense")
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = [r for r in csv.DictReader(f) if r["group"] == "dense"]
+        self.assertEqual({r["kernel"] for r in rows}, {"q81_dense_64x128", "q81_vector"})
+        projections = [r for r in rows if r["kernel"] == "q81_dense_64x128"]
+        self.assertEqual(sorted(int(r["gx"]) for r in projections), [4, 8])
+        for r in projections:
+            self.assertEqual([int(r[k]) for k in ("gy", "gz", "bx", "by", "calls")],
+                             [1, 64, 32, 8, 48])
+        with gzip.open(profile / "counters.csv.gz", "rt") as f:
+            rows = [r for r in csv.DictReader(f) if r["Kernel Name"] == "q81_dense_64x128"]
+        self.assertEqual(sorted(r["cache"] for r in rows), ["all", "all", "none", "none"])
+        for r in rows:
+            self.assertEqual(int(r["launch__shared_mem_per_block_static"]), 27648)
+            self.assertGreater(float(r["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"]), 0)

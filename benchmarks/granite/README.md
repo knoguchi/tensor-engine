@@ -1700,3 +1700,112 @@ cd "$scratch"
 LONG_PREFILL=1 ENGINE_ONLY=1 BASELINE="$history/granite-pr26" M="$M" B="$B" \
     bash "$repo/benchmarks/granite/nsight/replay.sh"
 ```
+
+## PR 28 multi-warp dense GEMM
+
+At 4096 tokens, Tensor Engine reached **50,146 tok/s** in prefill,
+13.51% above PR 27 and 11.63% above llama.cpp CUDA with Flash Attention.
+The 1024-token runs overlap (57,005–57,248 vs 56,706–57,388 tok/s).
+At 2048 the median still trails by 1.63%.
+
+Black measured Tensor Engine at `5c5c686` on the same RTX 4070 Ti SUPER
+with Granite Q8_0 weights, Q8_1 activations, F32 KV and 6144 MiB budget.
+The [PR 28 sweep](../performance/history/granite-pr28.json.gz) reuses
+both llama.cpp modes from [PR 27](../performance/history/granite-pr27.json.gz).
+Each entry is the median of five passes after one warmup, with the same
+prompt and 128 fixed decode inputs. All 645 top-1 predictions matched
+PR 27. The final column compares PR 28 throughput with llama.cpp FA on.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR 27 | PR 28 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 24,404.22 | 26,119.38 | +7.03% | 18,490.71 | 18,792.73 | +38.99% |
+| 512 | 44,701.26 | 51,383.51 | +14.95% | 37,736.87 | 46,509.82 | +10.48% |
+| 1024 | 48,611.07 | 57,140.32 | +17.55% | 30,896.55 | 56,950.15 | +0.33% |
+| 2048 | 46,521.80 | 53,516.10 | +15.03% | 24,369.32 | 54,400.72 | -1.63% |
+| 4096 | 44,177.79 | 50,145.88 | +13.51% | 13,969.28 | 44,922.89 | +11.63% |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR 27 | PR 28 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 746.70 | 746.72 | +0.00% | 615.64 | 596.42 | +25.20% |
+| 512 | 680.18 | 680.12 | -0.01% | 556.15 | 529.25 | +28.51% |
+| 1024 | 619.32 | 619.33 | +0.00% | 518.09 | 477.64 | +29.66% |
+| 2048 | 530.10 | 529.79 | -0.06% | 454.99 | 402.26 | +31.70% |
+| 4096 | 411.68 | 410.68 | -0.24% | 363.97 | 303.51 | +35.31% |
+
+The single-token kernels are unchanged. Decode stayed within 0.25%
+of PR 27 and above both llama.cpp configurations at every length.
+
+### Nsight comparison with PR 27
+
+The [Systems timeline](../performance/history/granite-pr28/timeline.csv.gz)
+covers one 4096-token prefill. Each of 24 layers runs four projections.
+The dense subtotal includes the final vocabulary vector product.
+
+| Component | PR 27 ms | PR 28 ms | Saved ms |
+| --- | ---: | ---: | ---: |
+| Q and output, 48 launches | 10.884 | 3.853 | 7.031 |
+| K and V, 48 launches | 5.608 | 1.822 | 3.786 |
+| **Dense subtotal** | **16.610** | **5.793** | **10.817** |
+| Experts | 32.265 | 32.727 | −0.462 |
+| Attention | 14.679 | 14.830 | −0.151 |
+| **Prefill wall time** | **92.186** | **82.212** | **9.973** |
+
+All 412 launches remain. The new eight-warp blocks share 128-code
+stages of Q8 inputs and weights. The 64 × 128 tile uses 27 KiB per
+block at this length. The dense time is now close to the saved PR 25
+llama.cpp FA trace (5.47 ms). Use the uninstrumented sweep medians
+for overall comparisons.
+
+### Warp stalls and occupancy
+
+[Compute counters](../performance/history/granite-pr28/counters.csv.gz)
+sample the first launch of each configuration with cache flushing.
+Stall columns give warp cycles per issued instruction. Tensor activity
+and active warp occupancy use separate peak denominators.
+
+| Kernel | Occupancy % | Tensor activity % | Long scoreboard | Barrier | Wait | MIO throttle | Short scoreboard |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PR 27 Q/output | 56.19 | 10.21 | 22.26 | 0.00 | 0.70 | 0.01 | 0.02 |
+| PR 28 Q/output | 31.62 | 32.53 | 2.22 | 0.89 | 0.50 | 0.59 | 0.05 |
+| PR 27 K/V | 54.24 | 10.15 | 21.50 | 0.00 | 0.69 | 0.01 | 0.02 |
+| PR 28 K/V | 31.43 | 31.19 | 2.36 | 0.89 | 0.49 | 0.57 | 0.05 |
+| PR 28 expert gate/up/GLU | 32.45 | 21.70 | 1.46 | 1.06 | 1.21 | 0.99 | 0.89 |
+| PR 28 expert down | 32.71 | 19.08 | 3.87 | 1.95 | 1.85 | 0.85 | 0.57 |
+
+The largest stall category on all four PR 28 products is
+`long_scoreboard`. It indicates outstanding L1TEX dependencies.
+`barrier` counts synchronization waits and `wait` covers fixed-latency
+execution dependencies. Dense tensor activity increased despite lower
+occupancy. None of these percentages directly measures recoverable time.
+
+Dense, gate/up and down use 127, 95 and 82 registers per thread.
+Their register limits allow two blocks per SM and the samples show
+zero local or shared spill requests. Both expert grids span 38.79 waves
+per SM. This aggregate does not establish how much time is lost to
+uneven routing. Down is a candidate for an SM80+ asynchronous staging
+experiment with a retained SM75 path. Its long scoreboard value is
+also highest with cache flushing disabled (4.21). Compare elapsed
+time and occupancy before expanding buffering to other projections.
+The current integer products already rescale at each 32-code boundary
+because each group has its own pair of input and weight scales.
+
+### Inspect and reproduce
+
+The [metadata](../performance/history/granite-pr28/metadata.json) records
+the raw report archive on black and its checksum. Inspect both saved
+profiles locally. Use `--counters none` to inspect the other cache policy.
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/prompt_sweep.py --show "$history/granite-pr28.json.gz"
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr28" \
+    --baseline "$history/granite-pr27" --counters all
+```
+
+To repeat on black, use the PR 27 procedure at the PR 28 revision
+with `--reuse-llama "$history/granite-pr27.json.gz"` and
+`BASELINE="$history/granite-pr27"`.

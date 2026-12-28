@@ -64,10 +64,15 @@ class PromptSweepTest(unittest.TestCase):
             self.assertEqual(sample["prefill_tok_s"], median(n * 1e9 / t for t in sample["prefill_ns"]))
             self.assertEqual(sample["decode_tok_s"], median(DECODE * 1e9 / sum(ts) for ts in sample["decode_ns"]))
 
-    def test_multiwarp_expert_sweep(self):
+    def test_multiwarp_sweeps(self):
+        for revision in (27, 28):
+            with self.subTest(revision=revision):
+                self.check_multiwarp_sweep(revision)
+
+    def check_multiwarp_sweep(self, revision):
         history = HERE.parent / "performance/history"
-        previous = read(history / "granite-pr26.json.gz")
-        report = read(history / "granite-pr27.json.gz")
+        previous = read(history / f"granite-pr{revision-1}.json.gz")
+        report = read(history / f"granite-pr{revision}.json.gz")
         validate_controls(previous, report["metadata"])
         for n in LENGTHS:
             row = report["samples"][str(n)]
