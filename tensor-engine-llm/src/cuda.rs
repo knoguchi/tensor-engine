@@ -1,5 +1,5 @@
 //! Only the session graph built alongside these operations can use them.
-use super::{Granite, Kernel, Op};
+use super::{Granite, Kernel, Op, kv::Kv};
 use cudarc::{
     driver::{CudaFunction, DriverError, LaunchConfig, PushKernelArg},
     nvrtc::Ptx,
@@ -12,12 +12,16 @@ use tensor_engine_runtime::{DeviceOp, Fusion, Replacement};
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/granite.ptx"));
 
-fn error(e: DriverError) -> TensorError {
+pub(super) fn error(e: DriverError) -> TensorError {
     TensorError::new(ErrorCode::Internal, format!("Granite CUDA fusion: {e:?}"))
 }
 
 pub(super) struct Kernels<'a> {
     graph: &'a Graph,
+    resident: &'a Graph,
+    pub(super) kv: Kv,
+    append: CudaFunction,
+    attention: CudaFunction,
     operations: HashMap<ValueId, (Kernel, Replacement)>,
     rms: CudaFunction,
     silu: CudaFunction,
@@ -40,6 +44,7 @@ impl<'a> Kernels<'a> {
         let mut operations = HashMap::new();
         for &(id, kernel) in &model.kernels {
             let (name, inputs) = match kernel {
+                Kernel::Attention { inputs, .. } => ("CudaAttention", inputs.to_vec()),
                 Kernel::Composite(Op::RmsNorm { x, weight, .. }) => ("RmsNorm", vec![x, weight]),
                 Kernel::Composite(Op::SiluMul { gate, up }) => ("SiluMul", vec![gate, up]),
                 Kernel::Composite(Op::Rope { x, cos, sin, .. }) => ("RoPE", vec![x, cos, sin]),
@@ -74,6 +79,11 @@ impl<'a> Kernels<'a> {
         Ok(Self {
             graph,
             operations,
+            resident: &model.resident,
+            kv: Kv::new(&model.model, device.graph_stream().clone()),
+            append: module.load_function("append_kv").map_err(error)?,
+            attention: module.load_function("causal_attention").map_err(error)?,
+
             rms: module.load_function("rms").map_err(error)?,
             silu: module.load_function("silu_mul").map_err(error)?,
             expert_residual: module.load_function("expert_residual").map_err(error)?,
@@ -86,10 +96,14 @@ impl<'a> Kernels<'a> {
 
 impl Fusion<Device> for Kernels<'_> {
     fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
-        if !std::ptr::eq(graph.graph(), self.graph) {
+        let resident = std::ptr::eq(graph.graph(), self.resident);
+        if !resident && !std::ptr::eq(graph.graph(), self.graph) {
             return None;
         }
         let (kernel, spec) = self.operations.get(&id)?;
+        if !resident && matches!(kernel, Kernel::Attention { .. }) {
+            return None;
+        }
         let n = u32::try_from(graph.descriptor(id)?.byte_size(1).ok()? / 4).ok()?;
         if n == 0
             || matches!(kernel,Kernel::Composite(Op::RmsNorm{width,..}) if n as usize/width>i32::MAX as usize)
@@ -148,6 +162,78 @@ impl Fusion<Device> for Kernels<'_> {
         let kernel = self.operations[&op.id].0;
         let len = |b: &&GraphBuffer| b.values().len();
         match (kernel, inputs) {
+            (Kernel::Attention { layer, .. }, [q, k, v, cos, sin]) => {
+                let kv = &self.kv;
+                let mut state = kv.state.borrow_mut();
+                let width = kv.width;
+                let stride = kv.kv_heads * width;
+                let embedding = kv.heads * width;
+                let tokens = len(q) / embedding;
+                let plane = state.capacity * stride;
+                let offset = layer * 2 * plane;
+                if layer != state.written
+                    || tokens == 0
+                    || tokens + state.old > state.capacity
+                    || len(q) != n as usize
+                    || len(q) != tokens * embedding
+                    || len(k) != tokens * stride
+                    || len(v) != len(k)
+                    || len(cos) != tokens * (width / 2)
+                    || len(sin) != len(cos)
+                    || width > 256
+                    || !width.is_multiple_of(2)
+                {
+                    return Err(bad());
+                }
+                let old = state.old as u32;
+                let data = state.data.as_mut().ok_or_else(bad)?;
+                let mut cache = data
+                    .try_slice_mut(offset..offset + 2 * plane)
+                    .ok_or_else(bad)?;
+                let (pairs, heads, kv_heads, width, stride, plane) = (
+                    (len(k) / 2) as u32,
+                    kv.heads as u32,
+                    kv.kv_heads as u32,
+                    width as u32,
+                    stride as u32,
+                    plane as u64,
+                );
+                cfg.grid_dim.0 = pairs.div_ceil(256);
+                let mut append = stream.launch_builder(&self.append);
+                append
+                    .arg(k.values())
+                    .arg(v.values())
+                    .arg(cos.values())
+                    .arg(sin.values())
+                    .arg(&mut cache)
+                    .arg(&pairs)
+                    .arg(&old)
+                    .arg(&stride)
+                    .arg(&width)
+                    .arg(&plane);
+                // SAFETY: the layer slice has two capacity-sized planes. Checked
+                // even head width and tail bounds cover both elements of every pair.
+                unsafe { append.launch(cfg) }.map_err(error)?;
+                cfg.grid_dim.0 = n / width;
+                let mut launch = stream.launch_builder(&self.attention);
+                let cache = cache.as_view();
+                launch
+                    .arg(q.values())
+                    .arg(cos.values())
+                    .arg(sin.values())
+                    .arg(&cache)
+                    .arg(&mut output)
+                    .arg(&old)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&width)
+                    .arg(&plane)
+                    .arg(&kv.scale);
+                // SAFETY: one 256-thread block per query head. The validated
+                // grouped-head mapping and causal limit stay inside both planes.
+                unsafe { launch.launch(cfg) }.map_err(error)?;
+                state.written += 1;
+            }
             (Kernel::Composite(Op::RmsNorm { width, epsilon, .. }), [x, w])
                 if width > 0
                     && len(x) == n as usize
@@ -291,6 +377,105 @@ mod tests {
     use super::*;
     use tensor_engine_core::{DType, TensorDescriptor};
     use tensor_engine_runtime::Operand;
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn attention_matches_causal_gqa_across_softmax_tiles() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let mut device = Device::new().unwrap();
+        let mut kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        let (old, tokens, heads, groups, width) = (255, 4, 4, 2, 64);
+        let stride = groups * width;
+        let capacity = old + tokens;
+        let plane = capacity * stride;
+        kernels.kv.heads = heads;
+        kernels.kv.kv_heads = groups;
+        kernels.kv.width = width;
+        let values = |n, salt| {
+            (0..n)
+                .map(|i: usize| ((i * salt + 13) % 97) as f32 / 48. - 1.)
+                .collect::<Vec<_>>()
+        };
+        let mut cache = values(2 * plane, 37usize);
+        {
+            let mut state = kernels.kv.state.borrow_mut();
+            state.capacity = capacity;
+            state.old = old;
+            state.data = Some(stream.clone_htod(&cache).unwrap());
+        }
+        let mut q = values(tokens * heads * width, 43);
+        let mut k = values(tokens * stride, 17);
+        let v = values(tokens * stride, 31);
+        let upload = |v: &[f32]| GraphBuffer::from_values(stream.clone_htod(v).unwrap());
+        let inputs = [
+            upload(&q),
+            upload(&k),
+            upload(&v),
+            upload(&vec![0.; tokens * width / 2]),
+            upload(&vec![1.; tokens * width / 2]),
+        ];
+        let id = model
+            .kernels
+            .iter()
+            .find_map(|&(id, op)| matches!(op, Kernel::Attention { layer: 0, .. }).then_some(id))
+            .unwrap();
+        let op = DeviceOp {
+            id,
+            node: model.session_graph().node(id),
+            operands: &[],
+            output: &TensorDescriptor::new(DType::Float32, [tokens, heads * width]),
+            rows: 1,
+        };
+        let result = kernels
+            .compute(&mut device, &op, &inputs.each_ref())
+            .unwrap();
+        let got = stream.clone_dtoh(result.values()).unwrap();
+
+        // A quarter turn for all new queries and keys. Prefix keys are already rotated.
+        for pair in q
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .chain(k.as_chunks_mut::<2>().0)
+        {
+            let a = pair[0];
+            pair[0] = -pair[1];
+            pair[1] = a;
+        }
+        cache[old * stride..plane].copy_from_slice(&k);
+        cache[plane + old * stride..].copy_from_slice(&v);
+        for (i, query) in q.chunks_exact(width).enumerate() {
+            let group = i % heads / (heads / groups);
+            let start = |j: usize| j * stride + group * width;
+            let logits: Vec<_> = (0..=old + i / heads)
+                .map(|j| {
+                    query
+                        .iter()
+                        .zip(&cache[start(j)..])
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        * kernels.kv.scale
+                })
+                .collect();
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<_> = logits.iter().map(|x| (x - max).exp()).collect();
+            let sum = weights.iter().sum::<f32>();
+            for col in 0..width {
+                let expected = weights
+                    .iter()
+                    .enumerate()
+                    .map(|(j, w)| w * cache[plane + start(j) + col])
+                    .sum::<f32>()
+                    / sum;
+                assert!(
+                    (got[i * width + col] - expected).abs() < 1e-5,
+                    "query {i} col {col}"
+                );
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a CUDA GPU"]
