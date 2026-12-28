@@ -318,6 +318,21 @@ compare the fused output byte by byte with `silu_mul` and `quantize_q81`.
 These are internal LLM building blocks. The portable tensor IR and C ABI
 are unchanged.
 
+## CUDA decode attention
+
+For one query token, each CUDA block handles one query head and a
+contiguous slice of its visible KV history. Each slice produces a local
+maximum, a softmax denominator and a weighted value vector. A second
+kernel rescales these partial sums to the same maximum and normalizes
+the output. The partial sums use the logits buffer before the vocabulary
+projection. No additional device allocation is required.
+
+The graph uses a fixed partition count based on KV capacity and available
+scratch space. Each replay reads the current position from the rotary
+table. Empty slices contribute zero. Multi-token prefill, head widths
+outside 32, 64, 128 and 256, and layouts with room for fewer than four
+partitions use the original attention kernel.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

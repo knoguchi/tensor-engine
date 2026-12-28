@@ -989,3 +989,25 @@ per-step durations and hardware metrics with a units row. The
 are specific to this model and revision. They include expert input packing
 in the expert family and keep weighted reduction with residuals in other
 kernels. Check the launch sequence again if shapes or kernel names change.
+
+## Comparing split decode attention with PR 19
+
+Use the PR 19 environment above and a fresh directory. In engine-only
+mode the profiler measures the current commit by default and reads the
+previous engine timings from the saved PR 19 timeline. It runs no
+llama.cpp inference.
+
+```bash
+scripts="$PWD/benchmarks/granite/nsight"
+baseline="$PWD/benchmarks/performance/history/granite-pr19"
+cd "$(mktemp -d)"
+ENGINE_ONLY=1 bash "$scripts/replay.sh"
+python3 "$scripts/report.py" export --baseline "$baseline"
+```
+
+Compare the full attention family, including both `attention_split` and
+`attention_merge`, with the previous family including `causal_attention`.
+Check the first and last 32 decode steps separately to see how cost grows
+with the visible prefix. PR 19 averaged 467.48 and 725.29 microseconds
+respectively. Check wall time as well, since the merge adds a launch per
+layer. Use the uninstrumented benchmark for throughput.

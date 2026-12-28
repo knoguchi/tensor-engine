@@ -30,7 +30,8 @@ def group(name, x, y, following):
         return "router" if following and following[0] == "splitKreduce_kernel" else "attention"
     if name == "mul_mat_vec_f":
         return "router" if y == 1 else "attention"
-    if name in ("causal_attention", "append_kv", "rope_norm", "k_set_rows", "soft_max_f32",
+    if name in ("causal_attention", "attention_split", "attention_merge",
+                "append_kv", "rope_norm", "k_set_rows", "soft_max_f32",
                 "cpy_scalar", "k_compute_batched_ptrs", "rotary_table"):
         return "attention"
     if name in ("router_product", "splitKreduce_kernel", "route_topk", "route_weights", "topk_moe_cuda"):
@@ -70,9 +71,9 @@ def timeline(db, writer, backend):
             writer.writerow([backend, step, end-start, busy, *key, len(lengths), sum(lengths)])
 
 
-def counters(src, writer):
+def counters(src, writer, backends):
     header = None
-    for backend in ("engine", "llama"):
+    for backend in backends:
         for phase in ("prefill", "decode64"):
             for cache, suffix in (("all", "-all"), ("none", "-none")):
                 with (src / f"{backend}-{phase}{suffix}.csv").open() as f:
@@ -107,18 +108,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("src", type=Path)
     parser.add_argument("dest", type=Path)
+    parser.add_argument("--engine-only", action="store_true")
     args = parser.parse_args()
+    backends = ("engine",) if args.engine_only else ("engine", "llama")
     args.dest.mkdir(parents=True, exist_ok=True)
 
     def traces(writer):
         writer.writerow("backend step wall_ns busy_ns group kernel gx gy gz bx by bz regs calls kernel_ns".split())
-        for backend in ("engine", "llama"):
+        for backend in backends:
             path = args.src / f"{backend}.sqlite"
             with sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True) as db:
                 timeline(db, writer, backend)
 
     save(args.dest / "timeline.csv.gz", traces)
-    save(args.dest / "counters.csv.gz", lambda writer: counters(args.src, writer))
+    save(args.dest / "counters.csv.gz", lambda writer: counters(args.src, writer, backends))
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ PROFILE = Path(__file__).resolve().parents[2] / "performance/history/granite-pr1
 
 class ProfileTest(unittest.TestCase):
     def test_assignments(self):
+        for name in ("attention_split", "attention_merge"):
+            self.assertEqual(group(name, 16, 16, None), "attention")
         self.assertEqual(group("q81_matrix", 8, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 16, 1, None), "dense")
         self.assertEqual(group("Kernel2", 2, 1, ("splitKreduce_kernel",)), "router")
