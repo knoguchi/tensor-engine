@@ -439,16 +439,17 @@ impl<D: Backend> Decoder<'_, D> {
                     &parts
                 );
             } else {
+                let (kernel, cfg, size) = f.attention_launch(rows, heads, width);
                 launch!(
-                    f.attention,
-                    block(rows * heads, 1, 256, 1),
+                    *kernel,
+                    cfg,
                     &*q,
                     &*table,
                     &cache,
                     &mut *mixed,
                     &heads,
                     &groups,
-                    &width,
+                    &size,
                     &plane_arg,
                     &kv.scale
                 );

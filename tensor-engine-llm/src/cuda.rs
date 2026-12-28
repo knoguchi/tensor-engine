@@ -30,6 +30,7 @@ pub(super) struct Kernels<'a> {
     rotary: CudaFunction,
     append: CudaFunction,
     attention: CudaFunction,
+    prefill: CudaFunction,
     split: CudaFunction,
     merge: CudaFunction,
     operations: Arc<HashMap<ValueId, (Kernel, Replacement)>>,
@@ -47,6 +48,30 @@ pub(super) struct Kernels<'a> {
 }
 
 impl<'a> Kernels<'a> {
+    // The tiled kernel has a fixed width and takes the token count for
+    // its last tile. The original kernel takes the runtime head width.
+    fn attention_launch(
+        &self,
+        rows: u32,
+        heads: u32,
+        width: u32,
+    ) -> (&CudaFunction, LaunchConfig, u32) {
+        let (kernel, blocks, threads, size) = if rows > 1 && width == 64 {
+            (&self.prefill, rows.div_ceil(4) * heads, 128, rows)
+        } else {
+            (&self.attention, rows * heads, 256, width)
+        };
+        (
+            kernel,
+            LaunchConfig {
+                grid_dim: (blocks, 1, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            size,
+        )
+    }
+
     pub fn new(model: &'a Granite, device: &Device) -> Result<Self, TensorError> {
         let graph = model.session_graph();
         // Reshapes preserve the flat storage consumed by these kernels.
@@ -106,6 +131,7 @@ impl<'a> Kernels<'a> {
             append: module.load_function("append_kv").map_err(error)?,
             split: module.load_function("attention_split").map_err(error)?,
             merge: module.load_function("attention_merge").map_err(error)?,
+            prefill: module.load_function("prefill_attention").map_err(error)?,
             attention: module.load_function("causal_attention").map_err(error)?,
 
             rms: module.load_function("rms").map_err(error)?,
@@ -414,8 +440,8 @@ impl Fusion<Device> for Kernels<'_> {
                 // SAFETY: the layer slice has two capacity-sized planes. Checked
                 // even head width and tail bounds cover both elements of every pair.
                 unsafe { append.launch(cfg) }.map_err(error)?;
-                cfg.grid_dim.0 = n / width;
-                let mut launch = stream.launch_builder(&self.attention);
+                let (kernel, cfg, size) = self.attention_launch(tokens as u32, heads, width);
+                let mut launch = stream.launch_builder(kernel);
                 let cache = cache.as_view();
                 launch
                     .arg(q.values())
@@ -424,10 +450,10 @@ impl Fusion<Device> for Kernels<'_> {
                     .arg(&mut output)
                     .arg(&heads)
                     .arg(&kv_heads)
-                    .arg(&width)
+                    .arg(&size)
                     .arg(&plane)
                     .arg(&kv.scale);
-                // SAFETY: one 256-thread block per query head. The validated
+                // SAFETY: width 64 gives aligned float4 rows and planes. The validated
                 // grouped-head mapping and causal limit stay inside both planes.
                 unsafe { launch.launch(cfg) }.map_err(error)?;
                 state.written += 1;
@@ -910,12 +936,29 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA GPU"]
     fn attention_matches_causal_gqa_across_softmax_tiles() {
+        // Partial query groups, prefixes crossing a 64-key tile, a full
+        // prompt, and the original single-row and other-width kernels.
+        for (old, tokens, groups, width) in [
+            (0, 2, 1, 64),
+            (0, 3, 4, 64),
+            (0, 128, 2, 64),
+            (62, 7, 2, 64),
+            (127, 5, 1, 64),
+            (255, 4, 2, 64),
+            (255, 1, 2, 64),
+            (255, 4, 2, 128),
+        ] {
+            check_attention(old, tokens, groups, width);
+        }
+    }
+
+    fn check_attention(old: usize, tokens: usize, groups: usize, width: usize) {
         let model =
             Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
         let mut device = Device::new().unwrap();
         let mut kernels = Kernels::new(&model, &device).unwrap();
         let stream = device.graph_stream().clone();
-        let (old, tokens, heads, groups, width) = (255, 4, 4, 2, 64);
+        let heads = 4;
         let stride = groups * width;
         let capacity = old + tokens;
         let plane = capacity * stride;
@@ -936,7 +979,11 @@ mod tests {
         }
         let mut q = values(tokens * heads * width, 43);
         let mut k = values(tokens * stride, 17);
-        let v = values(tokens * stride, 31);
+        let mut v = values(tokens * stride, 31);
+        if tokens == 3 {
+            // Any contribution from a masked future row poisons the result.
+            v[2 * stride..].fill(f32::NAN);
+        }
         let upload = |v: &[f32]| GraphBuffer::from_values(stream.clone_htod(v).unwrap());
         let inputs = [upload(&q), upload(&k), upload(&v)];
         let id = model
@@ -991,9 +1038,10 @@ mod tests {
                     .map(|(j, w)| w * cache[plane + start(j) + col])
                     .sum::<f32>()
                     / sum;
+                let actual = got[i * width + col];
                 assert!(
-                    (got[i * width + col] - expected).abs() < 1e-5,
-                    "query {i} col {col}"
+                    (actual - expected).abs() < 1e-5 || (actual.is_nan() && expected.is_nan()),
+                    "prefix {old} tokens {tokens} width {width} query {i} col {col}: {actual} vs {expected}"
                 );
             }
         }
