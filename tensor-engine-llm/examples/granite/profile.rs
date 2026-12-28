@@ -51,7 +51,7 @@ pub fn write(
         "budget_bytes,phase,node,op,device,calls,elapsed_ns,h2d_bytes,d2h_bytes"
     )?;
     for &budget in std::iter::once(&0).chain(budgets) {
-        let mut session = model.device_session(gpu);
+        let mut session = model.cuda_session(gpu)?;
         session.step(&tokens[..prompt], budget)?;
         session.reset();
         session.set_profiling(true);
@@ -67,7 +67,9 @@ pub fn write(
                 let key = (phase, event.id.index(), device);
                 let (_, total) = totals.entry(key).or_insert_with(|| {
                     (
-                        name(model.graph().node(event.id), event.selected),
+                        event.fused.map(str::to_owned).unwrap_or_else(|| {
+                            name(model.session_graph().node(event.id), event.selected)
+                        }),
                         Total::default(),
                     )
                 });

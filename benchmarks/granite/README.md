@@ -77,8 +77,8 @@ Two experiments can separate costs that the overall numbers cannot identify.
 1. Keep the weights quantized in the engine and check predictions again.
    The native llama.cpp run changed top-1 at positions 11 and 107 for the
    shorter input and 13, 25 and 30 for the longer one.
-2. Compare the current full-cache output with an append-only KV cache.
-   The example returns 2 × 24 layers × 8 KV heads × 64 elements × 4 bytes
+2. Compare the original full-cache output with [incremental updates](#granite-fusion-and-kv-updates).
+   The original example returned 2 × 24 layers × 8 KV heads × 64 elements × 4 bytes
    per cached token. Over 128 decode calls that totals 2,310 MiB of logical
    cache output at prompt length 128 and 6,918 MiB at 512. These are
    calculated output sizes. Profiling is needed to establish memory traffic
@@ -232,3 +232,57 @@ with zero uploads for those decode products. Throughput reached 244.68
 tok/s for prefill and 16.22 tok/s for decode. Use this short run to
 diagnose repeated transfers. It has a different decode length from the
 five-pass comparison.
+
+## Granite fusion and KV updates
+
+We repeated the [6 GiB comparison](#selected-expert-products) on the
+RTX 4070 Ti SUPER and Core i7-14700KF. Run the same command including
+`--profile` on both revisions with separate output paths. Each revision
+uses one warmup and five timed passes with the same 128 prompt and 128
+continuation tokens. The medians below use fresh measurements from
+[878b5d4](../performance/history/granite-before-fusion.json.gz) and
+[1261a70](../performance/history/granite-after-fusion.json.gz).
+Both runs used llama.cpp `d3178706c` with all 25 layers on CUDA and
+flash attention disabled. Only Tensor Engine had a 6 GiB budget.
+
+| Implementation | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Tensor Engine CPU F32 | 36.52 | 36.55 | 17.29 | 17.95 |
+| Tensor Engine mixed F32 | 700.55 | 871.19 | 41.63 | 64.49 |
+| llama.cpp CUDA F32 | 9217.43 | 9225.60 | 281.19 | 281.09 |
+| llama.cpp CUDA Q8_0 | 18529.09 | 18566.10 | 616.01 | 616.18 |
+
+Mixed throughput improved by 24.4% for prefill and 54.9% for decode.
+Decode p95 fell from 25.44 to 16.51 ms. At F32, llama.cpp remained
+10.6× faster for prefill and 4.4× faster for decode. All F32 runs agreed
+on all 129 predictions. Q8_0 differed at positions 11 and 110.
+
+### Cache output and operation counts
+
+The Rust session now returns only new K and V slices to the host. Each
+token contributes 96 KiB across all layers. With 128 tokens already in
+the cache, the original 128 decode steps returned 129 through 256 tokens
+of KV per step. The new graph returns one token per step. This reduces
+logical KV output from 2,310 MiB to 12 MiB. Attention still concatenates
+each layer's context and transposes it. These calculated output sizes
+exclude temporary copies, host buffer growth and device transfers.
+
+The [before profile](../performance/history/granite-before-fusion.csv.gz)
+and [after profile](../performance/history/granite-after-fusion.csv.gz)
+measure separate warm passes. Each call counts one materialized operation.
+Use `ops.py` to inspect them by phase, placement and operation. Node IDs
+are specific to each revision's execution graph.
+
+| CUDA operations | Prefill | Decode |
+| --- | ---: | ---: |
+| Before | 1286 | 170752 |
+| After | 436 | 55808 |
+| Of which fused | 169 | 21632 |
+
+Each step uses 49 RMS normalizations, 48 rotary embeddings, 24 SiLU
+products and 48 scaled residual additions. CPU concatenation fell from
+377.47 to 107.48 ms across the decode pass. Both rotary fusion and KV
+updates remove concatenations, so this comparison cannot isolate their
+individual speedups. Ordinary CUDA matrix products now account for 36.8%
+of profiled decode time, selected products for 20.6% and CPU transposes
+for 12.2%.

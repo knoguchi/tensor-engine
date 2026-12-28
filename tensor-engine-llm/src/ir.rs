@@ -116,16 +116,27 @@ impl Op {
                 mask,
                 scale: factor,
             } => {
-                let one_group = [Dim::Same(0), Dim::Fixed(1), Dim::Same(1), Dim::Same(2)];
                 let keys = g.transpose(keys, [0, 2, 1])?;
-                let keys = g.reshape(keys, one_group)?;
-                let values = g.reshape(values, one_group)?;
-                let scores = g.matmul(query, keys)?;
-                let scores = scale(g, scores, factor)?;
-                let scores = g.binary(Add, scores, mask)?;
-                let shares = g.softmax(scores)?;
-                g.matmul(shares, values)
+                attention(g, query, keys, values, mask, factor)
             }
         }
     }
+}
+
+pub(crate) fn attention(
+    g: &mut GraphBuilder,
+    query: ValueId,
+    keys: ValueId,
+    values: ValueId,
+    mask: ValueId,
+    factor: f64,
+) -> Result<ValueId, TensorError> {
+    let one_group = [Dim::Same(0), Dim::Fixed(1), Dim::Same(1), Dim::Same(2)];
+    let keys = g.reshape(keys, one_group)?;
+    let values = g.reshape(values, one_group)?;
+    let scores = g.matmul(query, keys)?;
+    let scores = scale(g, scores, factor)?;
+    let scores = g.binary(Add, scores, mask)?;
+    let shares = g.softmax(scores)?;
+    g.matmul(shares, values)
 }

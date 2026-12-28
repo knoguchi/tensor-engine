@@ -54,7 +54,7 @@ fn benchmark(
                 .checked_mul(1024 * 1024)
                 .ok_or("budget overflow")?;
             sizes.push(budget);
-            let mut session = model.device_session(&mut device);
+            let mut session = model.cuda_session(&mut device)?;
             replay(repeats, prompt, &tokens, |reset, batch| {
                 if reset {
                     session.reset();
@@ -138,7 +138,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     {
         let mut device = tensor_engine_cuda::Device::new()?;
-        let mut session = model.device_session(&mut device);
+        let mut session = model.cuda_session(&mut device)?;
         generate(tokens, count, |batch| session.step(batch, budget))
     }
     #[cfg(not(all(target_os = "linux", feature = "cuda")))]

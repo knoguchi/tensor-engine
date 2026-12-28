@@ -61,6 +61,13 @@ bank, left input, indices, output and a four-byte error flag. Invalid indices
 fail the call. Unsupported layouts, Metal and insufficient budgets use the
 CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selected-expert-products).
 
+### Granite CUDA fusion
+
+The [LLM crate](../tensor-engine-llm/README.md#run-with-a-device-budget)
+registers its own kernels for normalization, rotation, activation and
+residual addition. The [runtime](../tensor-engine-runtime/docs/memory-management.md#register-fused-device-kernels)
+checks replacement storage and schedules any remaining operations.
+
 ## C and C++ callers
 
 Build with `cargo build --release -p tensor-engine --features cuda` on Linux.

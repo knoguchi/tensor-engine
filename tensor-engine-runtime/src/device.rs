@@ -57,6 +57,27 @@ pub trait Device {
     ) -> Result<Self::Buffer, TensorError>;
 }
 
+/// An alternative implementation of one output from earlier storage owners.
+/// Its peak device storage is its inputs plus its output, with no scratch.
+#[derive(Clone)]
+pub struct Replacement {
+    pub name: &'static str,
+    pub inputs: Vec<ValueId>,
+}
+
+/// Graph-specific, synchronous kernels. Only offer equivalent replacements
+/// for the bound graph and resolved shapes. The runtime can decline them
+/// before pruning, e.g. for small budgets or inputs restricted to the host.
+pub trait Fusion<D: Device> {
+    fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement>;
+    fn compute(
+        &self,
+        device: &mut D,
+        op: &DeviceOp<'_>,
+        inputs: &[&D::Buffer],
+    ) -> Result<D::Buffer, TensorError>;
+}
+
 /// Run supported operations on `device` when their operands, output and
 /// workspace fit in `budget` bytes. Other operations run on the CPU.
 /// The budget covers logical device storage within this call. A zero budget
@@ -78,6 +99,7 @@ pub fn execute_on<D: Device>(
 pub struct OpProfile {
     pub id: ValueId,
     pub selected: bool,
+    pub fused: Option<&'static str>,
     pub on_device: bool,
     pub elapsed: Duration,
     pub uploaded: usize,
@@ -95,6 +117,7 @@ struct Weight<B> {
 /// Drop the session or call [Self::clear] to release them.
 pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
+    fusion: Option<Box<dyn Fusion<D> + 'd>>,
     weights: std::collections::BTreeMap<usize, Weight<D::Buffer>>,
     cached_bytes: usize,
     profile: Option<Vec<OpProfile>>,
@@ -105,11 +128,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     pub fn new(device: &'d mut D) -> Self {
         Self {
             device,
+            fusion: None,
             weights: Default::default(),
             cached_bytes: 0,
             profile: None,
             host_inputs: Default::default(),
         }
+    }
+
+    /// Install optional single-row kernels for subsequent executions.
+    pub fn set_fusion(&mut self, fusion: impl Fusion<D> + 'd) {
+        self.fusion = Some(Box::new(fusion));
     }
 
     /// Keep these graph input positions on the host on subsequent calls.
@@ -199,7 +228,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
 
         let ir = graph.graph();
-        let plan = Plan::new(graph, rows, inputs)?;
+        let mut plan = Plan::new(graph, rows, inputs)?;
+        let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
+        if budget > 0
+            && rows == 1
+            && let Some(fusion) = &self.fusion
+        {
+            plan.fuse(budget, |id| {
+                fusion.select(graph, id).filter(|spec| {
+                    spec.inputs
+                        .iter()
+                        .all(|v| v.index() < id.index() && !host_only(v))
+                })
+            });
+        }
         let mut host = State::new(graph, inputs, &[], None, rows);
         let mut pool = Pool::default();
         let mut placement = Placement::new(ir, &plan, budget);
@@ -231,30 +273,35 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         // Drop stale or unused entries before allocating anything. Cached inputs
         // now participate in exactly the same victim selection as fresh uploads.
-        self.clear();
+        self.weights.clear();
+        self.cached_bytes = 0;
         let device = &mut *self.device;
-        let host_only = |owner: &ValueId| {
-            matches!(ir.node(*owner),
-            Node::Input {index} if self.host_inputs.contains(index))
-        };
         for (id, node) in ir.nodes() {
             if !ir.is_required(id) || plan.skip[id.index()] {
                 continue;
             }
             let start = self.profile.is_some().then(Instant::now);
             let (mut uploaded, mut downloaded) = (0, 0);
-            let reads = plan.reads(node);
+            let reads = plan.reads(id, node);
+            let fused = plan.fused.get(id.index()).and_then(Option::as_ref);
             let selection = match *node {
-                Node::MatMul { lhs, rhs } => plan.selection(rhs).map(|(w, i)| [lhs, w, i]),
+                Node::MatMul { lhs, rhs } if fused.is_none() => {
+                    plan.selection(rhs).map(|(w, i)| [lhs, w, i])
+                }
                 _ => None,
             };
             // Preserve repeated operands and aliases in kernel order. Placement
             // separately charges each distinct backing allocation once.
             let bindings = || {
-                selection
+                fused
                     .into_iter()
-                    .flatten()
-                    .chain(node.operands().filter(|_| selection.is_none()))
+                    .flat_map(|f| f.inputs.iter().copied())
+                    .chain(
+                        selection.into_iter().flatten().chain(
+                            node.operands()
+                                .filter(|_| selection.is_none() && fused.is_none()),
+                        ),
+                    )
             };
             let operands: Vec<_> = bindings()
                 .map(|input| {
@@ -286,6 +333,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let victims =
                 if budget == 0 || (!self.host_inputs.is_empty() && reads.iter().any(host_only)) {
                     None
+                } else if fused.is_some() {
+                    Some(0)
                 } else if selection.is_some() {
                     device.selected_workspace(&op)
                 } else {
@@ -316,7 +365,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             .expect("resident operand")
                     })
                     .collect();
-                let result = device.compute(&op, &buffers)?;
+                let result = if fused.is_some() {
+                    self.fusion
+                        .as_ref()
+                        .unwrap()
+                        .compute(device, &op, &buffers)?
+                } else {
+                    device.compute(&op, &buffers)?
+                };
                 placement.insert(id, result);
             } else {
                 for &owner in &reads {
@@ -340,6 +396,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 profile.push(OpProfile {
                     id,
                     selected: selection.is_some(),
+                    fused: fused.map(|f| f.name),
                     on_device,
                     elapsed: start.elapsed(),
                     uploaded,

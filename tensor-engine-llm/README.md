@@ -7,8 +7,14 @@ and runtime. The generic crates do not depend on this crate.
 `Op::lower` expands RMS normalization, SiLU times up, rotary position
 embeddings and grouped-query attention into the existing F32 graph language.
 The output of `Granite::graph` can be serialized and loaded through the C ABI.
-The default session runs on CPU. Each successful step replaces the full KV
-cache, so the cost of copying that cache grows with the sequence.
+That graph retains the original full-cache input and output for C callers.
+
+Rust sessions use `Granite::session_graph`. Each layer stores keys and
+values separately in token order on the host. A step returns just the
+new slices with shape `[new tokens, KV heads, head width]`. After all
+outputs succeed, the session appends those slices to growable buffers.
+Attention still assembles the current context for each layer. The default
+session runs on CPU.
 
 ## Run Granite
 
@@ -55,8 +61,15 @@ in MiB. The first step includes weight uploads.
 
 ```bash
 cargo run --release --locked -p tensor-engine-llm --features cuda --example granite -- \
-    --cuda-mib 512 model 40 1318 18926 432 971
+    --cuda-mib 6144 model 40 1318 18926 432 971
 ```
+
+The example uses `model.cuda_session(&mut gpu)?` on Linux with the
+`cuda` feature. It combines each RMS normalization, pairwise rotary
+embedding, SiLU times up and scaled residual addition into one CUDA
+kernel. Kernel selection uses the graph built with this model. If a
+replacement cannot fit, the runtime executes the original operators
+under the same budget. Parallel reduction can change F32 rounding.
 
 Use `Granite::device_session` to run supported graph operations on a
 device such as `tensor_engine_cuda::Device`. The budget covers retained
@@ -91,8 +104,9 @@ prioritize dense weights, then assign complete gate, up and down groups in
 layer order. Excess groups stay on the CPU. The runtime checks available
 space for activations and scratch on each operation.
 Call `set_profiling(true)` before a step and `profile()` afterwards for
-per-node times, transfer counts and placement.
-The [CUDA comparison](../benchmarks/granite/README.md#selected-expert-products)
+per-node times, transfer counts and placement. Look up IDs in
+`session_graph()` and use `OpProfile::fused` for the replacement name.
+The [CUDA comparison](../benchmarks/granite/README.md#granite-fusion-and-kv-updates)
 measures this mixed execution path.
 
 ## License

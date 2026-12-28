@@ -22,6 +22,9 @@ type Result<T, E = TensorError> = std::result::Result<T, E>;
 pub struct Granite {
     model: Model,
     graph: Graph,
+    execution: Graph,
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    kernels: Vec<(ValueId, Kernel)>,
 }
 
 impl Granite {
@@ -29,8 +32,16 @@ impl Granite {
     /// produced by the Granite exporter.
     pub fn read(metadata: &str, weights: impl Read) -> Result<Self, Box<dyn Error>> {
         let model = Model::read(metadata, weights)?;
-        let graph = build(&model)?;
-        Ok(Self { model, graph })
+        let graph = build(&model, false, &mut Vec::new())?;
+        let mut kernels = Vec::new();
+        let execution = build(&model, true, &mut kernels)?;
+        Ok(Self {
+            model,
+            graph,
+            execution,
+            #[cfg(all(target_os = "linux", feature = "cuda"))]
+            kernels,
+        })
     }
 
     /// The same graph can be serialized for the C API.
@@ -54,6 +65,23 @@ impl Granite {
         }
     }
 
+    /// Bind the session to CUDA with Granite-specific fused kernels.
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    pub fn cuda_session<'a>(
+        &'a self,
+        device: &'a mut tensor_engine_cuda::Device,
+    ) -> Result<DeviceGranite<'a, tensor_engine_cuda::Device>> {
+        let fusion = cuda::Kernels::new(self, device)?;
+        let mut session = self.device_session(device);
+        session.device.set_fusion(fusion);
+        Ok(session)
+    }
+
+    /// Graph used for session profiling, with one output per KV update.
+    pub fn session_graph(&self) -> &Graph {
+        &self.execution
+    }
+
     /// Start an independent sequence with an empty KV cache.
     pub fn session(&self) -> Session<'_> {
         Session {
@@ -73,9 +101,7 @@ impl Session<'_> {
     /// Append a nonempty prompt or continuation and predict the next token.
     /// A failed step leaves the previous cache intact.
     pub fn step(&mut self, tokens: &[u32]) -> Result<u32> {
-        let (id, cache) = step(self.granite, tokens, &self.cache, execute)?;
-        self.cache = cache;
-        Ok(id)
+        step(self.granite, tokens, &mut self.cache, execute)
     }
 
     /// Number of tokens processed by successful steps.
@@ -108,17 +134,15 @@ impl<D: Device> DeviceGranite<'_, D> {
             self.device.set_host_inputs(host);
             self.placement = Some((budget, decode));
         }
-        let (id, cache) = step(
+        step(
             self.sequence.granite,
             tokens,
-            &self.sequence.cache,
+            &mut self.sequence.cache,
             |graph, inputs, outputs| {
                 self.device
                     .execute(graph, inputs, &self.keys, outputs, budget)
             },
-        )?;
-        self.sequence.cache = cache;
-        Ok(id)
+        )
     }
 
     /// Forget the sequence while keeping the weight cache.
@@ -145,9 +169,22 @@ impl<D: Device> DeviceGranite<'_, D> {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[path = "cuda.rs"]
+mod cuda;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
+enum Kernel {
+    Composite(Op),
+    Residual(ValueId, ValueId, f32),
+}
+
 /// Operators composed of the ones that the engine has.
 struct Builder<'a> {
     graph: GraphBuilder,
+    incremental: bool,
+    kernels: &'a mut Vec<(ValueId, Kernel)>,
     model: &'a Model,
     weights: HashMap<&'a str, ValueId>,
 }
@@ -157,25 +194,37 @@ impl Builder<'_> {
         self.weights[name]
     }
 
+    fn composite(&mut self, op: Op) -> Result<ValueId> {
+        let id = op.lower(&mut self.graph)?;
+        self.kernels.push((id, Kernel::Composite(op)));
+        Ok(id)
+    }
+
+    fn residual(&mut self, x: ValueId, h: ValueId, factor: f64) -> Result<ValueId> {
+        let scaled = scale(&mut self.graph, h, factor)?;
+        let id = self.graph.binary(Add, x, scaled)?;
+        self.kernels
+            .push((id, Kernel::Residual(x, h, factor as f32)));
+        Ok(id)
+    }
+
     fn rms_norm(&mut self, x: ValueId, weight: &str) -> Result<ValueId> {
-        Op::RmsNorm {
+        self.composite(Op::RmsNorm {
             x,
             weight: self.weight(weight),
             width: self.model.size("embedding"),
             epsilon: self.model.parameter("rms_epsilon"),
-        }
-        .lower(&mut self.graph)
+        })
     }
 
     fn rope(&mut self, x: ValueId, rank: usize, angles: &Angles) -> Result<ValueId> {
-        Op::Rope {
+        self.composite(Op::Rope {
             x,
             rank,
             cos: angles.cos,
             sin: angles.sin,
             minus_sin: angles.minus_sin,
-        }
-        .lower(&mut self.graph)
+        })
     }
 
     /// Returns the result, and the keys and values of the new tokens.
@@ -211,23 +260,44 @@ impl Builder<'_> {
             let x = self
                 .graph
                 .reshape(x, [Dim::Same(0), Dim::Fixed(kv_heads), Dim::Infer])?;
-            self.graph.transpose(x, [1, 0, 2])
+            if self.incremental && kind == "v" {
+                Ok(x)
+            } else {
+                self.graph.transpose(x, [1, 0, 2])
+            }
         };
         let (k, v) = (split_heads("k")?, split_heads("v")?);
         let k = self.rope(k, 3, angles)?;
-        let new = (k, v);
-        let k = self.graph.concat(old.0, k, 1)?;
-        let v = self.graph.concat(old.1, v, 1)?;
-
         let g = &mut self.graph;
-        let mixed = Op::Attention {
-            query: q,
-            keys: k,
-            values: v,
-            mask,
-            scale: self.model.parameter("attention_scale"),
-        }
-        .lower(g)?;
+        let scale = self.model.parameter("attention_scale");
+        let (mixed, new) = if self.incremental {
+            // Store each projection in token order. Attention can transpose
+            // the combined keys directly into its dot-product layout.
+            let k = g.transpose(k, [1, 0, 2])?;
+
+            let keys = g.concat(old.0, k, 0)?;
+            let values = g.concat(old.1, v, 0)?;
+            let keys = g.transpose(keys, [1, 2, 0])?;
+            let values = g.transpose(values, [1, 0, 2])?;
+            (
+                crate::ir::attention(g, q, keys, values, mask, scale)?,
+                (k, v),
+            )
+        } else {
+            let keys = g.concat(old.0, k, 1)?;
+            let values = g.concat(old.1, v, 1)?;
+            (
+                Op::Attention {
+                    query: q,
+                    keys,
+                    values,
+                    mask,
+                    scale,
+                }
+                .lower(g)?,
+                (k, v),
+            )
+        };
         let mixed = g.transpose(mixed, [2, 0, 1, 3])?;
         let mixed = g.reshape(mixed, [Dim::Same(0), Dim::Infer])?;
         let result = g.matmul(mixed, self.weights[name("output").as_str()])?;
@@ -258,7 +328,7 @@ impl Builder<'_> {
             self.graph.matmul(x, matrices)
         };
         let (gate, up) = (expert(x, "gate_exps")?, expert(x, "up_exps")?);
-        let hidden = Op::SiluMul { gate, up }.lower(&mut self.graph)?;
+        let hidden = self.composite(Op::SiluMul { gate, up })?;
         let matrices = self.weight(&name("down_exps"));
         let g = &mut self.graph;
         let matrices = g.gather(matrices, selected, 0)?;
@@ -281,7 +351,7 @@ struct Angles {
 /// every layer in turn.
 ///
 /// Outputs: the next token [1, 1], and the cache for all tokens.
-fn build(model: &Model) -> Result<Graph> {
+fn build(model: &Model, incremental: bool, kernels: &mut Vec<(ValueId, Kernel)>) -> Result<Graph> {
     let mut graph = GraphBuilder::new();
     let weights = model
         .weights
@@ -302,9 +372,17 @@ fn build(model: &Model) -> Result<Graph> {
     let (cos, sin) = (input(DType::Float32), input(DType::Float32));
     let mask = input(DType::Float32);
     let last = input(DType::UInt32);
-    let cache = input(DType::Float32);
+    let cache: Vec<_> = (0..if incremental {
+        2 * model.size("layers")
+    } else {
+        1
+    })
+        .map(|_| input(DType::Float32))
+        .collect();
 
     let mut b = Builder {
+        incremental,
+        kernels,
         graph,
         model,
         weights,
@@ -325,20 +403,25 @@ fn build(model: &Model) -> Result<Graph> {
     let mut new_parts = Vec::new();
     for layer in 0..model.size("layers") {
         let mut part = |index| {
-            let part = b.graph.slice(cache, 0, index, 1)?;
+            if incremental {
+                return Ok(cache[index]);
+            }
+            let part = b.graph.slice(cache[0], 0, index, 1)?;
             b.graph
                 .reshape(part, [Dim::Same(1), Dim::Same(2), Dim::Same(3)])
         };
         let old = (part(2 * layer)?, part(2 * layer + 1)?);
         let h = b.rms_norm(x, &format!("blk.{layer}.attn_norm.weight"))?;
         let (h, new) = b.attention(layer, h, old, mask, &angles)?;
-        let h = scale(&mut b.graph, h, residual_scale)?;
-        x = b.graph.binary(Add, x, h)?;
+        x = b.residual(x, h, residual_scale)?;
         let h = b.rms_norm(x, &format!("blk.{layer}.ffn_norm.weight"))?;
         let h = b.experts(layer, h)?;
-        let h = scale(&mut b.graph, h, residual_scale)?;
-        x = b.graph.binary(Add, x, h)?;
+        x = b.residual(x, h, residual_scale)?;
         for part in [new.0, new.1] {
+            if incremental {
+                new_parts.push(part);
+                continue;
+            }
             let dims = [Dim::Fixed(1), Dim::Same(0), Dim::Same(1), Dim::Same(2)];
             new_parts.push(b.graph.reshape(part, dims)?);
         }
@@ -349,6 +432,10 @@ fn build(model: &Model) -> Result<Graph> {
     let logits = b.graph.matmul(x, embeddings)?;
     let next = b.graph.top_k_indices(logits, 1)?;
 
+    if incremental {
+        new_parts.insert(0, next);
+        return b.graph.finish(new_parts);
+    }
     // Joining neighbours copies each part only a few times.
     while new_parts.len() > 1 {
         new_parts = new_parts
@@ -359,33 +446,37 @@ fn build(model: &Model) -> Result<Graph> {
             })
             .collect::<Result<_>>()?;
     }
-    let cache = b.graph.concat(cache, new_parts[0], 2)?;
+    let cache = b.graph.concat(cache[0], new_parts[0], 2)?;
     b.graph.finish([next, cache])
 }
 
 #[derive(Default)]
 struct Cache {
     tokens: usize,
-    data: Vec<f32>,
+    parts: Vec<Vec<f32>>,
 }
 
 fn step(
     granite: &Granite,
     tokens: &[u32],
-    cache: &Cache,
+    cache: &mut Cache,
     run: impl FnOnce(
         &tensor_engine_ir::ResolvedGraph<'_>,
         &[TensorBatch<'_>],
         &mut [TensorBatchOutput<'_>],
     ) -> Result<()>,
-) -> Result<(u32, Cache)> {
+) -> Result<u32> {
     if tokens.is_empty() {
         return Err(TensorError::new(
             tensor_engine_core::ErrorCode::InvalidBuffer,
             "empty token sequence",
         ));
     }
-    let Granite { model, graph } = granite;
+    let Granite {
+        model,
+        execution: graph,
+        ..
+    } = granite;
     let kv_heads = model.size("kv_heads");
     let head = model.size("embedding") / model.size("heads");
     let (n, old) = (tokens.len(), cache.tokens);
@@ -433,26 +524,28 @@ fn step(
         ),
         input(&[n, all], DType::Float32, BufferView::from_slice(&mask)),
         input(&[1], DType::UInt32, BufferView::from_slice(&last)),
-        input(
-            &[2 * model.size("layers"), kv_heads, old, head],
-            DType::Float32,
-            BufferView::from_slice(&cache.data),
-        ),
     ]);
-
+    cache.parts.resize_with(2 * model.size("layers"), Vec::new);
+    for part in &cache.parts {
+        inputs.push(input(
+            &[old, kv_heads, head],
+            DType::Float32,
+            BufferView::from_slice(part),
+        ));
+    }
     let types: Vec<_> = inputs
         .iter()
         .map(|input| input.descriptor.clone())
         .collect();
     let resolved = graph.resolve(&types)?;
     let mut next = [0u32];
-    let mut data = vec![0f32; 2 * model.size("layers") * kv_heads * all * head];
-    let data_views = [
-        MutableBufferView::from_slice(&mut next),
-        MutableBufferView::from_slice(&mut data),
-    ];
-    let mut outputs: Vec<_> = data_views
-        .into_iter()
+    let mut delta = vec![vec![0f32; n * kv_heads * head]; cache.parts.len()];
+    let mut outputs: Vec<_> = std::iter::once(MutableBufferView::from_slice(&mut next))
+        .chain(
+            delta
+                .iter_mut()
+                .map(|part| MutableBufferView::from_slice(part)),
+        )
         .zip(resolved.output_descriptors())
         .map(|(data, descriptor)| TensorBatchOutput {
             descriptor: descriptor.clone(),
@@ -462,5 +555,14 @@ fn step(
         .collect();
     run(&resolved, &inputs, &mut outputs)?;
     drop(outputs);
-    Ok((next[0], Cache { tokens: all, data }))
+    // Commit only after every output succeeded. Capacity grows geometrically.
+    for (part, mut tail) in cache.parts.iter_mut().zip(delta) {
+        if part.is_empty() {
+            *part = tail;
+        } else {
+            part.append(&mut tail);
+        }
+    }
+    cache.tokens = all;
+    Ok(next[0])
 }

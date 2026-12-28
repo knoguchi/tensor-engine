@@ -138,3 +138,84 @@ fn selected_experts_follow_the_decode_budget() {
         assert!(session.cached_bytes() <= budget);
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn fused_session_switches_budgets_and_preserves_history() {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let mut cpu = model.session();
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = model.cuda_session(&mut gpu).unwrap();
+    session.set_profiling(true);
+    for (tokens, budget) in [
+        (&[0, 2, 6][..], 4096),
+        (&[3], 1),
+        (&[6, 2], 0),
+        (&[4], 1400),
+        (&[2, 1], 4096),
+    ] {
+        assert_eq!(
+            session.step(tokens, budget).unwrap(),
+            cpu.step(tokens).unwrap()
+        );
+        for (name, count) in [("RmsNorm", 5), ("RoPE", 4), ("SiluMul", 2), ("Residual", 4)] {
+            let calls = session
+                .profile()
+                .iter()
+                .filter(|op| op.on_device && op.fused == Some(name))
+                .count();
+            assert_eq!(
+                calls,
+                if budget >= 1400 { count } else { 0 },
+                "{name} at {budget}"
+            );
+        }
+    }
+    let old = session.tokens();
+    assert!(session.step(&[8], 4096).is_err());
+    assert_eq!(session.tokens(), old);
+    assert_eq!(session.step(&[1], 4096).unwrap(), cpu.step(&[1]).unwrap());
+    session.reset();
+    assert_eq!(session.step(&[0, 2, 6], 4096).unwrap(), 3);
+}
+
+#[test]
+fn incremental_kv_matches_full_prompt_with_two_kv_heads() {
+    // Widen both K and V projections to use distinct heads.
+    let mut metadata = String::new();
+    let mut offset = 0;
+    for line in MODEL.lines() {
+        let mut words: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+        if words[0] == "tensor" {
+            words[2] = offset.to_string();
+            if words[1].contains("attn_k.") || words[1].contains("attn_v.") {
+                words[4] = "4".into();
+            }
+            offset += words[3..]
+                .iter()
+                .map(|v| v.parse::<usize>().unwrap())
+                .product::<usize>();
+        }
+        metadata.push_str(&words.join(" "));
+        metadata.push('\n');
+    }
+    let data: Vec<_> = weights().into_iter().cycle().take(offset * 4).collect();
+    let model = Granite::read(
+        &metadata.replace("kv_heads 1", "kv_heads 2"),
+        data.as_slice(),
+    )
+    .unwrap();
+    assert_eq!(model.graph().outputs().len(), 2);
+    assert_eq!(model.session_graph().outputs().len(), 5);
+    let mut seq = model.session();
+    let mut prompt = Vec::new();
+    for tokens in [&[1, 5, 3][..], &[2, 0], &[6], &[1, 1, 2, 7], &[3]] {
+        prompt.extend_from_slice(tokens);
+        assert_eq!(
+            seq.step(tokens).unwrap(),
+            model.session().step(&prompt).unwrap()
+        );
+        assert_eq!(seq.tokens(), prompt.len());
+    }
+}

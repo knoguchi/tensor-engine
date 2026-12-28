@@ -666,3 +666,72 @@ fn host_input_policy_releases_one_weight_and_allows_later_device_steps() {
     }
     assert_eq!(data, [5.]);
 }
+
+#[test]
+fn replacements_respect_other_readers_budget_and_host_inputs() {
+    use tensor_engine_ir::ResolvedGraph;
+    use tensor_engine_runtime::{DeviceSession, Fusion, Replacement};
+    struct Triple(ValueId, ValueId);
+    impl Fusion<Mock> for Triple {
+        fn select(&self, _: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+            (id == self.1).then(|| Replacement {
+                name: "triple",
+                inputs: vec![self.0],
+            })
+        }
+        fn compute(
+            &self,
+            device: &mut Mock,
+            op: &DeviceOp<'_>,
+            buffers: &[&Allocation],
+        ) -> Result<Allocation, TensorError> {
+            assert_eq!(op.id, self.1);
+            assert_eq!(buffers.len(), 1);
+            Ok(device.allocate(buffers[0].values.iter().map(|v| 3. * v).collect(), 0))
+        }
+    }
+    for shared in [false, true] {
+        let mut g = GraphBuilder::new();
+        let x = input(&mut g, Cardinality::PerRow);
+        let twice = g.binary(Add, x, x).unwrap();
+        let triple = g.binary(Add, twice, x).unwrap();
+        let result = if shared {
+            g.binary(Add, triple, twice).unwrap()
+        } else {
+            triple
+        };
+        let graph = g.finish([result]).unwrap();
+        let inputs = [batch(&[2.], 1, false)];
+        let types = [inputs[0].descriptor.clone()];
+        let resolved = graph.resolve(&types).unwrap();
+        let mut device = Mock::default();
+        let mut session = DeviceSession::new(&mut device);
+        session.set_fusion(Triple(x, triple));
+        session.set_profiling(true);
+        for (budget, pinned) in [(7, false), (8, false), (16, true), (16, false)] {
+            session.set_host_inputs(pinned.then_some(0));
+            let mut data = [0f32];
+            let mut outputs = [TensorBatchOutput {
+                descriptor: types[0].clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(&mut data),
+            }];
+            session
+                .execute(&resolved, &inputs, &[], &mut outputs, budget)
+                .unwrap();
+            assert_eq!(data[0], if shared { 10. } else { 6. });
+            let fused = budget >= 8 && !pinned;
+            assert_eq!(
+                session
+                    .profile()
+                    .iter()
+                    .any(|op| op.fused == Some("triple")),
+                fused
+            );
+            assert_eq!(
+                session.profile().iter().any(|op| op.id == twice),
+                shared || !fused
+            );
+        }
+    }
+}
