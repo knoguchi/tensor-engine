@@ -510,3 +510,116 @@ extern "C" __global__ void rows_q8(
 {
     rows_8bit<true>(q, scales, bank, indices, out, invalid, k, m, groups, matrices, repeat, period, first_row);
 }
+
+// Expressions: chains of elementwise operations, evaluated in one launch.
+// The Rust side is in src/expression.rs.
+
+#define LEAVES 8
+#define STEPS 32
+
+struct Leaf {
+    unsigned long long data;
+    long long start;
+    unsigned int steps[AXES];
+    /// Along the axis that is added up.
+    unsigned int reduce_step;
+    unsigned int is_int8;
+};
+
+/// Every step writes the register with its own number. Codes 0 to 4 match
+/// elementwise_f32. 5 loads leaf `a`, and 6 is the constant.
+struct Step {
+    unsigned char op, a, b, unused;
+    float constant;
+};
+
+struct Expression {
+    unsigned long long out;
+    long long out_start;
+    unsigned int count, axes, leaves, steps, reduce_len;
+    unsigned int dims[AXES], out_steps[AXES];
+    Leaf leaf[LEAVES];
+    Step step[STEPS];
+};
+
+__device__ __forceinline__ size_t locate_leaves(
+    const Expression &e, unsigned int i, long long *at)
+{
+    long long out = e.out_start;
+    for (unsigned int l = 0; l < e.leaves; l++) at[l] = e.leaf[l].start;
+    for (int axis = (int)e.axes - 1; axis >= 0; axis--) {
+        const unsigned int position = i % e.dims[axis];
+        i /= e.dims[axis];
+        out += (long long)position * e.out_steps[axis];
+        for (unsigned int l = 0; l < e.leaves; l++)
+            at[l] += (long long)position * e.leaf[l].steps[axis];
+    }
+    return out;
+}
+
+__device__ __forceinline__ float load(const Leaf &leaf, long long at)
+{
+    return leaf.is_int8 ? (float)((const signed char *)leaf.data)[at] : ((const float *)leaf.data)[at];
+}
+
+/// `j` is the position along the axis that is added up.
+__device__ __forceinline__ float evaluate(const Expression &e, const long long *at, unsigned int j)
+{
+    float r[STEPS];
+    for (unsigned int s = 0; s < e.steps; s++) {
+        const Step step = e.step[s];
+        float value = 0.0f;
+        switch (step.op) {
+            case 0: value = r[step.a] + r[step.b]; break;
+            case 1: value = r[step.a] * r[step.b]; break;
+            case 2: value = expf(r[step.a]); break;
+            case 3: value = sqrtf(r[step.a]); break;
+            case 4: value = 1.0f / r[step.a]; break;
+            case 5: value = load(e.leaf[step.a], at[step.a] + (long long)j * e.leaf[step.a].reduce_step); break;
+            case 6: value = step.constant; break;
+        }
+        r[s] = value;
+    }
+    return r[e.steps - 1];
+}
+
+extern "C" __global__ void expression_map(Expression e)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, i, at);
+    // A copy keeps the bits of any type.
+    ((float *)e.out)[out] = e.steps == 1 && !e.leaf[0].is_int8
+        ? ((const float *)e.leaf[0].data)[at[0]] : evaluate(e, at, 0);
+}
+
+/// Adds in order, like the CPU, in one thread for each result.
+extern "C" __global__ void expression_sum(Expression e)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, i, at);
+    float sum = 0.0f;
+    for (unsigned int j = 0; j < e.reduce_len; j++) sum += evaluate(e, at, j);
+    ((float *)e.out)[out] = sum;
+}
+
+/// Adds in a tree, with a block for each result. Faster for long sums.
+extern "C" __global__ void expression_long_sum(Expression e)
+{
+    __shared__ float sums[256];
+    const unsigned int t = threadIdx.x;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, blockIdx.x, at);
+    float sum = 0.0f;
+    for (unsigned int j = t; j < e.reduce_len; j += 256) sum += evaluate(e, at, j);
+    sums[t] = sum;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) sums[t] += sums[t + half];
+        __syncthreads();
+    }
+    if (t == 0) ((float *)e.out)[out] = sums[0];
+}

@@ -6,7 +6,7 @@ use tensor_engine_core::{
     BufferView, DType, ErrorCode, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
     TensorDescriptor, TensorError,
 };
-use tensor_engine_cuda::Device;
+use tensor_engine_cuda::{Cones, Device, Expressions};
 use tensor_engine_ir::Graph;
 use tensor_engine_runtime::{DeviceSession, execute};
 
@@ -102,6 +102,8 @@ struct Outcome {
     types: Vec<DType>,
     /// For each step.
     on_device: Vec<bool>,
+    /// Steps with the fusion of expressions.
+    fused_steps: usize,
 }
 
 fn run(
@@ -109,6 +111,7 @@ fn run(
     graph: &str,
     rows: usize,
     inputs: &[Input],
+    fuse: bool,
 ) -> Result<Outcome, TensorError> {
     let graph: Graph = graph.parse().unwrap();
     let inputs: Vec<_> = inputs.iter().map(|input| input.batch(rows)).collect();
@@ -134,14 +137,21 @@ fn run(
         })
         .collect();
     let mut on_device = Vec::new();
+    let mut fused_steps = 0;
     match device {
         Some(device) => {
             // Once queued, and once step by step to see where each step runs.
             DeviceSession::new(device).execute(&resolved, &inputs, &[], &mut outputs, BUDGET)?;
+            let cones = Cones::new(&graph);
             let mut session = DeviceSession::new(device);
             session.set_profiling(true);
             session.execute(&resolved, &inputs, &[], &mut outputs, BUDGET)?;
             on_device = session.profile().iter().map(|op| op.on_device).collect();
+            if fuse {
+                session.set_fusion(Expressions::new(&cones));
+                session.execute(&resolved, &inputs, &[], &mut outputs, BUDGET)?;
+                fused_steps = session.profile().len();
+            }
         }
         None => execute(&resolved, &inputs, &mut outputs)?,
     }
@@ -151,12 +161,19 @@ fn run(
         data,
         types,
         on_device,
+        fused_steps,
     })
 }
 
 fn check(device: &mut Device, graph: &str, rows: usize, inputs: &[Input]) {
-    let cpu = run(None, graph, rows, inputs).unwrap();
-    let gpu = run(Some(device), graph, rows, inputs).unwrap();
+    compare(device, graph, rows, inputs, false);
+    compare(device, graph, rows, inputs, true);
+}
+
+/// Returns the number of steps with fusion.
+fn compare(device: &mut Device, graph: &str, rows: usize, inputs: &[Input], fuse: bool) -> usize {
+    let cpu = run(None, graph, rows, inputs, false).unwrap();
+    let gpu = run(Some(device), graph, rows, inputs, fuse).unwrap();
     assert!(
         gpu.on_device.iter().all(|&on_device| on_device),
         "a step ran on the CPU: {graph}"
@@ -175,6 +192,7 @@ fn check(device: &mut Device, graph: &str, rows: usize, inputs: &[Input]) {
             assert!(same, "{graph}, {rows} rows, at {position}: {x:#x} {y:#x}");
         }
     }
+    gpu.fused_steps
 }
 
 #[test]
@@ -311,9 +329,61 @@ fn an_invalid_index_fails_once() {
     let mut device = Device::new().unwrap();
     let graph = "(graph (per_row x Float32) (per_row i UInt32) (output (gather x i 0)))";
     let inputs = |limit| [Input::f32(&[4, 5], 1, false), Input::u32(&[6], 1, limit)];
-    let error = run(Some(&mut device), graph, 1, &inputs(1000))
+    let error = run(Some(&mut device), graph, 1, &inputs(1000), true)
         .err()
         .unwrap();
     assert_eq!(error.code(), ErrorCode::IndexOutOfRange);
     check(&mut device, graph, 1, &inputs(4));
+}
+
+/// Each graph becomes the given number of steps.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn chains_of_operations_are_fused() {
+    let mut device = Device::new().unwrap();
+    let x = |shape: &[usize]| Input::f32(shape, 1, false);
+    let mut steps = |inputs: &str, body: &str, shapes: &[&[usize]]| {
+        let graph = format!("(graph {inputs} {body})");
+        let inputs: Vec<_> = shapes.iter().map(|shape| x(shape)).collect();
+        compare(&mut device, &graph, 1, &inputs, true)
+    };
+    let (one, two) = (
+        "(per_row x Float32)",
+        "(per_row x Float32) (per_row y Float32)",
+    );
+
+    // Root mean square normalization: the sum, and the rest.
+    let norm = "(let* ((s (mul (reduce_sum (mul x x) 1) 0.01))
+        (r (reciprocal (sqrt (add s 0.001))))) (output (mul (mul x r) y)))";
+    assert_eq!(steps(two, norm, &[&[5, 100], &[100]]), 2);
+    // A gate that is used twice in the same expression.
+    let gate = "(let* ((g (mul x 0.5)))
+        (output (mul (mul g (reciprocal (add (exp (mul g -1.0)) 1.0))) y)))";
+    assert_eq!(steps(two, gate, &[&[3, 1, 40], &[3, 4, 40]]), 1);
+    // Rotation of pairs, through views of a transposed product.
+    let rotate = "(let* ((h (transpose (reshape (mul x 0.5) (size 0) 2 4 6) 1 2 0 3))
+        (p (reshape h (size 0) (size 1) (size 2) 3 2))
+        (a (slice p 4 0 1)) (b (slice p 4 1 1))
+        (c (reshape y (size 0) 3 1)) (m (mul c -1.0)))
+        (output (reshape (concat (add (mul a c) (mul b m)) (add (mul b c) (mul a c)) 4)
+            (size 0) (size 1) (size 2) _)))";
+    assert_eq!(steps(two, rotate, &[&[7, 48], &[7, 3]]), 1);
+    // Nested parts, also on different axes and behind a transpose.
+    let join = "(let* ((a (concat x (mul x 2.0) 0)) (b (concat a (exp x) 0))
+        (c (concat y b 1))) (output (transpose c 1 0 2)))";
+    assert_eq!(steps(two, join, &[&[2, 3, 4], &[6, 5, 4]]), 1);
+    let cut = "(let* ((c (concat x (mul x 2.0) 1))) (output (slice (transpose c 1 0) 0 2 3)))";
+    assert_eq!(steps(one, cut, &[&[5, 4]]), 1);
+
+    // A value that something else reads stays a step of its own.
+    let shared = "(let* ((a (exp x))) (output (mul a 2.0) (softmax a)))";
+    assert_eq!(steps(one, shared, &[&[4, 9]]), 3);
+    // More operations than fit in one expression.
+    let mut chain = String::from("(let* ((v0 (add (mul x x) 1.0))");
+    for i in 0..60 {
+        chain += &format!(" (v{} (sqrt (add (mul v{i} v{i}) 1.{i:02})))", i + 1);
+    }
+    chain += ") (output v60))";
+    let count = steps(one, &chain, &[&[3, 7]]);
+    assert!((2..60).contains(&count), "{count} steps");
 }

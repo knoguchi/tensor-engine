@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 use tensor_engine_core::{MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError};
-use tensor_engine_cuda::{CachedDevice, DEFAULT_CACHE_BYTES, GraphBuffer};
+use tensor_engine_cuda::{CachedDevice, Cones, DEFAULT_CACHE_BYTES, Expressions, GraphBuffer};
 use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_runtime::{DeviceCache, DeviceSession};
 
@@ -23,6 +23,7 @@ pub(crate) struct Gpu {
 }
 
 struct Model {
+    cones: Cones,
     cache: DeviceCache<GraphBuffer>,
     last_use: u64,
 }
@@ -49,7 +50,10 @@ impl Gpu {
         outputs: &mut [TensorBatchOutput<'_>],
     ) -> Result<(), TensorError> {
         self.clock += 1;
-        let cache = self.models.remove(&model).map(|model| model.cache);
+        let (cones, cache) = match self.models.remove(&model) {
+            Some(model) => (model.cones, model.cache),
+            None => (Cones::new(graph.graph()), DeviceCache::default()),
+        };
         let shared: usize = inputs
             .iter()
             .zip(cache_keys)
@@ -69,13 +73,19 @@ impl Gpu {
             self.models.remove(&oldest);
         };
         let device = self.products.device_mut();
-        let mut session = DeviceSession::with_cache(device, cache.unwrap_or_default());
+        let mut session = DeviceSession::with_cache(device, cache);
+        session.set_fusion(Expressions::new(&cones));
         let result = session.execute(graph, inputs, cache_keys, outputs, budget);
         let cache = session.into_cache();
-        if cache.bytes() > 0 {
-            let last_use = self.clock;
-            self.models.insert(model, Model { cache, last_use });
-        }
+        let last_use = self.clock;
+        self.models.insert(
+            model,
+            Model {
+                cones,
+                cache,
+                last_use,
+            },
+        );
         result
     }
 }

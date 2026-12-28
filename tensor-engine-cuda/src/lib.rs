@@ -19,9 +19,11 @@
 
 #![cfg(target_os = "linux")]
 
+mod expression;
 mod graph;
 mod product;
 mod strided;
+pub use expression::{Cones, Expressions};
 pub use graph::GraphBuffer;
 
 use std::collections::HashMap;
@@ -70,6 +72,7 @@ pub struct Device {
     kernel_i8: CudaFunction,
     kernel_q8: CudaFunction,
     strided: strided::Functions,
+    expression: expression::Functions,
     /// Set to 1 by a kernel that finds an index out of range.
     status: CudaSlice<u32>,
     /// Whether a kernel that writes `status` was queued since the last check.
@@ -346,6 +349,7 @@ impl Device {
             .map_err(|e| driver_error("allocate index status", &e))?;
         Ok(Self {
             strided: strided::Functions::load(&module)?,
+            expression: expression::Functions::load(&module)?,
             status,
             check_status: false,
             blas: product::open_blas(&stream),
