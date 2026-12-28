@@ -1,5 +1,6 @@
 #include "activations.cuh"
 #include "decode_attention.cuh"
+#include "prefill_attention.cuh"
 
 extern "C" __global__ void rms(const float *x, const float *weight, float *out,
                               unsigned width, float epsilon) {

@@ -147,8 +147,10 @@ two allocations cannot coexist.
 
 Each layer rotates and appends new keys and stores new values. The
 `CudaAttention` profile entry covers that launch and a second launch
-that rotates queries, reads the visible prefix and combines 256-key
-tiles with online softmax. The first layer also builds the rotary table.
+that rotates queries, reads the visible prefix and combines tiles with
+online softmax. The [64-wide prefill path](#cuda-prefill-attention)
+uses 64-key tiles. The fallback uses 256-key tiles. The first layer
+also builds the rotary table.
 Query heads share KV heads. The session
 advances the sequence only after every layer succeeds. It returns
 only the prediction and skips the host mask and KV outputs.
@@ -318,6 +320,19 @@ compare the fused output byte by byte with `silu_mul` and `quantize_q81`.
 These are internal LLM building blocks. The portable tensor IR and C ABI
 are unchanged.
 
+## CUDA prefill attention
+
+For 64-wide heads and more than one query, each block processes four
+consecutive queries for one head. A half warp reads one 64-element key
+or value in aligned four-float vectors. All four queries reuse those
+loads. Each warp computes one row of online softmax over 64-key tiles.
+The running maximum rescales the previous weighted sum and denominator.
+Scores stay in shared memory. The KV cache and accumulators stay in F32.
+
+The causal limit includes any prefix from earlier steps and advances
+independently for each query. Only valid rows of the final block are
+written. Other head widths use the original multi-token kernel.
+
 ## CUDA decode attention
 
 For one query token, each CUDA block handles one query head and a
@@ -329,9 +344,9 @@ projection. No additional device allocation is required.
 
 The graph uses a fixed partition count based on KV capacity and available
 scratch space. Each replay reads the current position from the rotary
-table. Empty slices contribute zero. Multi-token prefill, head widths
-outside 32, 64, 128 and 256, and layouts with room for fewer than four
-partitions use the original attention kernel.
+table. Empty slices contribute zero. Single-token queries with head widths
+outside 32, 64, 128 and 256 or room for fewer than four partitions use
+the original attention kernel.
 
 ## CUDA decode routing
 
