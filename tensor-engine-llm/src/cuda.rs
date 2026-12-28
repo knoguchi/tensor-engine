@@ -30,6 +30,8 @@ pub(super) struct Kernels<'a> {
     rotary: CudaFunction,
     append: CudaFunction,
     attention: CudaFunction,
+    split: CudaFunction,
+    merge: CudaFunction,
     operations: Arc<HashMap<ValueId, (Kernel, Replacement)>>,
     rms: CudaFunction,
     silu: CudaFunction,
@@ -102,6 +104,8 @@ impl<'a> Kernels<'a> {
             embed: module.load_function("embed").map_err(error)?,
             rotary: module.load_function("rotary_table").map_err(error)?,
             append: module.load_function("append_kv").map_err(error)?,
+            split: module.load_function("attention_split").map_err(error)?,
+            merge: module.load_function("attention_merge").map_err(error)?,
             attention: module.load_function("causal_attention").map_err(error)?,
 
             rms: module.load_function("rms").map_err(error)?,
@@ -618,6 +622,121 @@ mod tests {
     use super::*;
     use tensor_engine_core::{DType, TensorDescriptor};
     use tensor_engine_runtime::Operand;
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn split_attention_matches_reference_across_partition_boundaries() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let device = Device::new().unwrap();
+        let kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        for (width, groups, parts, visible) in [
+            (32u32, 1u32, 4u32, 1u32),
+            (64, 2, 16, 129),
+            (64, 2, 16, 192),
+            (64, 2, 16, 256),
+            (128, 4, 7, 227),
+            (256, 2, 32, 2051),
+        ] {
+            let heads = 4u32;
+            let stride = (groups * width) as usize;
+            let plane = (visible as usize + 3) * stride;
+            let scale = 0.125f32;
+            let mut table = vec![f32::from_bits(visible - 1)];
+            for i in 0..width / 2 {
+                let (s, c) = (i as f32 * 0.13).sin_cos();
+                table.extend([c, s]);
+            }
+            let q: Vec<_> = (0..width * heads)
+                .map(|i| ((i * 17 % 53) as f32 - 26.) / 8.)
+                .collect();
+            // Poison the unused tail and vary maxima across partitions.
+            let mut cache = vec![f32::NAN; 2 * plane];
+            for j in 0..visible as usize * stride {
+                cache[j] = ((j * 19 % 101) as f32 - 50.) / 4.;
+                cache[plane + j] = ((j * 7 % 43) as f32 - 21.) / 21.;
+            }
+            let query = stream.clone_htod(&q).unwrap();
+            let rotary = stream.clone_htod(&table).unwrap();
+            let kv = stream.clone_htod(&cache).unwrap();
+            let mut tmp = stream
+                .alloc_zeros::<f32>((heads * parts * (width + 2)) as usize)
+                .unwrap();
+            let mut out = stream.alloc_zeros::<f32>(q.len()).unwrap();
+            let plane_arg = plane as u64;
+            // SAFETY: one 256-thread block per head/part and one complete
+            // record per block. The merge uses width threads and <=32 parts.
+            unsafe {
+                stream
+                    .launch_builder(&kernels.split)
+                    .arg(&query)
+                    .arg(&rotary)
+                    .arg(&kv)
+                    .arg(&mut tmp)
+                    .arg(&groups)
+                    .arg(&width)
+                    .arg(&plane_arg)
+                    .arg(&scale)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads, parts, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&kernels.merge)
+                    .arg(&tmp)
+                    .arg(&mut out)
+                    .arg(&width)
+                    .arg(&parts)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads, 1, 1),
+                        block_dim: (width, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+            }
+            let result = stream.clone_dtoh(&out).unwrap();
+            let w = width as usize;
+            for (head, x) in q.chunks_exact(w).enumerate() {
+                let base = head / (heads / groups) as usize * w;
+                let mut rotated = Vec::new();
+                for (i, &[a, b]) in x.as_chunks::<2>().0.iter().enumerate() {
+                    let (c, s) = (table[1 + 2 * i], table[2 + 2 * i]);
+                    rotated.extend([a * c - b * s, b * c + a * s]);
+                }
+                let mut scores: Vec<f64> = (0..visible as usize)
+                    .map(|j| {
+                        rotated
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| v as f64 * cache[base + j * stride + i] as f64)
+                            .sum::<f64>()
+                            * scale as f64
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                for s in &mut scores {
+                    *s = (*s - max).exp();
+                }
+                let denom = scores.iter().sum::<f64>();
+                for col in 0..w {
+                    let expected = scores
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &p)| p * cache[plane + base + j * stride + col] as f64)
+                        .sum::<f64>()
+                        / denom;
+                    let got = result[head * w + col] as f64;
+                    assert!(
+                        (got - expected).abs() < 2e-5,
+                        "width {w} visible {visible} head {head} col {col}: {got} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a CUDA GPU"]

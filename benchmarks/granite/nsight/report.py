@@ -17,14 +17,14 @@ def steps(path):
             sample["outside"] = sample["wall"] - sample["busy"]
             sample[row["group"]] += int(row["kernel_ns"])
             sample["calls"] += int(row["calls"])
-    return result
+    return dict(result)
 
 
-def compare(data, indices):
+def compare(data, indices, reference):
     for name in ("expert", "attention", "router", "dense", "norm_pack", "other",
                  "busy", "outside", "wall", "calls"):
-        a, b = (statistics.mean(data[backend, i][name] for i in indices)
-                / (1 if name == "calls" else 1000) for backend in ("engine", "llama"))
+        a, b = (statistics.mean(samples[backend, i][name] for i in indices)
+                / (1 if name == "calls" else 1000) for samples, backend in ((data, "engine"), reference))
         print(f"{name:12} {a:10.2f} {b:10.2f} {a-b:+10.2f}")
 
 
@@ -49,11 +49,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", type=Path)
     parser.add_argument("--counters", choices=["all", "none"])
+    parser.add_argument("--baseline", type=Path, help="compare against a saved engine profile")
     args = parser.parse_args()
     samples = steps(args.profile)
-    for title, indices in [("prefill", [0]), ("decode", range(1, 129)), ("decode64", [64])]:
-        print(f"{title:12}     engine      llama      delta")
-        compare(samples, indices)
+    reference = (steps(args.baseline), "engine") if args.baseline else (samples, "llama")
+    label = "baseline" if args.baseline else "llama"
+    for title, indices in [("prefill", [0]), ("decode", range(1, 129)), ("decode64", [64]),
+                           ("first32", range(1, 33)), ("last32", range(97, 129))]:
+        print(f"{title:12}     engine {label:>10}      delta")
+        compare(samples, indices, reference)
     if args.counters:
         print("backend phase kernel grid registers occupancy% tensor% DRAM% L2-hit% long-scoreboard")
         counters(args.profile, args.counters)

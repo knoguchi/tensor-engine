@@ -11,6 +11,8 @@ PROFILE = Path(__file__).resolve().parents[2] / "performance/history/granite-pr1
 
 class ProfileTest(unittest.TestCase):
     def test_assignments(self):
+        for name in ("attention_split", "attention_merge"):
+            self.assertEqual(group(name, 16, 16, None), "attention")
         self.assertEqual(group("q81_matrix", 8, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 16, 1, None), "dense")
         self.assertEqual(group("Kernel2", 2, 1, ("splitKreduce_kernel",)), "router")
@@ -41,3 +43,21 @@ class ProfileTest(unittest.TestCase):
                                 == (backend, phase, cache)]
                     self.assertEqual(len(selected), count)
                     self.assertTrue(all(int(r["gpu__time_duration.sum"]) > 0 for r in selected))
+
+    def test_split_profile(self):
+        profile = PROFILE.parent / "granite-pr20"
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", i) for i in range(129)})
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = list(csv.DictReader(f))
+        for i in range(129):
+            sample = data["engine", i]
+            self.assertEqual(sample["calls"], 389 if i else 461)
+            attention = {r["kernel"]: int(r["calls"]) for r in rows
+                         if r["group"] == "attention" and int(r["step"]) == i}
+            if i:
+                self.assertEqual(attention["attention_split"], 24)
+                self.assertEqual(attention["attention_merge"], 24)
+                self.assertNotIn("causal_attention", attention)
+            else:
+                self.assertEqual(attention["causal_attention"], 24)
