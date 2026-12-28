@@ -236,6 +236,47 @@ uses the portable graph expansion. The C graph keeps its original nodes.
 See the [transfer and timing comparison](../benchmarks/granite/README.md#expert-weighting-and-residual-addition)
 for the effect on a full Granite sequence.
 
+## Resident Q8_0 weights
+
+On Linux with CUDA, export a Granite MoE model with tied embeddings,
+Q8_0 matrices and F32 router and normalization weights. Use a separate
+directory for this format.
+
+```bash
+python3 tensor-engine-llm/examples/granite/export.py "$MODEL" granite-q8 --q8
+cargo run --release -p tensor-engine-llm --features cuda --example granite -- \
+    --cuda-mib 6144 granite-q8 40 1318 18926 432 971
+```
+
+`GraniteQ8::read` expects the `granite-q8_0-v1` header. Positions count
+logical elements. Each packed tensor contains output-major signed bytes
+followed by one original binary16 scale per 32 codes. Expert matrices
+share one scale array per tensor. The exporter preserves the GGUF values
+without requantization. The portable F32 export remains the default.
+
+`GraniteQ8::cuda_session` uploads the bank once. Call `Q8Session::step`
+with a nonempty slice of token IDs. The result is the prediction for the
+last row. A reset keeps the bank and clears the KV cache and decode graph.
+Weights, KV and workspace must fit the session budget. Use the F32
+session for mixed CPU and GPU placement or portable graph export.
+
+The packed path supports up to 32 experts per layer, a head width up to
+256 and multiples of 64 for embedding, combined KV width and expert
+hidden size. Prefill uses Tensor Cores for dense and grouped products.
+Each warp converts activation pairs to FP16 in registers and represents
+the signed codes exactly in FP16. Four K=8 products accumulate into an
+F32 partial sum before applying the original scale for each block of 32.
+Activations must fit the FP16 range. Rounding can affect routing and
+predictions. The activation buffers and KV cache remain F32.
+Decode uses one warp per output feature, combines gate and up projections
+and replays a CUDA Graph while KV addresses stay stable. Both read the
+packed bank directly and accumulate in F32. Only the current tile or
+register values are expanded. The embedding lookup and tied output
+projection share the same allocation.
+
+See the [Granite benchmark](../benchmarks/granite/README.md#resident-q8_0-weights)
+for throughput, weight memory and prediction comparisons.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

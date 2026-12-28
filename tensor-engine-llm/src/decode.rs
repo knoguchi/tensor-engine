@@ -10,6 +10,11 @@ use std::{collections::HashMap, sync::Arc};
 use tensor_engine_core::TensorError;
 use tensor_engine_runtime::{Device as Backend, DeviceSession};
 
+#[path = "q8.rs"]
+mod q8;
+use q8::Q8Ops;
+pub use q8::{GraniteQ8, Q8Session};
+
 struct Captured {
     graph: CudaGraph,
     budget: usize,
@@ -148,11 +153,23 @@ impl<D: Backend> Decoder<'_, D> {
         if (sizes.iter().sum::<usize>() + 3) * 4 > (budget - reserved).saturating_sub(weights) {
             return Ok(false);
         }
+        self.capture_bank(&bank, budget, &sizes, None)
+    }
+
+    fn capture_bank<T: cudarc::driver::DeviceRepr>(
+        &mut self,
+        bank: &HashMap<&str, &CudaSlice<T>>,
+        budget: usize,
+        sizes: &[usize],
+        q8: Option<&Q8Ops>,
+    ) -> Result<bool, TensorError> {
+        let kv = &self.kernels.kv;
         let stream = &self.stream;
         let input = stream.alloc_zeros::<u32>(2).map_err(error)?;
         let mut output = stream.alloc_zeros::<f32>(1).map_err(error)?;
         let mut scratch = sizes
-            .into_iter()
+            .iter()
+            .copied()
             .map(|n| stream.alloc_zeros::<f32>(n))
             .collect::<Result<Vec<_>, _>>()
             .map_err(error)?;
@@ -167,7 +184,7 @@ impl<D: Backend> Decoder<'_, D> {
             return Ok(false);
         }
         // Always leave capture mode before propagating a submission error.
-        let recorded = self.record(&bank, data, capacity, &input, &mut output, &mut scratch);
+        let recorded = self.record(bank, data, &input, &mut output, &mut scratch, q8);
         let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
         recorded.map_err(error)?;
         let Some(graph) = graph.map_err(error)? else {
@@ -185,14 +202,14 @@ impl<D: Backend> Decoder<'_, D> {
         Ok(true)
     }
 
-    fn record(
+    fn record<T: cudarc::driver::DeviceRepr>(
         &self,
-        weights: &HashMap<&str, &CudaSlice<f32>>,
+        weights: &HashMap<&str, &CudaSlice<T>>,
         data: &mut CudaSlice<f32>,
-        capacity: usize,
         input: &CudaSlice<u32>,
         output: &mut CudaSlice<f32>,
         scratch: &mut [CudaSlice<f32>],
+        q8: Option<&Q8Ops>,
     ) -> Result<(), DriverError> {
         let [
             x,
@@ -210,6 +227,7 @@ impl<D: Backend> Decoder<'_, D> {
             down,
             logits,
             table,
+            extra @ ..,
         ] = scratch
         else {
             unreachable!()
@@ -225,8 +243,11 @@ impl<D: Backend> Decoder<'_, D> {
         let heads = kv.heads as u32;
         let groups = kv.kv_heads as u32;
         let stride = groups * width;
-        let pairs = stride / 2;
-        let plane = capacity * stride as usize;
+        let rows = (input.len() - 1) as u32;
+        let count = rows * e;
+        let pairs = rows * stride / 2;
+        let angles = rows * half;
+        let plane = data.len() / (2 * m.size("layers"));
         let plane_arg = plane as u64;
         let epsilon = m.parameter("rms_epsilon") as f32;
         let scale = m.parameter("residual_scale") as f32;
@@ -252,37 +273,69 @@ impl<D: Backend> Decoder<'_, D> {
                 unsafe { l.launch(cfg) }?;
             }};
         }
+        let tile = |x, y, z| LaunchConfig {
+            grid_dim: (x, y, z),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
         macro_rules! gemv {
-            ($a:ident,$b:expr,$out:ident,$k:expr,$n:expr) => {
-                launch!(
-                    self.gemv,
-                    block($n.div_ceil(32), 1, 32, 8),
-                    &*$a,
-                    $b,
-                    &mut *$out,
-                    &$k,
-                    &$n
-                )
+            ($batch:expr,$a:ident,$b:expr,$out:ident,$k:expr,$n:expr) => {
+                if let Some(ops) = q8 {
+                    if $batch == 1 {
+                        launch!(
+                            ops.vector,
+                            block($n.div_ceil(8), 1, 32, 8),
+                            &*$a,
+                            $b,
+                            &mut *$out,
+                            &$k,
+                            &$n
+                        );
+                    } else {
+                        launch!(
+                            ops.matrix,
+                            tile($n.div_ceil(32), 1, rows.div_ceil(32)),
+                            &*$a,
+                            $b,
+                            &0u64,
+                            &mut *$out,
+                            &rows,
+                            &1u32,
+                            &$k,
+                            &$n
+                        );
+                    }
+                } else {
+                    launch!(
+                        self.gemv,
+                        block($n.div_ceil(32), 1, 32, 8),
+                        &*$a,
+                        $b,
+                        &mut *$out,
+                        &$k,
+                        &$n
+                    );
+                }
             };
         }
         launch!(
             f.embed,
-            flat(e),
+            flat(count),
             embedding,
             input,
             &mut *x,
-            &e,
+            &count,
             &e,
             &vocab,
             &factor
         );
         launch!(
             f.rotary,
-            flat(half),
+            flat(angles),
             input,
             &mut *table,
             &0u32,
-            &half,
+            &angles,
             &half,
             &kv.base
         );
@@ -290,16 +343,16 @@ impl<D: Backend> Decoder<'_, D> {
             let w = |kind: &str| weights[format!("blk.{layer}.{kind}.weight").as_str()];
             launch!(
                 f.rms,
-                flat(1),
+                block(rows, 1, 256, 1),
                 &*x,
                 w("attn_norm"),
                 &mut *norm,
                 &e,
                 &epsilon
             );
-            gemv!(norm, w("attn_q"), q, e, e);
-            gemv!(norm, w("attn_k"), k, e, stride);
-            gemv!(norm, w("attn_v"), v, e, stride);
+            gemv!(rows, norm, w("attn_q"), q, e, e);
+            gemv!(rows, norm, w("attn_k"), k, e, stride);
+            gemv!(rows, norm, w("attn_v"), v, e, stride);
             let offset = layer * 2 * plane;
             let mut cache = data.slice_mut(offset..offset + 2 * plane);
             launch!(
@@ -317,7 +370,7 @@ impl<D: Backend> Decoder<'_, D> {
             let cache = cache.as_view();
             launch!(
                 f.attention,
-                block(heads, 1, 256, 1),
+                block(rows * heads, 1, 256, 1),
                 &*q,
                 &*table,
                 &cache,
@@ -328,23 +381,46 @@ impl<D: Backend> Decoder<'_, D> {
                 &plane_arg,
                 &kv.scale
             );
-            gemv!(mixed, w("attn_output"), proj, e, e);
-            launch!(f.residual, flat(e), &*x, &*proj, &mut *residual, &e, &scale);
+            gemv!(rows, mixed, w("attn_output"), proj, e, e);
+            launch!(
+                f.residual,
+                flat(count),
+                &*x,
+                &*proj,
+                &mut *residual,
+                &count,
+                &scale
+            );
             launch!(
                 f.rms,
-                flat(1),
+                block(rows, 1, 256, 1),
                 &*residual,
                 w("ffn_norm"),
                 &mut *norm,
                 &e,
                 &epsilon
             );
-            let experts = (w("ffn_gate_inp").len() / e as usize) as u32;
-            let h = (w("ffn_gate_exps").len() / experts as usize / e as usize) as u32;
-            gemv!(norm, w("ffn_gate_inp"), router, e, experts);
+            let (experts, h) = if let Some(ops) = q8 {
+                let (experts, h) = ops.dims[layer];
+                launch!(
+                    ops.router,
+                    block(rows, 1, 32, 8),
+                    &*norm,
+                    w("ffn_gate_inp"),
+                    &mut *router,
+                    &e,
+                    &experts
+                );
+                (experts, h)
+            } else {
+                let experts = (w("ffn_gate_inp").len() / e as usize) as u32;
+                let h = (w("ffn_gate_exps").len() / experts as usize / e as usize) as u32;
+                gemv!(rows, norm, w("ffn_gate_inp"), router, e, experts);
+                (experts, h)
+            };
             launch!(
                 f.route_topk,
-                block(1, 1, 32, 1),
+                block(rows, 1, 32, 1),
                 &*router,
                 &mut *ids,
                 &experts,
@@ -352,60 +428,107 @@ impl<D: Backend> Decoder<'_, D> {
             );
             launch!(
                 f.route_weights,
-                block(1, 1, 32, 1),
+                block(rows, 1, 32, 1),
                 &*router,
                 &*ids,
                 &mut *shares,
                 &experts,
                 &used
             );
-            launch!(
-                f.gate_up,
-                block(h / 32, used, 32, 8),
-                &*norm,
-                w("ffn_gate_exps"),
-                w("ffn_up_exps"),
-                &*ids,
-                &mut *hidden,
-                &experts,
-                &e,
-                &h
-            );
-            launch!(
-                f.selected,
-                block(e / 32, used, 32, 8),
-                &*hidden,
-                w("ffn_down_exps"),
-                &*ids,
-                &mut *down,
-                &experts,
-                &1u32,
-                &h,
-                &e
-            );
+            if rows > 1 {
+                let ops = q8.expect("multi-row Q8");
+                let [gate, up] = extra else { unreachable!() };
+                let routes = rows * used;
+                let cfg = |cols: u32| tile(cols.div_ceil(64) * 4, experts, routes.div_ceil(1024));
+                launch!(
+                    ops.matrix,
+                    cfg(h),
+                    &*norm,
+                    w("ffn_gate_exps"),
+                    &*ids,
+                    &mut *gate,
+                    &routes,
+                    &used,
+                    &e,
+                    &h
+                );
+                launch!(
+                    ops.matrix,
+                    cfg(h),
+                    &*norm,
+                    w("ffn_up_exps"),
+                    &*ids,
+                    &mut *up,
+                    &routes,
+                    &used,
+                    &e,
+                    &h
+                );
+                let len = routes * h;
+                launch!(f.silu, flat(len), &*gate, &*up, &mut *hidden, &len);
+                launch!(
+                    ops.matrix,
+                    cfg(e),
+                    &*hidden,
+                    w("ffn_down_exps"),
+                    &*ids,
+                    &mut *down,
+                    &routes,
+                    &1u32,
+                    &h,
+                    &e
+                );
+            } else {
+                let columns = if q8.is_some() { 8 } else { 32 };
+                launch!(
+                    f.gate_up,
+                    block(h / columns, used, 32, 8),
+                    &*norm,
+                    w("ffn_gate_exps"),
+                    w("ffn_up_exps"),
+                    &*ids,
+                    &mut *hidden,
+                    &experts,
+                    &e,
+                    &h
+                );
+                launch!(
+                    f.selected,
+                    block(e / columns, used, 32, 8),
+                    &*hidden,
+                    w("ffn_down_exps"),
+                    &*ids,
+                    &mut *down,
+                    &experts,
+                    &1u32,
+                    &h,
+                    &e
+                );
+            }
             launch!(
                 f.expert_residual,
-                flat(e),
+                flat(count),
                 &*residual,
                 &*down,
                 &*shares,
                 &mut *x,
-                &e,
+                &count,
                 &e,
                 &used,
                 &scale
             );
         }
+        let last = x.slice((count - e) as usize..);
         launch!(
             f.rms,
             flat(1),
-            &*x,
+            &last,
             weights["output_norm.weight"],
             &mut *norm,
             &e,
             &epsilon
         );
-        gemv!(norm, embedding, logits, e, vocab);
+        gemv!(1, norm, embedding, logits, e, vocab);
         launch!(f.token_top1, block(1, 1, 1024, 1), &*logits, output, &vocab);
         Ok(())
     }

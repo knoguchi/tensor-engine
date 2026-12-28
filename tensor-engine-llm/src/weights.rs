@@ -20,7 +20,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 impl Model {
-    pub fn read(metadata: &str, mut reader: impl Read) -> io::Result<Self> {
+    pub fn parse(metadata: &str) -> io::Result<(Self, usize)> {
         let mut parameters = HashMap::new();
         let mut weights = Vec::new();
         let mut count = 0usize;
@@ -57,12 +57,17 @@ impl Model {
                 _ => return Err(invalid(line)),
             }
         }
-        let mut model = Self {
+        let model = Self {
             parameters,
             weights,
             data: Vec::new(),
         };
         model.validate()?;
+        Ok((model, count))
+    }
+
+    pub fn read(metadata: &str, mut reader: impl Read) -> io::Result<Self> {
+        let (mut model, count) = Self::parse(metadata)?;
         // Read both files and pipes in bounded chunks, without keeping a second
         // copy of the whole model while converting from little-endian floats.
         let mut buf = [0u8; 65536];

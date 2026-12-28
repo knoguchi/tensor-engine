@@ -1,10 +1,13 @@
 """Writes the weights of a Granite MoE GGUF file for the `granite` example.
 
-Usage: python3 export.py model.gguf directory [--metadata-only | --stdout]
+Usage: python3 export.py model.gguf directory [--q8] [--metadata-only | --stdout]
 
 For the benchmark, first write only model.txt, then stream weights to stdout.
 
-Needs the `gguf` package. Writes `weights.bin`, all tensors as Float32, and
+With --q8, keep output-major Q8_0 codes and scales for CUDA. Positions
+remain logical element offsets. Routers and norm vectors stay F32.
+
+Needs the `gguf` package. By default writes `weights.bin`, all tensors as Float32, and
 `model.txt`, which lists the parameters and the shape and position of each
 tensor. Matrices are transposed to [inputs, outputs], as `matmul` takes them.
 """
@@ -15,6 +18,10 @@ from pathlib import Path
 import numpy as np
 from gguf import GGUFReader
 from gguf.quants import dequantize
+
+packed = "--q8" in sys.argv[3:]
+if packed:
+    sys.argv.remove("--q8")
 
 reader = GGUFReader(sys.argv[1])
 directory = Path(sys.argv[2])
@@ -41,16 +48,28 @@ lines = [
 
 def weights(file):
     position = 0
+    if packed:
+        lines.insert(0, "granite-q8_0-v1")
     for tensor in reader.tensors:
         shape = tuple(reversed(tensor.shape.tolist()))
         dims = list(shape)
         if len(dims) > 1:
             dims[-1], dims[-2] = dims[-2], dims[-1]
+        raw = packed and len(shape) > 1 and not tensor.name.endswith(".ffn_gate_inp.weight")
+        if packed and tensor.tensor_type.name != ("Q8_0" if raw else "F32"):
+            raise ValueError(f"unexpected storage for {tensor.name}: {tensor.tensor_type.name}")
         if file is not None:
-            values = dequantize(tensor.data, tensor.tensor_type).astype("<f4", copy=False).reshape(shape)
-            if values.ndim > 1:
-                values = values.swapaxes(-1, -2)
-            file.write(memoryview(np.ascontiguousarray(values)).cast("B"))
+            if raw:
+                # Separate scales from signed codes for aligned vector reads.
+                # Keep GGUF output-major order within each matrix.
+                blocks = tensor.data.view(np.uint8).reshape(-1, 34)
+                for field in (blocks[:, 2:], blocks[:, :2]):
+                    file.write(memoryview(np.ascontiguousarray(field)).cast("B"))
+            else:
+                values = dequantize(tensor.data, tensor.tensor_type).astype("<f4", copy=False).reshape(shape)
+                if values.ndim > 1:
+                    values = values.swapaxes(-1, -2)
+                file.write(memoryview(np.ascontiguousarray(values)).cast("B"))
         lines.append(f"tensor {tensor.name} {position} " + " ".join(map(str, dims)))
         position += int(np.prod(shape))
 

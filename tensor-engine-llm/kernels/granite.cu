@@ -42,22 +42,10 @@ extern "C" __global__ void rope(const float *x, const float *c, const float *s,
     out[2*i+1] = b * c[j] + a * s[j];
 }
 
-// Within a 1024-route chunk every block must agree on the row order:
-// different blocks own different 32-row tiles of the same expert.
-extern "C" __global__ void grouped_expert_gemm(
-    const float *x, const float *bank, const float *index_bits, float *out,
-    unsigned pairs, unsigned divisor, unsigned k, unsigned n)
-{
-    const unsigned lane = threadIdx.x, warp = threadIdx.y;
-    const unsigned tid = warp * 32 + lane;
-    const unsigned expert = blockIdx.y;
-    const unsigned chunk = blockIdx.z * 1024;
-    // Neighboring blocks reuse the same weights for four disjoint row tiles.
-    const unsigned column_tile = blockIdx.x / 4;
-    const unsigned col = column_tile * 64 + lane;
-    __shared__ unsigned masks[32], rows[1024];
-    __shared__ __align__(16) float a[32][16], b[16][64];
-
+__device__ __forceinline__ unsigned route_rows(const float *index_bits, unsigned pairs,
+                                                 unsigned *rows, unsigned *masks) {
+    const unsigned lane = threadIdx.x, warp = threadIdx.y, tid = warp*32+lane;
+    const unsigned chunk = blockIdx.z * 1024, expert = blockIdx.y;
     // One bit per route, followed by a warp-wide prefix sum of popcounts.
     for (unsigned j = tid; j < 1024; j += 128) {
         const unsigned pair = chunk + j;
@@ -72,8 +60,7 @@ extern "C" __global__ void grouped_expert_gemm(
         if (lane >= d) prefix += prev;
     }
     const unsigned count = __shfl_sync(0xffffffff, prefix, 31);
-    const unsigned tile = blockIdx.x % 4 * 32;
-    if (tile >= count) return;
+    if (blockIdx.x % 4 * 32 >= count) return 0;
     for (unsigned j = warp; j < 32; j += 4) {
         const unsigned bits = masks[j];
         const unsigned end = __shfl_sync(0xffffffff, prefix, j);
@@ -82,6 +69,28 @@ extern "C" __global__ void grouped_expert_gemm(
     }
     __syncthreads();
 
+    return count;
+}
+
+#include "q8.cuh"
+
+// Within a 1024-route chunk every block must agree on the row order:
+// different blocks own different 32-row tiles of the same expert.
+extern "C" __global__ void grouped_expert_gemm(
+    const float *x, const float *bank, const float *index_bits, float *out,
+    unsigned pairs, unsigned divisor, unsigned k, unsigned n)
+{
+    const unsigned lane = threadIdx.x, warp = threadIdx.y;
+    const unsigned tid = warp * 32 + lane;
+    const unsigned expert = blockIdx.y;
+    // Neighboring blocks reuse the same weights for four disjoint row tiles.
+    const unsigned column_tile = blockIdx.x / 4;
+    const unsigned col = column_tile * 64 + lane;
+    __shared__ unsigned masks[32], rows[1024];
+    __shared__ __align__(16) float a[32][16], b[16][64];
+
+    const unsigned count = route_rows(index_bits,pairs,rows,masks);
+    const unsigned tile = blockIdx.x % 4 * 32;
     const float *w = bank + (size_t)expert * k * n;
     for (unsigned first = tile; first < count; first += 128) {
         float sum[8][2] = {};
@@ -204,7 +213,7 @@ extern "C" __global__ void rotary_table(const unsigned *step, float *table,
 {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
-    const unsigned old = step ? step[1] : start;
+    const unsigned old = step ? step[pairs / half_width] : start;
     if (i == 0) table[0] = __uint_as_float(old);
     const double power = (double)(i % half_width) / half_width;
     double s, c;
