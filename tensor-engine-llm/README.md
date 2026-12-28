@@ -109,6 +109,28 @@ per-node times, transfer counts and placement. Look up IDs in
 The [CUDA comparison](../benchmarks/granite/README.md#granite-fusion-and-kv-updates)
 measures this mixed execution path.
 
+## Grouped expert products
+
+For a multi-token step, `Granite::cuda_session` considers the gate, up
+and down projections separately. It uses the grouped F32 kernel when
+the average number of routes per expert is at least eight and the
+dimensions fit the CUDA grid. This threshold is a heuristic. With
+32 experts and eight choices per token it starts at 32 tokens.
+Shorter steps, including decode, keep the selected vector path.
+The runtime can still place products on the CPU under memory pressure.
+
+Each CUDA block handles one expert, 128 output columns and up to 1,024
+(token, choice) pairs. It collects matching row indices in shared memory,
+then multiplies tiles of up to 32 rows by the same expert weights.
+Gate and up read the input token row. Down reads the corresponding
+choice's hidden row. Each result goes directly to its original position.
+The operation needs the full weight bank but no additional global
+buffer for sorting, packed activations or reordered outputs.
+
+Check `OpProfile::fused` for `GroupedExpertGEMM` or inspect the
+[Granite profiles](../benchmarks/granite/README.md#grouped-expert-products).
+A profile entry covers one projection including routing and scatter.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

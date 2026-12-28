@@ -73,8 +73,8 @@ CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selecte
 ### Granite CUDA fusion
 
 The [LLM crate](../tensor-engine-llm/README.md#run-with-a-device-budget)
-registers its own kernels for normalization, rotation, activation and
-residual addition. The [runtime](../tensor-engine-runtime/docs/memory-management.md#register-fused-device-kernels)
+registers its own kernels for normalization, rotation, activation,
+residual addition and [grouped expert products](../tensor-engine-llm/README.md#grouped-expert-products). The [runtime](../tensor-engine-runtime/docs/memory-management.md#register-fused-device-kernels)
 checks replacement storage and schedules any remaining operations.
 
 ## C and C++ callers
