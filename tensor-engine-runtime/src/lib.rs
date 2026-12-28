@@ -6,7 +6,9 @@ mod placement;
 mod plan;
 mod scratch;
 
-pub use device::{Device, DeviceOp, DeviceSession, OpProfile, Operand, execute_on};
+pub use device::{
+    Device, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement, execute_on,
+};
 use plan::Plan;
 use scratch::{Pool, Scratch};
 use std::cell::RefCell;
@@ -60,7 +62,7 @@ pub fn execute_with(
             continue;
         }
         state.compute_host(id, &plan, &mut pool, outputs)?;
-        for operand in plan.reads(node) {
+        for operand in plan.reads(id, node) {
             if plan.last_use[operand.index()] == id.index() {
                 state.release(operand, &mut pool);
             }

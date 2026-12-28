@@ -138,3 +138,44 @@ fn selected_experts_follow_the_decode_budget() {
         assert!(session.cached_bytes() <= budget);
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn fused_session_switches_budgets_and_preserves_history() {
+    let model = Granite::read(MODEL, weights().as_slice()).unwrap();
+    let mut cpu = model.session();
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = model.cuda_session(&mut gpu).unwrap();
+    session.set_profiling(true);
+    for (tokens, budget) in [
+        (&[0, 2, 6][..], 4096),
+        (&[3], 1),
+        (&[6, 2], 0),
+        (&[4], 1400),
+        (&[2, 1], 4096),
+    ] {
+        assert_eq!(
+            session.step(tokens, budget).unwrap(),
+            cpu.step(tokens).unwrap()
+        );
+        for (name, count) in [("RmsNorm", 5), ("RoPE", 4), ("SiluMul", 2), ("Residual", 4)] {
+            let calls = session
+                .profile()
+                .iter()
+                .filter(|op| op.on_device && op.fused == Some(name))
+                .count();
+            assert_eq!(
+                calls,
+                if budget >= 1400 { count } else { 0 },
+                "{name} at {budget}"
+            );
+        }
+    }
+    let old = session.tokens();
+    assert!(session.step(&[8], 4096).is_err());
+    assert_eq!(session.tokens(), old);
+    assert_eq!(session.step(&[1], 4096).unwrap(), cpu.step(&[1]).unwrap());
+    session.reset();
+    assert_eq!(session.step(&[0, 2, 6], 4096).unwrap(), 3);
+}

@@ -7,6 +7,25 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 pub struct GraphBuffer(CudaSlice<f32>);
 
+impl GraphBuffer {
+    /// Read an allocation for a custom kernel on the graph stream.
+    pub fn values(&self) -> &CudaSlice<f32> {
+        &self.0
+    }
+
+    /// Wrap an initialized custom kernel result after synchronization.
+    pub fn from_values(values: CudaSlice<f32>) -> Self {
+        Self(values)
+    }
+}
+
+impl Device {
+    /// Stream shared by graph operations and custom kernels.
+    pub fn graph_stream(&self) -> &Arc<cudarc::driver::CudaStream> {
+        &self.stream
+    }
+}
+
 fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
     let kernel = Kernel::select(op)?;
     // matmul_f32 uses a two-dimensional grid. CUDA grid Y is limited to 65535.

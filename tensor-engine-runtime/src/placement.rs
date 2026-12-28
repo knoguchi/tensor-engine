@@ -18,7 +18,7 @@ impl<'a, B> Placement<'a, B> {
         let mut readers = vec![Vec::new(); plan.storage.len()];
         for (id, node) in ir.nodes() {
             if ir.is_required(id) && !plan.skip[id.index()] {
-                for owner in plan.reads(node) {
+                for owner in plan.reads(id, node) {
                     readers[owner.index()].push(id.index());
                 }
             }

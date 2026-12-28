@@ -5,6 +5,7 @@ use tensor_engine_ir::{Cardinality, Node, ResolvedGraph, ValueId};
 /// How the operators of a graph map to calls of the backend.
 pub(super) struct Plan<'g> {
     graph: &'g ResolvedGraph<'g>,
+    pub(super) fused: Vec<Option<super::Replacement>>,
     /// The value that holds the elements. A reshaped value and a slice that
     /// is contiguous in its operand have none themselves.
     pub(super) storage: Vec<ValueId>,
@@ -29,6 +30,7 @@ impl<'g> Plan<'g> {
         let ir = graph.graph();
         let mut plan = Plan {
             graph,
+            fused: Vec::new(),
             storage: Vec::new(),
             byte_len: Vec::with_capacity(ir.nodes().count()),
             start: Vec::new(),
@@ -97,7 +99,7 @@ impl<'g> Plan<'g> {
         plan.last_use = vec![0; plan.skip.len()];
         for (id, node) in ir.nodes() {
             if ir.is_required(id) && !plan.skip[id.index()] {
-                for operand in plan.reads(node) {
+                for operand in plan.reads(id, node) {
                     plan.last_use[operand.index()] = id.index();
                 }
             }
@@ -146,8 +148,56 @@ impl<'g> Plan<'g> {
         }
     }
 
+    // Recompute liveness backwards from all exported storage owners.
+    // Shared intermediates required outside a replacement stay live.
+    pub(super) fn fuse(
+        &mut self,
+        budget: usize,
+        select: impl Fn(ValueId) -> Option<super::Replacement>,
+    ) {
+        let ir = self.graph.graph();
+        let mut live = vec![false; self.storage.len()];
+        self.fused.resize(live.len(), None);
+        self.last_use.fill(0);
+        for output in ir.outputs() {
+            let owner = self.storage[output.index()].index();
+            live[owner] = true;
+            self.last_use[owner] = usize::MAX;
+        }
+        for (id, node) in ir.nodes().collect::<Vec<_>>().into_iter().rev() {
+            let i = id.index();
+            if self.skip[i] {
+                continue;
+            }
+            if !live[i] {
+                self.skip[i] = true;
+                continue;
+            }
+            if let Some(spec) = select(id)
+                && spec.inputs.iter().all(|v| {
+                    v.index() < i
+                        && ir.is_required(*v)
+                        && (!self.skip[v.index()] || matches!(ir.node(*v), Node::Input { .. }))
+                        && self.storage[v.index()] == *v
+                })
+            {
+                let bytes = spec.inputs.iter().try_fold(self.byte_len[i], |n, v| {
+                    n.checked_add(self.byte_len[v.index()])
+                });
+                if bytes.is_some_and(|n| n <= budget) {
+                    self.fused[i] = Some(spec);
+                }
+            }
+            for owner in self.reads(id, node) {
+                live[owner.index()] = true;
+                self.last_use[owner.index()] = self.last_use[owner.index()].max(i);
+                self.direct_output[owner.index()] = None;
+            }
+        }
+    }
+
     /// Unique storage owners read by the call, in first operand order.
-    pub(super) fn reads(&self, node: &Node) -> Vec<ValueId> {
+    pub(super) fn reads(&self, id: ValueId, node: &Node) -> Vec<ValueId> {
         let mut reads = Vec::with_capacity(3);
         let mut add = |value: ValueId| {
             let owner = self.storage[value.index()];
@@ -155,6 +205,12 @@ impl<'g> Plan<'g> {
                 reads.push(owner);
             }
         };
+        if let Some(Some(spec)) = self.fused.get(id.index()) {
+            for &input in &spec.inputs {
+                add(input);
+            }
+            return reads;
+        }
         for operand in node.operands() {
             match self.selection(operand) {
                 Some((matrices, indices)) => {
