@@ -107,3 +107,36 @@ class ProfileTest(unittest.TestCase):
         for name in ("attention_split", "attention_merge"):
             self.assertEqual(sum(int(r["calls"]) for r in rows if r["kernel"] == name),
                              128 * 24)
+
+    def test_long_prefill(self):
+        profile = PROFILE.parent / "granite-pr25"
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", 0), ("llama", 0)})
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = list(csv.DictReader(f))
+        for backend, calls in (("engine", 435), ("llama", 749)):
+            sample = data[backend, 0]
+            self.assertEqual(sample["calls"], calls)
+            self.assertEqual(sum(sample[k] for k in (
+                "attention", "expert", "dense", "router", "norm_pack", "other")), sample["busy"])
+            self.assertGreater(sample["expert"], sample["gemm"])
+            self.assertGreater(sample["gemm"], 0)
+        for r in rows:
+            if r["kernel"].startswith("flash_attn_") or r["kernel"] == "prefill_attention":
+                self.assertEqual((r["group"], r["calls"]), ("attention", "24"))
+            if r["kernel"] == "mul_mat_q":
+                expert = r["gx"] in ("288", "2304")
+                self.assertEqual(r["group"], "expert" if expert else "dense")
+        self.assertEqual(group("Kernel2", 64, 1, ("topk_moe_cuda",), True), "router")
+        for x in (288, 2304):
+            self.assertEqual(group("quantize_mmq_q8_1", 4096, 2, ("mul_mat_q", x, 1), True), "expert")
+        with gzip.open(profile / "counters.csv.gz", "rt") as f:
+            reader = csv.DictReader(f)
+            next(reader)
+            rows = list(reader)
+        for backend, count in (("engine", 26), ("llama", 33)):
+            for cache in ("all", "none"):
+                selected = [r for r in rows if (r["backend"], r["phase"], r["cache"])
+                            == (backend, "prefill", cache)]
+                self.assertEqual(len(selected), count)
+                self.assertTrue(all(int(r["gpu__time_duration.sum"]) > 0 for r in selected))

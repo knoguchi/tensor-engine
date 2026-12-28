@@ -2,14 +2,22 @@
 set -euo pipefail
 # Run in the scratch directory alongside engine, llama and packed/.
 export GRANITE_Q81=1 GRANITE_CUDA_ONLY=1 GRANITE_CUDA_MIB=6144
-read -ra ids <<<"$(head -16 work/benchmarks/granite/tokens.txt | xargs)"
-[[ ${#ids[@]} == 256 ]]
+prompt=128
+format=cuda-native
+if [[ ${LONG_PREFILL:-0} == 1 ]]; then
+    prompt=4096
+    format=cuda-native-flash
+    read -ra ids <<<"$(PYTHONPATH=work/benchmarks/granite python3 -B -c 'from prompt_sweep import tokens; import sys; print(*tokens(int(sys.argv[1])))' "$prompt")"
+else
+    read -ra ids <<<"$(head -16 work/benchmarks/granite/tokens.txt | xargs)"
+fi
+[[ ${#ids[@]} == $((prompt + 128)) ]]
 case "$1" in
     engine) cmd=(./engine --benchmark packed); exec <packed/weights.bin ;;
-    llama) cmd=(./llama "$M" cuda-native) ;;
+    llama) cmd=(./llama "$M" "$format") ;;
     *) exit 2 ;;
 esac
-cmd+=(1 128 "${ids[@]}")
+cmd+=(1 "$prompt" "${ids[@]}")
 case "$2" in
     timeline)
         nsys profile --sample=none --cpuctxsw=none --trace=cuda,nvtx --cuda-graph-trace=node \

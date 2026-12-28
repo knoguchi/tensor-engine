@@ -1401,3 +1401,118 @@ python3 benchmarks/granite/prompt_sweep.py --show "$saved"
 python3 benchmarks/granite/prompt_sweep.py --model "$M" --llama-build "$B" \
     --reuse-llama "$saved" --output /tmp/granite-lengths.json.gz
 ```
+
+## PR 25 profiling 4096-token prefill
+
+Attention accounts for **138.29 ms (78.5%)** of the 176.12 ms gap on
+black. Expert execution contributes **33.26 ms (18.9%)**. Prioritize
+a Tensor Core path for long causal attention, then improve expert tiling.
+
+The [PR 24 sweep](../performance/history/granite-pr24.json.gz) measured
+273.03 ms (15,002 tok/s) for Tensor Engine and 91.18 ms (44,923 tok/s)
+for llama.cpp CUDA with Flash Attention. These are saved five-pass medians.
+Use the separate Nsight Systems trace below for attribution. Instrumentation
+and run variation change the gap from 181.85 to 176.12 ms.
+
+### Where the time went
+
+Each row gives milliseconds for one marked prefill on the same RTX 4070 Ti
+SUPER and Granite Q8_0 input. Positive deltas favor llama.cpp. Kernel
+intervals did not overlap. The last component includes host work, copies
+and any other time outside GPU kernels.
+
+| Component | Tensor Engine | llama.cpp FA | Delta |
+| --- | ---: | ---: | ---: |
+| Attention including RoPE and KV handling | 161.27 | 22.97 | +138.29 |
+| Experts including packing and activation | 63.96 | 30.70 | +33.26 |
+| Router and TopK | 3.13 | 0.65 | +2.48 |
+| Dense projections | 17.75 | 5.47 | +12.28 |
+| Normalization and other packing | 2.81 | 2.36 | +0.45 |
+| Other kernels including reduction and residual | 7.95 | 8.60 | −0.64 |
+| Outside kernels | 15.30 | 25.31 | −10.00 |
+| **NVTX wall time** | **272.17** | **96.05** | **+176.12** |
+
+The following subsets explain the first two rows. The final layer attends
+to the full sequence but runs its experts for the last token only.
+
+| Kernel subset | Tensor Engine ms | llama.cpp FA ms | Delta ms | Time ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Attention core, 24 layers including FA mask and fixup | 160.59 | 18.48 | 142.12 | 8.69× |
+| Gate and up, 23 layers | 38.45 | 14.90 | 23.56 | 2.58× |
+| Down, 23 layers | 19.35 | 8.37 | 10.98 | 2.31× |
+| **Expert GEMM total** | **57.80** | **23.27** | **34.53** | **2.48×** |
+
+### What the counters show
+
+Nsight Compute sampled the first launch per configuration within prefill.
+The table uses cache flushing. Tensor activity is the percentage of peak
+sustained active cycles, DRAM is throughput relative to peak elapsed,
+and long scoreboard is warp cycles waiting on L1TEX dependencies per
+active issue. These samples diagnose the kernels. All cumulative times
+above come from Systems.
+
+| Operation | Backend | Tensor activity % | DRAM % | L2 hit % | Long scoreboard |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Attention | Engine | 0.00 | 0.88 | 99.78 | 4.75 |
+| Attention | llama.cpp | 47.99 | 11.26 | 95.53 | 0.60 |
+| Gate and up | Engine | 14.37 | 16.19 | 98.72 | 5.22 |
+| Gate and up | llama.cpp | 31.70 | 60.26 | 73.58 | 0.80 |
+| Down | Engine | 14.27 | 27.96 | 97.27 | 3.46 |
+| Down | llama.cpp | 28.72 | 67.19 | 89.89 | 0.98 |
+
+**Attention.** Both caches store F32. Tensor Engine's
+`prefill_attention` shares a 64-key tile across four queries per block.
+It computes F32 dot products, warp reductions and online softmax with
+block barriers on each tile. The causal scan grows quadratically with
+length. High L2 reuse and low DRAM throughput point away from external
+bandwidth saturation. llama.cpp spends 1.52 ms converting K/V to F16
+and 17.54 ms in `flash_attn_ext_f16` using Tensor Cores. Mask bounds
+and stream-K fixup add 0.74 and 0.19 ms. Tensor Engine rotates Q inside
+attention, so the inclusive comparison accounts for separately launched
+RoPE and cache operations.
+
+**Experts.** Both paths use quantized Tensor Core products. Tensor
+Engine schedules one warp per block for a 16 × 64 output tile, with
+65,536 blocks per projection launch including partially filled or skipped
+tiles. The paired kernel writes separate gate and up buffers.
+llama.cpp uses eight warps per block, a 128-column MMQ specialization
+and fused gate/up/GLU writeback. Its grids are 288 × 8 and 2304 × 1.
+The lower Tensor Core activity and longer load dependencies in both
+Engine projections also occur on down, where GLU fusion cannot explain
+the difference. Test larger cooperative tiles and staged loads before
+attributing the gap to fusion alone. The trace cannot isolate each
+change's contribution.
+
+The inclusive expert row adds Engine's `swiglu_q81` (6.00 ms), route
+packing and the last-token path. llama.cpp spends 2.98 ms preparing IDs
+and 4.42 ms quantizing grouped inputs. We attribute packing by the
+following GEMM to avoid counting dense projections. With cache flushing
+disabled the Tensor activity ranking persists (attention 0 vs 47.53%,
+gate/up 13.90 vs 30.53%, down 13.85 vs 26.71%).
+
+### Inspect or repeat the capture
+
+The [metadata](../performance/history/granite-pr25/metadata.json) records
+the raw archive on black and its SHA-256. It contains two Systems and
+four Compute reports. The [timeline](../performance/history/granite-pr25/timeline.csv.gz)
+and [counters](../performance/history/granite-pr25/counters.csv.gz)
+cover only prefill. Each backend matched its own PR 24 top-1 predictions
+for all 129 positions. The repeated input may affect routing.
+
+Read the saved profile locally in microseconds. Use `--counters none`
+for the second replay policy.
+
+```bash
+python3 benchmarks/granite/nsight/report.py benchmarks/performance/history/granite-pr25 --counters all
+```
+
+To recapture, set M and B as in PR 19 and run from a fresh directory.
+The default long replay pins the PR 24 merge. For a later Engine revision
+set REVISION and ENGINE_ONLY=1 to compare with this saved profile.
+Grid classification assumes this model and llama.cpp revision.
+
+```bash
+script="$PWD/benchmarks/granite/nsight/replay.sh"
+cd "$(mktemp -d)"
+LONG_PREFILL=1 M="$M" B="$B" bash "$script"
+```
