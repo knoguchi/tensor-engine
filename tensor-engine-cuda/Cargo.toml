@@ -11,7 +11,7 @@ repository.workspace = true
 # The `nvrtc` feature only provides the `Ptx` type and `load_module`, which loads the PTX that nvcc produced.
 # NVRTC itself is never called, so libnvrtc is not loaded.
 [target.'cfg(target_os = "linux")'.dependencies]
-cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
+cudarc = { version = "0.19", default-features = false, features = ["cublas", "driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
 tensor-engine-runtime.workspace = true
 tensor-engine-ir.workspace = true
 

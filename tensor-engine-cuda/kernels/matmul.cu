@@ -182,6 +182,33 @@ extern "C" __global__ void elementwise_f32(
     }
 }
 
+// Split the dot product across eight warps. A warp reads adjacent
+// columns, including when a single token uses the entire vocabulary.
+__device__ __forceinline__ void vector_product(
+    const float *x, const float *w, float *out, unsigned int k, unsigned int n)
+{
+    const unsigned int col = blockIdx.x * 32 + threadIdx.x;
+    float sum = 0.0f;
+    if (col < n) {
+        for (size_t i = threadIdx.y; i < k; i += 8)
+            sum = fmaf(x[i], w[i * n + col], sum);
+    }
+    __shared__ float sums[8][32];
+    sums[threadIdx.y][threadIdx.x] = sum;
+    __syncthreads();
+    if (threadIdx.y == 0 && col < n) {
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) sum += sums[i][threadIdx.x];
+        out[col] = sum;
+    }
+}
+
+extern "C" __global__ void gemv_f32(
+    const float *x, const float *w, float *out, unsigned int k, unsigned int n)
+{
+    vector_product(x, w, out, k, n);
+}
+
 // Each block computes 32 adjacent output columns for one (token, choice).
 // Eight warps split the reduction, keeping consecutive matrix loads coalesced.
 extern "C" __global__ void selected_matmul_f32(
@@ -195,20 +222,7 @@ extern "C" __global__ void selected_matmul_f32(
         if (threadIdx.x == 0 && threadIdx.y == 0) atomicExch(invalid, 1u);
         return;
     }
-    const unsigned int col = blockIdx.x * 32 + threadIdx.x;
     const float *x = lhs + (size_t)(broadcast ? pair / choices : pair) * k;
     const float *w = bank + (size_t)matrix * k * n;
-    float sum = 0.0f;
-    if (col < n) {
-        for (size_t i = threadIdx.y; i < k; i += 8)
-            sum = fmaf(x[i], w[i * n + col], sum);
-    }
-    __shared__ float sums[8][32];
-    sums[threadIdx.y][threadIdx.x] = sum;
-    __syncthreads();
-    if (threadIdx.y == 0 && col < n) {
-        #pragma unroll
-        for (int i = 1; i < 8; ++i) sum += sums[i][threadIdx.x];
-        out[(size_t)pair * n + col] = sum;
-    }
+    vector_product(x, w, out + (size_t)pair * n, k, n);
 }

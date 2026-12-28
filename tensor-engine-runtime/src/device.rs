@@ -44,6 +44,11 @@ pub trait Device {
     fn selected_workspace(&self, _op: &DeviceOp<'_>) -> Option<usize> {
         None
     }
+    /// Optional implementation name for the most recent successful compute.
+    /// Queried only when profiling a non-fused device operation.
+    fn last_kernel(&self) -> Option<&'static str> {
+        None
+    }
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
     /// Copy the whole allocation into an equally sized host buffer.
@@ -99,6 +104,8 @@ pub fn execute_on<D: Device>(
 pub struct OpProfile {
     pub id: ValueId,
     pub selected: bool,
+    /// Backend implementation, when reported by the device.
+    pub kernel: Option<&'static str>,
     pub fused: Option<&'static str>,
     pub on_device: bool,
     pub elapsed: Duration,
@@ -396,6 +403,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 profile.push(OpProfile {
                     id,
                     selected: selection.is_some(),
+                    kernel: if on_device && fused.is_none() {
+                        device.last_kernel()
+                    } else {
+                        None
+                    },
                     fused: fused.map(|f| f.name),
                     on_device,
                     elapsed: start.elapsed(),
