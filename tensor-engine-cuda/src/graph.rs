@@ -20,6 +20,12 @@ impl GraphBuffer {
 }
 
 impl Device {
+    /// Dense F32 GEMV for custom CUDA graphs. Launch one (32, 8) block
+    /// per 32 output columns with (x, weights, output, k: u32, n: u32).
+    pub fn gemv_kernel(&self) -> &cudarc::driver::CudaFunction {
+        &self.gemv
+    }
+
     /// Stream shared by graph operations and custom kernels.
     pub fn graph_stream(&self) -> &Arc<cudarc::driver::CudaStream> {
         &self.stream

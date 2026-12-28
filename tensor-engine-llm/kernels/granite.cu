@@ -185,20 +185,49 @@ extern "C" __global__ void expert_residual(
     out[i] = residual[i] + scale * sum;
 }
 
+// Only token IDs cross the bus. The tied weight matrix is [feature, vocab].
+extern "C" __global__ void embed(const float *weights, const unsigned *tokens,
+                                float *out, unsigned count, unsigned width,
+                                unsigned vocab, float scale)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned id = tokens[i / width];
+    if (id < vocab) out[i] = weights[(size_t)(i % width) * vocab + id] * scale;
+}
+
+// A captured launch reads the current position from the second input word.
+// Store the position and both tables together for all layers of this step.
+extern "C" __global__ void rotary_table(const unsigned *step, float *table,
+                                       unsigned start, unsigned pairs,
+                                       unsigned half_width, double base)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const unsigned old = step ? step[1] : start;
+    if (i == 0) table[0] = __uint_as_float(old);
+    const double power = (double)(i % half_width) / half_width;
+    double s, c;
+    sincos((old + i / half_width) * pow(base, -power), &s, &c);
+    table[1 + 2*i] = (float)c;
+    table[2 + 2*i] = (float)s;
+}
+
 // Keys and values are token-major within a layer. Apply RoPE to new
 // keys once, before any query in this step can observe the appended rows.
 extern "C" __global__ void append_kv(
-    const float *k, const float *v, const float *c, const float *s,
-    float *cache, unsigned pairs, unsigned old, unsigned stride, unsigned width,
+    const float *k, const float *v, const float *table,
+    float *cache, unsigned pairs, unsigned stride, unsigned width,
     unsigned long long plane)
 {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     const unsigned j = (2*i / stride) * (width/2) + i % (width/2);
+    const unsigned old = __float_as_uint(table[0]);
     const size_t dst = (size_t)old * stride + 2*i;
     const float a = k[2*i], b = k[2*i+1];
-    cache[dst] = a * c[j] - b * s[j];
-    cache[dst+1] = b * c[j] + a * s[j];
+    cache[dst] = a * table[1+2*j] - b * table[2+2*j];
+    cache[dst+1] = b * table[1+2*j] + a * table[2+2*j];
     cache[plane + dst] = v[2*i];
     cache[plane + dst+1] = v[2*i+1];
 }
@@ -206,8 +235,8 @@ extern "C" __global__ void append_kv(
 // Eight warps share one query. Each warp computes a score at a time.
 // Online softmax merges 256-key tiles, with constant shared memory.
 extern "C" __global__ void causal_attention(
-    const float *q, const float *c, const float *s, const float *cache, float *out,
-    unsigned old, unsigned heads, unsigned kv_heads, unsigned width,
+    const float *q, const float *table, const float *cache, float *out,
+    unsigned heads, unsigned kv_heads, unsigned width,
     unsigned long long plane, float scale)
 {
     __shared__ float query[256], scores[256], scratch[256];
@@ -216,12 +245,13 @@ extern "C" __global__ void causal_attention(
     const unsigned head = (blockIdx.x % heads) / (heads / kv_heads);
     const unsigned stride = kv_heads * width;
     const unsigned start = blockIdx.x * width;
+    const unsigned old = __float_as_uint(table[0]);
     const unsigned visible = old + token + 1;
     if (t < width/2) {
         const unsigned j = token*(width/2) + t;
         const float a = q[start + 2*t], b = q[start + 2*t + 1];
-        query[2*t] = a * c[j] - b * s[j];
-        query[2*t+1] = b * c[j] + a * s[j];
+        query[2*t] = a * table[1+2*j] - b * table[2+2*j];
+        query[2*t+1] = b * table[1+2*j] + a * table[2+2*j];
     }
     __syncthreads();
 

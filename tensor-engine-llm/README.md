@@ -109,6 +109,33 @@ per-node times, transfer counts and placement. Look up IDs in
 The [CUDA comparison](../benchmarks/granite/README.md#granite-fusion-and-kv-updates)
 measures this mixed execution path.
 
+## CUDA Graphs for decode
+
+On Linux, `cuda_session` can capture a single-token step once all model
+weights and the KV cache are resident. The session checks that the budget
+also covers fixed scratch buffers, input and prediction. It captures on a
+private nonblocking stream, then submits the graph once per token. Each
+submission uploads a UInt32 token ID and its absolute position. The host
+waits for the four-byte prediction before advancing the sequence.
+
+The graph uses the tied weight matrix for input embedding and output
+logits. The embedding kernel gathers and scales the selected columns.
+A rotary kernel computes one table of sine and cosine pairs on the GPU
+using double-precision angles and F32 outputs. Every layer reads that
+table and the current position. The ordinary resident path uses the same
+kernels and passes the position as a launch argument.
+
+Changing the budget, growing KV, passing a multi-token batch, toggling
+profiling or resetting the sequence discards the capture before any
+storage can move. The next eligible step captures again. The specialized
+path supports embedding and expert hidden widths divisible by 64, up to
+32 experts and the resident attention shapes. Other shapes, external
+streams, partial placement and per-node profiling use ordinary execution.
+
+`graph_counts()` returns cumulative successful captures and launches
+across resets. The first execution counts as a launch. See the
+[measured reuse and input traffic](../benchmarks/granite/README.md#cuda-graphs-and-device-inputs).
+
 ## Resident KV and CUDA attention
 
 On Linux, `cuda_session` reserves F32 KV storage before placing weights.
@@ -121,7 +148,8 @@ two allocations cannot coexist.
 Each layer rotates and appends new keys and stores new values. The
 `CudaAttention` profile entry covers that launch and a second launch
 that rotates queries, reads the visible prefix and combines 256-key
-tiles with online softmax. Query heads share KV heads. The session
+tiles with online softmax. The first layer also builds the rotary table.
+Query heads share KV heads. The session
 advances the sequence only after every layer succeeds. It returns
 only the prediction and skips the host mask and KV outputs.
 

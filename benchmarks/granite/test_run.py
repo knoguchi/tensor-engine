@@ -53,6 +53,13 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(list(gpu), ["gpu-1MiB"])
         self.assertEqual(gpu["gpu-1MiB"]["top1"], [1, 3])
 
+    def test_graph_counters_include_first_launch(self):
+        rows = "100 1 128 0 0\n70 2 128 1 1\n50 3 128 0 1\n"
+        result = engine_results(rows * 2, [1], 1, 2, 2, cuda_only=True)["gpu-1MiB"]
+        self.assertEqual((result["graph_captures"], result["graph_launches"]), (2, 4))
+        with self.assertRaises(ValueError):
+            engine_results(rows.replace("1 1\n", "1 0\n"), [1], 1, 2, 1, cuda_only=True)
+
     def test_require_full_cuda_offload(self):
         self.assertEqual(offloaded_layers("load_tensors: offloaded 25/25 layers to GPU"), 25)
         for log in ["", "offloaded 1/25 layers to GPU", "offloaded 0/0 layers to GPU"]:

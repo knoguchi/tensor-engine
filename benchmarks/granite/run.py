@@ -88,12 +88,21 @@ def engine_results(text, budgets, prompt, decode, repeats, *, cuda_only=False):
     results = {}
     for i, mib in enumerate(series):
         samples = [row.split() for row in rows[i * count:(i + 1) * count]]
-        result = summarize("\n".join(f"{ns} {token}" for ns, token, _ in samples),
+        columns = {len(row) for row in samples}
+        if columns not in ({3}, {5}):
+            raise ValueError("unexpected sample columns")
+        result = summarize("\n".join(f"{row[0]} {row[1]}" for row in samples),
                            prompt, decode, repeats)
         cached = [int(row[2]) for row in samples]
         if min(cached) < 0 or max(cached) > mib * 1024**2:
             raise ValueError("resident bytes outside budget")
         result["cached_bytes"] = cached
+        if mib and columns == {5}:
+            events = [tuple(map(int, row[3:])) for row in samples]
+            if any(ev not in ((0, 0), (0, 1), (1, 1)) for ev in events):
+                raise ValueError("invalid CUDA graph counters")
+            result["graph_captures"] = sum(capture for capture, _ in events)
+            result["graph_launches"] = sum(launch for _, launch in events)
         results[f"gpu-{mib}MiB" if mib else "engine"] = result
     return results
 

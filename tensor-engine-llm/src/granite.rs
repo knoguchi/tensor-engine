@@ -21,6 +21,7 @@ type Result<T, E = TensorError> = std::result::Result<T, E>;
 /// A Granite MoE model with tied embeddings and its portable graph.
 pub struct Granite {
     model: Model,
+    vocab: usize,
     graph: Graph,
     execution: Graph,
     #[cfg(all(target_os = "linux", feature = "cuda"))]
@@ -37,7 +38,14 @@ impl Granite {
         let graph = build(&model, Output::Full, &mut Vec::new())?;
         let mut kernels = Vec::new();
         let execution = build(&model, Output::Delta, &mut kernels)?;
+        let vocab = model
+            .weights
+            .iter()
+            .find(|w| w.name == "token_embd.weight")
+            .expect("validated embedding")
+            .shape[1];
         Ok(Self {
+            vocab,
             #[cfg(all(target_os = "linux", feature = "cuda"))]
             resident: build(&model, Output::Resident, &mut Vec::new())?,
             model,
@@ -61,6 +69,8 @@ impl Granite {
             placement: None,
             #[cfg(all(target_os = "linux", feature = "cuda"))]
             kv: None,
+            #[cfg(all(target_os = "linux", feature = "cuda"))]
+            decoder: None,
             device: DeviceSession::new(device),
             // This private session never changes models. A slot identifies
             // immutable contents for its full lifetime. Dynamic inputs follow
@@ -80,6 +90,7 @@ impl Granite {
         let fusion = cuda::Kernels::new(self, device)?;
         let mut session = self.device_session(device);
         session.kv = Some(fusion.kv.clone());
+        session.decoder = cuda::Decoder::new(self, session.device.device(), &fusion).map(Box::new);
         session.device.set_fusion(fusion);
         Ok(session)
     }
@@ -128,6 +139,8 @@ pub struct DeviceGranite<'a, D: Device> {
     sequence: Session<'a>,
     placement: Option<(usize, bool)>,
     #[cfg(all(target_os = "linux", feature = "cuda"))]
+    decoder: Option<Box<cuda::Decoder<'a, D>>>,
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
     kv: Option<kv::Kv>,
     device: DeviceSession<'a, D>,
     keys: Vec<Option<[u8; 16]>>,
@@ -137,6 +150,22 @@ impl<D: Device> DeviceGranite<'_, D> {
     /// Run one step with the given byte budget. Zero selects CPU execution.
     pub fn step(&mut self, tokens: &[u32], budget: usize) -> Result<u32> {
         let granite = self.sequence.granite;
+        if tokens.iter().any(|&id| id as usize >= granite.vocab) {
+            return Err(TensorError::new(
+                tensor_engine_core::ErrorCode::IndexOutOfRange,
+                "invalid token ID",
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        if let Some(decoder) = &mut self.decoder {
+            // No placement changes are allowed while graph pointers are live.
+            if let [id] = tokens
+                && decoder.ready(budget, self.sequence.tokens())
+            {
+                return decoder.launch(*id, &mut self.sequence.cache);
+            }
+            decoder.invalidate();
+        }
         let graph = &granite.execution;
         #[cfg(all(target_os = "linux", feature = "cuda"))]
         let (graph, budget) = if let Some(kv) = &self.kv
@@ -150,7 +179,16 @@ impl<D: Device> DeviceGranite<'_, D> {
                 || self.device.clear(),
             )?;
             if reserved > 0 {
-                (&granite.resident, budget - reserved)
+                if let [id] = tokens
+                    && let Some(decoder) = &mut self.decoder
+                    && decoder.capture(&self.device, budget, reserved)?
+                {
+                    return decoder.launch(*id, &mut self.sequence.cache);
+                }
+                (
+                    &granite.resident,
+                    budget - reserved - kv.table_bytes(tokens.len()),
+                )
             } else {
                 (graph, budget)
             }
@@ -170,7 +208,7 @@ impl<D: Device> DeviceGranite<'_, D> {
             self.device.set_host_inputs(host);
             self.placement = Some((budget, decode));
         }
-        step(
+        let result = step(
             &granite.model,
             graph,
             tokens,
@@ -184,11 +222,20 @@ impl<D: Device> DeviceGranite<'_, D> {
                 }
                 Ok(())
             },
-        )
+        );
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        if let Some(kv) = &self.kv {
+            kv.state.borrow_mut().table = None;
+        }
+        result
     }
 
     /// Forget the sequence while keeping the weight cache.
     pub fn reset(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        if let Some(decoder) = &mut self.decoder {
+            decoder.invalidate();
+        }
         self.sequence.cache = Cache::default();
         #[cfg(all(target_os = "linux", feature = "cuda"))]
         if let Some(kv) = &self.kv {
@@ -202,11 +249,26 @@ impl<D: Device> DeviceGranite<'_, D> {
 
     /// Enable per-node wall-clock timing. Disabled by default.
     pub fn set_profiling(&mut self, enabled: bool) {
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        if let Some(decoder) = &mut self.decoder {
+            decoder.invalidate();
+            decoder.profiling = enabled;
+        }
         self.device.set_profiling(enabled);
     }
 
     pub fn profile(&self) -> &[tensor_engine_runtime::OpProfile] {
         self.device.profile()
+    }
+
+    /// Successful CUDA Graph captures and launches, including first launches.
+    /// Counters are cumulative across sequence resets.
+    pub fn graph_counts(&self) -> (usize, usize) {
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        if let Some(decoder) = &self.decoder {
+            return decoder.counts;
+        }
+        (0, 0)
     }
 
     /// Allocated device KV capacity in bytes, separate from cached weights.
@@ -235,13 +297,14 @@ mod kv;
 #[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
 enum Kernel {
     Composite(Op),
+    Embedding(ValueId, ValueId, f32),
     RouteTopK(ValueId),
     RouteWeights(ValueId, ValueId),
     LastRow(ValueId),
     TokenTop1(ValueId),
     Attention {
         layer: usize,
-        inputs: [ValueId; 5],
+        inputs: [ValueId; 3],
     },
     Expert {
         x: ValueId,
@@ -384,7 +447,7 @@ impl Builder<'_> {
             mixed,
             Kernel::Attention {
                 layer,
-                inputs: [query, key, value, angles.cos, angles.sin],
+                inputs: [query, key, value],
             },
         ));
         let mixed = g.reshape(mixed, [Dim::Same(0), Dim::Infer])?;
@@ -534,7 +597,10 @@ fn build(model: &Model, output: Output, kernels: &mut Vec<(ValueId, Kernel)>) ->
     let embeddings = b.weight("token_embd.weight");
     let x = b.graph.gather(embeddings, tokens, 1)?;
     let x = b.graph.transpose(x, [1, 0])?;
-    let mut x = scale(&mut b.graph, x, model.parameter("embedding_scale"))?;
+    let factor = model.parameter("embedding_scale");
+    let mut x = scale(&mut b.graph, x, factor)?;
+    b.kernels
+        .push((x, Kernel::Embedding(embeddings, tokens, factor as f32)));
     let mut new_parts = Vec::new();
     for layer in 0..model.size("layers") {
         let mut part = |index| {
@@ -619,14 +685,22 @@ fn step(
     let (n, old) = (tokens.len(), cache.tokens);
     let all = old + n;
 
-    let angles: Vec<f64> = (old..all)
-        .flat_map(|position| {
-            (0..head / 2).map(move |pair| (position, pair as f64 * 2.0 / head as f64))
-        })
-        .map(|(position, power)| position as f64 * model.parameter("rope_base").powf(-power))
-        .collect();
-    let cos: Vec<_> = angles.iter().map(|angle| angle.cos() as f32).collect();
-    let sin: Vec<_> = angles.iter().map(|angle| angle.sin() as f32).collect();
+    // The private resident graph resolves shapes with placeholders. Its
+    // attention replacement creates one shared rotary table on the device.
+    let (angle_shape, cos, sin) = if resident {
+        ([1, 1, 1], vec![0f32], vec![0f32])
+    } else {
+        let (cos, sin): (Vec<_>, Vec<_>) = (old..all)
+            .flat_map(|pos| {
+                (0..head / 2).map(move |pair| {
+                    let power = pair as f64 * 2.0 / head as f64;
+                    let angle = pos as f64 * model.parameter("rope_base").powf(-power);
+                    (angle.cos() as f32, angle.sin() as f32)
+                })
+            })
+            .unzip();
+        ([n, head / 2, 1], cos, sin)
+    };
     // The resident kernel reads the prefix from the device and enforces
     // causality itself. Bind empty prefix views and a broadcast mask so
     // graph resolution needs no host history or quadratic mask allocation.
@@ -655,16 +729,8 @@ fn step(
         .collect();
     inputs.extend([
         input(&[n], DType::UInt32, BufferView::from_slice(tokens)),
-        input(
-            &[n, head / 2, 1],
-            DType::Float32,
-            BufferView::from_slice(&cos),
-        ),
-        input(
-            &[n, head / 2, 1],
-            DType::Float32,
-            BufferView::from_slice(&sin),
-        ),
+        input(&angle_shape, DType::Float32, BufferView::from_slice(&cos)),
+        input(&angle_shape, DType::Float32, BufferView::from_slice(&sin)),
         input(
             &[mask_rows, mask_cols],
             DType::Float32,
