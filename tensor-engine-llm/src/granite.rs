@@ -34,7 +34,10 @@ impl Granite {
     /// Load model.txt and the corresponding little-endian F32 weight stream
     /// produced by the Granite exporter.
     pub fn read(metadata: &str, weights: impl Read) -> Result<Self, Box<dyn Error>> {
-        let model = Model::read(metadata, weights)?;
+        Self::build(Model::read(metadata, weights)?)
+    }
+
+    fn build(model: Model) -> Result<Self, Box<dyn Error>> {
         let graph = build(&model, Output::Full, &mut Vec::new())?;
         let mut kernels = Vec::new();
         let execution = build(&model, Output::Delta, &mut kernels)?;
@@ -782,3 +785,6 @@ fn step(
     cache.tokens = all;
     Ok(next[0])
 }
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+pub use cuda::{GraniteQ8, Q8Session};

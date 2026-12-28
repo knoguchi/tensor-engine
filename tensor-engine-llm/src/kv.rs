@@ -99,18 +99,32 @@ impl Kv {
         weights: usize,
         clear: impl FnOnce(),
     ) -> Result<usize, TensorError> {
-        let total = cache
-            .tokens
-            .checked_add(n)
-            .ok_or_else(|| TensorError::new(ErrorCode::ResourceExhausted, "KV length overflow"))?;
         let stride = self.kv_heads * self.width;
-        let bytes_per_token = 2 * self.layers * stride * 4;
         // Q, K, V, both rotary tables and the output must fit together.
         let embedding = self.heads * self.width;
         let work = n
             .saturating_mul(2 * embedding + 2 * stride + self.width)
             .saturating_mul(4)
             .saturating_add(4);
+        self.reserve(cache, n, budget, weights, work, clear)
+    }
+
+    pub fn reserve(
+        &self,
+        cache: &mut Cache,
+        n: usize,
+        budget: usize,
+        weights: usize,
+        work: usize,
+        clear: impl FnOnce(),
+    ) -> Result<usize, TensorError> {
+        let embedding = self.heads * self.width;
+        let total = cache
+            .tokens
+            .checked_add(n)
+            .ok_or_else(|| TensorError::new(ErrorCode::ResourceExhausted, "KV length overflow"))?;
+        let stride = self.kv_heads * self.width;
+        let bytes_per_token = 2 * self.layers * stride * 4;
         let limit = budget.saturating_sub(work) / bytes_per_token;
         if total > limit
             || self.width > 256

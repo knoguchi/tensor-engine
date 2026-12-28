@@ -34,6 +34,36 @@ fn benchmark(
         return Err("expected repetitions, prompt and decode tokens".into());
     }
     let metadata = fs::read_to_string(format!("{directory}/model.txt"))?;
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    if metadata.starts_with("granite-q8_0-v1\n") {
+        let model = tensor_engine_llm::GraniteQ8::read(&metadata, std::io::stdin().lock())?;
+        let device = tensor_engine_cuda::Device::new()?;
+        let budgets = std::env::var("GRANITE_CUDA_MIB")?;
+        for mib in budgets.split(',') {
+            let budget = mib
+                .parse::<usize>()?
+                .checked_mul(1024 * 1024)
+                .ok_or("budget overflow")?;
+            let mut session = model.cuda_session(&device, budget)?;
+            replay(repeats, prompt, &tokens, |reset, batch| {
+                if reset {
+                    session.reset();
+                }
+                let before = session.graph_counts();
+                let start = Instant::now();
+                let id = session.step(batch)?;
+                let ns = start.elapsed().as_nanos();
+                let after = session.graph_counts();
+                Ok((
+                    ns,
+                    id,
+                    session.cached_bytes(),
+                    (after.0 - before.0, after.1 - before.1),
+                ))
+            })?;
+        }
+        return Ok(());
+    }
     let model = Granite::read(&metadata, std::io::stdin().lock())?;
     let cuda_only = cfg!(all(target_os = "linux", feature = "cuda"))
         && std::env::var_os("GRANITE_CUDA_ONLY").is_some()
@@ -140,14 +170,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tokens: Vec<u32> = prompt.iter().map(|x| x.parse()).collect::<Result<_, _>>()?;
 
     let metadata = fs::read_to_string(format!("{directory}/model.txt"))?;
+    if count == 0 || tokens.is_empty() {
+        return Err("count and prompt length must be positive".into());
+    }
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    if metadata.starts_with("granite-q8_0-v1\n") {
+        if budget == 0 {
+            return Err("Q8_0 requires --cuda-mib".into());
+        }
+        let model = tensor_engine_llm::GraniteQ8::read(
+            &metadata,
+            fs::File::open(format!("{directory}/weights.bin"))?,
+        )?;
+        let device = tensor_engine_cuda::Device::new()?;
+        let mut session = model.cuda_session(&device, budget)?;
+        return generate(tokens, count, |batch| session.step(batch));
+    }
     let model = Granite::read(
         &metadata,
         fs::File::open(format!("{directory}/weights.bin"))?,
     )?;
     fs::write(format!("{directory}/graph.txt"), model.graph().to_string())?;
-    if count == 0 || tokens.is_empty() {
-        return Err("count and prompt length must be positive".into());
-    }
     if budget == 0 {
         let mut session = model.session();
         return generate(tokens, count, |batch| session.step(batch));

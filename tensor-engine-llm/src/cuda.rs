@@ -19,6 +19,7 @@ pub(super) fn error(e: DriverError) -> TensorError {
 #[path = "decode.rs"]
 mod decode;
 pub(super) use decode::Decoder;
+pub use decode::{GraniteQ8, Q8Session};
 
 #[derive(Clone)]
 pub(super) struct Kernels<'a> {

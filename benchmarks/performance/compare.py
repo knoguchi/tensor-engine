@@ -57,7 +57,10 @@ def granite_rates(reports):
             prefill = data["prefill_tok_s"]
             decode = data["decode_tok_s"]
             differences = len(data.get("top1_mismatches", []))
-            print(f"| {name} | {i+1} | {prefill:.2f} | {decode:.2f} "
+            label = name
+            if name.startswith("gpu-"):
+                label += " " + report["metadata"].get("gpu_weights", "F32")
+            print(f"| {label} | {i+1} | {prefill:.2f} | {decode:.2f} "
                   f"| {prefill / first['prefill_tok_s'] - 1:+.1%} "
                   f"| {decode / first['decode_tok_s'] - 1:+.1%} | {differences} |")
 

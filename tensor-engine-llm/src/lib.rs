@@ -13,3 +13,6 @@ pub use ir::Op;
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+pub use granite::{GraniteQ8, Q8Session};

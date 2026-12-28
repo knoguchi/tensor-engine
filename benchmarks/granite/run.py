@@ -114,11 +114,13 @@ def offloaded_layers(log):
     return int(match[1])
 
 
-def measure(model, ids, prompt, repeats, work, binary, budgets, profile, controls):
+def measure(model, ids, prompt, repeats, work, binary, budgets, profile, controls, q8=False):
     args = list(map(str, [repeats, prompt, *ids]))
     export = [sys.executable, EXPORT, model, work]
+    if q8:
+        export.append("--q8")
     subprocess.run([*export, "--metadata-only"], check=True)
-    print("Measuring Tensor Engine F32", file=sys.stderr)
+    print("Measuring Tensor Engine", "Q8_0" if q8 else "F32", file=sys.stderr)
     env = os.environ.copy()
     env.pop("GRANITE_CUDA_MIB", None)
     env.pop("GRANITE_PROFILE", None)
@@ -161,6 +163,7 @@ def main():
                         help="run these device budgets plus CPU and full CUDA llama.cpp")
     parser.add_argument("--reuse-reference", type=Path,
                         help="measure only Tensor Engine CUDA, reusing CPU and llama.cpp from a full report")
+    parser.add_argument("--q8", action="store_true", help="keep GGUF Q8_0 weights packed on CUDA")
     parser.add_argument("--profile", type=Path, help="new per-node CSV for separate CPU and CUDA passes")
     parser.add_argument("--llama-build", type=Path, help="local llama.cpp CMake build directory")
     parser.add_argument("--prompt", type=int, default=128)
@@ -172,6 +175,8 @@ def main():
     if args.cuda_mib and (sys.platform != "linux" or min(args.cuda_mib) <= 0 or
                           len(set(args.cuda_mib)) != len(args.cuda_mib)):
         parser.error("CUDA requires Linux and distinct positive MiB budgets")
+    if args.q8 and (not args.reuse_reference or args.profile):
+        parser.error("--q8 requires --reuse-reference and does not support --profile")
     if args.profile and (not args.cuda_mib or args.profile.exists() or
                          args.profile.resolve() == args.output.resolve() or not args.profile.parent.is_dir()):
         parser.error("use --cuda-mib and a separate new profile path in an existing directory")
@@ -224,7 +229,7 @@ def main():
     features = []
     if args.cuda_mib:
         features = ["--features", "cuda"]
-        meta.update(cuda_mib=args.cuda_mib, llama_backend="cuda",
+        meta.update(gpu_weights="Q8_0" if args.q8 else "F32", cuda_mib=args.cuda_mib, llama_backend="cuda",
                     gpu=capture("nvidia-smi", "--query-gpu=name,memory.total,driver_version",
                                 "--format=csv,noheader"))
     if sys.platform == "linux":
@@ -258,7 +263,7 @@ def main():
             subprocess.run(["c++", "-std=c++17", "-O3", HERE / "llama.cpp", *flags,
                             "-o", work / "llama"], check=True)
         results = measure(args.model, ids, args.prompt, args.repeats, work,
-                          target / "release/examples/granite", args.cuda_mib, args.profile, controls)
+                          target / "release/examples/granite", args.cuda_mib, args.profile, controls, args.q8)
     report = {"metadata": meta, "engine_over_llama_f32": compare(results), "results": results}
     with args.output.open("x") as output:
         json.dump(report, output, indent=2)

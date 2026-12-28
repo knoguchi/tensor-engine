@@ -420,3 +420,87 @@ fn expert_residual_obeys_the_exact_budget_and_avoids_down_downloads() {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn packed_q8_matches_expanded_cpu_through_growth_and_reset() {
+    use tensor_engine_llm::GraniteQ8;
+    let mut metadata = String::new();
+    let mut packed = Vec::new();
+    let mut expanded = Vec::new();
+    let mut seed = 42u32;
+    let mut code = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as i8
+    };
+    for line in MODEL.lines() {
+        let mut w: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+        if w[1] == "embedding" {
+            w[2] = "128".into();
+        }
+        if w[0] == "tensor" {
+            w[2] = (expanded.len() / 4).to_string();
+            let kv = w[1].contains("attn_k.") || w[1].contains("attn_v.");
+            for d in &mut w[3..] {
+                if d == "4" {
+                    *d = "128".into();
+                } else if d == "6" || kv {
+                    *d = "64".into();
+                }
+            }
+            let dims: Vec<usize> = w[3..].iter().map(|v| v.parse().unwrap()).collect();
+            let len = dims.iter().product::<usize>();
+            if dims.len() == 1 || w[1].ends_with("gate_inp.weight") {
+                for _ in 0..len {
+                    let v = if dims.len() == 1 {
+                        1f32
+                    } else {
+                        code() as f32 / 1024.
+                    };
+                    expanded.extend(v.to_le_bytes());
+                    packed.extend(v.to_le_bytes());
+                }
+            } else {
+                let k = dims[dims.len() - 2];
+                let n = dims[dims.len() - 1];
+                let mut matrix = vec![0f32; len];
+                for i in 0..len {
+                    let q = code();
+                    packed.push(q as u8);
+                    let scale = if i / 32 % 2 == 0 {
+                        1. / 1024.
+                    } else {
+                        -1. / 2048.
+                    };
+                    matrix[i / (k * n) * k * n + i % k * n + i / k % n] = q as f32 * scale;
+                }
+                for i in 0..len / 32 {
+                    packed.extend(if i % 2 == 0 { 0x1400u16 } else { 0x9000u16 }.to_le_bytes());
+                }
+                expanded.extend(matrix.into_iter().flat_map(f32::to_le_bytes));
+            }
+        }
+        metadata.push_str(&w.join(" "));
+        metadata.push('\n');
+    }
+    let cpu = Granite::read(&metadata, &expanded[..]).unwrap();
+    let meta = format!("granite-q8_0-v1\n{metadata}");
+    assert!(GraniteQ8::read(&meta, &packed[..packed.len() - 1]).is_err());
+    let model = GraniteQ8::read(&meta, &packed[..]).unwrap();
+    let gpu = tensor_engine_cuda::Device::new().unwrap();
+    assert!(model.cuda_session(&gpu, packed.len() - 1).is_err());
+    let mut limited = model.cuda_session(&gpu, packed.len()).unwrap();
+    assert!(limited.step(&[1]).is_err());
+    let mut session = model.cuda_session(&gpu, 1 << 23).unwrap();
+    for prompt in [vec![1, 3], (0..35).map(|i| i % 8).collect()] {
+        session.reset();
+        let mut reference = cpu.session();
+        assert_eq!(session.cached_bytes(), packed.len());
+        assert!(session.step(&[8]).is_err());
+        for batch in [&prompt[..], &[5], &[7], &[3], &[2, 1], &[4]] {
+            assert_eq!(session.step(batch).unwrap(), reference.step(batch).unwrap());
+        }
+    }
+    assert_eq!(session.graph_counts().1, 8);
+}
