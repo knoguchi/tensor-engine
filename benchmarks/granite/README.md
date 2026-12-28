@@ -1598,3 +1598,105 @@ python3 benchmarks/granite/prompt_sweep.py --show "$history/granite-pr26.json.gz
 python3 benchmarks/granite/nsight/report.py "$history/granite-pr26" \
     --baseline "$history/granite-pr25" --counters all
 ```
+
+## PR 27 multi-warp expert GEMM
+
+At 4096 tokens, Tensor Engine reached **44,178 tok/s** in prefill,
+up 32.60% over PR 26 and 1.66% below llama.cpp CUDA with Flash Attention.
+The largest remaining relative throughput gaps are at 1024 and 2048
+tokens. Decode changed by at most 0.10%.
+
+Black ran Tensor Engine at `dde8696` on the same RTX 4070 Ti SUPER,
+Granite Q8_0 weights, Q8_1 activations, F32 KV and 6144 MiB budget.
+The [PR 27 sweep](../performance/history/granite-pr27.json.gz) reuses
+both llama.cpp controls from [PR 26](../performance/history/granite-pr26.json.gz).
+Each rate is the median of five passes after one warmup with 128 fixed
+decode inputs. All 645 top-1 predictions matched PR 26. The final
+column compares PR 27 throughput with Flash Attention enabled in llama.cpp.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR 26 | PR 27 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 21,119.33 | 24,404.22 | +15.55% | 18,490.71 | 18,792.73 | +29.86% |
+| 512 | 33,198.43 | 44,701.26 | +34.65% | 37,736.87 | 46,509.82 | -3.89% |
+| 1024 | 34,415.56 | 48,611.07 | +41.25% | 30,896.55 | 56,950.15 | -14.64% |
+| 2048 | 34,104.13 | 46,521.80 | +36.41% | 24,369.32 | 54,400.72 | -14.48% |
+| 4096 | 33,316.47 | 44,177.79 | +32.60% | 13,969.28 | 44,922.89 | -1.66% |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR 26 | PR 27 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 746.55 | 746.70 | +0.02% | 615.64 | 596.42 | +25.20% |
+| 512 | 680.60 | 680.18 | -0.06% | 556.15 | 529.25 | +28.52% |
+| 1024 | 618.73 | 619.32 | +0.10% | 518.09 | 477.64 | +29.66% |
+| 2048 | 529.81 | 530.10 | +0.05% | 454.99 | 402.26 | +31.78% |
+| 4096 | 411.75 | 411.68 | -0.02% | 363.97 | 303.51 | +35.64% |
+
+### Nsight comparison with PR 26
+
+The [Systems timeline](../performance/history/granite-pr27/timeline.csv.gz)
+covers one 4096-token prefill. The first three rows are components
+of expert time. The total also includes the last layer's single-token
+expert path. Grouped projections run in the preceding 23 layers.
+
+| Component | PR 26 ms | PR 27 ms | Saved ms |
+| --- | ---: | ---: | ---: |
+| Gate, up, SwiGLU and Q8_1 packing | 43.43 | 20.29 | 23.14 |
+| Down | 18.89 | 11.70 | 7.19 |
+| Route preparation | 0.11 | 0.24 | −0.13 |
+| **Expert total** | **62.47** | **32.27** | **30.21** |
+| Attention | 14.76 | 14.68 | 0.08 |
+| Dense projections | 17.25 | 16.61 | 0.64 |
+| **Prefill wall time** | **123.50** | **92.19** | **31.32** |
+
+Experts account for 96.5% of the traced reduction. PR 26 spent 37.45 ms
+in the paired projection and 5.99 ms in a separate packing kernel. PR 27
+writes Q8_1 blocks directly. The report's GEMM subtotal includes packing
+only in PR 27, so use the first row above to compare equivalent work.
+Fusion removed 23 launches, reducing the total from 435 to 412. Larger
+route chunks reduce the number of partially filled tiles at expert
+boundaries. Route preparation itself costs an extra 0.13 ms.
+
+[Compute counters](../performance/history/granite-pr27/counters.csv.gz)
+sample the first launch per configuration. With cache flushing, active
+warps rose from 14.04% to 32.46% of peak for gate/up and from 13.67%
+to 32.71% for down. Tensor activity rose from 14.44% to 21.70% and
+14.28% to 19.07% respectively. Without flushing, the new values were
+21.67% and 18.51%. For the sampled gate/up and packing kernels combined,
+DRAM writes fell from 138.57 to 11.75 MB with flushing. Down still
+shows load stalls. Long scoreboard cycles per active issue increased
+from 3.48 to 3.89 while DRAM throughput rose from 27.88% to 55.60%
+of peak. These counters describe individual launches.
+
+The saved PR 25 llama.cpp FA trace shows 30.70 ms for experts and
+5.47 ms for dense projections. Dense projections now have the larger
+gap at 4096. Separate runs under instrumentation can change the total
+ranking. Use the sweep medians for end-to-end comparisons.
+
+### Inspect and reproduce
+
+The [metadata](../performance/history/granite-pr27/metadata.json) records
+the archive on black and its SHA-256. Inspect the portable exports locally.
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/prompt_sweep.py --show "$history/granite-pr27.json.gz"
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr27" \
+    --baseline "$history/granite-pr26" --counters all
+```
+
+To repeat on a CUDA host with M and B set as in PR 19, check out the
+measured revision and use a fresh output directory.
+
+```bash
+repo=$PWD
+history="$repo/benchmarks/performance/history"
+scratch=$(mktemp -d)
+python3 -B benchmarks/granite/prompt_sweep.py --model "$M" --llama-build "$B" \
+    --reuse-llama "$history/granite-pr26.json.gz" --output "$scratch/sweep.json.gz"
+cd "$scratch"
+LONG_PREFILL=1 ENGINE_ONLY=1 BASELINE="$history/granite-pr26" M="$M" B="$B" \
+    bash "$repo/benchmarks/granite/nsight/replay.sh"
+```
