@@ -161,4 +161,11 @@ fn pipeline_reuses_dead_storage_without_overwriting_aliases() {
             vec![vec![vec![24., 48.]], vec![vec![8.; 10]], vec![vec![0., 0.]]]
         );
     }
+    let mut out = pipe.run(&batches).unwrap();
+    let ptr = out[0][0].as_ptr();
+    pipe.run_into(&batches[2..], &mut out).unwrap();
+    assert_eq!(out, vec![vec![vec![0., 0.]]]);
+    assert_eq!(ptr, out[0][0].as_ptr());
+    pipe.run_into(&[], &mut out).unwrap();
+    assert!(out.is_empty());
 }

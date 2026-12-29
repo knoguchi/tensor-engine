@@ -375,23 +375,36 @@ impl<'a> GraphPipeline<'a> {
         Ok(())
     }
 
-    fn collect(&self, rows: usize) -> Result<Vec<Vec<f32>>, TensorError> {
+    fn collect(&self, rows: usize, dest: &mut Vec<Vec<f32>>) -> Result<(), TensorError> {
         self.download
             .synchronize()
             .map_err(|e| driver_error("finish graph download", &e))?;
-        self.outputs
-            .iter()
-            .map(|p| {
-                Ok(p.host
+        dest.resize_with(self.outputs.len(), Vec::new);
+        for (p, dst) in self.outputs.iter().zip(dest) {
+            dst.clear();
+            dst.extend_from_slice(
+                &p.host
                     .as_slice()
-                    .map_err(|e| driver_error("read graph output", &e))?[..rows * p.width]
-                    .to_vec())
-            })
-            .collect()
+                    .map_err(|e| driver_error("read graph output", &e))?[..rows * p.width],
+            );
+        }
+        Ok(())
     }
 
     /// Return host values in batch, graph output, element order.
     pub fn run(&mut self, batches: &[GraphBatch<'_>]) -> Result<Vec<Vec<Vec<f32>>>, TensorError> {
+        let mut results = Vec::new();
+        self.run_into(batches, &mut results)?;
+        Ok(results)
+    }
+
+    /// Reuse host output storage in batch, graph output, element order.
+    /// The contents of results are unspecified on failure.
+    pub fn run_into(
+        &mut self,
+        batches: &[GraphBatch<'_>],
+        results: &mut Vec<Vec<Vec<f32>>>,
+    ) -> Result<(), TensorError> {
         for b in batches {
             if !self.slots[0].graphs.contains_key(&b.rows)
                 || b.inputs.len() != self.inputs[0].len()
@@ -406,14 +419,20 @@ impl<'a> GraphPipeline<'a> {
                 ));
             }
         }
-        let result = self.execute(batches);
+        results.resize_with(batches.len(), Vec::new);
+        let result = self.execute(batches, results);
         if result.is_err() {
             self.drain();
         }
         result
     }
 
-    fn receive(&mut self, slot: usize, rows: usize) -> Result<Vec<Vec<f32>>, TensorError> {
+    fn receive(
+        &mut self,
+        slot: usize,
+        rows: usize,
+        dest: &mut Vec<Vec<f32>>,
+    ) -> Result<(), TensorError> {
         for p in &mut self.outputs {
             let len = p.width * rows;
             let src = self.slots[slot].io[p.node]
@@ -429,11 +448,14 @@ impl<'a> GraphPipeline<'a> {
                 .memcpy_dtoh(&src, &mut dst[..len])
                 .map_err(|e| driver_error("download graph output", &e))?;
         }
-        self.collect(rows)
+        self.collect(rows, dest)
     }
 
-    fn execute(&mut self, batches: &[GraphBatch<'_>]) -> Result<Vec<Vec<Vec<f32>>>, TensorError> {
-        let mut results = Vec::with_capacity(batches.len());
+    fn execute(
+        &mut self,
+        batches: &[GraphBatch<'_>],
+        results: &mut [Vec<Vec<f32>>],
+    ) -> Result<(), TensorError> {
         let mut active = 0;
         let mut pending = None;
         let stream = self.device.stream.clone();
@@ -473,7 +495,7 @@ impl<'a> GraphPipeline<'a> {
                 self.send(other, batch.rows)?;
             }
             if let Some(rows) = pending.take() {
-                results.push(self.receive(other, rows)?);
+                self.receive(other, rows, &mut results[i - 1])?;
             }
             if next.is_some() {
                 pending = Some(b.rows);
@@ -482,10 +504,10 @@ impl<'a> GraphPipeline<'a> {
                 self.download
                     .join(&stream)
                     .map_err(|e| driver_error("wait for final graph", &e))?;
-                results.push(self.receive(active, b.rows)?);
+                self.receive(active, b.rows, &mut results[i])?;
             }
         }
-        Ok(results)
+        Ok(())
     }
 
     fn drain(&self) {

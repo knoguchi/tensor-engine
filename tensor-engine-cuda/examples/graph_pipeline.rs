@@ -14,9 +14,10 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     };
     use tensor_engine_runtime::DeviceSession;
     let args: Vec<_> = std::env::args().collect();
+    let reuse = args.iter().any(|s| s == "--reuse");
     let budget = args[2].parse::<usize>().unwrap();
     let rows = [128, 512, 1024, 2048, 4096];
-    let visits: &[usize] = if args.get(3).is_some_and(|s| s == "--skew") {
+    let visits: &[usize] = if args.iter().any(|s| s == "--skew") {
         &[128, 512, 1024, 512, 2048, 512, 4096, 512]
     } else {
         &rows
@@ -63,10 +64,14 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         let start = Instant::now();
         let mut session = DeviceSession::new(&mut gpu);
         let setup = start.elapsed().as_nanos();
+        let mut results: Vec<Vec<f32>> = Vec::new();
         for (i, cycle) in samples.iter().enumerate() {
+            if !reuse {
+                results.clear();
+            }
             let start = Instant::now();
-            let mut results = Vec::new();
-            for (&r, src) in visits.iter().zip(cycle) {
+            results.resize_with(visits.len(), Vec::new);
+            for (out, (&r, src)) in results.iter_mut().zip(visits.iter().zip(cycle)) {
                 let inputs = [
                     TensorBatch {
                         descriptor: d.clone(),
@@ -87,7 +92,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         is_constant: true,
                     },
                 ];
-                let mut out = vec![0f32; r * width];
+                out.resize(r * width, 0.);
                 session.execute(
                     &graph,
                     &inputs,
@@ -95,15 +100,14 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                     &mut [TensorBatchOutput {
                         descriptor: d.clone(),
                         rows: r,
-                        data: MutableBufferView::from_slice(&mut out),
+                        data: MutableBufferView::from_slice(out),
                     }],
                     budget,
                 )?;
-                results.push(out);
             }
             println!("session,{i},{},{setup},0,0,0", start.elapsed().as_nanos());
             if args[1] == "check" {
-                references.extend(results);
+                references.extend(results.iter().cloned());
             }
         }
         if args[1] == "session" {
@@ -115,6 +119,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     let mut pipe = GraphPipeline::new(&mut gpu, &graph, &[&weights, &offsets], &rows, budget)?;
     let setup = start.elapsed().as_nanos();
     assert!(pipe.bytes() <= budget);
+    let mut results = Vec::new();
     for (i, cycle) in samples.iter().enumerate() {
         let inputs: Vec<_> = cycle.iter().map(|v| [v.as_slice()]).collect();
         let batches: Vec<_> = visits
@@ -122,8 +127,11 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             .zip(&inputs)
             .map(|(&rows, x)| GraphBatch { rows, inputs: x })
             .collect();
+        if !reuse {
+            results.clear();
+        }
         let start = Instant::now();
-        let results = pipe.run(&batches)?;
+        pipe.run_into(&batches, &mut results)?;
         println!(
             "pipeline,{i},{},{setup},{},{},{}",
             start.elapsed().as_nanos(),
