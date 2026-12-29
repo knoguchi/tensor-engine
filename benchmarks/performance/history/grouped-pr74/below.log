@@ -1,0 +1,3 @@
+rows,stages,iteration,prepare_ns,elapsed_ns,cache_bytes
+stages,reserve_ns,planned_bytes
+Error: TensorError { code: ResourceExhausted, message: "shared grouped plan exceeds budget" }

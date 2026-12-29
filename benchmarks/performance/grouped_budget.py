@@ -113,7 +113,9 @@ def report(directory, budget=None, *, sequence=None):
         scratch = {0}
     else:
         with (directory / "reserve.csv").open() as f:
-            scratch = {int(r["scratch_bytes"]) for r in csv.DictReader(f)}
+            reader = csv.DictReader(f)
+            key = "planned_bytes" if "planned_bytes" in reader.fieldnames else "scratch_bytes"
+            scratch = {int(r[key]) for r in reader}
     if len(scratch) != 1:
         raise ValueError("inconsistent planning mode")
     initial = sum(r[3] for r in times if not r[2]) / 1e6

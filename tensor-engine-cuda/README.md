@@ -360,6 +360,39 @@ Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
 pipeline loads above 4096 assignments.
 
+### Share grouped graph input and output buffers
+
+Use `SharedGroupedGraphCache` when the shapes are known and run serially.
+It reserves the largest input, each ID slot, the sum output and each
+scratch buffer independently. The byte budget must cover all these
+maxima. The constructor returns `ResourceExhausted` before allocating if
+the plan is too large. Graphs are recorded on first use and stay resident.
+
+```rust
+let shapes: &[(usize, &[usize])] = &[(128 * 512, &[128 * 8]), (4096 * 512, &[4096 * 8])];
+let mut cache = SharedGroupedGraphCache::new(&mut device, &plan, shapes, budget)?;
+cache.upload(&x, &[&ids])?;
+for rows in [128, 4096, 128] {
+    let (hit, output) = cache.run(rows * 512, &[rows * 8])?;
+    // Read the active sum prefix on the graph stream.
+    let sums = device_stream.clone_dtoh(&output)?;
+    cache.finish()?;
+    consume(hit, sums);
+}
+```
+
+Here `device_stream` is a clone of `device.graph_stream()` taken before
+creating the cache. The example assumes that both smaller inputs and
+their IDs are prefixes of the 4096-row upload. Counts are elements.
+The first two calls consume warmup results. The last call replays the
+128-row graph. Check `finish` before accepting the values.
+
+For unrelated data, call `upload` before each run. A shorter upload
+makes the old tail inaccessible. The output view borrows the cache and
+covers only the requested result. Recreate the cache after a capture
+failure. Use `GroupedGraphCache` for unplanned shapes, dynamic eviction
+or independent per-shape values. See the [memory and timing comparison](../benchmarks/performance/README.md#shared-grouped-graph-io).
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
