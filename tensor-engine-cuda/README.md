@@ -237,18 +237,31 @@ Use `capture_grouped_q81_chain_sum` when the shapes, bank addresses and
 routing slots stay fixed. Each stage pairs a bank with an index into
 the mutable ID buffer slice. The following two stages share slot zero.
 
-```rust
-let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
-let mut slots = [ids];
-let mut graph = device.capture_grouped_q81_chain_sum(
-    &mut x, &mut slots, &[(&up, 0), (&down, 0)], &mut workspace,
-)?;
-for values in batches {
-    graph.set_input(values)?;
-    let output = graph.launch()?;
-    output.read(&mut result_bytes)?;
-    graph.finish()?;
-    // The CPU result is valid after finish checks the IDs.
+```rust,no_run
+use tensor_engine_cuda::{Device, GraphBuffer, Q81Bank};
+
+fn replay(
+    device: &mut Device,
+    mut x: GraphBuffer,
+    ids: GraphBuffer,
+    up: &Q81Bank,
+    down: &Q81Bank,
+    batches: &[&[f32]],
+    result_bytes: &mut [u8],
+) -> Result<(), tensor_engine_core::TensorError> {
+    let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
+    let mut slots = [ids];
+    let mut graph = device.capture_grouped_q81_chain_sum(
+        &mut x, &mut slots, &[(up, 0), (down, 0)], &mut workspace,
+    )?;
+    for values in batches {
+        graph.set_input(values)?;
+        let output = graph.launch()?;
+        output.read(result_bytes)?;
+        graph.finish()?;
+        // The CPU result is valid after finish checks the IDs.
+    }
+    Ok(())
 }
 ```
 
