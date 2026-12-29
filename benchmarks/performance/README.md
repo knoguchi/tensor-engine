@@ -14,6 +14,7 @@ launching work and transferring weights.
 | Specialized kernel | `int8` | Float32 inputs, Int8 weights, block quantization and integer products | Four row splits |
 | Application model | `regression` | Two-layer inference with a squared hidden layer and eight outputs | Four row splits |
 | Oversized matrix | `stream` | Independent column tiles of a wider Float32 product | Four row splits |
+| Calibration | [Operator costs](#operator-costs-for-device-placement) | Individual operations, transfers and synchronization | CPU and CUDA by residency |
 | Runtime placement | `budget` | Two products, two squares and a sum with live intermediates | Automatic, including CPU fallback |
 | Application | [ClickHouse](#concurrent-clickhouse-tensor-queries) | Concurrent tensor_run queries on one GPU | 1 to 32 clients |
 | Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | CPU, budgeted CUDA, full CUDA llama.cpp |
@@ -1812,6 +1813,96 @@ python3 -B report.py results
 Run `python3 -B benchmarks/performance/clickhouse/report.py` from this
 repository to summarize the saved client timestamps, GPU lock timings and
 utilization samples without a GPU.
+
+## Operator costs for device placement
+
+[PR #81](https://github.com/knoguchi/tensor-engine/pull/81) calibrates
+single Float32 operations on black. The [cost table](history/costs-pr81/costs.json)
+stores schema version 1, machine and software metadata, byte counts, CUDA
+symbols and p50/p95 nanoseconds. Match the environment, dtype, layout and
+execution mode before looking up `(op, rows, k, n)`. Each input row has
+width k. MatMul has a shared k × n matrix. Add and Mul read two per-row
+inputs. Sum reduces each row to one value. Softmax normalizes each row.
+
+The sweep uses 1, 8, 64, 256, 1024 and 4096 rows, widths 64, 512 and
+2048, and matrix shapes 64 × 64, 512 × 512, 512 × 2048 and 2048 × 512.
+The 114 cases have three warmups each, 21 unprofiled measurements and 11
+separate Nsight Systems measurements. Both processes ran on logical CPU 2.
+CPU timings use direct single-threaded operations with unpacked weights
+and preallocated output. Small non-product cases (up to 1024 elements)
+average 64 calls per sample. Inputs are deterministic and reused. Each
+GPU result is checked against the CPU with tolerance `1e-4 * (1 + abs(cpu))`.
+The largest observed absolute difference was 1.20e-7 or less.
+
+### Interpreting costs
+
+- `wall_ns.cpu` measures the CPU operation. `wall_ns.total` measures
+  synchronous input uploads, submission, completion and output download.
+  Both exclude setup, checking and final buffer destruction. The GPU path
+  includes allocating input and output device buffers through the backend.
+- `wall_ns.resident` measures submission through completion with inputs
+  already on device and output left there. It includes output allocation.
+  `cached_weight` is a separate host-to-host MatMul measurement using a
+  persistent device matrix. Only the activation and output cross the bus.
+- `x_upload`, `rhs_upload` and `download` are blocking API times for pageable
+  host buffers. Each includes its own synchronization. `submit` times
+  enqueue. `finish` measures the following host wait including unfinished
+  GPU work. `idle_sync` times a second finish on an already drained stream.
+  The median idle fence across case medians was 0.221 µs.
+- `device_ns` records kernel and DMA durations independently of host API
+  times. A serial Nsight trace validates the direction, byte count and
+  order of every transfer and kernel, including warmups. `cached_kernel`
+  refers to the second MatMul run with resident weights.
+
+Use one wall-time path per decision. Adding kernel time to `finish`, or
+adding an idle fence to a blocking transfer, would count work twice.
+For an asynchronous planner, model overlap separately using the device
+durations. The table does not cover pinned memory, CPU packed matrices,
+multiple simultaneous clients, graph replay or cold context initialization.
+
+### Measurements on black
+
+Median microseconds for 1024 rows of width 512. MatMul uses a 512 × 512
+weight. H2D columns and D2H are blocking wall times. Kernel is GPU time.
+Column medians are independent and may not sum to the median total.
+
+| Operation | CPU | H2D X | H2D RHS | Kernel | Finish | D2H | Resident | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Add | 84.19 | 147.86 | 146.05 | 4.32 | 6.36 | 216.09 | 9.15 | 521.91 |
+| Mul | 83.95 | 146.90 | 145.65 | 4.35 | 6.34 | 213.09 | 9.14 | 516.93 |
+| Exp | 773.37 | 147.33 | — | 4.35 | 6.35 | 203.03 | 9.14 | 359.38 |
+| Sum | 189.81 | 144.77 | — | 50.85 | 53.14 | 4.93 | 55.48 | 205.32 |
+| Softmax | 1265.87 | 147.29 | — | 8.13 | 10.37 | 203.08 | 12.90 | 363.52 |
+| MatMul | 3174.20 | 147.69 | 84.79 | 28.48 | 30.68 | 217.27 | 36.61 | 486.81 |
+
+With full host transfers, neither Add nor Mul beat the CPU in any of the
+18 tested shapes per operation. With resident data both beat the CPU in
+9 of 18. For a 512 × 512 matrix at eight rows the CPU took 48.32 µs,
+full transfers took 105.96 µs and weight reuse took 21.43 µs. For the same
+matrix at one row the CPU took 7.99 µs and weight reuse took 14.21 µs.
+
+### Reproduce the calibration
+
+The [raw measurements](history/costs-pr81/samples.csv) and
+[device intervals](history/costs-pr81/trace.csv) suffice for offline export.
+Run `python3 -B benchmarks/performance/costs.py --output costs.json`.
+To record another machine, create a fresh directory and update its metadata
+with the actual environment, revision, sample counts and archive details.
+The example takes the number of retained samples. The extractor expects the
+recorded single-kernel implementation for each call and rejects extra events.
+
+```sh
+set -eu
+cargo build --release --locked -p tensor-engine-cuda --example costs
+p=target/release/examples/costs
+d=$(mktemp -d)
+cp benchmarks/performance/history/costs-pr81/metadata.json "$d/"
+taskset -c 2 "$p" 21 > "$d/samples.csv"
+nsys profile --trace=cuda --sample=none --cpuctxsw=none --export=sqlite \
+  -o "$d/ops" taskset -c 2 "$p" 11 > "$d/profile.log" 2>&1
+# Update the metadata for this run before exporting.
+python3 -B benchmarks/performance/costs.py "$d" --sqlite "$d/ops.sqlite" --output "$d/costs.json"
+```
 
 ## Run a release
 
