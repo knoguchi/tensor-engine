@@ -6,7 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
-from grouped_chain import summary as chain_summary
+from grouped_chain import compare_sum, summary as chain_summary
 from grouped_pipeline import compare_inputs, summary as pipeline_summary
 from run import cases, read_samples
 
@@ -54,6 +54,15 @@ class Reports(unittest.TestCase):
             outputs = (depth // 2) * 3 * final
             self.assertEqual((h, d), (outputs - final, outputs + 4 * depth))
             self.assertEqual((h2, d2), (0, final + 4))
+
+    def test_grouped_chain_sum(self):
+        history = Path(__file__).parent / "history"
+        results = list(compare_sum(history / "grouped-pr62", history / "grouped-pr61"))
+        self.assertEqual(len(results), 15)
+        for rows, _, _, _, h, d, h2, d2 in results:
+            self.assertEqual((h, h2), (0, 0))
+            self.assertEqual(d2, rows * 512 * 4 + 4)
+            self.assertEqual(d - 4, 8 * (d2 - 4))
 
     def test_matrix(self):
         self.assertEqual(len(list(cases("release"))), 25)
