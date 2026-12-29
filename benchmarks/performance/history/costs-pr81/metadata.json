@@ -1,0 +1,22 @@
+{
+  "revision": "565f925082c78f90afecbfc8401d57d06a78a920",
+  "host": "black",
+  "cpu": "Intel Core i7-14700KF",
+  "cpu_affinity": [2],
+  "governor": "powersave",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "cuda": "13.1.115",
+  "nsight_systems": "2025.5.2",
+  "rustc": "1.100.0-nightly (e7769602a 2026-08-24)",
+  "dtype": "Float32",
+  "layout": "contiguous row-major",
+  "host_memory": "pageable",
+  "cpu_matmul": "unpacked",
+  "gpu_execution": "Device::enqueue plus finish",
+  "warmups": 3,
+  "wall_samples": 21,
+  "trace_samples": 11,
+  "archive_black": "~/.local/share/tensor-engine/profiles/graph-pr81/costs.tar.gz",
+  "archive_sha256": "6aa18ac35b8f3201df2e69703a5e4d2675ae43d46668bfb9240e41795db3c4db"
+}

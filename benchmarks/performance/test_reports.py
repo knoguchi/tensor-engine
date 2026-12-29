@@ -1,4 +1,6 @@
 import io
+import json
+import costs
 from pathlib import Path
 import unittest
 from contextlib import redirect_stdout
@@ -41,6 +43,18 @@ class Reports(unittest.TestCase):
                          "cpu": "A", "dirty": False, "repeats": 3},
             "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
         }
+
+    def test_operator_costs(self):
+        result = costs.export(costs.ROOT)
+        self.assertEqual(result, json.loads((costs.ROOT / "costs.json").read_text()))
+        self.assertEqual(len(result["costs"]), 114)
+        for record in result["costs"]:
+            self.assertEqual("cached_weight" in record["wall_ns"], record["op"] == "matmul")
+            self.assertEqual("rhs_dma" in record["device_ns"], bool(record["rhs_bytes"]))
+            self.assertLessEqual(record["max_abs_error"], 1e-4)
+            for clock in ("wall_ns", "device_ns"):
+                for times in record[clock].values():
+                    self.assertTrue(0 < times["p50"] <= times["p95"])
 
     def test_clickhouse_baseline(self):
         total = 0
