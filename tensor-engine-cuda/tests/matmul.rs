@@ -975,3 +975,51 @@ fn grouped_q81_chain_checks_widths_and_preserves_routes() {
         expected
     );
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_q81_chain_sum_reduces_all_descendants() {
+    use tensor_engine_runtime::Device as Runtime;
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let x = values(3 * 64, 5);
+    let a = [0u32, 1, 1, 1, 0, 0];
+    let b = [0u32, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1];
+    let y = gpu.grouped_matmul_q81(&x, &bank, &a).unwrap();
+    let z = gpu.grouped_matmul_q81(&y, &bank, &b).unwrap();
+    let x = Runtime::upload(&mut gpu, BufferView::from_slice(&x)).unwrap();
+    let a = Runtime::upload(&mut gpu, BufferView::from_slice(&a)).unwrap();
+    let b = Runtime::upload(&mut gpu, BufferView::from_slice(&b)).unwrap();
+    let one = Runtime::upload(&mut gpu, BufferView::from_slice(&[1u32, 0, 1])).unwrap();
+    let bad = Runtime::upload(&mut gpu, BufferView::from_slice(&[1u32, 0, 2])).unwrap();
+    assert!(gpu.enqueue_grouped_q81_chain_sum(&x, &[]).is_err());
+    gpu.enqueue_grouped_q81_chain_sum(&x, &[(&bank, &bad), (&bank, &a)])
+        .unwrap();
+    assert_eq!(gpu.finish().unwrap_err().code(), ErrorCode::IndexOutOfRange);
+    let single = gpu
+        .enqueue_grouped_q81_chain_sum(&x, &[(&bank, &one)])
+        .unwrap();
+    let plain = gpu.enqueue_grouped_q81(&x, &bank, &one).unwrap();
+    let sum = gpu
+        .enqueue_grouped_q81_chain_sum(&x, &[(&bank, &a), (&bank, &b)])
+        .unwrap();
+    gpu.finish().unwrap();
+    assert_eq!(
+        gpu.graph_stream().clone_dtoh(single.values()).unwrap(),
+        gpu.graph_stream().clone_dtoh(plain.values()).unwrap()
+    );
+    let result = gpu.graph_stream().clone_dtoh(sum.values()).unwrap();
+    assert_eq!(result.len(), 3 * 64);
+    for (i, &v) in result.iter().enumerate() {
+        let base = i / 64 * 4 * 64 + i % 64;
+        assert_eq!(v, (0..4).map(|j| z[base + j * 64]).sum::<f32>());
+    }
+}

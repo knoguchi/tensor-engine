@@ -342,6 +342,68 @@ python3 -B benchmarks/performance/grouped_chain.py "$d" --trace "$d/chain.sqlite
 
 Omit `--trace` to summarize an existing directory with `copies.csv`.
 
+## Summing grouped chain outputs on the GPU
+
+[PR #62 timings](history/grouped-pr62/chain.csv) at `e372736` on black
+use the same 32 groups, eight selections, resident inputs, weights and
+IDs as [PR #61](history/grouped-pr61/chain.csv). The baseline is the
+saved GPU chain that returns all eight vectors per input. PR #62
+adds a CUDA sum over selections and returns one 512-element F32
+vector per input. Use this comparison for callers that need the sum.
+The baseline excludes any subsequent CPU reduction.
+
+Times are medians of five runs after one warmup on the RTX 4070 Ti
+SUPER. Timing includes the chain, any GPU reduction, download and
+finish. In a separate correctness run all 15 outputs matched an
+ordered CPU sum of the full chain output exactly.
+
+The [Nsight Systems copies](history/grouped-pr62/copies.csv) show zero
+host-to-device bytes per invocation after setup. Device-to-host totals
+below include the same four-byte ID status in each path and are rounded
+to two decimals. The trace contains 90 reduction kernels for 90 calls
+including warmups. No full selection tensor crossed to the host.
+
+| Rows | Stages | #61 ms | #62 ms | Speedup | #61 D2H MiB | #62 D2H MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.296 | 0.112 | 2.65× | 2.00 | 0.25 |
+| 128 | 4 | 0.372 | 0.182 | 2.05× | 2.00 | 0.25 |
+| 128 | 8 | 0.528 | 0.331 | 1.59× | 2.00 | 0.25 |
+| 512 | 2 | 0.936 | 0.813 | 1.15× | 8.00 | 1.00 |
+| 512 | 4 | 1.147 | 1.031 | 1.11× | 8.00 | 1.00 |
+| 512 | 8 | 1.659 | 1.468 | 1.13× | 8.00 | 1.00 |
+| 1024 | 2 | 2.177 | 1.414 | 1.54× | 16.00 | 2.00 |
+| 1024 | 4 | 2.456 | 1.747 | 1.41× | 16.00 | 2.00 |
+| 1024 | 8 | 3.113 | 2.391 | 1.30× | 16.00 | 2.00 |
+| 2048 | 2 | 10.119 | 2.778 | 3.64× | 32.00 | 4.00 |
+| 2048 | 4 | 10.595 | 3.974 | 2.67× | 32.00 | 4.00 |
+| 2048 | 8 | 11.563 | 4.699 | 2.46× | 32.00 | 4.00 |
+| 4096 | 2 | 22.087 | 5.295 | 4.17× | 64.00 | 8.00 |
+| 4096 | 4 | 23.181 | 7.713 | 3.01× | 64.00 | 8.00 |
+| 4096 | 8 | 25.939 | 10.267 | 2.53× | 64.00 | 8.00 |
+
+For 4096 rows, each depth saves 56 MiB per call. Returning one sum
+cuts the output payload by 87.5%. The full selection tensor still
+occupies device memory during reduction. The speedup measures the
+whole pipeline and varies with depth and transfer size.
+
+Run from the repository root on Linux with CUDA and Nsight Systems.
+The verification command downloads the full tensor separately.
+Only the sum mode is timed and traced.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+d=$(mktemp -d)
+p=target/release/examples/grouped_chain
+"$p" --check-sum
+"$p" --sum > "$d/chain.csv"
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --export=sqlite \
+  -o "$d/chain" "$p" --sum
+python3 -B benchmarks/performance/grouped_chain.py "$d" \
+  --baseline benchmarks/performance/history/grouped-pr61 --trace "$d/chain.sqlite"
+```
+
+Omit `--trace` to compare an existing directory containing `copies.csv`.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

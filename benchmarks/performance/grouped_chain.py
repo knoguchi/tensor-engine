@@ -11,7 +11,7 @@ from grouped_pipeline import MIB, extract
 DEPTHS = (2, 4, 8)
 
 
-def summary(directory):
+def measurements(directory, reduced=False):
     with (directory / "chain.csv").open() as f:
         timings = iter(list(csv.DictReader(f)))
     with (directory / "copies.csv").open() as f:
@@ -31,17 +31,18 @@ def summary(directory):
         take(1, rows * 512 * 4)
         take(1, rows * 8 * 4)
         for depth in DEPTHS:
-            times = {"host": [], "device": []}
+            times = {"sum": []} if reduced else {"host": [], "device": []}
             transfers = {}
             for iteration in range(6):
-                modes = ("device", "host") if iteration % 2 else ("host", "device")
+                modes = reversed(times) if iteration % 2 else times
                 for mode in modes:
                     h2d = d2h = 0
                     for stage in range(depth):
                         final = stage == depth - 1
-                        if mode == "device" and not final:
+                        if mode != "host" and not final:
                             continue
-                        size = rows * 8 * (512 if stage % 2 else 1024) * 4
+                        selections = 1 if reduced else 8
+                        size = rows * selections * (512 if stage % 2 else 1024) * 4
                         d2h += take(2, size) + take(2, 4)  # F32 rows and index status
                         if not final:
                             h2d += take(1, size)
@@ -55,20 +56,46 @@ def summary(directory):
                         if ns <= 0:
                             raise ValueError("invalid duration")
                         times[mode].append(ns)
-            host, device = (median(times[m]) / 1e6 for m in ("host", "device"))
-            results.append((rows, depth, host, device, *transfers["host"], *transfers["device"]))
+            results.append((rows, depth, {
+                m: (median(samples) / 1e6, *transfers[m]) for m, samples in times.items()
+            }))
     if next(copies, None) or next(timings, None):
         raise ValueError("unexpected extra samples")
     return results
+
+
+def summary(directory):
+    results = []
+    for rows, depth, modes in measurements(directory):
+        host, h, d = modes["host"]
+        device, h2, d2 = modes["device"]
+        results.append((rows, depth, host, device, h, d, h2, d2))
+    return results
+
+
+def compare_sum(directory, baseline):
+    previous = {(r, n): m["device"] for r, n, m in measurements(baseline)}
+    for rows, depth, modes in measurements(directory, reduced=True):
+        before, h, d = previous[rows, depth]
+        after, h2, d2 = modes["sum"]
+        yield rows, depth, before, after, h, d, h2, d2
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--trace", type=Path)
+    parser.add_argument("--baseline", type=Path, help="compare --sum with the saved full device output")
     args = parser.parse_args()
     if args.trace:
         extract(args.trace, args.directory / "copies.csv")
+    if args.baseline:
+        print("| Rows | Stages | #61 ms | #62 ms | Speedup | #61 D2H MiB | #62 D2H MiB |")
+        print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for r, n, before, after, _, d, _, d2 in compare_sum(args.directory, args.baseline):
+            print(f"| {r} | {n} | {before:.3f} | {after:.3f} | {before/after:.2f}× "
+                  f"| {d/MIB:.2f} | {d2/MIB:.2f} |")
+        raise SystemExit
     print("| Rows | Stages | Host ms | Device ms | Speedup | Host H2D / D2H MiB | Device H2D / D2H MiB |")
     print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for rows, depth, host, device, h, d, h2, d2 in summary(args.directory):

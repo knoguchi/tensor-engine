@@ -505,6 +505,37 @@ fn elements(descriptor: &TensorDescriptor, rows: usize) -> usize {
 }
 
 impl Device {
+    /// Sum contiguous F32 values shaped [outer, len, inner] into [outer, inner].
+    pub(super) fn launch_reduce_sum(
+        &self,
+        input: &GraphBuffer,
+        out: &mut GraphBuffer,
+        count: u32,
+        len: u32,
+        inner: u32,
+    ) -> Result<(), TensorError> {
+        if inner == 0
+            || !count.is_multiple_of(inner)
+            || u64::from(count) * u64::from(len) > (input.byte_len() / 4) as u64
+            || count as usize > out.byte_len() / 4
+            || !input.is_on(self)
+            || !out.is_on(self)
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA sum buffers"));
+        }
+        let mut launch = self.stream.launch_builder(&self.strided.reduce_sum);
+        launch
+            .arg(input.values())
+            .arg(out.values_mut())
+            .arg(&count)
+            .arg(&len)
+            .arg(&inner);
+        // SAFETY: each thread writes one output and reads len elements at
+        // stride inner within the checked, same-stream input.
+        unsafe { launch.launch(threads(count)) }.map_err(|e| driver_error("reduce sum", &e))?;
+        Ok(())
+    }
+
     /// Queues an operation that `Call::select` has accepted.
     pub(super) fn strided(
         &mut self,
@@ -599,15 +630,7 @@ impl Device {
                 launched(unsafe { launch.launch(threads(count)) })?;
             }
             Call::ReduceSum { len, inner } => {
-                let mut launch = self.stream.launch_builder(&functions.reduce_sum);
-                launch
-                    .arg(inputs[0].values())
-                    .arg(out.values_mut())
-                    .arg(&count)
-                    .arg(&len)
-                    .arg(&inner);
-                // SAFETY: as above.
-                launched(unsafe { launch.launch(threads(count)) })?;
+                self.launch_reduce_sum(inputs[0], &mut out, count, len, inner)?;
             }
             Call::Softmax { lines, len } => {
                 let mut launch = self.stream.launch_builder(&functions.softmax);

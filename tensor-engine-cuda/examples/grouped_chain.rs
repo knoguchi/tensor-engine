@@ -12,6 +12,9 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     use tensor_engine_cuda::Device;
     use tensor_engine_runtime::Device as Runtime;
 
+    let mode = std::env::args().nth(1);
+    let verify = mode.as_deref() == Some("--check-sum");
+    let sum = verify || mode.as_deref() == Some("--sum");
     let mut device = Device::new()?;
     let (groups, k, n, selections) = (32, 512, 1024, 8);
     // Independent signed codes and small scales keep the eight-stage
@@ -36,7 +39,9 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     };
     let up = bank(k, n)?;
     let down = bank(n, k)?;
-    println!("rows,stages,iteration,mode,elapsed_ns");
+    if !verify {
+        println!("rows,stages,iteration,mode,elapsed_ns");
+    }
     for rows in [128, 512, 1024, 2048, 4096] {
         let x: Vec<_> = (0..rows * k).map(|i| (i % 17) as f32 - 8.).collect();
         let ids: Vec<_> = (0..rows * selections)
@@ -53,13 +58,40 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 .cycle()
                 .take(depth)
                 .collect();
+            // Run correctness checks separately so the timed and traced sum
+            // paths never download the expanded output.
+            if verify {
+                let full = device.enqueue_grouped_q81_chain(&x, &stages)?;
+                let actual = device.enqueue_grouped_q81_chain_sum(&x, &stages)?;
+                device.finish()?;
+                let full = device.graph_stream().clone_dtoh(full.values()).unwrap();
+                let actual = device.graph_stream().clone_dtoh(actual.values()).unwrap();
+                assert_eq!(actual.len(), rows * k);
+                for (r, block) in full.chunks_exact(selections * k).enumerate() {
+                    for j in 0..k {
+                        let expected = block[j..].iter().step_by(k).fold(0f32, |s, v| s + v);
+                        assert!(expected.is_finite());
+                        assert_eq!(actual[r * k + j], expected, "row {r}, column {j}");
+                    }
+                }
+                println!("checked {rows} rows, {depth} stages");
+                continue;
+            }
             let mut reference = None;
             for iteration in 0..=5 {
-                for i in 0..2 {
+                for i in 0..if sum { 1 } else { 2 } {
                     let resident = (i + iteration) % 2 == 1;
-                    let mode = if resident { "device" } else { "host" };
+                    let mode = if sum {
+                        "sum"
+                    } else if resident {
+                        "device"
+                    } else {
+                        "host"
+                    };
                     let start = Instant::now();
-                    let last = if resident {
+                    let last = if sum {
+                        device.enqueue_grouped_q81_chain_sum(&x, &stages)?
+                    } else if resident {
                         device.enqueue_grouped_q81_chain(&x, &stages)?
                     } else {
                         let mut result = device.enqueue_grouped_q81(&x, &up, &ids)?;
@@ -75,7 +107,10 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                     let output = device.graph_stream().clone_dtoh(last.values()).unwrap();
                     device.finish()?;
                     let elapsed = start.elapsed().as_nanos();
-                    assert_eq!(output.len(), rows * selections * k);
+                    assert_eq!(
+                        output.len(),
+                        if sum { rows * k } else { rows * selections * k }
+                    );
                     if let Some(expected) = &reference {
                         assert!(
                             &output == expected,

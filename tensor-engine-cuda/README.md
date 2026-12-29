@@ -188,6 +188,21 @@ four-byte status covers all queued stages.
 The [chain example](examples/grouped_chain.rs) compares resident
 intermediates with a host round trip after each product.
 
+### Summing the final selections
+
+Use `device.enqueue_grouped_q81_chain_sum(&x, &stages)?` when you need
+one F32 row per original input. The returned graph buffer has shape
+`[input_rows, final_width]`. A CUDA reduction adds each input row's
+final selections in order, including repeats. For example, two
+selections followed by three selections per route contribute six
+vectors to each sum. One selection needs no reduction kernel.
+
+The full output stays on the device until the reduction is queued.
+You can pass the sum to another graph operation or download just the
+sum. Check `finish` for deferred ID errors before accepting results.
+Run the [chain example](examples/grouped_chain.rs) with `--sum` to
+measure this path or `--check-sum` to compare against CPU sums.
+
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
 pipeline loads above 4096 assignments.
