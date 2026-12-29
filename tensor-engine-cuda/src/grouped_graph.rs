@@ -68,6 +68,21 @@ impl Device {
         })
     }
 
+    fn launch_grouped(&mut self, graph: &CudaGraph) -> Result<(), TensorError> {
+        let stream = &self.stream;
+        stream
+            .context()
+            .bind_to_thread()
+            .map_err(|e| driver_error("bind grouped graph", &e))?;
+        // SAFETY: the captured executable and launch stream share a primary
+        // context. The caller holds all buffers and the device exclusively
+        // through submission. All later uses and frees follow on this stream.
+        unsafe { cudarc::driver::result::graph::launch(graph.cu_graph_exec(), stream.cu_stream()) }
+            .map_err(|e| driver_error("launch grouped graph", &e))?;
+        self.check_status = true;
+        Ok(())
+    }
+
     // Only record after a successful warmup or when rebinding a previously
     // captured shape into scratch at least as large in every dimension.
     fn record_grouped(
@@ -177,19 +192,7 @@ impl GroupedGraph<'_> {
     /// Queue a replay. Call [Self::finish] before accepting the result.
     pub fn launch(&mut self) -> Result<&GraphBuffer, TensorError> {
         self.warmup_ready = false;
-        let stream = &self.device.stream;
-        stream
-            .context()
-            .bind_to_thread()
-            .map_err(|e| driver_error("bind grouped graph", &e))?;
-        // SAFETY: the captured executable and launch stream share a primary
-        // context. The graph holds all buffers and the device exclusively
-        // through submission. All later uses and frees follow on this stream.
-        unsafe {
-            cudarc::driver::result::graph::launch(self.graph.cu_graph_exec(), stream.cu_stream())
-        }
-        .map_err(|e| driver_error("launch grouped graph", &e))?;
-        self.device.check_status = true;
+        self.device.launch_grouped(&self.graph)?;
         Ok(self.output)
     }
 
@@ -542,4 +545,212 @@ fn grouped_frequency_expires_and_survives_recapture() {
     }
     assert_eq!(history.score(&rebuilt, 1), 1);
     assert_eq!(history.score(&costly, 3), 3 * (WINDOW as u128 + 1));
+}
+
+/// Planned graphs sharing one set of input, ID and sum allocations. Each
+/// launch reads prefixes of the most recent upload. Use [GroupedGraphCache]
+/// instead when each shape needs to retain its own independent values.
+pub struct SharedGroupedGraphCache<'a> {
+    plans: Vec<SharedPlan>,
+    x: GraphBuffer,
+    ids: Vec<GraphBuffer>,
+    workspace: GroupedWorkspace,
+    device: &'a mut Device,
+    stages: Vec<(&'a Q81Bank, usize)>,
+    uploaded: Option<Shape>,
+    valid: bool,
+}
+
+struct SharedPlan {
+    shape: Shape,
+    sums: usize,
+    graph: Option<Rc<CudaGraph>>,
+}
+
+impl<'a> SharedGroupedGraphCache<'a> {
+    /// Reserve the per-buffer maxima before capturing any graph. Reject
+    /// insufficient budgets up front. All shapes must use the same slots.
+    pub fn new(
+        device: &'a mut Device,
+        stages: &[(&'a Q81Bank, usize)],
+        shapes: &[(usize, &[usize])],
+        budget: usize,
+    ) -> Result<Self, TensorError> {
+        if stages.is_empty() || shapes.is_empty() {
+            return Err(error(ErrorCode::ShapeMismatch, "empty shared grouped plan"));
+        }
+        let mut plans = Vec::new();
+        let mut size = ScratchSize::default();
+        let mut input = 0;
+        let mut slots = vec![0; shapes[0].1.len()];
+        let mut output = 0;
+        for &(elements, lengths) in shapes {
+            if lengths.len() != slots.len() || lengths.contains(&0) {
+                return Err(error(ErrorCode::ShapeMismatch, "invalid shared ID slots"));
+            }
+            let (scratch, bytes) = device.grouped_size(stages, elements, lengths)?;
+            let sums = bytes / 4 - elements - lengths.iter().sum::<usize>();
+            size.include(scratch);
+            input = input.max(elements);
+            output = output.max(sums);
+            for (slot, &len) in slots.iter_mut().zip(lengths) {
+                *slot = len.max(*slot);
+            }
+            let shape = (elements, lengths.to_vec());
+            if !plans.iter().any(|p: &SharedPlan| p.shape == shape) {
+                plans.push(SharedPlan {
+                    shape,
+                    sums,
+                    graph: None,
+                });
+            }
+        }
+        let required = slots
+            .iter()
+            .try_fold(input + output, |n, &len| n.checked_add(len))
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|b| b.checked_add(size.bytes()))
+            .ok_or_else(overflow)?;
+        if required > budget {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "shared grouped plan exceeds budget",
+            ));
+        }
+        let mut workspace = device.grouped_scratch(size)?;
+        workspace.output = Some(GraphBuffer::uninit(&device.stream, output * 4)?);
+        let x = GraphBuffer::uninit(&device.stream, input * 4)?;
+        let ids = slots
+            .into_iter()
+            .map(|n| GraphBuffer::uninit(&device.stream, n * 4))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            plans,
+            x,
+            ids,
+            workspace,
+            device,
+            stages: stages.to_vec(),
+            uploaded: None,
+            valid: true,
+        })
+    }
+
+    /// Replace the active data without changing graph addresses. Shorter
+    /// uploads make the previous tail inaccessible until uploaded again.
+    pub fn upload(&mut self, x: &[f32], ids: &[&[u32]]) -> Result<(), TensorError> {
+        if x.len() > self.x.values().len()
+            || ids.len() != self.ids.len()
+            || ids
+                .iter()
+                .zip(&self.ids)
+                .any(|(v, b)| v.is_empty() || v.len() > b.values().len())
+            || x.is_empty()
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid shared grouped upload",
+            ));
+        }
+        self.uploaded = None;
+        self.device
+            .stream
+            .memcpy_htod(x, &mut self.x.values_mut().slice_mut(..x.len()))
+            .map_err(|e| driver_error("upload shared input", &e))?;
+        for (buffer, values) in self.ids.iter_mut().zip(ids) {
+            // SAFETY: each checked prefix contains one aligned word per ID.
+            let mut words =
+                unsafe { buffer.values_mut().transmute_mut::<u32>(values.len()) }.unwrap();
+            self.device
+                .stream
+                .memcpy_htod(*values, &mut words)
+                .map_err(|e| driver_error("upload shared IDs", &e))?;
+        }
+        self.uploaded = Some((x.len(), ids.iter().map(|v| v.len()).collect()));
+        Ok(())
+    }
+
+    /// Return a graph hit flag and the exact active output. A miss consumes
+    /// the warmup result. Finish before accepting results. Recreate the
+    /// cache after capture failure, which can release shared allocations.
+    pub fn run(
+        &mut self,
+        elements: usize,
+        lengths: &[usize],
+    ) -> Result<(bool, cudarc::driver::CudaView<'_, f32>), TensorError> {
+        if !self.valid {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalidated shared grouped cache",
+            ));
+        }
+        let plan = self
+            .plans
+            .iter_mut()
+            .find(|p| p.shape.0 == elements && p.shape.1 == lengths)
+            .ok_or_else(|| error(ErrorCode::ShapeMismatch, "unplanned shared grouped shape"))?;
+        if !self
+            .uploaded
+            .as_ref()
+            .is_some_and(|(n, ids)| elements <= *n && lengths.iter().zip(ids).all(|(a, b)| a <= b))
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "upload does not cover grouped shape",
+            ));
+        }
+        let hit = plan.graph.is_some();
+        if let Some(graph) = &plan.graph {
+            self.device.launch_grouped(graph)?;
+        } else {
+            self.x.set_active_words(elements);
+            for (id, &n) in self.ids.iter_mut().zip(lengths) {
+                id.set_active_words(n);
+            }
+            self.workspace
+                .output
+                .as_mut()
+                .unwrap()
+                .set_active_words(plan.sums);
+            self.valid = false;
+            plan.graph = Some(
+                self.device
+                    .capture_grouped_q81_chain_sum(
+                        &mut self.x,
+                        &mut self.ids,
+                        &self.stages,
+                        &mut self.workspace,
+                    )?
+                    .graph,
+            );
+            self.valid = true;
+        }
+        Ok((
+            hit,
+            self.workspace
+                .output
+                .as_ref()
+                .unwrap()
+                .values()
+                .slice(..plan.sums),
+        ))
+    }
+
+    /// Synchronize and check deferred routing errors.
+    pub fn finish(&mut self) -> Result<(), TensorError> {
+        self.device.finish()
+    }
+
+    /// Live device allocations, excluding weights, status and driver metadata.
+    pub fn bytes(&self) -> usize {
+        let output = self
+            .workspace
+            .output
+            .as_ref()
+            .map_or(0, |v| v.values().len());
+        self.workspace.scratch_size().bytes()
+            + 4 * (output
+                + self.x.values().len()
+                + self.ids.iter().map(|v| v.values().len()).sum::<usize>())
+    }
 }

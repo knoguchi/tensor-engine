@@ -1483,3 +1483,69 @@ fn grouped_cache_budget_boundary_eviction_and_rejection() {
     );
     assert_eq!(cache.bytes(), 0);
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_shared_io_prefixes_and_refresh() {
+    use cudarc::driver::DeviceSlice;
+    use tensor_engine_cuda::SharedGroupedGraphCache as Cache;
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let plan = [(&bank, 0), (&bank, 1)];
+    let shapes: &[(usize, &[usize])] = &[(64, &[1, 2]), (128, &[2, 4]), (64, &[1, 2])];
+    let bytes = Cache::new(&mut gpu, &plan, shapes, usize::MAX)
+        .unwrap()
+        .bytes();
+    assert_eq!(
+        Cache::new(&mut gpu, &plan, shapes, bytes - 1)
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::ResourceExhausted
+    );
+    let mut cache = Cache::new(&mut gpu, &plan, shapes, bytes).unwrap();
+    assert!(cache.run(64, &[1, 2]).is_err());
+    let x = values(128, 4);
+    cache.upload(&x, &[&[0, 1], &[1, 0, 0, 1]]).unwrap();
+    assert!(cache.run(64, &[1, 1]).is_err());
+    let mut first = Vec::new();
+    for (i, rows) in [1, 2, 1, 2].into_iter().enumerate() {
+        let (hit, out) = cache.run(rows * 64, &[rows, rows * 2]).unwrap();
+        assert_eq!(hit, i >= 2);
+        let data = out.stream().clone_dtoh(&out).unwrap();
+        cache.finish().unwrap();
+        assert_eq!(data.len(), rows * 64);
+        assert_eq!(cache.bytes(), bytes);
+        if i == 0 {
+            first = data.clone();
+            assert!(first.iter().any(|&v| v != 0.));
+        }
+        assert_eq!(first, &data[..64]);
+    }
+    cache.upload(&[0.; 64], &[&[0], &[0, 1]]).unwrap();
+    assert!(cache.run(128, &[2, 4]).is_err());
+    let (hit, out) = cache.run(64, &[1, 2]).unwrap();
+    assert!(hit);
+    assert!(
+        out.stream()
+            .clone_dtoh(&out)
+            .unwrap()
+            .iter()
+            .all(|&v| v == 0.)
+    );
+    cache.finish().unwrap();
+    cache.upload(&x, &[&[0, 1], &[0, 1, 2, 0]]).unwrap();
+    cache.run(128, &[2, 4]).unwrap();
+    assert_eq!(
+        cache.finish().unwrap_err().code(),
+        ErrorCode::IndexOutOfRange
+    );
+}
