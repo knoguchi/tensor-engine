@@ -256,6 +256,36 @@ impl Device {
         Ok(result)
     }
 
+    /// Sum all final selections for each original input row on the graph stream.
+    /// Returns contiguous F32 rows of the last bank's output width. If stages
+    /// expand rows more than once, each sum includes all descendants in order.
+    /// Check [tensor_engine_runtime::Device::finish] before accepting results.
+    pub fn enqueue_grouped_q81_chain_sum(
+        &mut self,
+        x: &GraphBuffer,
+        stages: &[(&Q81Bank, &GraphBuffer)],
+    ) -> Result<GraphBuffer, TensorError> {
+        let products = self.enqueue_grouped_q81_chain(x, stages)?;
+        // The chain checks a nonempty stage list and whole rows. Each stage
+        // expands every row by the same positive factor, preserving order.
+        let rows = x.values().len() / stages[0].0.k as usize;
+        let width = stages[stages.len() - 1].0.n;
+        let count = rows * width as usize;
+        let selections = products.values().len() / count;
+        if selections == 1 {
+            return Ok(products);
+        }
+        let mut sums = GraphBuffer::uninit(&self.stream, count * 4)?;
+        self.launch_reduce_sum(
+            &products,
+            &mut sums,
+            to_u32(count)?,
+            to_u32(selections)?,
+            width,
+        )?;
+        Ok(sums)
+    }
+
     fn enqueue_grouped_stage(
         &mut self,
         x: &GraphBuffer,
