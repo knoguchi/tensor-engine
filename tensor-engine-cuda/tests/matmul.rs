@@ -1048,3 +1048,55 @@ fn grouped_q81_chain_sum_reduces_all_descendants() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_workspace_reuses_storage_without_reusing_values() {
+    use tensor_engine_runtime::Device as Runtime;
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
+    let mut capacity = 0;
+    let mut pending = Vec::new();
+    for rows in [3, 7, 2, 1] {
+        let data = values(rows * 64, rows as u32);
+        let x = Runtime::upload(&mut gpu, BufferView::from_slice(&data)).unwrap();
+        let ids = [0u32, 1].repeat(rows);
+        let a = Runtime::upload(&mut gpu, BufferView::from_slice(&ids)).unwrap();
+        let b = Runtime::upload(&mut gpu, BufferView::from_slice(&ids.repeat(2))).unwrap();
+        let stages = [(&bank, &a), (&bank, &b), (&bank, &b)];
+        let expected = gpu.enqueue_grouped_q81_chain_sum(&x, &stages).unwrap();
+        let actual = gpu
+            .enqueue_grouped_q81_chain_sum_with_workspace(&x, &stages, &mut workspace)
+            .unwrap();
+        capacity = capacity.max(rows * 4 * (64 * 4 + 2 * 36));
+        assert_eq!(workspace.bytes(), capacity);
+        pending.push((expected, actual));
+    }
+    gpu.finish().unwrap();
+    for (expected, actual) in pending {
+        assert_eq!(
+            gpu.graph_stream().clone_dtoh(expected.values()).unwrap(),
+            gpu.graph_stream().clone_dtoh(actual.values()).unwrap()
+        );
+    }
+    let x = Runtime::upload(&mut gpu, BufferView::from_slice(&[1f32; 64])).unwrap();
+    let bad = Runtime::upload(&mut gpu, BufferView::from_slice(&[2u32])).unwrap();
+    gpu.enqueue_grouped_q81_chain_sum_with_workspace(
+        &x,
+        &[(&bank, &bad), (&bank, &bad)],
+        &mut workspace,
+    )
+    .unwrap();
+    assert_eq!(gpu.finish().unwrap_err().code(), ErrorCode::IndexOutOfRange);
+    std::thread::spawn(move || drop(workspace)).join().unwrap();
+    gpu.finish().unwrap();
+}

@@ -1,0 +1,15 @@
+checked 128 rows, 2 stages, max_abs_error=0, workspace_bytes=5373952
+checked 128 rows, 4 stages, max_abs_error=0, workspace_bytes=5373952
+checked 128 rows, 8 stages, max_abs_error=0, workspace_bytes=5373952
+checked 512 rows, 2 stages, max_abs_error=0, workspace_bytes=21495808
+checked 512 rows, 4 stages, max_abs_error=0, workspace_bytes=21495808
+checked 512 rows, 8 stages, max_abs_error=0, workspace_bytes=21495808
+checked 1024 rows, 2 stages, max_abs_error=0.000011444092, workspace_bytes=42991616
+checked 1024 rows, 4 stages, max_abs_error=0.000011444092, workspace_bytes=42991616
+checked 1024 rows, 8 stages, max_abs_error=0.000011444092, workspace_bytes=42991616
+checked 2048 rows, 2 stages, max_abs_error=0.000011444092, workspace_bytes=85983232
+checked 2048 rows, 4 stages, max_abs_error=0.000011444092, workspace_bytes=85983232
+checked 2048 rows, 8 stages, max_abs_error=0.000015258789, workspace_bytes=85983232
+checked 4096 rows, 2 stages, max_abs_error=0.000011444092, workspace_bytes=171966464
+checked 4096 rows, 4 stages, max_abs_error=0.000011444092, workspace_bytes=171966464
+checked 4096 rows, 8 stages, max_abs_error=0.000015258789, workspace_bytes=171966464

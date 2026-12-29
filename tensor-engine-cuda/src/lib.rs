@@ -24,7 +24,7 @@
 mod expression;
 mod graph;
 mod grouped;
-pub use grouped::{GroupLayout, GroupedQ81, Q81Bank};
+pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};
 mod product;
 mod q81;
 pub use q81::Q81Gemm;

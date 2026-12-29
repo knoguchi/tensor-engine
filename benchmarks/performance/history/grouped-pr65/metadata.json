@@ -1,0 +1,15 @@
+{
+  "revision": "6086889f663d9c95153e6ea8641976da5872576b",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr65/workspace.tar.gz",
+  "sha256": "d504c2c5cd64e4d45971ca3759e839922792853e9428b3e4781641cb18a443ea",
+  "baseline_traces": [
+    "grouped-pr63/mem63.sqlite",
+    "grouped-pr64/auto64.sqlite"
+  ]
+}
