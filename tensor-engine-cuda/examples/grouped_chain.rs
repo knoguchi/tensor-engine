@@ -67,14 +67,21 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 let full = device.graph_stream().clone_dtoh(full.values()).unwrap();
                 let actual = device.graph_stream().clone_dtoh(actual.values()).unwrap();
                 assert_eq!(actual.len(), rows * k);
+                let mut max_error = 0f32;
                 for (r, block) in full.chunks_exact(selections * k).enumerate() {
                     for j in 0..k {
                         let expected = block[j..].iter().step_by(k).fold(0f32, |s, v| s + v);
                         assert!(expected.is_finite());
-                        assert_eq!(actual[r * k + j], expected, "row {r}, column {j}");
+                        let magnitude = block[j..].iter().step_by(k).map(|x| x.abs()).sum::<f32>();
+                        let error = (actual[r * k + j] - expected).abs();
+                        max_error = max_error.max(error);
+                        assert!(
+                            error <= selections as f32 * f32::EPSILON * magnitude,
+                            "row {r}, column {j}"
+                        );
                     }
                 }
-                println!("checked {rows} rows, {depth} stages");
+                println!("checked {rows} rows, {depth} stages, max_abs_error={max_error}");
                 continue;
             }
             let mut reference = None;
@@ -112,10 +119,16 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         if sum { rows * k } else { rows * selections * k }
                     );
                     if let Some(expected) = &reference {
-                        assert!(
-                            &output == expected,
-                            "mismatch at {rows} rows, depth {depth}"
-                        );
+                        if sum {
+                            // Atomic accumulation order varies. --check-sum
+                            // checks every value against the full F32 rows.
+                            assert!(output.iter().all(|v| v.is_finite()));
+                        } else {
+                            assert!(
+                                &output == expected,
+                                "mismatch at {rows} rows, depth {depth}"
+                            );
+                        }
                     } else {
                         assert!(
                             output.iter().all(|x| x.is_finite()) && output.iter().any(|&x| x != 0.)

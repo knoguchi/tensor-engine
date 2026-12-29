@@ -569,8 +569,11 @@ impl<D: Backend> Decoder<'_, D> {
                         &e,
                         &h
                     );
+                    // Fuse the weighted route sum into Down. Each row of
+                    // down now accumulates all choices for a single token.
+                    self.stream.memset_zeros(&mut *down)?;
                     launch!(
-                        *q.grouped.product(routes),
+                        *q.grouped.weighted_sum(routes),
                         layout.tiles(e),
                         &*hidden,
                         w("ffn_down_exps"),
@@ -579,8 +582,20 @@ impl<D: Backend> Decoder<'_, D> {
                         &routes,
                         &1u32,
                         &h,
-                        &e
+                        &e,
+                        &used,
+                        &*shares
                     );
+                    launch!(
+                        f.residual,
+                        flat(count),
+                        &residual,
+                        &*down,
+                        &mut *x,
+                        &count,
+                        &scale
+                    );
+                    continue;
                 } else {
                     let cfg = |cols| tile(cols / 64 * 4, experts, routes.div_ceil(1024));
                     let gate = &mut *hidden;

@@ -277,7 +277,13 @@ impl Q8Session<'_> {
             id_words,
             t * used,
             hidden,
-            t * used * e,
+            // Fused Down needs one accumulator per token. The last
+            // single-token layer still needs separate expert rows.
+            if self.ops.quantize.is_some() {
+                t.max(used) * e
+            } else {
+                t * used * e
+            },
             d.model.vocab,
             t * kv.width + 1,
         ];
@@ -456,6 +462,28 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
                 }
                 .unwrap();
                 if integer {
+                    // Exercise weighted accumulation across group and chunk
+                    // boundaries. Two terms and binary scales give an exact oracle.
+                    let shares: Vec<_> = (0..pairs)
+                        .map(|i| if i % 2 == 0 { 0.5f32 } else { -0.25 })
+                        .collect();
+                    let weights = stream.clone_htod(&shares).unwrap();
+                    let mut reduced = stream.alloc_zeros::<f32>(pairs / 2 * n).unwrap();
+                    let mut launch = stream.launch_builder(device.grouped_q81().weighted_sum(len));
+                    launch.arg(&x).arg(&bank).arg(&routes).arg(&mut reduced);
+                    for arg in &args {
+                        launch.arg(arg);
+                    }
+                    launch.arg(&2u32).arg(&weights);
+                    // SAFETY: all pair counts are even and output is zeroed
+                    // for exactly half as many rows as the plain product.
+                    unsafe { launch.launch(layout.tiles(n as u32)) }.unwrap();
+                    let plain = stream.clone_dtoh(&out).unwrap();
+                    for (i, value) in stream.clone_dtoh(&reduced).unwrap().into_iter().enumerate() {
+                        let j = i / n * 2 * n + i % n;
+                        assert_eq!(value, plain[j] * 0.5 - plain[j + n] * 0.25);
+                    }
+
                     // Different banks catch swapped outputs and indexing errors.
                     let mut negative = packed.clone();
                     for sign in negative[size..].iter_mut().skip(1).step_by(2) {

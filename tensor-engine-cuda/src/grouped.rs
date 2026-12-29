@@ -56,8 +56,25 @@ impl GroupLayout {
 pub struct GroupedQ81 {
     checked_ids: CudaFunction,
     routes: CudaFunction,
-    sync: CudaFunction,
-    pipelined: Option<CudaFunction>,
+    sync: Products,
+    pipelined: Option<Products>,
+}
+
+#[derive(Clone)]
+struct Products {
+    plain: CudaFunction,
+    sum: CudaFunction,
+    weighted: CudaFunction,
+}
+
+impl Products {
+    fn load(module: &Arc<cudarc::driver::CudaModule>) -> Result<Self, DriverError> {
+        Ok(Self {
+            plain: module.load_function("q81_grouped")?,
+            sum: module.load_function("q81_grouped_sum")?,
+            weighted: module.load_function("q81_grouped_weighted_sum")?,
+        })
+    }
 }
 
 impl GroupedQ81 {
@@ -66,18 +83,16 @@ impl GroupedQ81 {
         module: &Arc<cudarc::driver::CudaModule>,
     ) -> Result<Self, DriverError> {
         let pipelined = if context.compute_capability()?.0 >= 8 {
-            Some(
-                context
-                    .load_module(Ptx::from_src(ASYNC_PTX))?
-                    .load_function("q81_grouped")?,
-            )
+            Some(Products::load(
+                &context.load_module(Ptx::from_src(ASYNC_PTX))?,
+            )?)
         } else {
             None
         };
         Ok(Self {
             checked_ids: module.load_function("q81_checked_ids")?,
             routes: module.load_function("q81_routes")?,
-            sync: module.load_function("q81_grouped")?,
+            sync: Products::load(module)?,
             pipelined,
         })
     }
@@ -98,6 +113,17 @@ impl GroupedQ81 {
     /// must be positive multiples of 64. W contains all groups' column-major
     /// codes followed by all scales. X uses the [Q81Gemm] row layout.
     pub fn product(&self, routes: u32) -> &CudaFunction {
+        &self.products(routes).plain
+    }
+
+    /// Like [Self::product], with two additional arguments: selections per
+    /// output row (u32, divides routes) and one F32 multiplier per route.
+    /// Zero the F32 output (routes / selections × N) before launching.
+    pub fn weighted_sum(&self, routes: u32) -> &CudaFunction {
+        &self.products(routes).weighted
+    }
+
+    fn products(&self, routes: u32) -> &Products {
         if self.uses_pipeline(routes) {
             self.pipelined.as_ref().unwrap()
         } else {
@@ -189,7 +215,7 @@ impl Device {
         self.stream
             .memcpy_htod(ids, &mut routes.slice_mut(..ids.len()))
             .map_err(|e| driver_error("upload group IDs", &e))?;
-        self.run_grouped(bank, layout, count, data, routes)
+        self.run_grouped(bank, layout, count, data, routes, 1)
     }
 
     /// Queue a grouped product with contiguous F32 activations and UInt32
@@ -221,6 +247,15 @@ impl Device {
         x: &GraphBuffer,
         stages: &[(&Q81Bank, &GraphBuffer)],
     ) -> Result<GraphBuffer, TensorError> {
+        self.grouped_chain(x, stages, false)
+    }
+
+    fn grouped_chain(
+        &mut self,
+        x: &GraphBuffer,
+        stages: &[(&Q81Bank, &GraphBuffer)],
+        sum: bool,
+    ) -> Result<GraphBuffer, TensorError> {
         let words = |input: &GraphBuffer| {
             if !input.is_on(self) || !input.byte_len().is_multiple_of(4) {
                 return Err(error(
@@ -233,7 +268,9 @@ impl Device {
         let (&(first, ids), rest) = stages
             .split_first()
             .ok_or_else(|| error(ErrorCode::ShapeMismatch, "empty grouped product chain"))?;
-        let first_layout = self.grouped_layout(first, words(x)?, words(ids)?)?;
+        let count = words(x)?;
+        let first_layout = self.grouped_layout(first, count, words(ids)?)?;
+        let original_rows = count / first.k;
         let mut previous = (first.n, first_layout.routes);
         let mut layouts = Vec::with_capacity(rest.len());
         for &(bank, indices) in rest {
@@ -249,18 +286,48 @@ impl Device {
             layouts.push(self.grouped_layout(bank, rows * width, pairs)?);
             previous = (bank.n, pairs);
         }
-        let mut result = self.enqueue_grouped_stage(x, first, ids, first_layout)?;
-        for (&(bank, indices), layout) in rest.iter().zip(layouts) {
-            result = self.enqueue_grouped_stage(&result, bank, indices, layout)?;
+        let selections = if sum { previous.1 / original_rows } else { 1 };
+        let data = self.pack_q81_device(x.values(), count, first.k)?;
+        let mut result = self.enqueue_grouped_stage(
+            data,
+            first,
+            ids,
+            first_layout,
+            if rest.is_empty() { selections } else { 1 },
+        )?;
+        for (i, (&(bank, indices), layout)) in rest.iter().zip(layouts).enumerate() {
+            let data =
+                self.pack_q81_device(result.values(), to_u32(result.values().len())?, bank.k)?;
+            // Only the packed rows are used by the next product. Queue the
+            // stream-ordered free before allocating its output and routes.
+            drop(result);
+            result = self.enqueue_grouped_stage(
+                data,
+                bank,
+                indices,
+                layout,
+                if i + 1 == rest.len() { selections } else { 1 },
+            )?;
         }
         Ok(result)
     }
 
     /// Sum all final selections for each original input row on the graph stream.
     /// Returns contiguous F32 rows of the last bank's output width. If stages
-    /// expand rows more than once, each sum includes all descendants in order.
+    /// expand rows more than once, each sum includes all descendants. The last
+    /// GEMM uses F32 atomic additions. Rounding may vary between launches.
     /// Check [tensor_engine_runtime::Device::finish] before accepting results.
     pub fn enqueue_grouped_q81_chain_sum(
+        &mut self,
+        x: &GraphBuffer,
+        stages: &[(&Q81Bank, &GraphBuffer)],
+    ) -> Result<GraphBuffer, TensorError> {
+        self.grouped_chain(x, stages, true)
+    }
+
+    /// Sum in selection order for reproducibility. This retains all final
+    /// selections until the separate reduction kernel has consumed them.
+    pub fn enqueue_grouped_q81_chain_sum_ordered(
         &mut self,
         x: &GraphBuffer,
         stages: &[(&Q81Bank, &GraphBuffer)],
@@ -288,14 +355,14 @@ impl Device {
 
     fn enqueue_grouped_stage(
         &mut self,
-        x: &GraphBuffer,
+        data: CudaSlice<u8>,
         bank: &Q81Bank,
         ids: &GraphBuffer,
         layout: GroupLayout,
+        selections: u32,
     ) -> Result<GraphBuffer, TensorError> {
-        let count = (x.byte_len() / 4) as u32;
+        let count = (data.len() / 36 * 32) as u32;
         let pairs = layout.routes;
-        let data = self.pack_q81_device(x.values(), count, bank.k)?;
         let mut routes = self.route_buffer(layout)?;
         let mut copy = self.stream.launch_builder(&self.grouped.checked_ids);
         copy.arg(ids.values())
@@ -308,7 +375,7 @@ impl Device {
         unsafe { copy.launch(LaunchConfig::for_num_elems(pairs)) }
             .map_err(|e| driver_error("validate grouped IDs", &e))?;
         self.check_status = true;
-        self.run_grouped(bank, layout, count, data, routes)
+        self.run_grouped(bank, layout, count, data, routes, selections)
     }
 
     fn grouped_layout(
@@ -350,22 +417,33 @@ impl Device {
         count: u32,
         data: CudaSlice<u8>,
         mut routes: CudaSlice<u32>,
+        selections: u32,
     ) -> Result<GraphBuffer, TensorError> {
         let Buffer::Q81(w) = &bank.matrix.buffer else {
             unreachable!()
         };
         let pairs = layout.routes;
         let repeats = pairs / (count / bank.k);
-        let len = pairs * bank.n;
+        let len = (pairs / selections * bank.n) as usize;
         let mut prepare = self.stream.launch_builder(self.grouped.routes());
         prepare.arg(&mut routes).arg(&pairs);
         // SAFETY: checked IDs and storage for every chunk, including empty groups.
         unsafe { prepare.launch(layout.prepare()) }
             .map_err(|e| driver_error("prepare grouped product", &e))?;
-        // SAFETY: each valid route writes a complete row before subsequent use.
-        let mut out = unsafe { self.stream.alloc::<f32>(len as usize) }
-            .map_err(|e| driver_error("allocate grouped output", &e))?;
-        let mut product = self.stream.launch_builder(self.grouped.product(pairs));
+        let (out, kernel) = if selections == 1 {
+            // SAFETY: each route writes a complete row before subsequent use.
+            (
+                unsafe { self.stream.alloc::<f32>(len) },
+                self.grouped.product(pairs),
+            )
+        } else {
+            (
+                self.stream.alloc_zeros::<f32>(len),
+                &self.grouped.products(pairs).sum,
+            )
+        };
+        let mut out = out.map_err(|e| driver_error("allocate grouped output", &e))?;
+        let mut product = self.stream.launch_builder(kernel);
         product
             .arg(&data)
             .arg(w)
@@ -375,6 +453,9 @@ impl Device {
             .arg(&repeats)
             .arg(&bank.k)
             .arg(&bank.n);
+        if selections > 1 {
+            product.arg(&selections);
+        }
         // SAFETY: K and N are multiples of 64. Every route maps to a stored
         // input row and a validated group on this stream.
         unsafe { product.launch(layout.tiles(bank.n)) }
