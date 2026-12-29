@@ -523,7 +523,9 @@ impl Device {
         {
             return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA sum buffers"));
         }
-        let mut launch = self.stream.launch_builder(&self.strided.reduce_sum);
+        let mut launch = self
+            .grouped_stream()
+            .launch_builder(&self.strided.reduce_sum);
         launch
             .arg(input.values())
             .arg(out.values_mut())

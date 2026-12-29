@@ -160,7 +160,7 @@ pub struct Q81Bank {
 #[derive(Default)]
 pub struct GroupedWorkspace {
     product: Option<GraphBuffer>,
-    output: Option<GraphBuffer>,
+    pub(super) output: Option<GraphBuffer>,
     routes: Option<CudaSlice<u32>>,
     packed: Option<CudaSlice<u8>>,
 }
@@ -517,7 +517,9 @@ impl Device {
             None => unsafe { self.stream.alloc::<u8>(len) }
                 .map_err(|e| driver_error("allocate grouped rows", &e))?,
         };
-        let mut pack = self.stream.launch_builder(&self.grouped.pack_rows);
+        let mut pack = self
+            .grouped_stream()
+            .launch_builder(&self.grouped.pack_rows);
         pack.arg(x).arg(&mut packed).arg(&count).arg(&k);
         // SAFETY: intermediate products are aligned CUDA allocations with
         // count values. Each row has a positive multiple of 64 elements.
@@ -535,14 +537,15 @@ impl Device {
         let pairs = layout.routes;
         let mut routes = match spare.filter(|r| r.len() >= layout.words()) {
             Some(mut r) => {
-                self.stream
+                self.grouped_stream()
                     .memset_zeros(&mut r.slice_mut(..layout.words()))
                     .map_err(|e| driver_error("clear grouped routes", &e))?;
                 r
             }
             None => self.route_buffer(layout)?,
         };
-        let mut copy = self.stream.launch_builder(&self.grouped.checked_ids);
+        let stream = self.grouped_stream().clone();
+        let mut copy = stream.launch_builder(&self.grouped.checked_ids);
         copy.arg(ids.values())
             .arg(&mut routes)
             .arg(&mut self.status)
@@ -595,7 +598,7 @@ impl Device {
         routes: &mut CudaSlice<u32>,
     ) -> Result<(), TensorError> {
         let pairs = layout.routes;
-        let mut prepare = self.stream.launch_builder(self.grouped.routes());
+        let mut prepare = self.grouped_stream().launch_builder(self.grouped.routes());
         prepare.arg(routes).arg(&pairs);
         // SAFETY: checked IDs and storage for every chunk, including empty groups.
         unsafe { prepare.launch(layout.prepare()) }
@@ -627,12 +630,12 @@ impl Device {
             self.grouped.product(pairs)
         } else {
             // A fused sum accumulates into the destination with atomic adds.
-            self.stream
+            self.grouped_stream()
                 .memset_zeros(out.values_mut())
                 .map_err(|e| driver_error("clear grouped sums", &e))?;
             &self.grouped.products(pairs).sum
         };
-        let mut product = self.stream.launch_builder(kernel);
+        let mut product = self.grouped_stream().launch_builder(kernel);
         product
             .arg(data)
             .arg(w)
