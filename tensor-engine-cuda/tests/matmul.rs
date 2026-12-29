@@ -1549,3 +1549,68 @@ fn grouped_shared_io_prefixes_and_refresh() {
         ErrorCode::IndexOutOfRange
     );
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_pipeline_overlaps_fresh_batches_and_drains_errors() {
+    use tensor_engine_cuda::{GroupedBatch, GroupedPipeline, SharedGroupedGraphCache};
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let plan = [(&bank, 0), (&bank, 1)];
+    let shapes: &[(usize, &[usize])] = &[(64, &[1, 2]), (128, &[2, 4])];
+    let min = SharedGroupedGraphCache::new(&mut gpu, &plan, shapes, usize::MAX)
+        .unwrap()
+        .bytes();
+    let x = values(128, 7);
+    let batches = [
+        GroupedBatch {
+            x: &x,
+            ids: &[&[0, 1], &[1, 0, 0, 1]],
+        },
+        GroupedBatch {
+            x: &[0.; 64],
+            ids: &[&[0], &[1, 0]],
+        },
+        GroupedBatch {
+            x: &x[..64],
+            ids: &[&[1], &[0, 0]],
+        },
+        GroupedBatch {
+            x: &[0.; 128],
+            ids: &[&[1, 1], &[0, 0, 1, 1]],
+        },
+    ];
+    let mut expected = None;
+    for extra in [0, 67 * 4 - 1, 67 * 4, 134 * 4] {
+        let mut pipe = GroupedPipeline::new(&mut gpu, &plan, shapes, min + extra).unwrap();
+        assert_eq!(pipe.bytes(), min + if extra < 67 * 4 { 0 } else { extra });
+        assert!(pipe.run(&[]).unwrap().is_empty());
+        let out = pipe.run(&batches).unwrap();
+        assert!(out[0].iter().any(|&v| v != 0.));
+        assert!(out[1].iter().all(|&v| v == 0.));
+        assert_eq!(expected.get_or_insert(out.clone()), &out);
+        let invalid = [
+            GroupedBatch {
+                x: &x,
+                ids: &[&[0, 1], &[1, 0, 0, 2]],
+            },
+            GroupedBatch {
+                x: &x[..64],
+                ids: &[&[1], &[0, 1]],
+            },
+        ];
+        assert_eq!(
+            pipe.run(&invalid).unwrap_err().code(),
+            ErrorCode::IndexOutOfRange
+        );
+        assert_eq!(pipe.run(&batches).unwrap(), out);
+    }
+}

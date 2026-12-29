@@ -404,6 +404,44 @@ covers only the requested result. Recreate the cache after a capture
 failure. Use `GroupedGraphCache` for unplanned shapes, dynamic eviction
 or independent per-shape values. See the [memory and timing comparison](../benchmarks/performance/README.md#shared-grouped-graph-io).
 
+### Overlap grouped uploads and computation
+
+Use `GroupedPipeline` when a sequence of batches has fresh host data.
+Each `GroupedBatch` supplies F32 values and one slice per ID slot. Unlike
+resident prefix replay, a batch always uploads both values and IDs.
+
+```rust,no_run
+use tensor_engine_cuda::{Device, GroupedBatch, GroupedPipeline, Q81Bank};
+
+fn process(
+    device: &mut Device,
+    plan: &[(&Q81Bank, usize)],
+    budget: usize,
+    batches: &[GroupedBatch<'_>],
+) -> Result<Vec<Vec<f32>>, tensor_engine_core::TensorError> {
+    let shapes: &[(usize, &[usize])] = &[(128 * 512, &[128 * 8]), (4096 * 512, &[4096 * 8])];
+    let mut pipeline = GroupedPipeline::new(device, plan, shapes, budget)?;
+    pipeline.run(batches)
+}
+```
+
+Keep the pipeline alive across calls to reuse its graphs. The constructor
+reserves the shared plan first. It considers shapes in descending input
+and ID size and grows a second slot within the remaining budget. If no
+second input fits, uploads run serially. The graph for each shape and
+slot is captured on first use because its addresses are fixed.
+
+When the other slot fits the next batch, the host stages its values and
+IDs in pinned memory and queues the upload on a nonblocking stream.
+The compute stream downloads the current sums. The pipeline waits for
+both before switching slots. Only the uploads overlap computation.
+Scratch and output stay shared. A failed batch returns an error for the
+whole call. Recreate the pipeline after a capture failure.
+
+`bytes()` counts planned device buffers. `pinned_bytes()` counts separate
+host staging storage. Allow additional host memory for all returned
+vectors. See the [fresh input measurements](../benchmarks/performance/README.md#grouped-transfer-overlap).
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime

@@ -754,3 +754,6 @@ impl<'a> SharedGroupedGraphCache<'a> {
                 + self.ids.iter().map(|v| v.values().len()).sum::<usize>())
     }
 }
+
+mod pipeline;
+pub use pipeline::{GroupedBatch, GroupedPipeline};

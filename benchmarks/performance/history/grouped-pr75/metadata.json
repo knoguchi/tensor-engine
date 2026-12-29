@@ -1,0 +1,46 @@
+{
+  "revision": "46ee60844511665527e63c7534e8e0e21490995c",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr75/overlap.tar.gz",
+  "sha256": "9400556d7c25d57c92bdc6a73b78cc27a377bdb5421a3b99fa4d5210637c4494",
+  "baseline": [
+    "grouped-pr74/refresh.csv"
+  ],
+  "setup": "Each visit changes X and IDs. First cycle uses the timed order. Median of five full warm cycles. Separate resident memory and overlap traces. Additional uniform 190 MiB repeats stored in Git only.",
+  "budget_bytes": [
+    189174784,
+    189792256,
+    192937984,
+    197694464,
+    199229440,
+    204497919,
+    204497920,
+    268435456
+  ],
+  "uniform": [
+    128,
+    512,
+    1024,
+    2048,
+    4096
+  ],
+  "skew": [
+    128,
+    512,
+    1024,
+    512,
+    2048,
+    512,
+    4096,
+    512
+  ],
+  "mode": [
+    "--pipeline",
+    "--check-pipeline"
+  ]
+}
