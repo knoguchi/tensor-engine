@@ -1,0 +1,13 @@
+{
+  "revision": "4d79845b2fc74aa48faeb694dc729fc24883fcdc",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr67/graphs.tar.gz",
+  "sha256": "c1c2942c74d294e52273e40a17137bbaf155e222544a0f67352c8a7f4d4d451d",
+  "baseline": "grouped-pr66",
+  "setup": "one direct chain with status check, capture and instantiation"
+}

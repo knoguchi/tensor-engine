@@ -13,10 +13,14 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     use tensor_engine_runtime::Device as Runtime;
 
     let mode = std::env::args().nth(1);
-    let verify = mode.as_deref() == Some("--check-sum");
+    let graph = matches!(mode.as_deref(), Some("--graph" | "--check-graph"));
+    let verify = matches!(mode.as_deref(), Some("--check-sum" | "--check-graph"));
     let reuse = verify || mode.as_deref() == Some("--sum");
     let sum = reuse || mode.as_deref() == Some("--transient-sum");
     let mut device = Device::new()?;
+    if graph && !verify {
+        eprintln!("rows,stages,setup_ns,first_ns");
+    }
     let (groups, k, n, selections) = (32, 512, 1024, 8);
     // Independent signed codes and small scales keep the eight-stage
     // fixture in range for the binary16 activation scales.
@@ -51,24 +55,71 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 ((row.wrapping_mul(2654435761) >> 27) + (i % selections) as u32 * 7) % groups as u32
             })
             .collect();
-        let x = Runtime::upload(&mut device, BufferView::from_slice(&x))?;
-        let ids = Runtime::upload(&mut device, BufferView::from_slice(&ids))?;
+        let mut x = Runtime::upload(&mut device, BufferView::from_slice(&x))?;
+        let mut ids = Runtime::upload(&mut device, BufferView::from_slice(&ids))?;
         let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
         for depth in [2, 4, 8] {
-            let stages: Vec<_> = [(&up, &ids), (&down, &ids)]
+            let plan: Vec<_> = [(&up, 0), (&down, 0)]
                 .into_iter()
                 .cycle()
                 .take(depth)
                 .collect();
-            // Run correctness checks separately so the timed and traced sum
-            // paths never download the expanded output.
-            if verify {
-                let full = device.enqueue_grouped_q81_chain(&x, &stages)?;
-                let actual =
-                    device.enqueue_grouped_q81_chain_sum_borrowed(&x, &stages, &mut workspace)?;
-                device.finish()?;
+            let stages: Vec<_> = plan.iter().map(|&(bank, _)| (bank, &ids)).collect();
+            let full = if verify {
+                Some(device.enqueue_grouped_q81_chain(&x, &stages)?)
+            } else {
+                None
+            };
+            let mut captured = None;
+            if graph {
+                let start = Instant::now();
+                let mut pipeline = device.capture_grouped_q81_chain_sum(
+                    &mut x,
+                    std::slice::from_mut(&mut ids),
+                    &plan,
+                    &mut workspace,
+                )?;
+                let setup = start.elapsed().as_nanos();
+                for iteration in 0..=if verify { 0 } else { 5 } {
+                    let start = Instant::now();
+                    let result = pipeline.launch()?;
+                    let output = result
+                        .values()
+                        .stream()
+                        .clone_dtoh(result.values())
+                        .unwrap();
+                    pipeline.finish()?;
+                    let elapsed = start.elapsed().as_nanos();
+                    assert_eq!(output.len(), rows * k);
+                    assert!(
+                        output.iter().all(|v| v.is_finite()) && output.iter().any(|&v| v != 0.)
+                    );
+                    if verify {
+                        captured = Some(output);
+                    } else if iteration == 0 {
+                        eprintln!("{rows},{depth},{setup},{elapsed}");
+                    } else {
+                        println!("{rows},{depth},{iteration},sum,{elapsed}");
+                    }
+                }
+                if !verify {
+                    continue;
+                }
+            }
+            let stages: Vec<_> = plan.iter().map(|&(bank, _)| (bank, &ids)).collect();
+            if let Some(full) = full {
+                let actual = if let Some(actual) = captured {
+                    actual
+                } else {
+                    let actual = device.enqueue_grouped_q81_chain_sum_borrowed(
+                        &x,
+                        &stages,
+                        &mut workspace,
+                    )?;
+                    device.finish()?;
+                    device.graph_stream().clone_dtoh(actual.values()).unwrap()
+                };
                 let full = device.graph_stream().clone_dtoh(full.values()).unwrap();
-                let actual = device.graph_stream().clone_dtoh(actual.values()).unwrap();
                 assert_eq!(actual.len(), rows * k);
                 let mut max_error = 0f32;
                 for (r, block) in full.chunks_exact(selections * k).enumerate() {

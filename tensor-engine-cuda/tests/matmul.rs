@@ -1117,3 +1117,79 @@ fn grouped_workspace_reuses_storage_without_reusing_values() {
     std::thread::spawn(move || drop(workspace)).join().unwrap();
     gpu.finish().unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_graph_replays_updated_input_and_routes() {
+    use tensor_engine_runtime::Device as Runtime;
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
+    for rows in [2, 1024] {
+        let data = values(rows * 64, 9);
+        let mut x = Runtime::upload(&mut gpu, BufferView::from_slice(&data)).unwrap();
+        let a = vec![0u32; 2 * rows];
+        let b = vec![1u32; 2 * rows];
+        let mut ids = [
+            Runtime::upload(&mut gpu, BufferView::from_slice(&a)).unwrap(),
+            Runtime::upload(&mut gpu, BufferView::from_slice(&b)).unwrap(),
+        ];
+        let mut expected = Vec::new();
+        for i in 0..2 {
+            let result = gpu
+                .enqueue_grouped_q81_chain_sum(&x, &[(&bank, &ids[i]), (&bank, &ids[1])])
+                .unwrap();
+            gpu.finish().unwrap();
+            expected.push(gpu.graph_stream().clone_dtoh(result.values()).unwrap());
+            assert_eq!(data.len(), expected.last().unwrap().len());
+        }
+        assert_ne!(expected[0], expected[1]);
+        assert!(
+            gpu.capture_grouped_q81_chain_sum(&mut x, &mut ids, &[(&bank, 2)], &mut workspace)
+                .is_err()
+        );
+        let source = Runtime::upload(&mut gpu, BufferView::from_slice(&data)).unwrap();
+        let mut g = gpu
+            .capture_grouped_q81_chain_sum(
+                &mut x,
+                &mut ids,
+                &[(&bank, 0), (&bank, 1)],
+                &mut workspace,
+            )
+            .unwrap();
+        assert!(g.set_input(&[0.]).is_err());
+        assert!(g.set_ids(0, &[0]).is_err());
+        assert!(g.set_ids(2, &a).is_err());
+        g.set_input(&vec![0.; rows * 64]).unwrap();
+        g.set_device_input(&source).unwrap();
+        for (id, reference) in [&a, &b].into_iter().zip(expected) {
+            g.set_ids(0, id).unwrap();
+            let result = g.launch().unwrap().values();
+            let actual = result.stream().clone_dtoh(result).unwrap();
+            g.finish().unwrap();
+            assert_eq!(actual, reference);
+        }
+        g.set_ids(1, &vec![2; 2 * rows]).unwrap();
+        g.launch().unwrap();
+        assert_eq!(g.finish().unwrap_err().code(), ErrorCode::IndexOutOfRange);
+        g.set_ids(1, &b).unwrap();
+        g.set_input(&vec![0.; rows * 64]).unwrap();
+        let out = g.launch().unwrap().values();
+        assert!(
+            out.stream()
+                .clone_dtoh(out)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0.)
+        );
+        g.finish().unwrap();
+    }
+}
