@@ -135,8 +135,8 @@ fn pipeline_reuses_dead_storage_without_overwriting_aliases() {
         ])
         .unwrap();
     let w = [1., 0., 0., 1.];
-    // Two reusable temporaries and two pairs of input/output buffers.
-    let limit = 4 * (4 + 6 * 2 * 5);
+    // Three simultaneously live temporaries and two pairs of input/output buffers.
+    let limit = 4 * (4 + 7 * 2 * 5);
     let mut pipe = GraphPipeline::new(&mut gpu, &resolved, &[&w], &[1, 5], limit).unwrap();
     assert_eq!(pipe.bytes(), limit);
     assert_eq!(pipe.graph_count(), 4);
