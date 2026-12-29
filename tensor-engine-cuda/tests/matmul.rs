@@ -945,6 +945,14 @@ fn grouped_q81_chain_checks_widths_and_preserves_routes() {
         .unwrap()
     };
     let up = bank(64, 128);
+    let smaller = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [1, 128, 64]),
+            data: BufferView::from_slice(&q8_weights(128, 64, 13)),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
     let down = bank(128, 64);
     let x = values(128, 7);
     let a = [1u32, 0, 0, 1];
@@ -956,6 +964,10 @@ fn grouped_q81_chain_checks_widths_and_preserves_routes() {
     let b = Runtime::upload(&mut gpu, BufferView::from_slice(&b)).unwrap();
     let bad = Runtime::upload(&mut gpu, BufferView::from_slice(&[0u32, 1, 2, 1])).unwrap();
     assert!(gpu.enqueue_grouped_q81_chain(&x, &[]).is_err());
+    // Even for the same ID buffer a smaller bank must check the IDs again.
+    gpu.enqueue_grouped_q81_chain(&x, &[(&up, &a), (&smaller, &a)])
+        .unwrap();
+    assert_eq!(gpu.finish().unwrap_err().code(), ErrorCode::IndexOutOfRange);
     // A flat reinterpretation as twice as many 64-wide rows would fit these IDs.
     let more = Runtime::upload(&mut gpu, BufferView::from_slice(&[0u32; 8])).unwrap();
     assert!(
@@ -1016,12 +1028,16 @@ fn grouped_q81_chain_sum_reduces_all_descendants() {
         gpu.graph_stream().clone_dtoh(single.values()).unwrap(),
         gpu.graph_stream().clone_dtoh(plain.values()).unwrap()
     );
+    let fused = gpu
+        .enqueue_grouped_q81_chain_sum_fused(&x, &[(&bank, &a), (&bank, &b)])
+        .unwrap();
     let ordered = gpu
         .enqueue_grouped_q81_chain_sum_ordered(&x, &[(&bank, &a), (&bank, &b)])
         .unwrap();
     gpu.finish().unwrap();
     let exact = gpu.graph_stream().clone_dtoh(ordered.values()).unwrap();
-    let result = gpu.graph_stream().clone_dtoh(sum.values()).unwrap();
+    assert_eq!(gpu.graph_stream().clone_dtoh(sum.values()).unwrap(), exact);
+    let result = gpu.graph_stream().clone_dtoh(fused.values()).unwrap();
     assert_eq!(result.len(), 3 * 64);
     for (i, &v) in result.iter().enumerate() {
         let base = i / 64 * 4 * 64 + i % 64;

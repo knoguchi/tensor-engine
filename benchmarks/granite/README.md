@@ -2272,3 +2272,54 @@ python3 -B benchmarks/granite/prompt_sweep.py --fused-down \
   --reuse-llama benchmarks/performance/history/granite-pr58.json.gz \
   --output fused-down.json.gz
 ```
+
+## PR #64 automatic Down selection
+
+[PR #64](../performance/history/granite-pr64.json.gz) at `25cae2c`
+selects ordered Down for batches below 2048 tokens and fused Down
+from 2048. The later generic chain packing and route reuse changes
+are independent of Granite's packed execution path. PR #62 recorded
+only generic chains. We used the last saved
+[ordered Granite sweep (#58)](../performance/history/granite-pr58.json.gz)
+and the [forced fusion sweep (#63)](../performance/history/granite-pr63.json.gz)
+including its two llama.cpp CUDA controls.
+
+Black ran Granite 3.1 1B A400M on an RTX 4070 Ti SUPER with Q8_0
+weights, Q8_1 activations, F32 KV and a 6144 MiB budget. Results
+are medians of five repetitions after one warmup with 128 fixed
+decode tokens. Automatic and forced fusion sweeps retain predictions
+for each repetition. Use `--ordered-down` to force reproducible
+selection order or `--fused-down` to force multi-row fusion.
+
+### Prefill in tokens per second
+
+| Prompt | #58 ordered | #63 fused | #64 auto | vs #58 | vs #63 | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 26,082.71 | 26,475.04 | 25,955.62 | -0.49% | -1.96% | 18,490.71 | 18,792.73 |
+| 512 | 51,400.67 | 50,388.53 | 51,356.68 | -0.09% | +1.92% | 37,736.87 | 46,509.82 |
+| 1024 | 63,880.67 | 62,442.44 | 64,150.05 | +0.42% | +2.73% | 30,896.55 | 56,950.15 |
+| 2048 | 60,553.09 | 62,604.20 | 62,612.91 | +3.40% | +0.01% | 24,369.32 | 54,400.72 |
+| 4096 | 56,223.50 | 58,217.09 | 58,229.83 | +3.57% | +0.02% | 13,969.28 | 44,922.89 |
+
+### Decode in tokens per second
+
+| Prompt | #58 ordered | #63 fused | #64 auto | vs #58 | vs #63 | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 746.58 | 746.48 | 746.50 | -0.01% | +0.00% | 615.64 | 596.42 |
+| 512 | 680.66 | 680.12 | 679.89 | -0.11% | -0.03% | 556.15 | 529.25 |
+| 1024 | 619.84 | 619.45 | 619.81 | -0.01% | +0.06% | 518.09 | 477.64 |
+| 2048 | 529.44 | 530.12 | 530.20 | +0.14% | +0.01% | 454.99 | 402.26 |
+| 4096 | 410.94 | 410.91 | 411.40 | +0.11% | +0.12% | 363.97 | 303.51 |
+
+All 3,225 top-1 predictions matched the saved ordered predictions.
+Atomic sums can still vary across launches. At 512 and 1024 tokens,
+prefill recovered to within 0.42% of #58. At 128 tokens #63 had been
+faster, but predictions had varied. The automatic path kept the two
+longest prompts within 0.02% of #63. The thresholds reflect measurements
+on this GPU.
+
+```sh
+python3 -B benchmarks/granite/prompt_sweep.py --model "$M" --llama-build "$B" \
+  --reuse-llama benchmarks/performance/history/granite-pr63.json.gz \
+  --output auto-down.json.gz
+```

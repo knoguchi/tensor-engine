@@ -83,6 +83,26 @@ class PromptSweepTest(unittest.TestCase):
             self.assertEqual(engine["prefill_tok_s"], median(n * 1e9 / r["prefill_ns"][0] for r in runs))
             self.assertEqual(engine["decode_tok_s"], median(DECODE * 1e9 / sum(r["decode_ns"][0]) for r in runs))
 
+    def test_auto_down_sweep(self):
+        history = HERE.parent / "performance/history"
+        baseline = read(history / "granite-pr58.json.gz")
+        report = read(history / "granite-pr64.json.gz")
+        self.assertEqual(report["metadata"]["down"], "auto")
+        validate_controls(baseline, report["metadata"])
+        for n in LENGTHS:
+            row = report["samples"][str(n)]
+            old = baseline["samples"][str(n)]
+            for mode in ("native", "flash"):
+                self.assertEqual(row[mode], old[mode])
+            engine = row["engine"]
+            runs = engine["runs"]
+            self.assertEqual(len(runs), REPEATS)
+            for run in runs:
+                self.assertEqual(run["top1"], old["engine"]["top1"])
+                self.assertEqual(len(run["decode_ns"][0]), DECODE)
+            self.assertEqual(engine["prefill_tok_s"], median(n * 1e9 / r["prefill_ns"][0] for r in runs))
+            self.assertEqual(engine["decode_tok_s"], median(DECODE * 1e9 / sum(r["decode_ns"][0]) for r in runs))
+
     def test_multiwarp_sweeps(self):
         for revision in (51, 52, 53, 54, 55):
             with self.subTest(revision=revision):

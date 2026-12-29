@@ -181,7 +181,8 @@ row after the first stage. Different stages may use different IDs.
 
 The method checks all buffer lengths, stream ownership and adjacent
 matrix widths before launching. Each stage quantizes its F32 input
-to Q8_1. Intermediate allocations are released after their consumers
+to Q8_1. Consecutive stages sharing an ID buffer and group count reuse
+the checked route table within one call. Intermediate allocations are released after their consumers
 are queued. Check `finish` before accepting the final result. One
 four-byte status covers all queued stages.
 
@@ -192,12 +193,15 @@ intermediates with a host round trip after each product.
 
 Use `device.enqueue_grouped_q81_chain_sum(&x, &stages)?` when you need
 one F32 row per original input. The returned graph buffer has shape
-`[input_rows, final_width]`. The final GEMM adds each selection,
-including repeats, directly to a zeroed row using F32 atomics. For example, two
+`[input_rows, final_width]`. Below 1024 original input rows the device
+sums selections in order. Starting at 1024 rows the final GEMM adds
+each selection directly to a zeroed row using F32 atomics. The count
+is taken before selection expands the input. For example, two
 selections followed by three selections per route contribute six
 vectors to each sum. One selection needs no reduction kernel.
 
-The fused path avoids the expanded final tensor. Addition order and
+Use `enqueue_grouped_q81_chain_sum_fused` to avoid the expanded final
+tensor at any input size. Addition order and
 rounding can vary between launches. For reproducible sums, use
 `enqueue_grouped_q81_chain_sum_ordered` to keep the expanded tensor
 and reduce it in selection order as in PR #62.

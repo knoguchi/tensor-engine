@@ -694,3 +694,32 @@ extern "C" __global__ void expression_long_sum(Expression e)
 #include "q81_pack.cuh"
 #include "dense_mmq.cuh"
 #include "grouped.cu"
+
+// Pack four adjacent activations per lane for intermediate grouped rows.
+// Each eight-lane subgroup produces exactly one 32-value Q8_1 block.
+extern "C" __global__ void pack_grouped_rows(const float4 *input, signed char *out,
+                                              unsigned count, unsigned k) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count/4) return;
+    const unsigned mask = 0xffu << (threadIdx.x & 24);
+    const float4 v = input[i];
+    float a = fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+    #pragma unroll
+    for (int d=4; d; d>>=1) a = fmaxf(a,__shfl_xor_sync(mask,a,d,8));
+    const float scale = a / 127.f;
+    const float values[] = {v.x,v.y,v.z,v.w};
+    unsigned packed = 0;
+    int sum = 0;
+    #pragma unroll
+    for (int j=0; j<4; ++j) {
+        const int code = scale > 0.f ? (int)roundf(values[j]/scale) : 0;
+        packed |= (unsigned(code)&255u) << (j*8);
+        sum += code;
+    }
+    const unsigned col = (i*4)%k;
+    signed char *row = out+(size_t)(i*4/k)*(k/32*36);
+    *reinterpret_cast<unsigned *>(row+col) = packed;
+    #pragma unroll
+    for (int d=4; d; d>>=1) sum += __shfl_down_sync(mask,sum,d,8);
+    if (!(col%32)) reinterpret_cast<unsigned *>(row+k)[col/32] = half_pair(scale,scale*sum);
+}
