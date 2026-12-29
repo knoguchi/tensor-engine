@@ -4,6 +4,7 @@ import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
 
+from clickhouse import report as clickhouse_report
 from compare import compare, load, summarize
 from grouped import summary
 from graph_buffers import compare as buffer_report
@@ -40,6 +41,19 @@ class Reports(unittest.TestCase):
                          "cpu": "A", "dirty": False, "repeats": 3},
             "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
         }
+
+    def test_clickhouse_baseline(self):
+        total = 0
+        for level in clickhouse_report.LEVELS:
+            folder = clickhouse_report.HISTORY / str(level)
+            row = clickhouse_report.summary(folder, level)
+            count, qps, avg, p50, p95, p99, wait, _, held, share, busy, gpu = row
+            total += count
+            self.assertTrue(0 < p50 <= p95 <= p99)
+            self.assertTrue(0 < wait + held <= avg)
+            self.assertTrue(0 < share <= 100 and 0 < busy <= 100 and 0 < gpu <= 100)
+            self.assertAlmostEqual(qps * held / 10, busy)
+        self.assertEqual(total, 44067)
 
     def test_persistent_buffers(self):
         rows = list(buffer_report())

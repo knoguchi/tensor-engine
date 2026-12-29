@@ -15,6 +15,7 @@ launching work and transferring weights.
 | Application model | `regression` | Two-layer inference with a squared hidden layer and eight outputs | Four row splits |
 | Oversized matrix | `stream` | Independent column tiles of a wider Float32 product | Four row splits |
 | Runtime placement | `budget` | Two products, two squares and a sum with live intermediates | Automatic, including CPU fallback |
+| Application | [ClickHouse](#concurrent-clickhouse-tensor-queries) | Concurrent tensor_run queries on one GPU | 1 to 32 clients |
 | Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | CPU, budgeted CUDA, full CUDA llama.cpp |
 
 The [fixed-split harness](../../tensor-engine-cuda/examples/performance/cases.rs)
@@ -1719,6 +1720,98 @@ Pass `benchmarks/performance/history/graph-pr79/reuse` for the initial
 version with separate recorders. The [measurement metadata](history/graph-pr79/metadata.json)
 identifies both revisions and the saved Nsight Systems archives. To collect
 another run use the same procedure as #78 with the new report script.
+
+## Concurrent ClickHouse tensor queries
+
+[PR #80](https://github.com/knoguchi/tensor-engine/pull/80) measures the
+synchronous C API in an isolated GPU-enabled ClickHouse server on black.
+Each local HTTP client keeps one request outstanding and immediately issues
+the next after reading its response. The server uses one query thread per
+request, a 1024-row block, an in-memory input table and a MergeTree weight
+table. The query runs 32 successive Float32 products with a shared 512 × 512
+identity matrix. Each row contains 512 copies of its row number. Every
+response must sum the first output coordinate to 523776. The query cache is
+off. This exercises the ordinary DeviceSession path used by tensor_run.
+The optional recorded GraphPipeline is not used.
+
+Each client warms up with three requests before a barrier. Each concurrency
+level runs for 12 seconds plus the final drain. QPS counts completed queries
+over wall time including the drain. Latencies cover the full local HTTP
+round trip in milliseconds, with nearest-rank percentiles. Client timestamps
+verify the peak number of outstanding requests.
+
+| Clients | Queries | QPS | Mean ms | p50 | p95 | p99 | Wait ms | Wait p95 | Held ms | Wait share | Lock busy | GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5555 | 462.3 | 2.16 | 2.12 | 2.52 | 2.88 | 0.000036 | 0.000045 | 1.38 | 0.0% | 63.6% | 54.5% |
+| 2 | 6998 | 582.4 | 3.43 | 3.39 | 3.71 | 4.52 | 0.589120 | 1.292369 | 1.39 | 17.2% | 80.8% | 68.1% |
+| 4 | 7434 | 618.6 | 6.46 | 6.22 | 9.05 | 10.78 | 2.025671 | 4.193805 | 1.43 | 31.3% | 88.6% | 72.0% |
+| 8 | 8309 | 691.2 | 11.57 | 11.36 | 15.32 | 18.41 | 4.454342 | 8.457747 | 1.40 | 38.5% | 96.5% | 80.2% |
+| 16 | 7910 | 657.2 | 24.32 | 24.36 | 33.12 | 39.38 | 10.543996 | 21.106356 | 1.45 | 43.4% | 95.6% | 76.4% |
+| 32 | 7861 | 651.7 | 49.00 | 49.23 | 60.18 | 70.41 | 22.333043 | 40.913902 | 1.50 | 45.6% | 97.5% | 79.2% |
+
+Wait measures elapsed time around the graph's DEVICE mutex acquisition.
+Held measures execution after acquiring the lock until just before release,
+including transfers and synchronization. Other locks, including model
+release, are outside these counters. The benchmark-only patch appends one
+record after unlocking. That overhead is included in client latency.
+There must be exactly one successful GPU graph call with 1024 rows per
+measured query. The two logs have independent order. Wait share divides
+total wait by total client latency. Lock busy divides summed execution
+time under the lock by the duration of the run. GPU reports device-wide NVML utilization
+sampled every 100 ms, dropping the first second at each level to limit
+carryover. It measures time with kernels active and does not indicate
+Tensor Core occupancy.
+
+Throughput peaked at eight clients, 1.50 times the single-client rate.
+At 32 clients p95 latency was 3.93 times the eight-client value while
+throughput fell 5.7%. The graph critical section occupied 97.5% of elapsed
+time and its mean duration was 1.50 ms. This is evidence of serialization.
+It does not measure how much concurrent streams could improve throughput.
+The graph lock accounts for 45.6% of total latency at 32 clients. The
+remaining time includes execution and uninstrumented work such as query
+setup, weight handling and other lock acquisitions. This is a single run
+per level on one dense workload. Use it as a baseline for future scheduler
+changes, not as a universal concurrency limit.
+
+### Reproduce the ClickHouse baseline
+
+Use an isolated directory on Linux with LLVM 22, CUDA, NVML and a complete
+Ninja build of the GPU fork listed in the [run metadata](history/clickhouse-pr80/metadata.json).
+The helper targets that specific Ninja layout and links a separate executable.
+It renames the old Tensor Engine symbols on a private copy of the combined
+Rust archive and links the instrumented static library. Use matching C headers.
+Only apply the trace patch in a disposable checkout. The benchmark server
+uses loopback port 18180 with a passwordless local user, so run it on a
+trusted host with that port free and stop it immediately after measurement.
+
+```sh
+set -eu
+src=$PWD
+build=$HOME/p/ClickHouse-tensor-engine-gpu/build_gpu
+work=$(mktemp -d)
+cp "$src"/benchmarks/performance/clickhouse/*.* "$work/"
+cd "$work"
+git clone --quiet --no-hardlinks "$src" engine
+git -C engine apply ../trace.patch
+export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
+export LD_LIBRARY_PATH=/usr/local/cuda/lib64
+(cd engine && cargo build --release --locked -p tensor-engine --features cuda)
+python3 relink.py "$build" engine/target/release/libtensor_engine.a
+mkdir data
+touch locks.csv
+export TE_LOCK_TRACE=$PWD/locks.csv CLICKHOUSE_WATCHDOG_ENABLE=0
+./clickhouse server --config-file="$PWD/server.xml" >server.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+curl --retry 30 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18180/ping
+python3 -B measure.py pilot --setup --seconds 2 --levels 1 4
+python3 -B measure.py results --seconds 12
+python3 -B report.py results
+```
+
+Run `python3 -B benchmarks/performance/clickhouse/report.py` from this
+repository to summarize the saved client timestamps, GPU lock timings and
+utilization samples without a GPU.
 
 ## Run a release
 
