@@ -156,6 +156,23 @@ impl Device {
         bank: &Q81Bank,
         ids: &[u32],
     ) -> Result<Vec<f32>, TensorError> {
+        let out = self.grouped_matmul_q81_device(x, bank, ids)?;
+        self.stream
+            .clone_dtoh(out.values())
+            .map_err(|e| driver_error("download grouped output", &e))
+    }
+
+    /// Like [Device::grouped_matmul_q81], but leave the contiguous F32
+    /// result on the graph stream. The shape is [ids.len(), N], or
+    /// [input rows, selections per row, N] without a copy. Pass the
+    /// buffer directly to [tensor_engine_runtime::Device::enqueue] on
+    /// this device. Only read back the final result of the pipeline.
+    pub fn grouped_matmul_q81_device(
+        &self,
+        x: &[f32],
+        bank: &Q81Bank,
+        ids: &[u32],
+    ) -> Result<GraphBuffer, TensorError> {
         let Buffer::Q81(w) = &bank.matrix.buffer else {
             unreachable!()
         };
@@ -196,7 +213,7 @@ impl Device {
         // SAFETY: checked IDs and storage for every chunk, including empty groups.
         unsafe { prepare.launch(layout.prepare()) }
             .map_err(|e| driver_error("prepare grouped product", &e))?;
-        // SAFETY: each valid route writes a complete row before download.
+        // SAFETY: each valid route writes a complete row before subsequent use.
         let mut out = unsafe { self.stream.alloc::<f32>(len as usize) }
             .map_err(|e| driver_error("allocate grouped output", &e))?;
         let mut product = self.stream.launch_builder(self.grouped.product(pairs));
@@ -213,8 +230,6 @@ impl Device {
         // input row and a validated group on this stream.
         unsafe { product.launch(layout.tiles(bank.n)) }
             .map_err(|e| driver_error("grouped GEMM", &e))?;
-        self.stream
-            .clone_dtoh(&out)
-            .map_err(|e| driver_error("download grouped output", &e))
+        Ok(GraphBuffer::from_values(out))
     }
 }

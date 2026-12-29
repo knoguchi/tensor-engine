@@ -1,5 +1,9 @@
 //! Compare selected Q8_0 graph products with the grouped Q8_1 API.
 
+#[cfg(target_os = "linux")]
+#[path = "common/grouped.rs"]
+mod fixture;
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("This benchmark requires Linux and CUDA.");
@@ -9,8 +13,7 @@ fn main() {
 fn main() -> Result<(), tensor_engine_core::TensorError> {
     use std::time::Instant;
     use tensor_engine_core::{
-        BufferView, DType, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
-        TensorDescriptor,
+        BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     };
     use tensor_engine_cuda::Device;
     use tensor_engine_ir::Graph;
@@ -20,39 +23,13 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     let graph: Graph = "(graph (per_row x Float32) (shared w Q8_0) (per_row ids UInt32)
         (output (matmul x (gather w ids 0))))"
         .parse()?;
-    let (groups, k, n, selections) = (32, 512, 1024, 8);
-    let blocks: Vec<_> = (0..groups * n * (k / 32))
-        .map(|i| Q8Block {
-            scale: if i % 3 == 0 { 0x3800u16 } else { 0xbc00u16 }.to_le_bytes(),
-            values: std::array::from_fn(|j| ((i * 7 + j * 11) % 19) as i8 - 9),
-        })
-        .collect();
-    let weights = TensorBatch {
-        descriptor: TensorDescriptor::new(DType::Q8_0, [groups, k, n]),
-        data: BufferView::from_slice(&blocks),
-        rows: 1,
-        is_constant: true,
-    };
+    let (groups, k, n, selections) = fixture::SHAPE;
+    let blocks = fixture::blocks();
+    let weights = fixture::weights(&blocks);
     let bank = device.upload_grouped_q81(&weights)?;
     println!("rows,selections,groups,k,n,iteration,mode,elapsed_ns");
-    for rows in [128, 512, 1024, 2048, 4096] {
-        // Scale one makes both quantization rules exact for this fixture.
-        let x: Vec<_> = (0..rows * k)
-            .map(|i| {
-                if i % 32 == 0 {
-                    127.
-                } else {
-                    (i % 17) as f32 - 8.
-                }
-            })
-            .collect();
-        let ids: Vec<_> = (0..rows * selections)
-            .map(|i| {
-                let row = (i / selections) as u32;
-                (row.wrapping_mul(2654435761) >> 27).wrapping_add((i % selections) as u32 * 7)
-                    % groups as u32
-            })
-            .collect();
+    for rows in fixture::ROWS {
+        let (x, ids) = fixture::inputs(rows);
         let inputs = [
             TensorBatch {
                 descriptor: TensorDescriptor::new(DType::Float32, [rows, 1, 1, k]),

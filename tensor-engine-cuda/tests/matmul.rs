@@ -810,3 +810,63 @@ fn grouped_q81_preserves_order_and_rejects_invalid_routes() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_q81_device_feeds_graph_reduction() {
+    use tensor_engine_ir::Graph;
+    use tensor_engine_runtime::{Device as Runtime, DeviceOp, Operand};
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 13);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let mut x = [0.; 128];
+    x[1] = 127.;
+    x[66] = 127.;
+    let ids = [1, 0, 1, 1];
+    let products = gpu.grouped_matmul_q81_device(&x, &bank, &ids).unwrap();
+    assert!(products.is_on(&gpu));
+    let graph: Graph = "(graph (per_row x Float32) (output (reduce_sum x 0)))"
+        .parse()
+        .unwrap();
+    let input = TensorDescriptor::new(DType::Float32, [2, 64]);
+    let resolved = graph.resolve(std::slice::from_ref(&input)).unwrap();
+    let id = graph.outputs()[0];
+    let op = DeviceOp {
+        id,
+        node: graph.node(id),
+        operands: &[Operand {
+            descriptor: &input,
+            offset: 0,
+            is_constant: false,
+        }],
+        output: resolved.descriptor(id).unwrap(),
+        rows: 2,
+    };
+    let mut other = Device::new().unwrap();
+    assert!(other.enqueue(&op, &[&products]).is_err());
+    assert!(other.grouped_matmul_q81_device(&x, &bank, &ids).is_err());
+    let result = gpu.enqueue(&op, &[&products]).unwrap();
+    drop(products);
+    drop(bank);
+    let out = gpu.graph_stream().clone_dtoh(result.values()).unwrap();
+    gpu.finish().unwrap();
+    assert_eq!(out.len(), 128);
+    for (i, &v) in out.iter().enumerate() {
+        let r = i / 64;
+        let expected: f32 = ids[2 * r..2 * r + 2]
+            .iter()
+            .map(|&id| {
+                let b = &blocks[(id as usize * 64 + i % 64) * 2];
+                127. * b.scale() * f32::from(b.values[1 + r])
+            })
+            .sum();
+        assert_eq!(v, expected);
+    }
+}
