@@ -60,6 +60,7 @@ fn data(n: usize, seed: usize) -> Vec<f32> {
 fn case(
     device: &mut Measured,
     model: &Arc<CostModel>,
+    limit: usize,
     name: &str,
     rows: usize,
     k: usize,
@@ -137,9 +138,13 @@ fn case(
     for (mode, budget) in [
         ("cpu", 0),
         ("gpu", usize::MAX),
-        ("legacy", 16 << 20),
-        ("cost", 16 << 20),
+        ("legacy", limit),
+        ("cost", limit),
     ] {
+        // The additional budget reuses the saved budget-independent controls.
+        if limit != 16 << 20 && mode == "gpu" {
+            continue;
+        }
         let mut session = DeviceSession::new(device);
         for i in 0..14 {
             // Preload eligible immutable weights identically before warm trials.
@@ -171,6 +176,9 @@ fn case(
                 );
                 error = error.max((a - b).abs());
             }
+            if limit != 16 << 20 && mode == "cpu" {
+                break;
+            }
             if i >= 3 {
                 println!(
                     "{name},{rows},{k},{n},{mode},{},{elapsed},{},{},{kernels},{stages},{error}",
@@ -185,6 +193,10 @@ fn case(
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mib = std::env::args()
+        .nth(1)
+        .map_or(Ok(16), |v| v.parse::<usize>())?;
+    let limit = mib.checked_mul(1 << 20).ok_or("invalid budget")?;
     let mut costs = CostModel::default();
     let mut cases = Vec::new();
     for line in std::io::stdin().lock().lines() {
@@ -218,10 +230,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("op,rows,k,n,mode,sample,elapsed_ns,h2d_bytes,d2h_bytes,gpu_ops,stages,max_abs_error");
     for (name, (r, k, n)) in cases {
-        case(&mut device, &model, &name, r, k, n)?;
+        case(&mut device, &model, limit, &name, r, k, n)?;
         if name == "matmul" && k == 512 && n == 512 {
             for chain in ["matmul_warm", "matmul_chain", "add_softmax"] {
-                case(&mut device, &model, chain, r, k, n)?;
+                case(&mut device, &model, limit, chain, r, k, n)?;
             }
         }
     }
