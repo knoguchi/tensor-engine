@@ -1258,3 +1258,61 @@ fn grouped_graph_cache_keys_refresh_and_eviction() {
     assert!(!cache.prepare(&x, &[&[0], &[0, 1]]).unwrap());
     assert!(cache.get(128, &[2, 2]).is_none());
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_cache_shares_scratch_across_growth_and_recovers_from_failure() {
+    use tensor_engine_cuda::GroupedGraphCache;
+    use tensor_engine_runtime::Device as Runtime;
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let plan = [(&bank, 0), (&bank, 0)];
+    let mut cache = GroupedGraphCache::new(&mut gpu, &plan, 3).unwrap();
+    let mut saved = Vec::new();
+    for rows in [3, 1024, 8] {
+        let data = values(rows * 64, rows as u32);
+        let ids = [0u32, 1].repeat(rows);
+        let before = cache.bytes();
+        assert!(!cache.prepare(&data, &[&ids]).unwrap());
+        if rows == 8 {
+            // The prior shape covers every scratch allocation. Only X,
+            // one ID slot and the exact-size sum are new.
+            assert_eq!(cache.bytes() - before, rows * (64 + 2 + 64) * 4);
+        }
+        let mut graph = cache.get(data.len(), &[ids.len()]).unwrap();
+        let out = graph.launch().unwrap().values();
+        saved.push((rows, out.stream().clone_dtoh(out).unwrap()));
+        graph.finish().unwrap();
+    }
+    // Revisit old shapes after both growth and reuse, with no intervening
+    // synchronization between the launches.
+    for (rows, _) in &saved {
+        cache.get(rows * 64, &[rows * 2]).unwrap().launch().unwrap();
+    }
+    for (rows, expected) in saved {
+        let mut graph = cache.get(rows * 64, &[rows * 2]).unwrap();
+        let out = graph.launch().unwrap().values();
+        assert_eq!(out.stream().clone_dtoh(out).unwrap(), expected);
+        graph.finish().unwrap();
+    }
+    let bad = vec![2u32; 2048];
+    let x = values(2048 * 64, 7);
+    assert_eq!(
+        cache.prepare(&x, &[&bad]).unwrap_err().code(),
+        ErrorCode::IndexOutOfRange
+    );
+    assert_eq!(cache.bytes(), 0);
+    assert!(cache.get(8 * 64, &[16]).is_none());
+    assert!(!cache.prepare(&x, &[&vec![0; 2048]]).unwrap());
+    cache.get(x.len(), &[2048]).unwrap().launch().unwrap();
+    drop(cache);
+    gpu.finish().unwrap();
+}
