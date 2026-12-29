@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_replay import results as replay_results
 from grouped_workspace import profile, results as workspace_results
 from grouped_auto import results as auto_results
 from grouped_fusion import results as fusion_results
@@ -74,6 +75,17 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_replay(self):
+        history = Path(__file__).parent / "history"
+        data = list(replay_results(history / "grouped-pr66", history / "grouped-pr65"))
+        self.assertEqual(len(data), 15)
+        for (rows, _), before, after in data:
+            self.assertEqual(before[1], 4 if rows < 1024 else 3)
+            self.assertEqual(after[1], 0)
+            self.assertLessEqual(after[2], before[2])
+            self.assertGreater(after[3], before[3])
+            self.assertEqual(after[2], after[3] + (4 + rows * 520 * 4) / 2**20 + 34)
 
     def test_grouped_workspace(self):
         history = Path(__file__).parent / "history"
