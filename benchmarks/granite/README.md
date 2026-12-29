@@ -1809,3 +1809,110 @@ python3 benchmarks/granite/nsight/report.py "$history/granite-pr28" \
 To repeat on black, use the PR 27 procedure at the PR 28 revision
 with `--reuse-llama "$history/granite-pr27.json.gz"` and
 `BASELINE="$history/granite-pr27"`.
+
+## PR 29 asynchronous expert GEMM
+
+At 2048 tokens, prefill rose from **53,516 to 55,394 tok/s**. The gap
+to llama.cpp CUDA with Flash Attention changed from −1.63% to +1.83%.
+At 4096 tokens, prefill reached **51,947 tok/s**, up 3.59% over PR 28.
+All 645 fixed-input top-1 predictions matched PR 28. Decode decreased
+by 0.09–0.21%, within the ±0.25% target.
+
+Black measured Tensor Engine at `3fdd195` on the RTX 4070 Ti SUPER
+with Granite Q8_0, Q8_1 activations, F32 KV and a 6144 MiB budget.
+The [PR 29 sweep](../performance/history/granite-pr29.json.gz) reuses
+both llama.cpp controls from [PR 28](../performance/history/granite-pr28.json.gz).
+Each rate is the median of five passes after one warmup. Each pass
+includes 128 fixed decode inputs. The last column compares PR 29
+with llama.cpp FA on. These results apply to this repeated token fixture.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR 28 | PR 29 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 26,119.38 | 25,843.90 | -1.05% | 18,490.71 | 18,792.73 | +37.52% |
+| 512 | 51,383.51 | 51,113.79 | -0.52% | 37,736.87 | 46,509.82 | +9.90% |
+| 1024 | 57,140.32 | 58,467.88 | +2.32% | 30,896.55 | 56,950.15 | +2.67% |
+| 2048 | 53,516.10 | 55,393.97 | +3.51% | 24,369.32 | 54,400.72 | +1.83% |
+| 4096 | 50,145.88 | 51,947.42 | +3.59% | 13,969.28 | 44,922.89 | +15.64% |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR 28 | PR 29 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 746.72 | 745.14 | -0.21% | 615.64 | 596.42 | +24.93% |
+| 512 | 680.12 | 679.50 | -0.09% | 556.15 | 529.25 | +28.39% |
+| 1024 | 619.33 | 618.65 | -0.11% | 518.09 | 477.64 | +29.52% |
+| 2048 | 529.79 | 529.10 | -0.13% | 454.99 | 402.26 | +31.53% |
+| 4096 | 410.68 | 410.18 | -0.12% | 363.97 | 303.51 | +35.15% |
+
+### Choosing the prefill path
+
+The initial asynchronous version at `681c7f2` used L1 bypass for all
+16-byte copies. It lost 20.74% at 128 and 5.86% at 512 against PR 28.
+The final version uses synchronous staging through 4096 assignments
+(512 tokens with eight selected experts) and permits L1 caching for
+the fused gate/up kernel above that threshold. The two shorter prompts
+still measured 1.05% and 0.52% below PR 28. Neither short run used
+the asynchronous kernel. The experiment does not isolate the cause
+of those smaller differences.
+
+The larger prompts use double buffering on SM80 and newer GPUs.
+Each block resolves route addresses once, then overlaps copies of
+the next 64 codes and scales with the current tile's INT8 products.
+The SM80 module also uses m16n8k32 instructions. The measured gains
+include these changes together. The SM75 synchronous and SM80
+asynchronous modules both passed the grouped reference test on SM89.
+Physical SM75 hardware was unavailable.
+
+### Nsight comparison with PR 28
+
+The [Systems timeline](../performance/history/granite-pr29/timeline.csv.gz)
+covers one 4096-token prefill, with 412 kernels in each run. The first
+two rows span 23 grouped layers. Expert total includes route preparation
+and the last layer's single-token products.
+
+| Component | PR 28 ms | PR 29 ms | Saved ms |
+| --- | ---: | ---: | ---: |
+| Gate, up, SwiGLU and packing | 20.625 | 17.881 | 2.744 |
+| Down | 11.824 | 11.148 | 0.676 |
+| **Expert total** | **32.727** | **29.303** | **3.424** |
+| Attention | 14.830 | 14.788 | 0.042 |
+| Dense projections | 5.793 | 5.722 | 0.071 |
+| **Prefill wall time** | **82.212** | **78.579** | **3.633** |
+
+[Compute counters](../performance/history/granite-pr29/counters.csv.gz)
+sample the first launch per configuration with cache flushing. Stalls
+use warp cycles per issued instruction.
+
+| Operation | Registers/thread | Blocks/SM limit | Occupancy % | Tensor activity % | L2 hit % | Long scoreboard | Barrier | MIO throttle |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PR 28 Gate/Up | 95 | 2 | 32.45 | 21.70 | 96.41 | 1.46 | 1.06 | 0.99 |
+| PR 29 Gate/Up | 79 | 3 | 47.44 | 25.46 | 96.96 | 0.25 | 1.64 | 2.99 |
+| PR 28 Down | 82 | 2 | 32.71 | 19.08 | 90.27 | 3.87 | 1.95 | 0.85 |
+| PR 29 Down | 80 | 3 | 48.37 | 20.55 | 92.81 | 3.21 | 2.76 | 5.39 |
+
+The SM89 device provides 100 KiB of shared memory per SM and reserves
+1 KiB per block. Both 15 KiB stages fit in a 30 KiB block. Register
+and shared memory limits each permit three 256-thread blocks per SM.
+The samples show zero local and shared spills. The largest measured
+stall category moved to MIO throttle in both kernels. Without cache
+flushing, the same category leads at 3.07 and 5.43 cycles respectively.
+The counters alone cannot identify a specific bank conflict.
+
+### Inspect and reproduce
+
+The [metadata](../performance/history/granite-pr29/metadata.json) records
+the raw archive on black and its checksum. Compare the portable exports
+without a GPU.
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/prompt_sweep.py --show "$history/granite-pr29.json.gz"
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr29" \
+    --baseline "$history/granite-pr28" --counters all
+```
+
+For a new capture use the PR 27 procedure at the PR 29 revision with
+`--reuse-llama "$history/granite-pr28.json.gz"` and
+`BASELINE="$history/granite-pr28"`.

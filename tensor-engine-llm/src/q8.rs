@@ -4,6 +4,8 @@ use crate::weights::Model;
 use std::io::Read;
 use tensor_engine_core::ErrorCode;
 
+const EXPERT_SM80: &str = include_str!(concat!(env!("OUT_DIR"), "/expert_sm80.ptx"));
+
 /// A packed host model. Floating-point routers and normalization weights
 /// retain their original precision.
 pub struct GraniteQ8 {
@@ -17,10 +19,27 @@ pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
     pub dense: DenseKernels,
-    pub glu: CudaFunction,
-    pub down: CudaFunction,
+    pub experts: ExpertProducts,
+    pub pipelined: Option<ExpertProducts>,
     pub qkv: CudaFunction,
     pub routes: CudaFunction,
+}
+
+pub(super) struct ExpertProducts {
+    pub glu: CudaFunction,
+    pub down: CudaFunction,
+}
+
+impl ActivationKernels {
+    pub(super) fn expert_products(&self, routes: u32) -> &ExpertProducts {
+        // Small batches cannot amortize the initial async copy and barrier.
+        if routes > 4096
+            && let Some(products) = &self.pipelined
+        {
+            return products;
+        }
+        &self.experts
+    }
 }
 
 pub(super) struct Q8Ops {
@@ -153,12 +172,28 @@ impl GraniteQ8 {
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
             quantize: if q81 {
+                // Keep dense, decode and routing on the existing PTX.
+                let pipelined = if stream.context().compute_capability().map_err(error)?.0 >= 8 {
+                    let experts = stream
+                        .context()
+                        .load_module(cudarc::nvrtc::Ptx::from_src(EXPERT_SM80))
+                        .map_err(error)?;
+                    Some(ExpertProducts {
+                        glu: experts.load_function("q81_expert_glu").map_err(error)?,
+                        down: experts.load_function("q81_expert_down").map_err(error)?,
+                    })
+                } else {
+                    None
+                };
                 Some(ActivationKernels {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
                     dense: DenseKernels::load(&kernel)?,
-                    glu: kernel("q81_expert_glu")?,
-                    down: kernel("q81_expert_down")?,
+                    experts: ExpertProducts {
+                        glu: kernel("q81_expert_glu")?,
+                        down: kernel("q81_expert_down")?,
+                    },
+                    pipelined,
                     qkv: kernel("q81_qkv")?,
                     routes: kernel("q81_routes")?,
                 })
@@ -386,9 +421,22 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
 
+    let mut products = vec![(false, module.clone()), (true, module.clone())];
+    if stream.context().compute_capability().unwrap().0 >= 8 {
+        products.push((
+            true,
+            stream
+                .context()
+                .load_module(cudarc::nvrtc::Ptx::from_src(EXPERT_SM80))
+                .unwrap(),
+        ));
+    }
+
     for (pairs, k, n) in [
         (1026usize, 128usize, 128usize),
         (70, 64, 64),
+        (130, 192, 192),
+        (386, 320, 64),
         (70, 512, 192),
         (70, 1024, 128),
         (8194, 64, 64),
@@ -420,8 +468,8 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
             packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
         }
         let bank = stream.clone_htod(&packed).unwrap();
-        for integer in [false, true] {
-            let product = module
+        for &(integer, ref experts_module) in &products {
+            let product = experts_module
                 .load_function(if integer {
                     "q81_expert_down"
                 } else {
@@ -496,7 +544,7 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
                         *sign ^= 0x80;
                     }
                     let up = stream.clone_htod(&negative).unwrap();
-                    let fused = module.load_function("q81_expert_glu").unwrap();
+                    let fused = experts_module.load_function("q81_expert_glu").unwrap();
                     let mut actual = stream.alloc_zeros::<u8>(pairs * n / 32 * 36).unwrap();
                     let mut call = stream.launch_builder(&fused);
                     call.arg(&x)

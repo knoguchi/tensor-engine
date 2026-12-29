@@ -203,3 +203,22 @@ class ProfileTest(unittest.TestCase):
         for r in rows:
             self.assertEqual(int(r["launch__shared_mem_per_block_static"]), 27648)
             self.assertGreater(float(r["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"]), 0)
+
+    def test_pipelined_experts(self):
+        profile = PROFILE.parent / "granite-pr29"
+        data = steps(profile)
+        self.assertEqual(set(data), {("engine", 0)})
+        self.assertEqual(data["engine", 0]["calls"], 412)
+        names = {"q81_expert_glu", "q81_expert_down"}
+        with gzip.open(profile / "timeline.csv.gz", "rt") as f:
+            rows = [r for r in csv.DictReader(f) if r["kernel"] in names]
+        self.assertEqual({r["kernel"]: int(r["calls"]) for r in rows}, dict.fromkeys(names, 23))
+        self.assertEqual(sum(int(r["kernel_ns"]) for r in rows), data["engine", 0]["gemm"])
+        with gzip.open(profile / "counters.csv.gz", "rt") as f:
+            rows = [r for r in csv.DictReader(f) if r["Kernel Name"] in names]
+        self.assertEqual({(r["Kernel Name"], r["cache"]) for r in rows},
+                         {(name, cache) for name in names for cache in ("all", "none")})
+        for r in rows:
+            self.assertEqual(int(r["launch__shared_mem_per_block_static"]), 30720)
+            for limit in ("registers", "shared_mem", "warps"):
+                self.assertGreaterEqual(int(r["launch__occupancy_limit_" + limit]), 2)

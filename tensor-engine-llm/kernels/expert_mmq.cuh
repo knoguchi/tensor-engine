@@ -45,6 +45,72 @@ extern "C" __global__ void q81_routes(unsigned *ids, unsigned pairs) {
     }
 }
 
+#if __CUDA_ARCH__ >= 800
+// Resolve scattered route addresses once, before entering the pipeline.
+struct ExpertSources {
+    const signed char *x, *w[2], *scales;
+};
+
+template<bool fused>
+__device__ __forceinline__ ExpertSources expert_sources(
+    const Q81Tile &tile, const signed char *x, const signed char *w,
+    const signed char *up, unsigned divisor, unsigned k, unsigned n) {
+    const unsigned tid = threadIdx.y*32+threadIdx.x, src = tid/4, part = tid%4;
+    const size_t size = (size_t)(gridDim.y-128)*n*k;
+    const unsigned dst = src<tile.count ? tile.rows[src] : 0;
+    ExpertSources p = {};
+    p.x = x+(size_t)(dst/divisor)*(k/32*36)+part*16;
+    #pragma unroll
+    for (unsigned i=0; i<2; ++i) {
+        const unsigned j = fused ? blockIdx.x*64+i*32+src%32 : min(blockIdx.x*128+src+i*64,n-1);
+        const signed char *bank = fused && src>=32 ? up : w;
+        p.w[i] = bank+((size_t)tile.expert*n+j)*k+part*16;
+    }
+    if (tid<64) {
+        const unsigned row = tid<tile.count ? tile.rows[tid] : 0;
+        p.scales = x+(size_t)(row/divisor)*(k/32*36)+k;
+    } else if (tid<192) {
+        const unsigned j = tid-64;
+        const unsigned idx = fused ? blockIdx.x*64+j/64*32+j%32 : min(blockIdx.x*128+j,n-1);
+        const signed char *bank = fused && j%64>=32 ? up : w;
+        p.scales = bank+size+((size_t)tile.expert*n+idx)*(k/16);
+    }
+    return p;
+}
+
+// The code rows are 16-byte aligned. A Q8_1 row with K=64 mod 128
+// has only 8-byte alignment, so issue two smaller copies in that case.
+template<int bytes, bool cache_l1 = true>
+__device__ __forceinline__ void stage_copy(unsigned *dst, const signed char *src) {
+    const unsigned addr = __cvta_generic_to_shared(dst);
+    if (!cache_l1)
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+    else
+        asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" :: "r"(addr), "l"(src), "n"(bytes) : "memory");
+}
+
+// Gate/up reuses token rows across selected experts. Down reads a
+// separate row for every route, so bypass L1 on its full code loads.
+template<bool fused>
+__device__ __forceinline__ void stage_expert(
+    unsigned data[][20], const ExpertSources &p, unsigned k, unsigned base) {
+    const unsigned tid = threadIdx.y*32+threadIdx.x, src = tid/4, part = tid%4;
+    if (k%128 == 0)
+        stage_copy<16,fused>(&data[src][part*4],p.x+base);
+    else {
+        stage_copy<8>(&data[src][part*4],p.x+base);
+        stage_copy<8>(&data[src][part*4+2],p.x+base+8);
+    }
+    stage_copy<16,fused>(&data[64+src][part*4],p.w[0]+base);
+    stage_copy<16,fused>(&data[128+src][part*4],p.w[1]+base);
+    if (tid<64)
+        stage_copy<8>(&data[tid][16],p.scales+base/8);
+    else if (tid<192)
+        stage_copy<4>(&data[tid][16],p.scales+base/16);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+#endif
+
 // Eight warps share a 64 x 128 product. A warp accumulates 16 rows by
 // 64 columns. In the fused path its two halves hold gate and up.
 template<bool fused>
@@ -54,19 +120,37 @@ __device__ __forceinline__ void expert_mmq(
     const Q81Tile &tile = reinterpret_cast<const Q81Tile *>(ids+pairs)[blockIdx.z*gridDim.y+blockIdx.y];
     const unsigned count = tile.count;
     if (!count) return;
-    const unsigned warp = threadIdx.y, lane = threadIdx.x, tid = warp*32+lane;
+    const unsigned warp = threadIdx.y, lane = threadIdx.x;
     const unsigned r = warp/2*16, col = (blockIdx.x*2+warp%2)*(fused ? 32 : 64);
     const unsigned group = lane/4, pair = lane%4*2;
-    const size_t size = (size_t)(gridDim.y-128)*n*k;
-    // 64 signed bytes and two packed half scales. An odd stride spreads
-    // consecutive rows over shared memory banks.
-    __shared__ __align__(16) unsigned data[192][17];
     float sum[8][2][2] = {};
+#if __CUDA_ARCH__ >= 800
+    // Each stage holds 64 activation and 128 weight rows. Padding keeps
+    // 16-byte code copies aligned and leaves Q8_1 scale/sum pairs intact.
+    constexpr bool async_copy = true;
+    __shared__ __align__(16) unsigned stages[2][192][20];
+    const auto sources = expert_sources<fused>(tile,x,w,up,divisor,k,n);
+    stage_expert<fused>(stages[0],sources,k,0);
+#else
+    constexpr bool async_copy = false;
+    __shared__ __align__(16) unsigned stages[1][192][17];
+    const unsigned tid = warp*32+lane;
+    const size_t size = (size_t)(gridDim.y-128)*n*k;
     const unsigned src = tid/4;
     const unsigned dst = src < count ? tile.rows[src] : 0;
     const signed char *input = x+(size_t)(dst/divisor)*(k/32*36);
     const unsigned c = blockIdx.x*128+src;
+#endif
     for (unsigned base=0; base<k; base+=64) {
+        const unsigned current = async_copy ? (base/64)%2 : 0;
+        auto data = stages[current];
+#if __CUDA_ARCH__ >= 800
+        // Each thread waits for its own copies. The block barrier also
+        // protects readers of the stage that will be reused next.
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (base+64 < k) stage_expert<fused>(stages[current^1],sources,k,base+64);
+#else
         const unsigned part = tid%4;
         const signed char *chunk = input+base+part*16;
         uint4 a;
@@ -104,6 +188,7 @@ __device__ __forceinline__ void expert_mmq(
             p[0]=v.x; p[1]=v.y; p[2]=v.z; p[3]=v.w;
         }
         __syncthreads();
+#endif
         if (r<count && col<n) {
             #pragma unroll
             for (unsigned t=0; t<2; ++t) {
@@ -112,7 +197,7 @@ __device__ __forceinline__ void expert_mmq(
                 #pragma unroll
                 for (unsigned i=0; i<2; ++i) {
                     const unsigned *p = data[r+group+8*i];
-                    sa[i] = __half2float(__ushort_as_half(p[16]>>(16*t)));
+                    sa[i] = __half2float(__ushort_as_half(async_copy ? p[16+t] : p[16]>>(16*t)));
                     ax[i][0] = p[t*8+lane%4];
                     ax[i][1] = p[t*8+lane%4+4];
                 }
@@ -121,6 +206,14 @@ __device__ __forceinline__ void expert_mmq(
                     const unsigned bank = 64+warp%2*64+j*8;
                     const unsigned *p = data[bank+group];
                     int dot[2][2] = {};
+#if __CUDA_ARCH__ >= 800
+                    const unsigned *bp = p+t*8+lane%4;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(dot[0][0]), "+r"(dot[0][1]), "+r"(dot[1][0]), "+r"(dot[1][1])
+                        : "r"(ax[0][0]), "r"(ax[1][0]), "r"(ax[0][1]), "r"(ax[1][1]),
+                          "r"(bp[0]), "r"(bp[4]));
+#else
                     #pragma unroll
                     for (unsigned z=0; z<2; ++z) {
                         const unsigned bx = p[t*8+lane%4+z*4];
@@ -130,6 +223,7 @@ __device__ __forceinline__ void expert_mmq(
                                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
                                 : "+r"(dot[i][0]), "+r"(dot[i][1]) : "r"(ax[i][z]), "r"(bx));
                     }
+#endif
                     #pragma unroll
                     for (unsigned u=0; u<2; ++u) {
                         const float sb = __half2float(__ushort_as_half(data[bank+pair+u][16]>>(16*t)));
@@ -140,13 +234,14 @@ __device__ __forceinline__ void expert_mmq(
                 }
             }
         }
-        __syncthreads();
+        if (!async_copy) __syncthreads();
     }
+    if (async_copy && fused) __syncthreads();
     if (r>=count || col>=n) return;
     if (fused) {
         // Reuse each warp's share of the tile to transpose 8 x 32 values
         // into complete quantization blocks.
-        float *tmp = reinterpret_cast<float *>(data)+warp*256;
+        float *tmp = reinterpret_cast<float *>(stages)+warp*256;
         #pragma unroll
         for (unsigned i=0; i<2; ++i) {
             #pragma unroll
@@ -177,7 +272,7 @@ __device__ __forceinline__ void expert_mmq(
 extern "C" __global__ void q81_expert_glu(const signed char *x, const signed char *gate,
     const signed char *up, const unsigned *ids, signed char *out,
     unsigned pairs, unsigned divisor, unsigned k, unsigned n) {
-    expert_mmq<true>(x,gate,up,ids,out,pairs,divisor,k,n);
+        expert_mmq<true>(x,gate,up,ids,out,pairs,divisor,k,n);
 }
 
 extern "C" __global__ void q81_expert_down(const signed char *x, const signed char *w,
