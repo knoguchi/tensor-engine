@@ -569,6 +569,35 @@ impl<D: Backend> Decoder<'_, D> {
                         &e,
                         &h
                     );
+                    if q.fused_down {
+                        // Fuse the weighted route sum into Down. Each row of
+                        // down now accumulates all choices for a single token.
+                        self.stream.memset_zeros(&mut *down)?;
+                        launch!(
+                            *q.grouped.weighted_sum(routes),
+                            layout.tiles(e),
+                            &*hidden,
+                            w("ffn_down_exps"),
+                            &*ids,
+                            &mut *down,
+                            &routes,
+                            &1u32,
+                            &h,
+                            &e,
+                            &used,
+                            &*shares
+                        );
+                        launch!(
+                            f.residual,
+                            flat(count),
+                            &residual,
+                            &*down,
+                            &mut *x,
+                            &count,
+                            &scale
+                        );
+                        continue;
+                    }
                     launch!(
                         *q.grouped.product(routes),
                         layout.tiles(e),

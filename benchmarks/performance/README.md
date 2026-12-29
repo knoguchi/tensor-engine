@@ -404,6 +404,87 @@ python3 -B benchmarks/performance/grouped_chain.py "$d" \
 
 Omit `--trace` to compare an existing directory containing `copies.csv`.
 
+## Fused grouped chain sums
+
+[PR #63](history/grouped-pr63/metadata.json) on black uses the same
+eight selections as [PR #62](history/grouped-pr62/chain.csv).
+Times are medians of five unprofiled runs after one warmup. The
+[full measurements](history/grouped-pr63/chain.csv) include the final
+copy and ID status. Both implementations download 8 MiB plus four
+bytes at 4096 rows. PR #63 releases each intermediate after packing
+and accumulates the final GEMM directly into the reduced output.
+
+The original PR #62 trace lacked allocation events. We kept its saved
+wall times and profiled the original executable separately for memory.
+Peaks are maximum live bytes in the CUDA stream pool during each
+measured call, including both resident banks, input, IDs, status and
+workspace. Driver allocations, pool reserves and initial weight packing
+are excluded. See the [ordered](history/grouped-pr63/peak62.csv) and
+[fused](history/grouped-pr63/peak63.csv) samples.
+
+| Rows | Stages | #62 ms | #63 ms | Time change | #62 peak MiB | #63 peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.112 | 0.118 | +5.64% | 41.42 | 39.38 |
+| 128 | 4 | 0.182 | 0.196 | +8.03% | 41.42 | 39.38 |
+| 128 | 8 | 0.331 | 0.356 | +7.30% | 41.42 | 39.38 |
+| 512 | 2 | 0.813 | 0.867 | +6.67% | 63.57 | 55.52 |
+| 512 | 4 | 1.031 | 1.108 | +7.52% | 63.57 | 55.52 |
+| 512 | 8 | 1.468 | 1.576 | +7.37% | 63.57 | 55.52 |
+| 1024 | 2 | 1.414 | 0.951 | -32.74% | 93.10 | 77.03 |
+| 1024 | 4 | 1.747 | 1.309 | -25.06% | 93.10 | 77.03 |
+| 1024 | 8 | 2.391 | 2.011 | -15.89% | 93.10 | 77.03 |
+| 2048 | 2 | 2.778 | 2.391 | -13.93% | 152.21 | 120.06 |
+| 2048 | 4 | 3.974 | 2.496 | -37.20% | 152.21 | 120.06 |
+| 2048 | 8 | 4.699 | 3.841 | -18.25% | 152.21 | 120.06 |
+| 4096 | 2 | 5.295 | 4.334 | -18.15% | 270.41 | 206.13 |
+| 4096 | 4 | 7.713 | 4.469 | -42.06% | 270.41 | 206.13 |
+| 4096 | 8 | 10.267 | 7.168 | -30.19% | 270.41 | 206.13 |
+
+Peak usage fell in every case. The 4096-row peak now occurs while
+packing the 128 MiB preceding output. The final 64 MiB expanded tensor
+is gone. Small cases (128 and 512 rows) took 5.6–8.1% longer, so
+fusion is a memory and latency tradeoff. The [correctness run](history/grouped-pr63/verify.log)
+found a maximum absolute difference of 0.00001526 against ordered CPU
+sums. F32 atomic addition order may vary.
+
+[Nsight Compute counters](history/grouped-pr63/traffic.csv) for the last
+product and sum at 4096 rows and eight stages show 164.30 MiB of DRAM
+reads plus writes across the two original kernels and 62.86 MiB for
+the fused kernel. L2 sectors went from 22,442,383 to 21,941,535.
+These isolated kernel counters exclude the fused accumulator memset
+and use profiler cache control. They are not whole-pipeline traffic.
+
+To reproduce, run the following in each revision on Linux with CUDA.
+Set `tag` to 62 or 63 and use an absolute output directory `d` shared
+between the checkouts. Use the saved PR #62 times for comparison.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-memory-usage=true \
+  --export=sqlite -o "$d/mem$tag" "$p" --sum
+skip=508
+count=2
+if [ "$tag" = 63 ]; then
+  skip=419
+  count=1
+  "$p" --check-sum
+  "$p" --sum > "$d/chain.csv"
+fi
+ncu --kernel-name 'regex:^(q81_grouped|q81_grouped_sum|reduce_sum)$' \
+  --launch-skip "$skip" --launch-count "$count" \
+  --metrics dram__bytes_read.sum,dram__bytes_write.sum,lts__t_sectors.sum \
+  -o "$d/traffic$tag" "$p" --sum
+```
+
+Run the comparison from PR #63. Omit `--traces` to read saved CSVs.
+
+```sh
+python3 -B benchmarks/performance/grouped_fusion.py "$d" \
+  --baseline benchmarks/performance/history/grouped-pr62 \
+  --traces "$d/mem62.sqlite" "$d/mem63.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

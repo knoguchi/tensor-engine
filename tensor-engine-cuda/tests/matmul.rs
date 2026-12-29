@@ -1016,10 +1016,19 @@ fn grouped_q81_chain_sum_reduces_all_descendants() {
         gpu.graph_stream().clone_dtoh(single.values()).unwrap(),
         gpu.graph_stream().clone_dtoh(plain.values()).unwrap()
     );
+    let ordered = gpu
+        .enqueue_grouped_q81_chain_sum_ordered(&x, &[(&bank, &a), (&bank, &b)])
+        .unwrap();
+    gpu.finish().unwrap();
+    let exact = gpu.graph_stream().clone_dtoh(ordered.values()).unwrap();
     let result = gpu.graph_stream().clone_dtoh(sum.values()).unwrap();
     assert_eq!(result.len(), 3 * 64);
     for (i, &v) in result.iter().enumerate() {
         let base = i / 64 * 4 * 64 + i % 64;
-        assert_eq!(v, (0..4).map(|j| z[base + j * 64]).sum::<f32>());
+        let terms = std::array::from_fn::<_, 4, _>(|j| z[base + j * 64]);
+        assert_eq!(exact[i], terms.iter().sum::<f32>());
+        assert!(
+            (v - exact[i]).abs() <= 4. * f32::EPSILON * terms.iter().map(|x| x.abs()).sum::<f32>()
+        );
     }
 }

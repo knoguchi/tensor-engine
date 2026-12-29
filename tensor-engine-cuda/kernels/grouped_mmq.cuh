@@ -94,10 +94,10 @@ __device__ __forceinline__ void stage_group(
 
 // Eight warps share a 64 x 128 product. A warp accumulates 16 rows by
 // 64 columns. Paired products use a separate bank for the second half.
-template<class Output>
+template<class Output, class Destination>
 __device__ __forceinline__ void grouped_mmq(
     const signed char *x, const signed char *w, const signed char *second,
-    const unsigned *ids, void *out, unsigned pairs, unsigned divisor, unsigned k, unsigned n) {
+    const unsigned *ids, Destination out, unsigned pairs, unsigned divisor, unsigned k, unsigned n) {
     constexpr bool paired = Output::paired;
     unsigned index = blockIdx.z*gridDim.y+blockIdx.y;
 #if __CUDA_ARCH__ >= 800

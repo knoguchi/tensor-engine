@@ -2239,3 +2239,36 @@ All 645 top-1 predictions matched PR #57. Prefill rose by 0.13–1.31%
 and decode stayed within ±0.22%. Small differences between runs may
 reflect timing variation. The [standalone results](../performance/README.md#grouped-q8-products)
 compare grouped and selected products outside Granite.
+
+## PR #63 weighted Down fusion
+
+[PR #63](../performance/history/granite-pr63.json.gz) at `bc15ebb`
+measured the optional weighted Down kernel on black. The last stored
+Granite baseline was [PR #58](../performance/history/granite-pr58.json.gz).
+The same Q8_0 model, Q8_1 activations, F32 KV, 6144 MiB budget and
+RTX 4070 Ti SUPER were used. Both llama.cpp controls were reused.
+Rates are medians in tokens per second for five fixed-token runs
+after warmup. Each has 128 decode steps. The table compares all five
+sets of 129 predictions with the saved ordered predictions. The final
+column counts positions that varied between repetitions.
+
+| Prompt | #58 prefill | #63 prefill | Change | #58 decode | #63 decode | Change | Matches | Variable positions |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 26,082.71 | 26,475.04 | +1.50% | 746.58 | 746.48 | -0.01% | 634/645 | 3 |
+| 512 | 51,400.67 | 50,388.53 | -1.97% | 680.66 | 680.12 | -0.08% | 635/645 | 5 |
+| 1024 | 63,880.67 | 62,442.44 | -2.25% | 619.84 | 619.45 | -0.06% | 645/645 | 0 |
+| 2048 | 60,553.09 | 62,604.20 | +3.39% | 529.44 | 530.12 | +0.13% | 645/645 | 0 |
+| 4096 | 56,223.50 | 58,217.09 | +3.55% | 410.94 | 410.91 | -0.01% | 645/645 | 0 |
+
+Long prompts benefited in this sweep. At 512 and 1024 tokens prefill
+slowed down. Decode stayed within 0.13%. The benchmark replays fixed
+tokens so prediction changes do not change subsequent inputs. The
+ordinary sweep still rejects variation between runs. Atomic Down
+is opt-in because the accumulation order can change top-1 predictions.
+
+```sh
+python3 -B benchmarks/granite/prompt_sweep.py --fused-down \
+  --model "$M" --llama-build "$B" \
+  --reuse-llama benchmarks/performance/history/granite-pr58.json.gz \
+  --output fused-down.json.gz
+```

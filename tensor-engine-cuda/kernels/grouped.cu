@@ -74,3 +74,42 @@ extern "C" __global__ void q81_grouped(const signed char *x, const signed char *
     const unsigned *ids, float *out, unsigned pairs, unsigned divisor, unsigned k, unsigned n) {
     grouped_mmq<MatrixOutput>(x,w,nullptr,ids,out,pairs,divisor,k,n);
 }
+
+// Independent matrix tiles can contribute to the same original row.
+// Scatter directly to a zeroed accumulator, including repeated selections.
+struct SumOutput {
+    static constexpr bool paired = false;
+    float *values;
+    unsigned selections;
+    const float *weights;
+
+    __device__ static __forceinline__ void store(const Q81Tile &tile, unsigned r,
+        unsigned col, unsigned n, const float (&sum)[8][2][2], float *, SumOutput out) {
+        const unsigned lane = threadIdx.x;
+        #pragma unroll
+        for (unsigned i=0; i<2; ++i) {
+            const unsigned slot = r+lane/4+i*8;
+            if (slot >= tile.count) continue;
+            const unsigned route = tile.rows[slot];
+            const float scale = out.weights ? out.weights[route] : 1.f;
+            float *p = out.values+(size_t)(route/out.selections)*n+col+lane%4*2;
+            #pragma unroll
+            for (unsigned j=0; j<8; ++j) {
+                atomicAdd(p+j*8, sum[j][i][0]*scale);
+                atomicAdd(p+j*8+1, sum[j][i][1]*scale);
+            }
+        }
+    }
+};
+
+extern "C" __global__ void q81_grouped_sum(const signed char *x, const signed char *w,
+    const unsigned *ids, float *out, unsigned pairs, unsigned divisor, unsigned k, unsigned n,
+    unsigned selections) {
+    grouped_mmq<SumOutput>(x,w,nullptr,ids,SumOutput{out,selections,nullptr},pairs,divisor,k,n);
+}
+
+extern "C" __global__ void q81_grouped_weighted_sum(const signed char *x, const signed char *w,
+    const unsigned *ids, float *out, unsigned pairs, unsigned divisor, unsigned k, unsigned n,
+    unsigned selections, const float *weights) {
+    grouped_mmq<SumOutput>(x,w,nullptr,ids,SumOutput{out,selections,weights},pairs,divisor,k,n);
+}

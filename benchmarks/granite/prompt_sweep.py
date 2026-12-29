@@ -76,7 +76,22 @@ def validate_controls(previous, meta):
                 raise ValueError(f"incomplete or mislabeled control: {prompt} {mode}")
 
 
-def measure(model, build, work, previous):
+def fused_sample(prompt, output):
+    # Preserve the standard deterministic check for ordinary sweeps. Validate
+    # each fixed-token pass separately and retain every prediction for atomics.
+    lines = output.splitlines()
+    width = DECODE + 1
+    if len(lines) != width * REPEATS:
+        raise ValueError("incomplete fused benchmark")
+    runs = [engine_results("\n".join(lines[i:i + width]), [BUDGET], prompt, DECODE, 1,
+                           cuda_only=True)[f"gpu-{BUDGET}MiB"]
+            for i in range(0, len(lines), width)]
+    from statistics import median
+    return dict(runs=runs, **{key: median(r[key] for r in runs)
+                              for key in ("prefill_tok_s", "decode_tok_s")})
+
+
+def measure(model, build, work, previous, fused_down=False):
     source = Path(next(line.split("=", 1)[1] for line in (build / "CMakeCache.txt").read_text().splitlines()
                        if line.startswith("CMAKE_HOME_DIRECTORY:")))
     meta = dict(model=model.name, sha256=digest(model), tokens=tokens(max(LENGTHS)),
@@ -88,6 +103,8 @@ def measure(model, build, work, previous):
                 driver_sha256=digest(HERE / "llama.cpp"),
                 gpu=capture("nvidia-smi", "--query-gpu=name,memory.total,driver_version",
                             "--format=csv,noheader"))
+    if fused_down:
+        meta["fused_down"] = True
     if previous is not None:
         validate_controls(previous, meta)
     else:
@@ -104,12 +121,15 @@ def measure(model, build, work, previous):
     for prompt in LENGTHS:
         args = list(map(str, [REPEATS, prompt, *tokens(prompt)]))
         row = samples[str(prompt)] = {}
+        env = dict(os.environ, GRANITE_Q81="1", GRANITE_CUDA_ONLY="1", GRANITE_CUDA_MIB=str(BUDGET))
+        env.pop("GRANITE_FUSED_DOWN", None)
+        if fused_down:
+            env["GRANITE_FUSED_DOWN"] = "1"
         with (packed / "weights.bin").open("rb") as weights:
             output = subprocess.check_output(
                 [target / "release/examples/granite", "--benchmark", packed, *args],
-                stdin=weights, text=True, env=dict(os.environ, GRANITE_Q81="1",
-                                                  GRANITE_CUDA_ONLY="1", GRANITE_CUDA_MIB=str(BUDGET)))
-        row["engine"] = parse_sample(prompt, "engine", output, "")
+                stdin=weights, text=True, env=env)
+        row["engine"] = fused_sample(prompt, output) if fused_down else parse_sample(prompt, "engine", output, "")
         for mode in ("native", "flash"):
             if previous is not None:
                 row[mode] = previous["samples"][str(prompt)][mode].copy()
@@ -125,6 +145,7 @@ def measure(model, build, work, previous):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fused-down", action="store_true")
     parser.add_argument("--show", type=Path)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--llama-build", type=Path)
@@ -139,6 +160,6 @@ if __name__ == "__main__":
         os.environ.update(OMP_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1")
         with tempfile.TemporaryDirectory() as tmp:
             report = measure(args.model.resolve(), args.llama_build.resolve(), Path(tmp),
-                             read(args.reuse_llama) if args.reuse_llama else None)
+                             read(args.reuse_llama) if args.reuse_llama else None, args.fused_down)
         save(args.output, report)
         display(report)
