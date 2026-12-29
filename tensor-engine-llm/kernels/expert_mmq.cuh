@@ -45,6 +45,7 @@ extern "C" __global__ void q81_routes(unsigned *ids, unsigned pairs) {
     }
 }
 
+#if __CUDA_ARCH__ >= 800
 // Resolve scattered route addresses once, before entering the pipeline.
 struct ExpertSources {
     const signed char *x, *w[2], *scales;
@@ -77,60 +78,36 @@ __device__ __forceinline__ ExpertSources expert_sources(
     return p;
 }
 
-#if __CUDA_ARCH__ >= 800
 // The code rows are 16-byte aligned. A Q8_1 row with K=64 mod 128
 // has only 8-byte alignment, so issue two smaller copies in that case.
-template<int bytes>
+template<int bytes, bool cache_l1 = true>
 __device__ __forceinline__ void stage_copy(unsigned *dst, const signed char *src) {
     const unsigned addr = __cvta_generic_to_shared(dst);
-    if (bytes == 16)
+    if (!cache_l1)
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
     else
         asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" :: "r"(addr), "l"(src), "n"(bytes) : "memory");
 }
 
+// Gate/up reuses token rows across selected experts. Down reads a
+// separate row for every route, so bypass L1 on its full code loads.
+template<bool fused>
 __device__ __forceinline__ void stage_expert(
     unsigned data[][20], const ExpertSources &p, unsigned k, unsigned base) {
     const unsigned tid = threadIdx.y*32+threadIdx.x, src = tid/4, part = tid%4;
     if (k%128 == 0)
-        stage_copy<16>(&data[src][part*4],p.x+base);
+        stage_copy<16,fused>(&data[src][part*4],p.x+base);
     else {
         stage_copy<8>(&data[src][part*4],p.x+base);
         stage_copy<8>(&data[src][part*4+2],p.x+base+8);
     }
-    stage_copy<16>(&data[64+src][part*4],p.w[0]+base);
-    stage_copy<16>(&data[128+src][part*4],p.w[1]+base);
+    stage_copy<16,fused>(&data[64+src][part*4],p.w[0]+base);
+    stage_copy<16,fused>(&data[128+src][part*4],p.w[1]+base);
     if (tid<64)
         stage_copy<8>(&data[tid][16],p.scales+base/8);
     else if (tid<192)
         stage_copy<4>(&data[tid][16],p.scales+base/16);
     asm volatile("cp.async.commit_group;" ::: "memory");
-}
-#else
-// Turing uses the original single-buffer layout and synchronous stores.
-__device__ __forceinline__ void stage_expert(
-    unsigned data[][17], const ExpertSources &p, unsigned k, unsigned base) {
-    const unsigned tid = threadIdx.y*32+threadIdx.x, src = tid/4, part = tid%4;
-    const signed char *chunk = p.x+base;
-    uint4 a;
-    if (k%128 == 0) {
-        a = *reinterpret_cast<const uint4 *>(chunk);
-    } else {
-        const uint2 *v = reinterpret_cast<const uint2 *>(chunk);
-        a = make_uint4(v[0].x,v[0].y,v[1].x,v[1].y);
-    }
-    if (tid<64) {
-        const uint2 s = *reinterpret_cast<const uint2 *>(p.scales+base/8);
-        data[tid][16] = (s.x&65535u) | (s.y<<16);
-    } else if (tid<192) {
-        data[tid][16] = *reinterpret_cast<const unsigned *>(p.scales+base/16);
-    }
-    #pragma unroll
-    for (unsigned i=0; i<3; ++i) {
-        unsigned *dest = &data[src+i*64][part*4];
-        const uint4 v = i == 0 ? a : *reinterpret_cast<const uint4 *>(p.w[i-1]+base);
-        dest[0]=v.x; dest[1]=v.y; dest[2]=v.z; dest[3]=v.w;
-    }
 }
 #endif
 
@@ -146,17 +123,23 @@ __device__ __forceinline__ void expert_mmq(
     const unsigned warp = threadIdx.y, lane = threadIdx.x;
     const unsigned r = warp/2*16, col = (blockIdx.x*2+warp%2)*(fused ? 32 : 64);
     const unsigned group = lane/4, pair = lane%4*2;
-    const auto sources = expert_sources<fused>(tile,x,w,up,divisor,k,n);
     float sum[8][2][2] = {};
 #if __CUDA_ARCH__ >= 800
     // Each stage holds 64 activation and 128 weight rows. Padding keeps
     // 16-byte code copies aligned and leaves Q8_1 scale/sum pairs intact.
     constexpr bool async_copy = true;
     __shared__ __align__(16) unsigned stages[2][192][20];
-    stage_expert(stages[0],sources,k,0);
+    const auto sources = expert_sources<fused>(tile,x,w,up,divisor,k,n);
+    stage_expert<fused>(stages[0],sources,k,0);
 #else
     constexpr bool async_copy = false;
     __shared__ __align__(16) unsigned stages[1][192][17];
+    const unsigned tid = warp*32+lane;
+    const size_t size = (size_t)(gridDim.y-128)*n*k;
+    const unsigned src = tid/4;
+    const unsigned dst = src < count ? tile.rows[src] : 0;
+    const signed char *input = x+(size_t)(dst/divisor)*(k/32*36);
+    const unsigned c = blockIdx.x*128+src;
 #endif
     for (unsigned base=0; base<k; base+=64) {
         const unsigned current = async_copy ? (base/64)%2 : 0;
@@ -166,9 +149,44 @@ __device__ __forceinline__ void expert_mmq(
         // protects readers of the stage that will be reused next.
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (base+64 < k) stage_expert(stages[current^1],sources,k,base+64);
+        if (base+64 < k) stage_expert<fused>(stages[current^1],sources,k,base+64);
 #else
-        stage_expert(data,sources,k,base);
+        const unsigned part = tid%4;
+        const signed char *chunk = input+base+part*16;
+        uint4 a;
+        if (k%128 == 0) {
+            a = *reinterpret_cast<const uint4 *>(chunk);
+        } else {
+            // A 64-wide Q8_1 row has a 72-byte stride.
+            const uint2 *v = reinterpret_cast<const uint2 *>(chunk);
+            a = make_uint4(v[0].x,v[0].y,v[1].x,v[1].y);
+        }
+        uint4 b[2];
+        #pragma unroll
+        for (unsigned i=0; i<2; ++i) {
+            const unsigned j = fused ? blockIdx.x*64+i*32+src%32 : min(c+i*64,n-1);
+            const signed char *bank = fused && src>=32 ? up : w;
+            const size_t off = ((size_t)tile.expert*n+j)*k+base;
+            b[i] = *reinterpret_cast<const uint4 *>(bank+off+part*16);
+        }
+        if (tid<64) {
+            const unsigned row = tid<count ? tile.rows[tid] : 0;
+            const signed char *p = x+(size_t)(row/divisor)*(k/32*36)+k+base/8;
+            const uint2 s = *reinterpret_cast<const uint2 *>(p);
+            data[tid][16] = (s.x&65535u) | (s.y<<16);
+        } else if (tid<192) {
+            const unsigned j = tid-64;
+            const unsigned idx = fused ? blockIdx.x*64+j/64*32+j%32 : min(blockIdx.x*128+j,n-1);
+            const signed char *bank = fused && j%64>=32 ? up : w;
+            const size_t off = ((size_t)tile.expert*n+idx)*k+base;
+            data[tid][16] = *reinterpret_cast<const unsigned *>(bank+size+off/16);
+        }
+        #pragma unroll
+        for (unsigned i=0; i<3; ++i) {
+            unsigned *p = &data[src+i*64][part*4];
+            const uint4 v = i == 0 ? a : b[i-1];
+            p[0]=v.x; p[1]=v.y; p[2]=v.z; p[3]=v.w;
+        }
         __syncthreads();
 #endif
         if (r<count && col<n) {

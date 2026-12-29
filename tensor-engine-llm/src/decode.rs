@@ -545,11 +545,12 @@ impl<D: Backend> Decoder<'_, D> {
                 let routes = rows * used;
                 if let Some(q) = quantized {
                     let chunks = routes.div_ceil(8192);
+                    let products = q.expert_products(routes);
                     launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
                     // The normalized input still occupies packed[0]. Write
                     // Q8_1 GLU blocks into hidden until Down consumes them.
                     launch!(
-                        q.glu,
+                        products.glu,
                         q8::expert_tiles(h * 2, experts, chunks),
                         ffn,
                         w("ffn_gate_exps"),
@@ -562,7 +563,7 @@ impl<D: Backend> Decoder<'_, D> {
                         &h
                     );
                     launch!(
-                        q.down,
+                        products.down,
                         q8::expert_tiles(e, experts, chunks),
                         &*hidden,
                         w("ffn_down_exps"),

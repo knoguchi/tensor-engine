@@ -19,10 +19,27 @@ pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
     pub dense: DenseKernels,
-    pub glu: CudaFunction,
-    pub down: CudaFunction,
+    pub experts: ExpertProducts,
+    pub pipelined: Option<ExpertProducts>,
     pub qkv: CudaFunction,
     pub routes: CudaFunction,
+}
+
+pub(super) struct ExpertProducts {
+    pub glu: CudaFunction,
+    pub down: CudaFunction,
+}
+
+impl ActivationKernels {
+    pub(super) fn expert_products(&self, routes: u32) -> &ExpertProducts {
+        // Small batches cannot amortize the initial async copy and barrier.
+        if routes > 4096
+            && let Some(products) = &self.pipelined
+        {
+            return products;
+        }
+        &self.experts
+    }
 }
 
 pub(super) struct Q8Ops {
@@ -156,20 +173,27 @@ impl GraniteQ8 {
         let ops = Q8Ops {
             quantize: if q81 {
                 // Keep dense, decode and routing on the existing PTX.
-                let experts = if stream.context().compute_capability().map_err(error)?.0 >= 8 {
-                    stream
+                let pipelined = if stream.context().compute_capability().map_err(error)?.0 >= 8 {
+                    let experts = stream
                         .context()
                         .load_module(cudarc::nvrtc::Ptx::from_src(EXPERT_SM80))
-                        .map_err(error)?
+                        .map_err(error)?;
+                    Some(ExpertProducts {
+                        glu: experts.load_function("q81_expert_glu").map_err(error)?,
+                        down: experts.load_function("q81_expert_down").map_err(error)?,
+                    })
                 } else {
-                    module.clone()
+                    None
                 };
                 Some(ActivationKernels {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
                     dense: DenseKernels::load(&kernel)?,
-                    glu: experts.load_function("q81_expert_glu").map_err(error)?,
-                    down: experts.load_function("q81_expert_down").map_err(error)?,
+                    experts: ExpertProducts {
+                        glu: kernel("q81_expert_glu")?,
+                        down: kernel("q81_expert_down")?,
+                    },
+                    pipelined,
                     qkv: kernel("q81_qkv")?,
                     routes: kernel("q81_routes")?,
                 })
