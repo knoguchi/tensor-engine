@@ -91,7 +91,7 @@ def fused_sample(prompt, output):
                               for key in ("prefill_tok_s", "decode_tok_s")})
 
 
-def measure(model, build, work, previous, fused_down=False):
+def measure(model, build, work, previous, fused_down=False, ordered_down=False):
     source = Path(next(line.split("=", 1)[1] for line in (build / "CMakeCache.txt").read_text().splitlines()
                        if line.startswith("CMAKE_HOME_DIRECTORY:")))
     meta = dict(model=model.name, sha256=digest(model), tokens=tokens(max(LENGTHS)),
@@ -105,6 +105,7 @@ def measure(model, build, work, previous, fused_down=False):
                             "--format=csv,noheader"))
     if fused_down:
         meta["fused_down"] = True
+    meta["down"] = "fused" if fused_down else "ordered" if ordered_down else "auto"
     if previous is not None:
         validate_controls(previous, meta)
     else:
@@ -123,13 +124,18 @@ def measure(model, build, work, previous, fused_down=False):
         row = samples[str(prompt)] = {}
         env = dict(os.environ, GRANITE_Q81="1", GRANITE_CUDA_ONLY="1", GRANITE_CUDA_MIB=str(BUDGET))
         env.pop("GRANITE_FUSED_DOWN", None)
+        env.pop("GRANITE_ORDERED_DOWN", None)
+        if ordered_down:
+            env["GRANITE_ORDERED_DOWN"] = "1"
         if fused_down:
             env["GRANITE_FUSED_DOWN"] = "1"
         with (packed / "weights.bin").open("rb") as weights:
             output = subprocess.check_output(
                 [target / "release/examples/granite", "--benchmark", packed, *args],
                 stdin=weights, text=True, env=env)
-        row["engine"] = fused_sample(prompt, output) if fused_down else parse_sample(prompt, "engine", output, "")
+        # Auto can use atomics, so retain all five predictions per position.
+        row["engine"] = (parse_sample(prompt, "engine", output, "") if ordered_down
+                         else fused_sample(prompt, output))
         for mode in ("native", "flash"):
             if previous is not None:
                 row[mode] = previous["samples"][str(prompt)][mode].copy()
@@ -145,7 +151,9 @@ def measure(model, build, work, previous, fused_down=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fused-down", action="store_true")
+    down = parser.add_mutually_exclusive_group()
+    down.add_argument("--fused-down", action="store_true")
+    down.add_argument("--ordered-down", action="store_true")
     parser.add_argument("--show", type=Path)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--llama-build", type=Path)
@@ -160,6 +168,6 @@ if __name__ == "__main__":
         os.environ.update(OMP_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1")
         with tempfile.TemporaryDirectory() as tmp:
             report = measure(args.model.resolve(), args.llama_build.resolve(), Path(tmp),
-                             read(args.reuse_llama) if args.reuse_llama else None, args.fused_down)
+                             read(args.reuse_llama) if args.reuse_llama else None, args.fused_down, args.ordered_down)
         save(args.output, report)
         display(report)

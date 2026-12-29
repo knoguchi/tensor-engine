@@ -16,8 +16,37 @@ pub struct GraniteQ8 {
     dims: Vec<(u32, u32)>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Down {
+    Auto,
+    Ordered,
+    Fused,
+}
+
+impl Down {
+    // Use the same decision for scratch allocation and launch. Single-row
+    // decode and the final layer always use selected matrix products.
+    pub(super) fn fuse(self, rows: usize) -> bool {
+        match self {
+            Self::Auto => rows >= 2048,
+            Self::Ordered => false,
+            Self::Fused => rows > 1,
+        }
+    }
+}
+
+#[test]
+fn down_boundary() {
+    assert!(!Down::Auto.fuse(1));
+    assert!(!Down::Auto.fuse(2047));
+    assert!(Down::Auto.fuse(2048));
+    assert!(!Down::Fused.fuse(1));
+    assert!(Down::Fused.fuse(2));
+    assert!(!Down::Ordered.fuse(4096));
+}
+
 pub(super) struct ActivationKernels {
-    pub fused_down: bool,
+    pub down: Down,
     pub pack: CudaFunction,
     pub rms: CudaFunction,
     pub dense: tensor_engine_cuda::Q81Gemm,
@@ -119,16 +148,27 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, false)
+        self.session(device, budget, None)
     }
 
     /// Quantize matrix inputs to Q8_1 for integer Tensor Core and DP4A products.
+    /// Prefill with at least 2048 rows uses atomic Down sums. For a fixed
+    /// addition order use [Self::cuda_session_q81_ordered_down].
     pub fn cuda_session_q81(
         &self,
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, true)
+        self.session(device, budget, Some(Down::Auto))
+    }
+
+    /// Always reduce experts in selection order, independent of batch size.
+    pub fn cuda_session_q81_ordered_down(
+        &self,
+        device: &Device,
+        budget: usize,
+    ) -> Result<Q8Session<'_>, TensorError> {
+        self.session(device, budget, Some(Down::Ordered))
     }
 
     /// Q8_1 with atomic weighted prefill sums. Saves Down scratch, but
@@ -138,22 +178,16 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        let mut session = self.cuda_session_q81(device, budget)?;
-        session
-            .ops
-            .quantize
-            .as_mut()
-            .expect("Q8_1 session")
-            .fused_down = true;
-        Ok(session)
+        self.session(device, budget, Some(Down::Fused))
     }
 
     fn session(
         &self,
         device: &Device,
         budget: usize,
-        q81: bool,
+        down: Option<Down>,
     ) -> Result<Q8Session<'_>, TensorError> {
+        let q81 = down.is_some();
         if budget < self.bytes {
             return Err(exhausted());
         }
@@ -173,7 +207,7 @@ impl GraniteQ8 {
         decoder.kernels.gate_up = product("gate_up")?;
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
-            quantize: if q81 {
+            quantize: if let Some(down) = down {
                 let pipelined_glu = if stream.context().compute_capability().map_err(error)?.0 >= 8
                 {
                     let experts = stream
@@ -185,7 +219,7 @@ impl GraniteQ8 {
                     None
                 };
                 Some(ActivationKernels {
-                    fused_down: false,
+                    down,
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
                     dense: device.q81_gemm().clone(),
@@ -298,7 +332,7 @@ impl Q8Session<'_> {
             hidden,
             // Fused Down needs one accumulator per token. The last
             // single-token layer still needs separate expert rows.
-            if self.ops.quantize.as_ref().is_some_and(|q| q.fused_down) {
+            if self.ops.quantize.as_ref().is_some_and(|q| q.down.fuse(t)) {
                 t.max(used) * e
             } else {
                 t * used * e

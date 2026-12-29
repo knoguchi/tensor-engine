@@ -1016,12 +1016,16 @@ fn grouped_q81_chain_sum_reduces_all_descendants() {
         gpu.graph_stream().clone_dtoh(single.values()).unwrap(),
         gpu.graph_stream().clone_dtoh(plain.values()).unwrap()
     );
+    let fused = gpu
+        .enqueue_grouped_q81_chain_sum_fused(&x, &[(&bank, &a), (&bank, &b)])
+        .unwrap();
     let ordered = gpu
         .enqueue_grouped_q81_chain_sum_ordered(&x, &[(&bank, &a), (&bank, &b)])
         .unwrap();
     gpu.finish().unwrap();
     let exact = gpu.graph_stream().clone_dtoh(ordered.values()).unwrap();
-    let result = gpu.graph_stream().clone_dtoh(sum.values()).unwrap();
+    assert_eq!(gpu.graph_stream().clone_dtoh(sum.values()).unwrap(), exact);
+    let result = gpu.graph_stream().clone_dtoh(fused.values()).unwrap();
     assert_eq!(result.len(), 3 * 64);
     for (i, &v) in result.iter().enumerate() {
         let base = i / 64 * 4 * 64 + i % 64;

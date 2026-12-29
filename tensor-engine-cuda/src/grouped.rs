@@ -1,6 +1,18 @@
 //! One Q8_0 matrix per group, selected by a group ID for each output row.
 use super::*;
 
+// The first size where fused sums won at all tested depths on black.
+// Count original input rows, not the expanded route count.
+fn fuse_sum(rows: usize) -> bool {
+    rows >= 1024
+}
+
+#[test]
+fn sum_boundary() {
+    assert!(!fuse_sum(1023));
+    assert!(fuse_sum(1024));
+}
+
 const ASYNC_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/grouped.ptx"));
 
 /// Shared route table and launch geometry for one or more products.
@@ -314,10 +326,28 @@ impl Device {
 
     /// Sum all final selections for each original input row on the graph stream.
     /// Returns contiguous F32 rows of the last bank's output width. If stages
-    /// expand rows more than once, each sum includes all descendants. The last
-    /// GEMM uses F32 atomic additions. Rounding may vary between launches.
+    /// expand rows more than once, each sum includes all descendants. Below
+    /// 1024 original rows use an ordered reduction. Larger batches use F32
+    /// atomic additions, whose rounding may vary between launches.
     /// Check [tensor_engine_runtime::Device::finish] before accepting results.
     pub fn enqueue_grouped_q81_chain_sum(
+        &mut self,
+        x: &GraphBuffer,
+        stages: &[(&Q81Bank, &GraphBuffer)],
+    ) -> Result<GraphBuffer, TensorError> {
+        let (first, _) = stages
+            .first()
+            .ok_or_else(|| error(ErrorCode::ShapeMismatch, "empty grouped product chain"))?;
+        if fuse_sum(x.byte_len() / 4 / first.k as usize) {
+            self.enqueue_grouped_q81_chain_sum_fused(x, stages)
+        } else {
+            self.enqueue_grouped_q81_chain_sum_ordered(x, stages)
+        }
+    }
+
+    /// Force atomic sums to avoid the expanded final output even for short
+    /// batches. Check finish for deferred ID errors before accepting results.
+    pub fn enqueue_grouped_q81_chain_sum_fused(
         &mut self,
         x: &GraphBuffer,
         stages: &[(&Q81Bank, &GraphBuffer)],

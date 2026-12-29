@@ -569,7 +569,7 @@ impl<D: Backend> Decoder<'_, D> {
                         &e,
                         &h
                     );
-                    if q.fused_down {
+                    if q.down.fuse(rows as usize) {
                         // Fuse the weighted route sum into Down. Each row of
                         // down now accumulates all choices for a single token.
                         self.stream.memset_zeros(&mut *down)?;

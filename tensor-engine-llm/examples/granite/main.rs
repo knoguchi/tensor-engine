@@ -46,6 +46,8 @@ fn benchmark(
                 .ok_or("budget overflow")?;
             let mut session = if std::env::var_os("GRANITE_FUSED_DOWN").is_some() {
                 model.cuda_session_q81_fused_down(&device, budget)?
+            } else if std::env::var_os("GRANITE_ORDERED_DOWN").is_some() {
+                model.cuda_session_q81_ordered_down(&device, budget)?
             } else if std::env::var_os("GRANITE_Q81").is_some() {
                 model.cuda_session_q81(&device, budget)?
             } else {
@@ -191,6 +193,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let device = tensor_engine_cuda::Device::new()?;
         let mut session = if std::env::var_os("GRANITE_FUSED_DOWN").is_some() {
             model.cuda_session_q81_fused_down(&device, budget)?
+        } else if std::env::var_os("GRANITE_ORDERED_DOWN").is_some() {
+            model.cuda_session_q81_ordered_down(&device, budget)?
         } else if std::env::var_os("GRANITE_Q81").is_some() {
             model.cuda_session_q81(&device, budget)?
         } else {
