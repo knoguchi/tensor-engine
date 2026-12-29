@@ -122,11 +122,20 @@ pub fn run() -> Result<(), TensorError> {
     }
     let graph: Option<Graph> = match kind {
         "direct" | "int8" | "stream" => None,
-        "pipeline" => Some(
-            "(graph (shared w Float32) (shared b Float32) (per_row x Float32)
-            (let* ((z (add (matmul x w) b))) (output (mul z z))))"
+        "pipeline" | "int8-pipeline" => {
+            let dtype = if kind == "pipeline" {
+                "Float32"
+            } else {
+                "Int8"
+            };
+            Some(
+                format!(
+                    "(graph (shared w {dtype}) (shared b Float32) (per_row x Float32)
+                (let* ((z (add (matmul x w) b))) (output (mul z z))))"
+                )
                 .parse()?,
-        ),
+            )
+        }
         "regression" => Some(
             "(graph (shared w Float32) (shared b Float32) (shared v Float32) (per_row x Float32)
             (let* ((z (add (matmul x w) b))) (output (matmul (mul z z) v))))"
@@ -153,7 +162,7 @@ pub fn run() -> Result<(), TensorError> {
             ((seed >> 16) % 7) as i8 - 3
         };
         let (wf, wi);
-        let mut inputs = if kind == "int8" {
+        let mut inputs = if matches!(kind, "int8" | "int8-pipeline") {
             wi = (0..k * width).map(&mut weight).collect::<Vec<_>>();
             vec![shared(
                 DType::Int8,
