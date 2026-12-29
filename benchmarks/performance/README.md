@@ -750,6 +750,92 @@ nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
 python3 -B benchmarks/performance/grouped_graph.py "$d" --trace "$d/graph.sqlite"
 ```
 
+## Grouped graph shape cache
+
+PR #68 adds an optional LRU cache per grouped pipeline. On black, each
+depth used a separate cache. A cycle visits 128, 512, 1024, 2048 and
+4096 rows in that order. We excluded the first cycle and report
+medians of five more cycles. All times include the final output download
+and ID check. Input generation and CPU validation are outside the timer.
+
+### Changing shapes with fresh input
+
+Both refresh runs upload the same F32 inputs and IDs on every visit.
+Capacity one evicts the previous shape and captures again each time.
+Capacity five updates existing buffers after the first cycle. Times
+include eviction, uploads, setup when needed, lookup and execution.
+The change column compares these two capacity settings. Resident
+measures lookup and execution with the last inputs already on the GPU.
+
+| Stages | Resident ms | Refresh 1 ms | Refresh 5 ms | Refresh change |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 3.496 | 12.658 | 4.734 | -62.60% |
+| 4 | 5.562 | 16.513 | 6.655 | -59.70% |
+| 8 | 9.618 | 23.892 | 10.545 | -55.86% |
+
+For four stages, retaining five shapes saved 59.70% per cycle with
+fresh input. This includes avoided allocation and eviction costs.
+The 128-row visit immediately follows 4096 rows, so capacity one also
+releases the largest entry there.
+
+### Comparison with saved #67 data
+
+#67 replayed one shape repeatedly. The Hit column measures resident
+replay while switching shapes on every call. Both exclude setup and
+input uploads. At 128 rows, switching increased elapsed time by
+12.84–25.34%. The saved baseline did not alternate shapes, so this
+comparison cannot isolate lookup overhead. At 512 rows and above,
+changes ranged from −0.89% to +2.24%.
+
+| Rows | Stages | #67 ms | Hit ms | Change | Peak MiB | Refresh 1 ms | Refresh 5 ms | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.103 | 0.129 | +25.34% | 39.67 → 377.96 | 2.659 | 0.161 | -93.94% |
+| 512 | 2 | 0.332 | 0.329 | -0.72% | 56.57 → 377.96 | 0.797 | 0.416 | -47.81% |
+| 1024 | 2 | 0.472 | 0.482 | +2.24% | 79.10 → 377.96 | 1.557 | 0.649 | -58.30% |
+| 2048 | 2 | 0.869 | 0.873 | +0.55% | 124.21 → 377.96 | 2.377 | 1.202 | -49.43% |
+| 4096 | 2 | 1.671 | 1.683 | +0.70% | 214.41 → 377.96 | 5.247 | 2.315 | -55.87% |
+| 128 | 4 | 0.152 | 0.179 | +17.87% | 39.67 → 377.96 | 2.767 | 0.216 | -92.21% |
+| 512 | 4 | 0.490 | 0.485 | -0.89% | 56.57 → 377.96 | 1.020 | 0.573 | -43.83% |
+| 1024 | 4 | 0.706 | 0.718 | +1.76% | 79.10 → 377.96 | 2.013 | 0.870 | -56.80% |
+| 2048 | 4 | 1.377 | 1.384 | +0.50% | 124.21 → 377.96 | 3.364 | 1.680 | -50.05% |
+| 4096 | 4 | 2.748 | 2.796 | +1.77% | 214.41 → 377.96 | 7.354 | 3.320 | -54.85% |
+| 128 | 8 | 0.258 | 0.291 | +12.84% | 39.67 → 377.96 | 2.834 | 0.314 | -88.92% |
+| 512 | 8 | 0.817 | 0.813 | -0.48% | 56.57 → 377.96 | 1.577 | 0.878 | -44.31% |
+| 1024 | 8 | 1.185 | 1.186 | +0.06% | 79.10 → 377.96 | 2.840 | 1.329 | -53.20% |
+| 2048 | 8 | 2.391 | 2.398 | +0.29% | 124.21 → 377.96 | 5.235 | 2.620 | -49.94% |
+| 4096 | 8 | 4.908 | 4.928 | +0.40% | 214.41 → 377.96 | 11.374 | 5.389 | -52.62% |
+
+Peak compares live CUDA pool bytes during replay for #67 and the
+five-entry cache. Five entries retain 343.96 MiB including input,
+IDs, scratch and outputs. With 34 MiB of shared banks and the status
+word, peak usage rises from the largest #67 case of 214.41 MiB to
+377.96 MiB. Driver metadata and unused pool reservations are excluded.
+A count limit does not guarantee a byte budget.
+
+Nsight Systems recorded 15 captures and 90 launches. The [replay trace](history/grouped-pr68/trace.csv)
+matches each shape to the original graph nodes after switching.
+All 75 warm hits had zero GPU allocations and zero input transfers.
+The [raw samples](history/grouped-pr68/cache.csv) include cold preparation
+and the first launch separately. The CPU reference check covers every
+shape on its first visit and again after switching.
+
+Run `python3 -B benchmarks/performance/grouped_cache.py benchmarks/performance/history/grouped-pr68`
+to read the saved comparison. To collect a new run on Linux with CUDA,
+use the control revision in the metadata or later.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+d=$(mktemp -d)
+"$p" --check-cache > "$d/verify.log"
+"$p" --cache > "$d/cache.csv"
+"$p" --refresh-one > "$d/one.csv"
+"$p" --refresh-five > "$d/five.csv"
+nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+  --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --cache
+python3 -B benchmarks/performance/grouped_cache.py "$d" --trace "$d/cache.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

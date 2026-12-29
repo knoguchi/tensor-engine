@@ -1193,3 +1193,68 @@ fn grouped_graph_replays_updated_input_and_routes() {
         g.finish().unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_graph_cache_keys_refresh_and_eviction() {
+    use tensor_engine_cuda::GroupedGraphCache;
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let plan = [(&bank, 0), (&bank, 1)];
+    assert!(GroupedGraphCache::new(&mut gpu, &plan, 0).is_err());
+    let mut cache = GroupedGraphCache::new(&mut gpu, &plan, 2).unwrap();
+    let x = values(64, 5);
+    assert!(!cache.prepare(&x, &[&[0], &[1]]).unwrap());
+    let one = cache.bytes();
+    assert!(!cache.prepare(&x, &[&[0], &[0, 1]]).unwrap());
+    assert!(cache.bytes() > one);
+    assert!(cache.get(64, &[2, 1]).is_none());
+    assert!(cache.get(128, &[1, 1]).is_none());
+    {
+        let mut graph = cache.get(64, &[1, 1]).unwrap();
+        let out = graph.launch().unwrap().values();
+        assert!(
+            out.stream()
+                .clone_dtoh(out)
+                .unwrap()
+                .iter()
+                .any(|&v| v != 0.)
+        );
+        graph.finish().unwrap();
+    }
+    assert!(!cache.prepare(&values(128, 7), &[&[0, 1], &[0, 1]]).unwrap());
+    assert!(cache.get(64, &[1, 2]).is_none());
+    let held = cache.bytes();
+    assert!(cache.prepare(&x, &[&[1], &[2]]).unwrap());
+    {
+        let mut graph = cache.get(64, &[1, 1]).unwrap();
+        graph.launch().unwrap();
+        assert_eq!(
+            graph.finish().unwrap_err().code(),
+            ErrorCode::IndexOutOfRange
+        );
+    }
+    assert!(cache.prepare(&[0.; 64], &[&[1], &[0]]).unwrap());
+    assert_eq!(cache.bytes(), held);
+    let mut graph = cache.get(64, &[1, 1]).unwrap();
+    let out = graph.launch().unwrap().values();
+    assert!(
+        out.stream()
+            .clone_dtoh(out)
+            .unwrap()
+            .iter()
+            .all(|&v| v == 0.)
+    );
+    graph.finish().unwrap();
+    drop(graph);
+    assert!(!cache.prepare(&x, &[&[0], &[0, 1]]).unwrap());
+    assert!(cache.get(128, &[2, 2]).is_none());
+}

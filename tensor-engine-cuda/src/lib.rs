@@ -26,7 +26,7 @@ mod graph;
 mod grouped;
 mod grouped_graph;
 pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};
-pub use grouped_graph::GroupedGraph;
+pub use grouped_graph::{GroupedGraph, GroupedGraphCache};
 mod product;
 mod q81;
 pub use q81::Q81Gemm;
