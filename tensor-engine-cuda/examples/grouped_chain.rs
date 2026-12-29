@@ -14,7 +14,8 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
 
     let mode = std::env::args().nth(1);
     let verify = mode.as_deref() == Some("--check-sum");
-    let sum = verify || mode.as_deref() == Some("--sum");
+    let reuse = verify || mode.as_deref() == Some("--sum");
+    let sum = reuse || mode.as_deref() == Some("--transient-sum");
     let mut device = Device::new()?;
     let (groups, k, n, selections) = (32, 512, 1024, 8);
     // Independent signed codes and small scales keep the eight-stage
@@ -52,6 +53,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             .collect();
         let x = Runtime::upload(&mut device, BufferView::from_slice(&x))?;
         let ids = Runtime::upload(&mut device, BufferView::from_slice(&ids))?;
+        let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
         for depth in [2, 4, 8] {
             let stages: Vec<_> = [(&up, &ids), (&down, &ids)]
                 .into_iter()
@@ -62,7 +64,11 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             // paths never download the expanded output.
             if verify {
                 let full = device.enqueue_grouped_q81_chain(&x, &stages)?;
-                let actual = device.enqueue_grouped_q81_chain_sum(&x, &stages)?;
+                let actual = device.enqueue_grouped_q81_chain_sum_with_workspace(
+                    &x,
+                    &stages,
+                    &mut workspace,
+                )?;
                 device.finish()?;
                 let full = device.graph_stream().clone_dtoh(full.values()).unwrap();
                 let actual = device.graph_stream().clone_dtoh(actual.values()).unwrap();
@@ -81,7 +87,10 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         );
                     }
                 }
-                println!("checked {rows} rows, {depth} stages, max_abs_error={max_error}");
+                println!(
+                    "checked {rows} rows, {depth} stages, max_abs_error={max_error}, workspace_bytes={}",
+                    workspace.bytes()
+                );
                 continue;
             }
             let mut reference = None;
@@ -96,7 +105,13 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         "host"
                     };
                     let start = Instant::now();
-                    let last = if sum {
+                    let last = if reuse {
+                        device.enqueue_grouped_q81_chain_sum_with_workspace(
+                            &x,
+                            &stages,
+                            &mut workspace,
+                        )?
+                    } else if sum {
                         device.enqueue_grouped_q81_chain_sum(&x, &stages)?
                     } else if resident {
                         device.enqueue_grouped_q81_chain(&x, &stages)?
