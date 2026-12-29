@@ -888,3 +888,47 @@ fn costs_prefer_host_for_an_isolated_operation() {
     assert_eq!(data, [4.]);
     assert!(session.device().events.is_empty());
 }
+
+#[test]
+fn cost_model_charges_a_shared_upload_only_once_for_two_branches() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut b = GraphBuilder::new();
+    let x = input(&mut b, Cardinality::PerRow);
+    let a = b.binary(Add, x, x).unwrap();
+    let c = b.binary(Add, x, x).unwrap();
+    let g = b.finish([a, c]).unwrap();
+    let args = [batch(&[3.], 1, false)];
+    let graph = g.resolve(&[args[0].descriptor.clone()]).unwrap();
+    // Each isolated branch costs 9 on GPU vs 7 on CPU. Sharing the
+    // upload lowers the two-branch GPU cost to 12 instead of 18.
+    let mut costs = CostModel::default();
+    costs.operation(Operation::Add, (1, 1, 1), 7, 1);
+    costs.upload(4, 6);
+    costs.download(4, 2);
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    session.set_cost_model(Some(costs.into()));
+    let mut data = [0f32; 2];
+    let mut outputs = data
+        .iter_mut()
+        .map(|v| TensorBatchOutput {
+            descriptor: args[0].descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(std::slice::from_mut(v)),
+        })
+        .collect::<Vec<_>>();
+    session
+        .execute(&graph, &args, &[], &mut outputs, 12)
+        .unwrap();
+    assert_eq!(data, [6., 6.]);
+    assert_eq!(
+        session.device().events,
+        [
+            Upload(vec![3.]),
+            Ran(a),
+            Ran(c),
+            Download(vec![6.]),
+            Download(vec![6.])
+        ]
+    );
+}
