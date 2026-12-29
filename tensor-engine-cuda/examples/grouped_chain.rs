@@ -44,10 +44,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     };
     let up = bank(k, n)?;
     let down = bank(n, k)?;
-    if !verify {
-        println!("rows,stages,iteration,mode,elapsed_ns");
-    }
-    for rows in [128, 512, 1024, 2048, 4096] {
+    let inputs = |rows: usize| {
         let x: Vec<_> = (0..rows * k).map(|i| (i % 17) as f32 - 8.).collect();
         let ids: Vec<_> = (0..rows * selections)
             .map(|i| {
@@ -55,6 +52,97 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 ((row.wrapping_mul(2654435761) >> 27) + (i % selections) as u32 * 7) % groups as u32
             })
             .collect();
+        (x, ids)
+    };
+    let check = |full: &[f32], actual: &[f32]| {
+        assert_eq!(full.len(), actual.len() * selections);
+        let mut max_error = 0f32;
+        for (r, block) in full.chunks_exact(selections * k).enumerate() {
+            for j in 0..k {
+                let expected = block[j..].iter().step_by(k).fold(0f32, |s, v| s + v);
+                assert!(expected.is_finite());
+                let magnitude = block[j..].iter().step_by(k).map(|x| x.abs()).sum::<f32>();
+                let error = (actual[r * k + j] - expected).abs();
+                max_error = max_error.max(error);
+                assert!(
+                    error <= selections as f32 * f32::EPSILON * magnitude,
+                    "row {r}, column {j}"
+                );
+            }
+        }
+        max_error
+    };
+    let check_cache = mode.as_deref() == Some("--check-cache");
+    if check_cache || mode.as_deref() == Some("--cache") {
+        if !check_cache {
+            println!("rows,stages,iteration,prepare_ns,elapsed_ns,cache_bytes");
+        }
+        for depth in [2, 4, 8] {
+            let plan: Vec<_> = [(&up, 0), (&down, 0)]
+                .into_iter()
+                .cycle()
+                .take(depth)
+                .collect();
+            let mut references = std::collections::HashMap::new();
+            if check_cache {
+                for rows in [128, 512, 1024, 2048, 4096] {
+                    let (x, ids) = inputs(rows);
+                    let x = Runtime::upload(&mut device, BufferView::from_slice(&x))?;
+                    let ids = Runtime::upload(&mut device, BufferView::from_slice(&ids))?;
+                    let stages: Vec<_> = plan.iter().map(|&(bank, _)| (bank, &ids)).collect();
+                    let full = device.enqueue_grouped_q81_chain(&x, &stages)?;
+                    device.finish()?;
+                    references.insert(
+                        rows,
+                        device.graph_stream().clone_dtoh(full.values()).unwrap(),
+                    );
+                }
+            }
+            let mut cache = tensor_engine_cuda::GroupedGraphCache::new(&mut device, &plan, 5)?;
+            for iteration in 0..=if check_cache { 1 } else { 5 } {
+                for rows in [128, 512, 1024, 2048, 4096] {
+                    let prepare = if iteration == 0 {
+                        let (x, ids) = inputs(rows);
+                        let start = Instant::now();
+                        assert!(!cache.prepare(&x, &[&ids])?);
+                        start.elapsed().as_nanos()
+                    } else {
+                        0
+                    };
+                    let start = Instant::now();
+                    let mut graph = cache
+                        .get(rows * k, &[rows * selections])
+                        .expect("resident shape");
+                    let result = graph.launch()?.values();
+                    let output = result.stream().clone_dtoh(result).unwrap();
+                    graph.finish()?;
+                    let elapsed = start.elapsed().as_nanos();
+                    drop(graph);
+                    assert_eq!(output.len(), rows * k);
+                    assert!(
+                        output.iter().all(|v| v.is_finite()) && output.iter().any(|&v| v != 0.)
+                    );
+                    if check_cache {
+                        let max_error = check(&references[&rows], &output);
+                        println!(
+                            "checked {rows} rows, {depth} stages, iteration={iteration}, max_abs_error={max_error}"
+                        );
+                        continue;
+                    }
+                    println!(
+                        "{rows},{depth},{iteration},{prepare},{elapsed},{}",
+                        cache.bytes()
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    if !verify {
+        println!("rows,stages,iteration,mode,elapsed_ns");
+    }
+    for rows in [128, 512, 1024, 2048, 4096] {
+        let (x, ids) = inputs(rows);
         let mut x = Runtime::upload(&mut device, BufferView::from_slice(&x))?;
         let mut ids = Runtime::upload(&mut device, BufferView::from_slice(&ids))?;
         let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
@@ -121,20 +209,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 };
                 let full = device.graph_stream().clone_dtoh(full.values()).unwrap();
                 assert_eq!(actual.len(), rows * k);
-                let mut max_error = 0f32;
-                for (r, block) in full.chunks_exact(selections * k).enumerate() {
-                    for j in 0..k {
-                        let expected = block[j..].iter().step_by(k).fold(0f32, |s, v| s + v);
-                        assert!(expected.is_finite());
-                        let magnitude = block[j..].iter().step_by(k).map(|x| x.abs()).sum::<f32>();
-                        let error = (actual[r * k + j] - expected).abs();
-                        max_error = max_error.max(error);
-                        assert!(
-                            error <= selections as f32 * f32::EPSILON * magnitude,
-                            "row {r}, column {j}"
-                        );
-                    }
-                }
+                let max_error = check(&full, &actual);
                 println!(
                     "checked {rows} rows, {depth} stages, max_abs_error={max_error}, workspace_bytes={}",
                     workspace.bytes()
