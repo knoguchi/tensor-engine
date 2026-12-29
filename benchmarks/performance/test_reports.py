@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from graph_pipeline import compare as graph_report, LIMITS
 from grouped_shared_io import MINIMUM, compare as shared_io_report
 from grouped_download import PAIRED, UPLOAD_ONLY, compare as download_report, union, intersect
 from grouped_overlap import FULL, compare as overlap_report
@@ -37,6 +38,22 @@ class Reports(unittest.TestCase):
                          "cpu": "A", "dirty": False, "repeats": 3},
             "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
         }
+
+    def test_graph_pipeline(self):
+        root = Path(__file__).parent / "history/graph-pr77"
+        for path in (root, root / "reuse"):
+            rows = list(graph_report(path))
+            self.assertEqual(len(rows), 24)
+            for order, budget, mode, data in rows:
+                warm, first, graphs, up, down, triple, live, pool, pinned = data
+                self.assertTrue(warm > 0 and first > 0 and 0 < live <= pool)
+                if mode == "session":
+                    self.assertEqual((graphs, up, down, triple, pinned), (0, 0, 0, 0, 0))
+                else:
+                    self.assertEqual(graphs, 5 + LIMITS.index(budget))
+                    self.assertGreater(pinned, 0)
+                    if budget == LIMITS[-1]:
+                        self.assertGreater(triple, 0, order)
 
     def test_grouped(self):
         results = summary(Path(__file__).parent / "history/grouped-pr58")
