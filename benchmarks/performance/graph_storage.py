@@ -6,7 +6,7 @@ from pathlib import Path
 from graph_pipeline import HISTORY, LIMITS, ROWS, SKEW, extract, summarize
 
 
-def compare(root=HISTORY / "graph-pr78/reuse", traces=None):
+def compare(root=HISTORY / "graph-pr78/reuse", traces=None, baseline=HISTORY / "graph-pr77/reuse"):
     for name, visits in (("uniform", ROWS), ("skew", SKEW)):
         for budget in LIMITS:
             path = Path(name) / str(budget)
@@ -18,7 +18,7 @@ def compare(root=HISTORY / "graph-pr78/reuse", traces=None):
                         for j, r in enumerate(visits)]
             if (folder / "verify.log").read_text().splitlines() != expected:
                 raise ValueError(f"unexpected correctness result in {folder}")
-            old = summarize(HISTORY / "graph-pr77/reuse" / path, "pipeline", budget, visits)
+            old = summarize(baseline / path, "pipeline", budget, visits)
             new = summarize(folder, "pipeline", budget, visits)
             yield name, budget, old, new
 

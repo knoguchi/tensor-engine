@@ -191,3 +191,44 @@ fn pipeline_materializes_slice_and_downloads_its_reshape() {
         .unwrap();
     assert_eq!(result, vec![vec![vec![3., 4.]]]);
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn smaller_slice_reuses_persistent_scratch_across_graphs() {
+    let mut gpu = Device::new().unwrap();
+    let mut b = GraphBuilder::new();
+    let x = b.input(ty(), Cardinality::PerRow);
+    let a = b.binary(BinaryOp::Add, x, x).unwrap();
+    let twice = b.binary(BinaryOp::Add, a, a).unwrap();
+    let slice = b.slice(twice, 0, 1, 2).unwrap();
+    let out = b.binary(BinaryOp::Add, slice, slice).unwrap();
+    let g = b.finish([out]).unwrap();
+    let graph = g
+        .resolve(&[TensorDescriptor::new(DType::Float32, [4])])
+        .unwrap();
+    // Two 48-byte temporaries and four rows of 24-byte I/O. A separate
+    // slice allocation would force the smaller I/O lane out of budget.
+    let mut pipe = GraphPipeline::new(&mut gpu, &graph, &[], &[1, 3], 192).unwrap();
+    for v in [1., -1., 2.] {
+        let x = [0., v, 2., 0., 0., 3., 4., 0., 0., 5., 6., 0.];
+        let batches = [
+            GraphBatch {
+                rows: 3,
+                inputs: &[&x],
+            },
+            GraphBatch {
+                rows: 1,
+                inputs: &[&x[..4]],
+            },
+        ];
+        let result = pipe.run(&batches).unwrap();
+        assert_eq!(
+            result,
+            vec![
+                vec![vec![8. * v, 16., 24., 32., 40., 48.]],
+                vec![vec![8. * v, 16.]]
+            ]
+        );
+        assert_eq!((pipe.bytes(), pipe.graph_count()), (192, 3));
+    }
+}

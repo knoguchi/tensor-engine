@@ -51,3 +51,37 @@ fn recorded_slice_has_its_own_storage_even_for_one_row() {
     assert_eq!(plan.byte_len(slice), 8);
     assert_eq!(plan.last_use(x), slice.index());
 }
+
+#[test]
+fn persistent_plan_reuses_larger_scratch_and_protects_exports() {
+    use tensor_engine_runtime::{Allocation, BufferPlan};
+    let mut b = GraphBuilder::new();
+    let x = b.input(ty(), Cardinality::PerRow);
+    let a = b.binary(BinaryOp::Add, x, x).unwrap();
+    let b2 = b.binary(BinaryOp::Add, a, a).unwrap();
+    let slice = b.slice(b2, 0, 1, 2).unwrap();
+    let view = b.reshape(slice, [Dim::Fixed(2)]).unwrap();
+    let out = b.binary(BinaryOp::Add, view, view).unwrap();
+    let export = b.reshape(out, [Dim::Fixed(2)]).unwrap();
+    let g = b.finish([export]).unwrap();
+    let graph = g
+        .resolve(&[TensorDescriptor::new(DType::Float32, [4])])
+        .unwrap();
+    assert!(BufferPlan::new(&graph, 0).is_err());
+    let p = BufferPlan::new(&graph, 3).unwrap();
+    assert_eq!(p.binding(view), a);
+    assert_eq!(p.binding(slice), a);
+    assert_eq!(p.binding(export), out);
+    assert_eq!(
+        p.allocations(),
+        &[
+            (x, Allocation::Io(16)),
+            (a, Allocation::Common(48)),
+            (b2, Allocation::Common(48)),
+            (out, Allocation::Io(8))
+        ]
+    );
+    assert_eq!(p.bytes(3).unwrap(), 168);
+    assert_eq!(p.bytes(4).unwrap(), 192);
+    assert!(p.bytes(usize::MAX).is_err());
+}
