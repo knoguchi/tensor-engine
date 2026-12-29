@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_auto import results as auto_results
 from grouped_fusion import results as fusion_results
 from grouped_chain import compare_sum, summary as chain_summary
 from grouped_pipeline import compare_inputs, summary as pipeline_summary
@@ -72,6 +73,13 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_automatic_grouped_dispatch(self):
+        history = Path(__file__).parent / "history"
+        data = list(auto_results(history / "grouped-pr64", history))
+        self.assertEqual(len(data), 15)
+        for rows, _, mode, *_ in data:
+            self.assertEqual(mode, "ordered" if rows < 1024 else "fused")
 
     def test_matrix(self):
         self.assertEqual(len(list(cases("release"))), 25)

@@ -485,6 +485,64 @@ python3 -B benchmarks/performance/grouped_fusion.py "$d" \
   --traces "$d/mem62.sqlite" "$d/mem63.sqlite"
 ```
 
+## Automatic grouped sums
+
+[PR #64 samples](history/grouped-pr64/chain.csv) at `bd649f8` on black
+compare the same 32-group, eight-selection chain with the saved
+[ordered #62](history/grouped-pr62/chain.csv) and
+[fused #63](history/grouped-pr63/chain.csv) samples. Each time is a
+median of five runs after one warmup including the final download.
+Negative percentages mean less time. There is no standalone llama.cpp
+control for this fixture.
+
+The threshold is 1024 original rows, the first tested size where #63
+won across all depths. The [dispatch trace](history/grouped-pr64/dispatch.csv)
+checks the actual launch order in a separate Nsight Systems run.
+Every invocation prepares a single route table reused across stages.
+The intermediate packer loads four adjacent values per lane. These
+changes also contribute to the comparison. [Validation](history/grouped-pr64/verify.log)
+found exact short sums and a maximum absolute error of 0.00001526 for
+the fused path. Both download only sums and the four-byte status.
+
+| Rows | Stages | Reduction | #62 ms | #63 ms | #64 ms | vs #62 | vs #63 |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | ordered | 0.112 | 0.118 | 0.108 | -3.18% | -8.35% |
+| 128 | 4 | ordered | 0.182 | 0.196 | 0.164 | -9.87% | -16.57% |
+| 128 | 8 | ordered | 0.331 | 0.356 | 0.284 | -14.25% | -20.08% |
+| 512 | 2 | ordered | 0.813 | 0.867 | 0.817 | +0.56% | -5.72% |
+| 512 | 4 | ordered | 1.031 | 1.108 | 0.987 | -4.23% | -10.93% |
+| 512 | 8 | ordered | 1.468 | 1.576 | 1.329 | -9.46% | -15.67% |
+| 1024 | 2 | fused | 1.414 | 0.951 | 0.868 | -38.60% | -8.71% |
+| 1024 | 4 | fused | 1.747 | 1.309 | 1.121 | -35.86% | -14.42% |
+| 1024 | 8 | fused | 2.391 | 2.011 | 1.603 | -32.99% | -20.33% |
+| 2048 | 2 | fused | 2.778 | 2.391 | 2.272 | -18.21% | -4.97% |
+| 2048 | 4 | fused | 3.974 | 2.496 | 2.200 | -44.63% | -11.84% |
+| 2048 | 8 | fused | 4.699 | 3.841 | 2.669 | -43.20% | -30.52% |
+| 4096 | 2 | fused | 5.295 | 4.334 | 3.990 | -24.65% | -7.94% |
+| 4096 | 4 | fused | 7.713 | 4.469 | 5.072 | -34.25% | +13.48% |
+| 4096 | 8 | fused | 10.267 | 7.168 | 6.639 | -35.34% | -7.38% |
+
+All six short cases improved over #63. At 512 rows and two stages
+the median was 0.56% above #62. The 4096-row four-stage case took
+13.48% longer than #63. In separate traces the median GPU interval
+from the first quantizer to the final sum fell from 2.57 to 2.14 ms.
+The traces used different allocation tracing settings and do not
+identify the cause of the wall-time regression.
+
+Run on Linux with CUDA and Nsight Systems. To read saved CSVs, omit
+`--trace` and pass the history directory for PR #64.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+d=$(mktemp -d)
+p=target/release/examples/grouped_chain
+"$p" --check-sum
+"$p" --sum > "$d/chain.csv"
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --export=sqlite \
+  -o "$d/auto" "$p" --sum
+python3 -B benchmarks/performance/grouped_auto.py "$d" --trace "$d/auto.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
