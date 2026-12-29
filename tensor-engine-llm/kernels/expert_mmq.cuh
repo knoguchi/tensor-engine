@@ -89,27 +89,56 @@ __device__ __forceinline__ void stage_copy(unsigned *dst, const signed char *src
         asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" :: "r"(addr), "l"(src), "n"(bytes) : "memory");
 }
 
+__device__ __forceinline__ uint4 expert_ldmatrix(const unsigned *row) {
+    uint4 v;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"(unsigned(__cvta_generic_to_shared(row))));
+    return v;
+}
+
+// Four 16-byte fragments per row. Keeping scales separate lets one
+// aligned load fetch the scales for adjacent output columns.
+struct __align__(16) ExpertStage {
+    unsigned codes[192][16];
+    unsigned scales[256]; // 64 Q8_1 rows × two words, 128 Q8_0 rows × one
+};
+
+// Map eight rows of aligned four-word vectors onto all 32 shared banks.
+__device__ __forceinline__ unsigned code_col(unsigned row, unsigned part) {
+    return (part ^ (row/2%4))*4;
+}
+
 // Gate/up reuses token rows across selected experts. Down reads a
 // separate row for every route, so bypass L1 on its full code loads.
 template<bool fused>
 __device__ __forceinline__ void stage_expert(
-    unsigned data[][20], const ExpertSources &p, unsigned k, unsigned base) {
+    ExpertStage &stage, const ExpertSources &p, unsigned k, unsigned base) {
     const unsigned tid = threadIdx.y*32+threadIdx.x, src = tid/4, part = tid%4;
     if (k%128 == 0)
-        stage_copy<16,fused>(&data[src][part*4],p.x+base);
+        stage_copy<16,fused>(&stage.codes[src][code_col(src,part)],p.x+base);
     else {
-        stage_copy<8>(&data[src][part*4],p.x+base);
-        stage_copy<8>(&data[src][part*4+2],p.x+base+8);
+        stage_copy<8>(&stage.codes[src][code_col(src,part)],p.x+base);
+        stage_copy<8>(&stage.codes[src][code_col(src,part)+2],p.x+base+8);
     }
-    stage_copy<16,fused>(&data[64+src][part*4],p.w[0]+base);
-    stage_copy<16,fused>(&data[128+src][part*4],p.w[1]+base);
+    stage_copy<16,fused>(&stage.codes[64+src][code_col(src,part)],p.w[0]+base);
+    stage_copy<16,fused>(&stage.codes[128+src][code_col(src,part)],p.w[1]+base);
     if (tid<64)
-        stage_copy<8>(&data[tid][16],p.scales+base/8);
+        stage_copy<8>(&stage.scales[tid*2],p.scales+base/8);
     else if (tid<192)
-        stage_copy<4>(&data[tid][16],p.scales+base/16);
+        stage_copy<4>(&stage.scales[64+tid],p.scales+base/16);
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 #endif
+
+// The warp writes four adjacent pairs on each of eight rows.
+// XOR separates their banks, and is its own inverse when packing.
+__device__ __forceinline__ unsigned pack_index(unsigned row, unsigned col) {
+#if __CUDA_ARCH__ >= 800
+    col ^= row%4*8 + row/4;
+#endif
+    return row*32+col;
+}
 
 // Eight warps share a 64 x 128 product. A warp accumulates 16 rows by
 // 64 columns. In the fused path its two halves hold gate and up.
@@ -125,10 +154,8 @@ __device__ __forceinline__ void expert_mmq(
     const unsigned group = lane/4, pair = lane%4*2;
     float sum[8][2][2] = {};
 #if __CUDA_ARCH__ >= 800
-    // Each stage holds 64 activation and 128 weight rows. Padding keeps
-    // 16-byte code copies aligned and leaves Q8_1 scale/sum pairs intact.
     constexpr bool async_copy = true;
-    __shared__ __align__(16) unsigned stages[2][192][20];
+    __shared__ ExpertStage stages[2];
     const auto sources = expert_sources<fused>(tile,x,w,up,divisor,k,n);
     stage_expert<fused>(stages[0],sources,k,0);
 #else
@@ -143,14 +170,15 @@ __device__ __forceinline__ void expert_mmq(
 #endif
     for (unsigned base=0; base<k; base+=64) {
         const unsigned current = async_copy ? (base/64)%2 : 0;
-        auto data = stages[current];
 #if __CUDA_ARCH__ >= 800
+        const ExpertStage &stage = stages[current];
         // Each thread waits for its own copies. The block barrier also
         // protects readers of the stage that will be reused next.
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         if (base+64 < k) stage_expert<fused>(stages[current^1],sources,k,base+64);
 #else
+        auto data = stages[current];
         const unsigned part = tid%4;
         const signed char *chunk = input+base+part*16;
         uint4 a;
@@ -193,30 +221,46 @@ __device__ __forceinline__ void expert_mmq(
             #pragma unroll
             for (unsigned t=0; t<2; ++t) {
                 float sa[2];
+#if __CUDA_ARCH__ >= 800
+                // The four groups of eight lanes provide addresses for
+                // the top/bottom rows of A, then the second half of K.
+                const unsigned ar = r+lane%16;
+                const uint4 a = expert_ldmatrix(&stage.codes[ar][code_col(ar,t*2+lane/16)]);
+                sa[0] = __half2float(__ushort_as_half(stage.scales[(r+group)*2+t]));
+                sa[1] = __half2float(__ushort_as_half(stage.scales[(r+group+8)*2+t]));
+                uint4 b;
+#else
                 unsigned ax[2][2];
                 #pragma unroll
                 for (unsigned i=0; i<2; ++i) {
                     const unsigned *p = data[r+group+8*i];
-                    sa[i] = __half2float(__ushort_as_half(async_copy ? p[16+t] : p[16]>>(16*t)));
+                    sa[i] = __half2float(__ushort_as_half(p[16]>>(16*t)));
                     ax[i][0] = p[t*8+lane%4];
                     ax[i][1] = p[t*8+lane%4+4];
                 }
+#endif
                 #pragma unroll
                 for (unsigned j=0; j<8; ++j) {
                     const unsigned bank = 64+warp%2*64+j*8;
-                    const unsigned *p = data[bank+group];
                     int dot[2][2] = {};
 #if __CUDA_ARCH__ >= 800
-                    const unsigned *bp = p+t*8+lane%4;
+                    // A single x4 load supplies both K halves for two
+                    // consecutive 8-column B fragments.
+                    if (j%2 == 0) {
+                        const unsigned br = bank+lane%8+lane/16*8;
+                        b = expert_ldmatrix(&stage.codes[br][code_col(br,t*2+lane/8%2)]);
+                    }
+                    const unsigned b0 = j%2 ? b.z : b.x;
+                    const unsigned b1 = j%2 ? b.w : b.y;
                     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                         : "+r"(dot[0][0]), "+r"(dot[0][1]), "+r"(dot[1][0]), "+r"(dot[1][1])
-                        : "r"(ax[0][0]), "r"(ax[1][0]), "r"(ax[0][1]), "r"(ax[1][1]),
-                          "r"(bp[0]), "r"(bp[4]));
+                        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w),
+                          "r"(b0), "r"(b1));
 #else
                     #pragma unroll
                     for (unsigned z=0; z<2; ++z) {
-                        const unsigned bx = p[t*8+lane%4+z*4];
+                        const unsigned bx = data[bank+group][t*8+lane%4+z*4];
                         #pragma unroll
                         for (unsigned i=0; i<2; ++i)
                             asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
@@ -224,9 +268,17 @@ __device__ __forceinline__ void expert_mmq(
                                 : "+r"(dot[i][0]), "+r"(dot[i][1]) : "r"(ax[i][z]), "r"(bx));
                     }
 #endif
+#if __CUDA_ARCH__ >= 800
+                    const uint2 packed = *reinterpret_cast<const uint2 *>(&stage.scales[64+bank+pair]);
+#endif
                     #pragma unroll
                     for (unsigned u=0; u<2; ++u) {
-                        const float sb = __half2float(__ushort_as_half(data[bank+pair+u][16]>>(16*t)));
+#if __CUDA_ARCH__ >= 800
+                        const unsigned scales = u ? packed.y : packed.x;
+#else
+                        const unsigned scales = data[bank+pair+u][16];
+#endif
+                        const float sb = __half2float(__ushort_as_half(scales>>(16*t)));
                         #pragma unroll
                         for (unsigned i=0; i<2; ++i)
                             sum[j][i][u] = fmaf(float(dot[i][u]),sa[i]*sb,sum[j][i][u]);
@@ -236,26 +288,28 @@ __device__ __forceinline__ void expert_mmq(
         }
         if (!async_copy) __syncthreads();
     }
-    if (async_copy && fused) __syncthreads();
+
     if (r>=count || col>=n) return;
     if (fused) {
         // Reuse each warp's share of the tile to transpose 8 x 32 values
         // into complete quantization blocks.
-        float *tmp = reinterpret_cast<float *>(stages)+warp*256;
+        // The last loop barrier retired all readers of the other stage.
+        // The final iteration never prefetched into it.
+        float *tmp = reinterpret_cast<float *>(&stages[async_copy ? (k/64)%2 : 0])+warp*256;
         #pragma unroll
         for (unsigned i=0; i<2; ++i) {
             #pragma unroll
             for (unsigned j=0; j<4; ++j) {
                 #pragma unroll
                 for (unsigned u=0; u<2; ++u)
-                    tmp[group*32+j*8+pair+u] = swiglu(sum[j][i][u],sum[j+4][i][u]);
+                    tmp[pack_index(group,j*8+pair+u)] = swiglu(sum[j][i][u],sum[j+4][i][u]);
             }
             __syncwarp();
             for (unsigned a=0; a<8 && r+i*8+a<count; ++a) {
                 const unsigned row = tile.rows[r+i*8+a];
-                pack_warp(tmp[a*32+lane],static_cast<signed char *>(out)+(size_t)row*(n/32*36),col+lane,n);
+                pack_warp(tmp[pack_index(a,lane)],static_cast<signed char *>(out)+(size_t)row*(n/32*36),col+lane,n);
             }
-            __syncwarp();
+            if (!i) __syncwarp();
         }
     } else {
         #pragma unroll
@@ -272,7 +326,7 @@ __device__ __forceinline__ void expert_mmq(
 extern "C" __global__ void q81_expert_glu(const signed char *x, const signed char *gate,
     const signed char *up, const unsigned *ids, signed char *out,
     unsigned pairs, unsigned divisor, unsigned k, unsigned n) {
-        expert_mmq<true>(x,gate,up,ids,out,pairs,divisor,k,n);
+    expert_mmq<true>(x,gate,up,ids,out,pairs,divisor,k,n);
 }
 
 extern "C" __global__ void q81_expert_down(const signed char *x, const signed char *w,
