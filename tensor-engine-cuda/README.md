@@ -427,20 +427,25 @@ fn process(
 
 Keep the pipeline alive across calls to reuse its graphs. The constructor
 reserves the shared plan first. It considers shapes in descending input
-and ID size and grows a second slot within the remaining budget. If no
-second input fits, uploads run serially. The graph for each shape and
-slot is captured on first use because its addresses are fixed.
+and ID size and fits a second set of inputs, ID slots and sums within
+the remaining budget. If no complete second set fits, it tries a second
+input and ID set alone. If neither fits, the pipeline runs serially.
+Each shape and slot has its own graph because its addresses are fixed.
 
-When the other slot fits the next batch, the host stages its values and
-IDs in pinned memory and queues the upload on a nonblocking stream.
-The compute stream downloads the current sums. The pipeline waits for
-both before switching slots. Only the uploads overlap computation.
-Scratch and output stay shared. A failed batch returns an error for the
-whole call. Recreate the pipeline after a capture failure.
+When adjacent batches can use different slots, a nonblocking stream
+prefetches the next input and IDs. Another stream waits for the previous
+graph and downloads its sums into pinned host memory. The compute stream
+runs the current graph with shared scratch. The pipeline waits for each
+input before launch and retires the previous download before its output
+slot is reused. At the end of a run or when the next batch cannot switch
+slots, it downloads directly into the final host vector. A failed batch
+returns an error for the entire call. Recreate the pipeline after a
+capture failure.
 
 `bytes()` counts planned device buffers. `pinned_bytes()` counts separate
-host staging storage. Allow additional host memory for all returned
-vectors. See the [fresh input measurements](../benchmarks/performance/README.md#grouped-transfer-overlap).
+host staging storage for the maximum input, IDs and output when both
+transfer directions are enabled. Allow additional host memory for all
+returned vectors. See the [three-stage measurements](../benchmarks/performance/README.md#grouped-download-overlap).
 
 ## Graph execution
 

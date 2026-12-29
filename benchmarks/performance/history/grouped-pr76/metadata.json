@@ -1,0 +1,48 @@
+{
+  "revision": "1e994ff2f9c089623c7a4d298b666888095344ab",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr76/download.tar.gz",
+  "sha256": "9510996a7dc28ab79e19193676904f43530e4f0358fd2c79cab7311dd1a2790c",
+  "baseline": [
+    "grouped-pr75"
+  ],
+  "setup": "Same fresh inputs, IDs and order as #75. One cold cycle then median of five warm wall times. Separate Nsight runs. downloads75.csv comes from archived #75 traces.",
+  "budget_bytes": [
+    189174784,
+    189441024,
+    189792256,
+    192937984,
+    197694464,
+    199229440,
+    204497919,
+    204497920,
+    206083072,
+    268435456
+  ],
+  "uniform": [
+    128,
+    512,
+    1024,
+    2048,
+    4096
+  ],
+  "skew": [
+    128,
+    512,
+    1024,
+    512,
+    2048,
+    512,
+    4096,
+    512
+  ],
+  "mode": [
+    "--pipeline",
+    "--check-pipeline"
+  ]
+}

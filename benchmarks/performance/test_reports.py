@@ -7,6 +7,7 @@ from copy import deepcopy
 from compare import compare, load, summarize
 from grouped import summary
 from grouped_shared_io import MINIMUM, compare as shared_io_report
+from grouped_download import PAIRED, UPLOAD_ONLY, compare as download_report, union, intersect
 from grouped_overlap import FULL, compare as overlap_report
 from grouped_warmup import compare as warmup_report
 from grouped_eviction import compare as eviction_report
@@ -84,6 +85,23 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_download_intervals(self):
+        kernels = union([(6, 10), (0, 4), (3, 5)])
+        self.assertEqual(kernels, [(0, 5), (6, 10)])
+        both = list(intersect(kernels, [(2, 7), (8, 9)]))
+        self.assertEqual(list(intersect([(3, 6), (7, 10)], both)), [(3, 5), (8, 9)])
+
+    def test_grouped_download(self):
+        cases = list(download_report(Path(__file__).parent / "history" / "grouped-pr76"))
+        self.assertEqual(len(cases), 36)
+        for _, limit, pr, data, (down, triple) in cases:
+            self.assertTrue(0 <= triple <= down <= 1)
+            if pr == 75 or limit <= UPLOAD_ONLY:
+                self.assertEqual(down, 0)
+            if pr == 76 and limit >= PAIRED:
+                self.assertEqual(data[2] * 2**20, PAIRED)
+                self.assertGreater(triple, 0)
 
     def test_grouped_overlap(self):
         root = Path(__file__).parent / "history" / "grouped-pr75"
