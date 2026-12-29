@@ -1220,7 +1220,7 @@ fn grouped_graph_cache_keys_refresh_and_eviction() {
     assert!(cache.get(128, &[1, 1]).is_none());
     {
         let mut graph = cache.get(64, &[1, 1]).unwrap();
-        let out = graph.launch().unwrap().values();
+        let out = graph.launch_or_reuse().unwrap().values();
         assert!(
             out.stream()
                 .clone_dtoh(out)
@@ -1236,7 +1236,7 @@ fn grouped_graph_cache_keys_refresh_and_eviction() {
     assert!(cache.prepare(&x, &[&[1], &[2]]).unwrap());
     {
         let mut graph = cache.get(64, &[1, 1]).unwrap();
-        graph.launch().unwrap();
+        graph.launch_or_reuse().unwrap();
         assert_eq!(
             graph.finish().unwrap_err().code(),
             ErrorCode::IndexOutOfRange
@@ -1245,7 +1245,7 @@ fn grouped_graph_cache_keys_refresh_and_eviction() {
     assert!(cache.prepare(&[0.; 64], &[&[1], &[0]]).unwrap());
     assert_eq!(cache.bytes(), held);
     let mut graph = cache.get(64, &[1, 1]).unwrap();
-    let out = graph.launch().unwrap().values();
+    let out = graph.launch_or_reuse().unwrap().values();
     assert!(
         out.stream()
             .clone_dtoh(out)
@@ -1257,6 +1257,27 @@ fn grouped_graph_cache_keys_refresh_and_eviction() {
     drop(graph);
     assert!(!cache.prepare(&x, &[&[0], &[0, 1]]).unwrap());
     assert!(cache.get(128, &[2, 2]).is_none());
+    let mut graph = cache.get(64, &[1, 2]).unwrap();
+    graph.set_input(&[0.; 64]).unwrap();
+    let out = graph.launch_or_reuse().unwrap().values();
+    assert!(
+        out.stream()
+            .clone_dtoh(out)
+            .unwrap()
+            .iter()
+            .all(|&v| v == 0.)
+    );
+    graph.finish().unwrap();
+    drop(graph);
+
+    assert!(!cache.prepare(&x, &[&[1], &[1, 0, 1]]).unwrap());
+    let mut graph = cache.get(64, &[1, 3]).unwrap();
+    graph.set_ids(0, &[2]).unwrap();
+    graph.launch_or_reuse().unwrap();
+    assert_eq!(
+        graph.finish().unwrap_err().code(),
+        ErrorCode::IndexOutOfRange
+    );
 }
 
 #[test]
