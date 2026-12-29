@@ -1,0 +1,98 @@
+//! Compare grouped GEMM chains with and without intermediate host copies.
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("This benchmark requires Linux and CUDA.");
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), tensor_engine_core::TensorError> {
+    use std::time::Instant;
+    use tensor_engine_core::{BufferView, DType, Q8Block, TensorBatch, TensorDescriptor};
+    use tensor_engine_cuda::Device;
+    use tensor_engine_runtime::Device as Runtime;
+
+    let mut device = Device::new()?;
+    let (groups, k, n, selections) = (32, 512, 1024, 8);
+    // Independent signed codes and small scales keep the eight-stage
+    // fixture in range for the binary16 activation scales.
+    let mut seed = 61u32;
+    let mut bank = |k, n| {
+        let blocks: Vec<_> = (0..groups * k * n / 32)
+            .map(|_| Q8Block {
+                scale: 0x2000u16.to_le_bytes(), // 1/128
+                values: std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 16) % 17) as i8 - 8
+                }),
+            })
+            .collect();
+        device.upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [groups, k, n]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+    };
+    let up = bank(k, n)?;
+    let down = bank(n, k)?;
+    println!("rows,stages,iteration,mode,elapsed_ns");
+    for rows in [128, 512, 1024, 2048, 4096] {
+        let x: Vec<_> = (0..rows * k).map(|i| (i % 17) as f32 - 8.).collect();
+        let ids: Vec<_> = (0..rows * selections)
+            .map(|i| {
+                let row = (i / selections) as u32;
+                ((row.wrapping_mul(2654435761) >> 27) + (i % selections) as u32 * 7) % groups as u32
+            })
+            .collect();
+        let x = Runtime::upload(&mut device, BufferView::from_slice(&x))?;
+        let ids = Runtime::upload(&mut device, BufferView::from_slice(&ids))?;
+        for depth in [2, 4, 8] {
+            let stages: Vec<_> = [(&up, &ids), (&down, &ids)]
+                .into_iter()
+                .cycle()
+                .take(depth)
+                .collect();
+            let mut reference = None;
+            for iteration in 0..=5 {
+                for i in 0..2 {
+                    let resident = (i + iteration) % 2 == 1;
+                    let mode = if resident { "device" } else { "host" };
+                    let start = Instant::now();
+                    let last = if resident {
+                        device.enqueue_grouped_q81_chain(&x, &stages)?
+                    } else {
+                        let mut result = device.enqueue_grouped_q81(&x, &up, &ids)?;
+                        for &(weights, indices) in &stages[1..] {
+                            let host = device.graph_stream().clone_dtoh(result.values()).unwrap();
+                            device.finish()?;
+                            let input =
+                                Runtime::upload(&mut device, BufferView::from_slice(&host))?;
+                            result = device.enqueue_grouped_q81(&input, weights, indices)?;
+                        }
+                        result
+                    };
+                    let output = device.graph_stream().clone_dtoh(last.values()).unwrap();
+                    device.finish()?;
+                    let elapsed = start.elapsed().as_nanos();
+                    assert_eq!(output.len(), rows * selections * k);
+                    if let Some(expected) = &reference {
+                        assert!(
+                            &output == expected,
+                            "mismatch at {rows} rows, depth {depth}"
+                        );
+                    } else {
+                        assert!(
+                            output.iter().all(|x| x.is_finite()) && output.iter().any(|&x| x != 0.)
+                        );
+                        reference = Some(output);
+                    }
+                    if iteration > 0 {
+                        println!("{rows},{depth},{iteration},{mode},{elapsed}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
