@@ -1,0 +1,23 @@
+{
+  "revision": "c4910941b772a97589c099cbe136b114128dac44",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr71/budget.tar.gz",
+  "sha256": "c2eab7596dda37c004a3a1a4c56d6232130426fd37d6168dcec45914cc16ea48",
+  "baseline": [
+    "grouped-pr69",
+    "grouped-pr70"
+  ],
+  "setup": "capacity five, ascending shapes, charge planning and reservation to first preparation, one cold then five timed cycles, include miss cost",
+  "budget_bytes": [
+    189792256,
+    199229440,
+    204497919,
+    204497920,
+    268435456
+  ]
+}

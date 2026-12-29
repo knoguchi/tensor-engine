@@ -1014,6 +1014,101 @@ nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
 python3 -B benchmarks/performance/grouped_reserve.py "$d" --traces cache69.sqlite "$d/cache.sqlite"
 ```
 
+## Grouped graph cache budgets
+
+PR #71 selects reservation when the planned working set fits the cache
+byte limit. Otherwise the cache grows on demand and evicts entries when
+necessary. On black, all five shapes fit at **204,497,920 bytes**. This
+includes 172,266,496 bytes of shared scratch and 32,231,424 bytes of
+inputs, ID slots and outputs. At this limit all 75 revisits hit the
+cache. One byte below it, the two smallest shapes evict each other.
+At 190 MiB the same hit count costs more because the two largest
+shapes miss instead. At 181 MiB only the 128-row shape hits every cycle.
+
+### Cycle time and storage
+
+Case labels are saved PRs or #71 cache budgets in bytes. The five
+budgets are 181 MiB, 190 MiB, one byte below the threshold, the exact
+threshold and 256 MiB. The #69 and #70 data come from their original
+measurements. Each depth visits 128, 512, 1024, 2048 and 4096 rows in
+order with capacity five.
+
+| Case | Policy | Init ms | Graphs cold / warm | Hits | 2 stages ms | 4 stages ms | 8 stages ms | Cache MiB | Live MiB | Reserved MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| #69 | dynamic | 27.975 | 45 / 0 | 75/75 | 3.473 | 5.510 | 9.591 | 195.02 | 229.02 | 320 |
+| #70 | reserve | 18.768 | 15 / 0 | 75/75 | 3.520 | 5.515 | 9.580 | 195.02 | 229.02 | 256 |
+| 189792256 | dynamic | 26.714 | 36 / 60 | 15/75 | 6.829 | 10.876 | 18.315 | 180.92 | 214.92 | 320 |
+| 199229440 | dynamic | 26.733 | 42 / 30 | 45/75 | 5.974 | 9.693 | 16.884 | 186.96 | 220.96 | 320 |
+| 204497919 | dynamic | 30.628 | 42 / 30 | 45/75 | 4.099 | 6.476 | 11.110 | 194.52 | 228.52 | 320 |
+| 204497920 | reserve | 19.765 | 15 / 0 | 75/75 | 3.606 | 5.688 | 9.757 | 195.02 | 229.02 | 256 |
+| 268435456 | reserve | 19.945 | 15 / 0 | 75/75 | 3.825 | 5.836 | 9.829 | 195.02 | 229.02 | 256 |
+
+Init sums first-visit preparation over all depths, including planning,
+reservation, uploads, warmup and capture. It excludes the first graph
+launch. Graph counts are instantiations during the initial and subsequent
+cycles, including rebinds and misses. The three stage columns report
+median time per five-shape cycle over five subsequent cycles. They
+include lookup, replay, output download, status checks and any miss
+preparation. Host input generation is outside the timer.
+
+At the threshold initialization took 19.765 ms versus 27.975 ms for #69
+and 18.768 ms for #70. The warm four-stage cycle took 5.688 ms versus
+5.510 and 5.515 ms respectively. Increasing the limit to 256 MiB did
+not change hit rate or storage. Timings are single runs per budget and
+small differences can include run-to-run variation.
+
+Cache is peak live storage counted against the limit. Live adds 34 MiB
+of shared banks and four bytes of status. Reserved is the peak CUDA
+pool reservation, including unused space. A cache byte limit does not
+bound total process VRAM. Driver metadata is excluded.
+
+### Time per visit
+
+Values are milliseconds, including any re-upload and re-capture. Each
+cell is the median of five revisits. Per-budget folders contain
+`cache.csv` with per-shape preparation and execution, `budget.csv` with
+Nsight counts and memory, `reserve.csv` with the initial scratch size,
+and CPU comparison results in `verify.log`.
+
+| Rows | Stages | #69 | #70 | 189792256 | 199229440 | 204497919 | 204497920 | 268435456 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.129 | 0.130 | 0.130 | 0.129 | 0.289 | 0.132 | 0.137 |
+| 512 | 2 | 0.322 | 0.327 | 0.646 | 0.329 | 0.650 | 0.334 | 0.343 |
+| 1024 | 2 | 0.476 | 0.489 | 0.940 | 0.479 | 0.490 | 0.494 | 0.515 |
+| 2048 | 2 | 0.870 | 0.888 | 1.745 | 1.727 | 0.929 | 0.905 | 0.972 |
+| 4096 | 2 | 1.670 | 1.685 | 3.358 | 3.308 | 1.745 | 1.750 | 1.850 |
+| 128 | 4 | 0.178 | 0.178 | 0.180 | 0.178 | 0.424 | 0.184 | 0.187 |
+| 512 | 4 | 0.490 | 0.487 | 0.984 | 0.493 | 0.996 | 0.498 | 0.504 |
+| 1024 | 4 | 0.707 | 0.708 | 1.436 | 0.713 | 0.741 | 0.731 | 0.755 |
+| 2048 | 4 | 1.373 | 1.381 | 2.756 | 2.780 | 1.438 | 1.415 | 1.461 |
+| 4096 | 4 | 2.753 | 2.762 | 5.494 | 5.525 | 2.831 | 2.845 | 2.915 |
+| 128 | 8 | 0.290 | 0.287 | 0.276 | 0.286 | 0.655 | 0.290 | 0.294 |
+| 512 | 8 | 0.820 | 0.817 | 1.546 | 0.820 | 1.683 | 0.812 | 0.832 |
+| 1024 | 8 | 1.191 | 1.186 | 2.259 | 1.176 | 1.219 | 1.207 | 1.222 |
+| 2048 | 8 | 2.383 | 2.385 | 4.616 | 4.801 | 2.449 | 2.441 | 2.464 |
+| 4096 | 8 | 4.917 | 4.909 | 9.623 | 9.813 | 5.082 | 4.975 | 5.050 |
+
+Read the comparison with
+`python3 -B benchmarks/performance/grouped_budget.py benchmarks/performance/history/grouped-pr71`.
+For a new run, use Linux with CUDA and Nsight Systems. The optional
+byte argument enables automatic planning. Omitting it keeps the #70
+reservation benchmark.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+root=$(mktemp -d)
+for n in 189792256 199229440 204497919 204497920 268435456; do
+  d="$root/$n"
+  mkdir -p "$d"
+  "$p" --check-cache "$n" > "$d/verify.log" 2>&1
+  "$p" --cache "$n" > "$d/cache.csv" 2> "$d/reserve.csv"
+  nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+    --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --cache "$n"
+done
+python3 -B benchmarks/performance/grouped_budget.py "$root" --traces "$root"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

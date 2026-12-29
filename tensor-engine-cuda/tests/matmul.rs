@@ -1381,3 +1381,72 @@ fn grouped_cache_reserves_each_scratch_maximum_before_capture() {
         graph.finish().unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_cache_budget_boundary_eviction_and_rejection() {
+    use tensor_engine_cuda::GroupedGraphCache;
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let plan = [(&bank, 0), (&bank, 0)];
+    let shapes: &[(usize, &[usize])] = &[(64, &[2]), (128, &[4]), (64, &[2])];
+    let scratch = GroupedGraphCache::with_shapes(&mut gpu, &plan, 2, shapes)
+        .unwrap()
+        .bytes();
+    let small = (64 + 64 + 2) * 4;
+    let limit = scratch + 3 * small;
+    let x = values(64, 3);
+    let y = values(128, 4);
+    for budget in [limit, limit - 1] {
+        let mut cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 2, shapes, budget).unwrap();
+        assert_eq!(cache.bytes(), if budget == limit { scratch } else { 0 });
+        assert!(!cache.prepare(&x, &[&[0, 1]]).unwrap());
+        assert!(!cache.prepare(&y, &[&[0, 1, 1, 0]]).unwrap());
+        assert_eq!(cache.get(64, &[2]).is_some(), budget == limit);
+        assert_eq!(
+            cache.bytes(),
+            if budget == limit {
+                limit
+            } else {
+                limit - small
+            }
+        );
+        assert_eq!(
+            cache
+                .prepare(&values(640, 7), &[&[0; 20]])
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceExhausted
+        );
+        let mut graph = cache.get(128, &[4]).unwrap();
+        graph.launch().unwrap();
+        graph.finish().unwrap();
+    }
+    let cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 1, shapes, limit - small).unwrap();
+    assert_eq!(cache.bytes(), scratch);
+    drop(cache);
+    // The small shape is more recent. Under byte pressure it alone
+    // covers the deficit, so the older, larger graph stays resident.
+    let mut cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 3, shapes, limit).unwrap();
+    cache.prepare(&y, &[&[0, 1, 1, 0]]).unwrap();
+    cache.prepare(&x, &[&[0, 1]]).unwrap();
+    cache.prepare(&x, &[&[0]]).unwrap();
+    assert!(cache.get(128, &[4]).is_some());
+    assert!(cache.get(64, &[2]).is_none());
+    assert!(cache.get(64, &[1]).is_some());
+    drop(cache);
+    let mut cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 2, shapes, 0).unwrap();
+    assert_eq!(
+        cache.prepare(&x, &[&[0, 1]]).unwrap_err().code(),
+        ErrorCode::ResourceExhausted
+    );
+    assert_eq!(cache.bytes(), 0);
+}

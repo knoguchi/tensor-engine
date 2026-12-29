@@ -165,13 +165,37 @@ pub struct GroupedWorkspace {
     packed: Option<CudaSlice<u8>>,
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct ScratchSize {
+    product: usize,
+    packed: usize,
+    routes: usize,
+}
+
+impl ScratchSize {
+    pub(super) fn bytes(self) -> usize {
+        self.product * 4 + self.packed + self.routes * 4
+    }
+
+    pub(super) fn include(&mut self, other: Self) {
+        self.product = self.product.max(other.product);
+        self.packed = self.packed.max(other.packed);
+        self.routes = self.routes.max(other.routes);
+    }
+}
+
 impl GroupedWorkspace {
+    pub(super) fn scratch_size(&self) -> ScratchSize {
+        ScratchSize {
+            product: self.product.as_ref().map_or(0, |x| x.values().len()),
+            packed: self.packed.as_ref().map_or(0, |x| x.len()),
+            routes: self.routes.as_ref().map_or(0, |x| x.len()),
+        }
+    }
+
     /// Bytes held between calls, excluding CUDA allocator overhead.
     pub fn bytes(&self) -> usize {
-        self.product.as_ref().map_or(0, GraphBuffer::byte_len)
-            + self.output.as_ref().map_or(0, GraphBuffer::byte_len)
-            + self.routes.as_ref().map_or(0, |x| x.len() * 4)
-            + self.packed.as_ref().map_or(0, |x| x.len())
+        self.scratch_size().bytes() + self.output.as_ref().map_or(0, GraphBuffer::byte_len)
     }
 
     fn stream(&self) -> Option<&Arc<CudaStream>> {
@@ -560,40 +584,65 @@ impl Device {
         Ok(routes)
     }
 
-    // Compute each buffer's high-water mark before allocating anything.
     // A smaller ordered shape can need more product space than a fused one.
-    pub(super) fn grouped_scratch(
+    pub(super) fn grouped_size(
         &self,
         stages: &[(&Q81Bank, usize)],
-        shapes: &[(usize, &[usize])],
-    ) -> Result<GroupedWorkspace, TensorError> {
+        elements: usize,
+        lengths: &[usize],
+    ) -> Result<(ScratchSize, usize), TensorError> {
         let mut product = 0;
         let mut packed = 0;
         let mut routes = 0;
-        for &(elements, lengths) in shapes {
-            let mut count = to_u32(elements)?;
-            let mut width = stages[0].0.k;
-            let rows = count / width;
-            for (i, &(bank, slot)) in stages.iter().enumerate() {
-                if bank.k != width {
-                    return Err(error(
-                        ErrorCode::ShapeMismatch,
-                        "incompatible grouped product widths",
-                    ));
-                }
-                let pairs = to_u32(*lengths.get(slot).ok_or_else(|| {
+        let mut count = to_u32(elements)?;
+        let mut width = stages[0].0.k;
+        let rows = count / width;
+        for (i, &(bank, slot)) in stages.iter().enumerate() {
+            if bank.k != width {
+                return Err(error(
+                    ErrorCode::ShapeMismatch,
+                    "incompatible grouped product widths",
+                ));
+            }
+            let pairs =
+                to_u32(*lengths.get(slot).ok_or_else(|| {
                     error(ErrorCode::IndexOutOfRange, "missing grouped ID buffer")
                 })?)?;
-                let layout = self.grouped_layout(bank, count, pairs)?;
-                routes = routes.max(layout.words());
-                packed = packed.max(count as usize / 32 * 36);
-                width = bank.n;
-                count = pairs * width; // checked by grouped_layout
-                if i + 1 < stages.len() || (pairs > rows && !fuse_sum(rows as usize)) {
-                    product = product.max(count as usize);
-                }
+            let layout = self.grouped_layout(bank, count, pairs)?;
+            routes = routes.max(layout.words());
+            packed = packed.max(count as usize / 32 * 36);
+            width = bank.n;
+            count = pairs * width; // checked by grouped_layout
+            if i + 1 < stages.len() || (pairs > rows && !fuse_sum(rows as usize)) {
+                product = product.max(count as usize);
             }
         }
+
+        let entry_bytes = lengths
+            .iter()
+            .try_fold(elements, |n, &len| n.checked_add(len))
+            .and_then(|n| n.checked_add((rows * width) as usize))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(overflow)?;
+        Ok((
+            ScratchSize {
+                product,
+                packed,
+                routes,
+            },
+            entry_bytes,
+        ))
+    }
+
+    pub(super) fn grouped_scratch(
+        &self,
+        size: ScratchSize,
+    ) -> Result<GroupedWorkspace, TensorError> {
+        let ScratchSize {
+            product,
+            packed,
+            routes,
+        } = size;
         let mut scratch = GroupedWorkspace::default();
         if product > 0 {
             scratch.product = Some(GraphBuffer::uninit(&self.stream, product * 4)?);
