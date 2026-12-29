@@ -372,6 +372,11 @@ models and multi-row FFN batches keep the original routing path.
 
 ## CUDA prefill dense products
 
+Granite uses the same `tensor_engine_cuda::Q81Gemm` selector and
+kernels as the [generic CUDA backend](../tensor-engine-cuda/README.md#q8_1-activations-and-q8_0-weights).
+The model exporter already separates weight codes and scales. Fused
+normalization and packing write Q8_1 directly into session scratch.
+
 On the Q8_1 path, Q, K, V and attention output projections share
 activation and weight data across eight warps per block. Each stage
 loads 128 signed codes and four FP16 scales per row. INT8 Tensor Core
@@ -388,7 +393,7 @@ The smaller tiles keep more blocks available for short prompts. A
 projection with an output width divisible by 64 but not 128 uses the
 32 × 64 tile for long prompts. A partial final row tile repeats the
 last input row for aligned loads and suppresses invalid stores. Inner
-widths that cannot fill a 128-code stage use the original dense kernel.
+widths that cannot fill a 128-code stage use a masked warp kernel.
 Single-token decode and the final vocabulary projection retain DP4A.
 
 ## CUDA prefill expert products

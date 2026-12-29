@@ -99,6 +99,53 @@ Even the unchanged CPU-only direct path for 768 × 1024 × 1024 varied
 from 5.52 to 14.26 ms between runs. These runs do not establish a
 consistent benefit for mixed placement.
 
+## Dense Q8_0 products
+
+The `q8` profile compares a Float32 input with a column-major Q8_0
+weight matrix. The [baseline](history/cuda-q81/before.json.gz) at
+`b33db4c` adds the fixture to develop after PRs 31 and 32. It uses
+`Device::upload` and the original Float32 activation scales. The
+[Q8_1 run](history/cuda-q81/after.json.gz) at `b1ff4df` selects
+`Device::upload_q81`. PR 31 had no generic Q8_0 sweep. For the application
+comparison see [Granite PR 33](../granite/README.md#pr-33-shared-q8_1-dense-gemm).
+
+GPU-only median milliseconds on black (RTX 4070 Ti SUPER) include
+uploading both inputs, splitting weights for Q8_1, activation packing,
+the product and downloading the result. Each placement runs 31 times
+after five warmups. The fixture uses integer activations with unit
+scale and signed binary16 weight scales. All outputs matched the CPU
+exactly and transfer counts were unchanged. Arbitrary Float32 inputs
+can round differently between the two modes.
+
+| M × K × N | Original ms | Q8_1 ms | Time change |
+| --- | ---: | ---: | ---: |
+| 3 × 128 × 128 | 0.0229 | 0.0221 | −3.5% |
+| 96 × 1024 × 1024 | 0.4215 | 0.2312 | −45.1% |
+| 768 × 1024 × 1024 | 2.4417 | 0.9630 | −60.6% |
+| 96 × 4096 × 1024 | 2.0006 | 0.6056 | −69.7% |
+| 96 × 1024 × 4096 | 1.4885 | 0.7361 | −50.5% |
+| 96 × 2048 × 2048 | 2.0250 | 0.6330 | −68.7% |
+
+Mixed placement results varied. With 256 CPU rows and 512 GPU rows
+at K = N = 1024, median latency rose from 4.212 to 7.192 ms (+70.8%).
+The [affinity experiment](history/cuda-q81/affinity.csv.gz) limits
+both threads to one pair of logical CPUs on the i7-14700KF. With
+CPUs 8 and 10, the same split took 2.444 and 2.616 ms (+7.0%).
+With CPUs 16 and 17 it took 7.241 and 7.213 ms (−0.4%). The choice
+of cores strongly affects this case. The experiment does not identify
+where the OS scheduled each thread during the original runs.
+
+```bash
+python3 benchmarks/performance/run.py q8 /tmp/q8.json.gz
+d=benchmarks/performance/history/cuda-q81
+python3 benchmarks/performance/compare.py "$d/before.json.gz" "$d/after.json.gz"
+# On black, run at each of the two revisions above.
+cargo build --release --locked -p tensor-engine-cuda --example performance
+for cpus in 8,10 16,17; do
+    taskset -c "$cpus" target/release/examples/performance q8 768 1024 1024 1 5 31 all
+done
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
