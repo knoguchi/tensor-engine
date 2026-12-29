@@ -1,0 +1,9 @@
+variant,Kernel Name,launch__registers_per_thread,l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum,l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum,l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ldgsts.sum,l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum,sm__sass_inst_executed_op_shared_ld.sum,sm__inst_executed_op_ldsm.sum,sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active,smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio,smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio,smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio,gpu__time_duration.sum
+baseline,q81_expert_glu,79,59237,2288152,14338708,32800704,32734208,0,25.69,3.15,1.54,1.73,781856
+baseline,q81_expert_down,80,200347,0,1816503,16310418,16104960,0,21.38,5.33,2.59,0.54,467648
+two,q81_expert_glu,79,50726,2233178,14167948,32790499,32734208,0,23.07,2.04,0.78,1.52,865760
+two,q81_expert_down,80,153458,0,1975795,16260969,16104960,0,21.21,1.91,1.88,0.27,471392
+layout,q81_expert_glu,99,0,2147328,11963851,32745348,28439552,0,26.24,1.02,0.71,1.59,762080
+layout,q81_expert_down,108,0,0,2380680,16113529,13957632,0,24.98,1.14,1.51,0.43,409088
+paired,q81_expert_glu,100,0,0,12137909,32758891,6966272,5368320,27.91,0.95,0.78,1.41,717248
+paired,q81_expert_down,112,0,0,2365515,16133355,3220992,2684160,25.96,0.65,1.87,0.35,396192

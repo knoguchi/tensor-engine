@@ -205,7 +205,12 @@ class ProfileTest(unittest.TestCase):
             self.assertGreater(float(r["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"]), 0)
 
     def test_pipelined_experts(self):
-        profile = PROFILE.parent / "granite-pr29"
+        for revision, size in ((29, 30720), (30, 26624)):
+            with self.subTest(revision=revision):
+                self.check_pipelined_experts(revision, size)
+
+    def check_pipelined_experts(self, revision, size):
+        profile = PROFILE.parent / f"granite-pr{revision}"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", 0)})
         self.assertEqual(data["engine", 0]["calls"], 412)
@@ -219,6 +224,10 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual({(r["Kernel Name"], r["cache"]) for r in rows},
                          {(name, cache) for name in names for cache in ("all", "none")})
         for r in rows:
-            self.assertEqual(int(r["launch__shared_mem_per_block_static"]), 30720)
+            self.assertEqual(int(r["launch__shared_mem_per_block_static"]), size)
+            if revision >= 30:
+                self.assertGreater(int(r["sm__inst_executed_op_ldsm.sum"]), 0)
+                for op in ("ld", "st"):
+                    self.assertEqual(int(r[f"l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_{op}.sum"]), 0)
             for limit in ("registers", "shared_mem", "warps"):
                 self.assertGreaterEqual(int(r["launch__occupancy_limit_" + limit]), 2)

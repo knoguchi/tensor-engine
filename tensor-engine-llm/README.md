@@ -413,7 +413,7 @@ expert products. Ampere and newer devices use the pipelined kernels
 above 4096 routed assignments (tokens × selected experts). Smaller
 batches and SM75 use synchronous copies and a single 13,056-byte tile.
 This crossover was measured on an RTX 4070 Ti SUPER.
-The asynchronous path uses two padded 15 KiB tiles per block. Each
+The asynchronous path uses two 13 KiB tiles per block. Each
 thread resolves its input and weight pointers once. It issues 16-byte
 copies of aligned codes and smaller copies for scales and Q8_1 rows
 with only 8-byte alignment. Gate/up permits L1 caching of token
@@ -423,9 +423,17 @@ because each route has a separate activation row.
 The first stage is loaded before the loop. Each iteration waits for
 the current copy group and synchronizes the block before reusing the
 previous tile. The next stage loads with `cp.async` during the current
-INT8 matrix products. No copy is issued past the last stage. A final
-barrier protects the reuse of shared memory for packing. Both paths
+INT8 matrix products. Each tile holds 12 KiB of codes and 1 KiB of
+scales and sums. XOR permutation distributes eight 16-byte row
+fragments across 32 shared banks. One `ldmatrix.x4` reads a complete
+activation fragment or two adjacent weight fragments. Both paths
 rescale after every 32 codes and accumulate in F32.
+
+The last iteration skips the prefetch. Its entry barrier frees the
+other tile for packing, so each warp can transpose its own 8 × 32
+values there without another block barrier. A warp barrier protects
+the second use of that space. The synchronous path keeps the block
+barrier after each iteration because it has only one tile.
 
 The packed session returns a prediction for the last row. Once every
 prompt row has updated the last layer's KV cache, the last FFN only needs
