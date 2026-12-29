@@ -205,11 +205,11 @@ class ProfileTest(unittest.TestCase):
             self.assertGreater(float(r["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"]), 0)
 
     def test_pipelined_experts(self):
-        for revision, size in ((29, 30720), (30, 26624)):
+        for revision, glu, down in ((29, 30720, 30720), (30, 26624, 26624), (31, 26624, 39936)):
             with self.subTest(revision=revision):
-                self.check_pipelined_experts(revision, size)
+                self.check_pipelined_experts(revision, glu, down)
 
-    def check_pipelined_experts(self, revision, size):
+    def check_pipelined_experts(self, revision, glu, down):
         profile = PROFILE.parent / f"granite-pr{revision}"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", 0)})
@@ -224,10 +224,34 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual({(r["Kernel Name"], r["cache"]) for r in rows},
                          {(name, cache) for name in names for cache in ("all", "none")})
         for r in rows:
+            size = down if r["Kernel Name"] == "q81_expert_down" else glu
             self.assertEqual(int(r["launch__shared_mem_per_block_static"]), size)
+            if revision >= 31:
+                reads = int(r["lts__t_sectors_srcunit_tex_op_read.sum"])
+                misses = int(r["lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum"])
+                self.assertGreater(reads, misses)
+                self.assertGreater(misses, 0)
             if revision >= 30:
                 self.assertGreater(int(r["sm__inst_executed_op_ldsm.sum"]), 0)
-                for op in ("ld", "st"):
-                    self.assertEqual(int(r[f"l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_{op}.sum"]), 0)
+                self.assertEqual(int(r["l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum"]), 0)
+                conflicts = int(r["l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum"])
+                if revision == 31 and r["Kernel Name"] == "q81_expert_down":
+                    # The third stage trades some shared load conflicts for fewer DRAM reads.
+                    waves = int(r["l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum"])
+                    self.assertLess(conflicts * 100, waves)
+                else:
+                    self.assertEqual(conflicts, 0)
             for limit in ("registers", "shared_mem", "warps"):
                 self.assertGreaterEqual(int(r["launch__occupancy_limit_" + limit]), 2)
+
+    def test_down_locality(self):
+        def down(revision):
+            profile = PROFILE.parent / f"granite-pr{revision}"
+            with gzip.open(profile / "counters.csv.gz", "rt") as f:
+                return {r["cache"]: r for r in csv.DictReader(f)
+                        if r["Kernel Name"] == "q81_expert_down"}
+
+        old, new = down(30), down(31)
+        for cache in ("all", "none"):
+            for metric in ("dram__bytes_read.sum", "lts__t_sectors_lookup_miss.sum"):
+                self.assertLess(int(new[cache][metric]), int(old[cache][metric]))
