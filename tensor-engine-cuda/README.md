@@ -286,6 +286,17 @@ a fixed sequence of banks and ID slots. The positive capacity counts
 shapes. Each key contains the input element count and the ordered list
 of ID slot lengths. Widths are fixed by the banks.
 
+If shapes are known, use
+`GroupedGraphCache::with_shapes(&mut device, &plan, capacity, &shapes)?`.
+Each tuple contains the F32 input element count and a slice of UInt32
+slot lengths. For width 512, eight selections and one shared slot,
+`let shapes: &[(usize, &[usize])] = &[(128 * 512, &[128 * 8]), (4096 * 512, &[4096 * 8])];`
+covers two sizes. The constructor validates the plan and reserves the
+maximum product, packed activation and routing storage independently.
+Include smaller ordered reductions when they need an expanded final
+product. Reservation creates no graph entries. To keep every planned
+graph resident, set capacity to at least the number of distinct shapes.
+
 - Call `cache.prepare(&x, &[&ids])?` to upload current host values. It
   returns false after capturing a new shape and true after refreshing
   a resident shape. On a hit the next launch checks the new IDs.
@@ -301,15 +312,14 @@ share one intermediate F32 product, packed Q8_1 buffer and route table.
 The device stream serializes access. Scratch grows to the largest
 requirement of each buffer and survives LRU eviction. A larger shape
 can move device addresses, so the cache records existing graphs again
-before they can run. When possible, prepare the shape with the largest
-scratch requirements first. A failed capture or rebind clears the
+before they can run. This also applies to inputs that exceed a reservation. A failed capture or rebind clears the
 affected cache to avoid replaying stale addresses.
 
 Use `cache.bytes()` to count shared scratch once plus all resident input,
 ID and output storage. Shared bank weights, status, driver metadata and
 unused pool capacity are excluded. Drop the cache to release the scratch
 and entries or change the plan. See the
-[shared scratch benchmark](../benchmarks/performance/README.md#shared-scratch-across-grouped-graphs).
+[reservation benchmark](../benchmarks/performance/README.md#preallocated-grouped-graph-scratch).
 
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices

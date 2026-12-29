@@ -921,6 +921,99 @@ nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
 python3 -B benchmarks/performance/grouped_shared.py "$d" --traces cache68.sqlite "$d/cache.sqlite"
 ```
 
+## Preallocated grouped graph scratch
+
+PR #70 reserves the maximum storage needed by each temporary buffer
+before recording the first graph. The cache still prepares shapes in
+ascending order on black. For each depth, it visits 128, 512, 1024,
+2048 and 4096 rows with capacity five. The comparison uses the saved
+#69 timings and Nsight Systems trace.
+
+Across the three depths, preparation fell from 27.975 to 18.768 ms
+(−32.91%). Nsight Systems recorded exactly one graph per shape and
+depth. All 90 launches used the same node IDs as the first launch of
+their respective shapes. The 75 warm hits required no device allocations
+or input transfers in the resident run.
+
+| Metric | #69 | #70 |
+| --- | ---: | ---: |
+| Initial graph instantiations | 45 | 15 |
+| Extra instantiations during growth | 30 | 0 |
+| Warm instantiations | 0 | 0 |
+| Cache after five shapes, MiB | 195.02 | 195.02 |
+| Peak live pool, MiB | 229.02 | 229.02 |
+| Peak reserved pool, MiB | 320 | 256 |
+
+The tradeoff is earlier allocation. At 128 rows the cache already
+holds 164.79 MiB, up from 5.67 MiB. The initial reservation alone
+is 164.29 MiB. Live pool measurements include the shared banks and
+status word. Reserved capacity includes unused CUDA pool space.
+Neither metric counts internal graph metadata.
+
+### Initialization and replay
+
+Each arrow compares #69 with #70. Preparation sums input uploads,
+workspace setup, direct warmup, ID checks and graph instantiation for
+all five shapes. The first preparation includes the reservation call.
+First cycle adds the first launch and download for each shape. Resident
+and Refresh 5 are median times for the next five cycles, including output
+downloads and status checks. Refresh 5 also updates inputs and IDs.
+
+| Stages | Preparation ms | Change | Graphs | First cycle ms | Resident ms | Change | Refresh 5 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 3.811 → 3.553 | -6.77% | 15 → 5 | 7.310 → 7.169 | 3.473 → 3.520 | +1.35% | 4.732 → 4.510 |
+| 4 | 10.031 → 5.552 | -44.65% | 15 → 5 | 15.573 → 11.192 | 5.510 → 5.515 | +0.08% | 6.493 → 6.600 |
+| 8 | 14.133 → 9.663 | -31.63% | 15 → 5 | 23.826 → 19.301 | 9.591 → 9.580 | -0.12% | 10.467 → 10.544 |
+
+Initialization is a single observation per depth. The [trace counters](history/grouped-pr70/init.csv)
+show that the first stream synchronization after uploading input at
+depths four and eight fell from about 4 ms to under 0.1 ms. The prior
+depth releases its buffers just before the next depth begins. The
+observed time savings include this synchronization change as well as
+fewer graph instantiations. Warm performance varies by shape.
+
+### Resident replay by shape
+
+| Rows | Stages | #69 ms | #70 ms | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.129 | 0.130 | +0.24% |
+| 512 | 2 | 0.322 | 0.327 | +1.56% |
+| 1024 | 2 | 0.476 | 0.489 | +2.73% |
+| 2048 | 2 | 0.870 | 0.888 | +2.18% |
+| 4096 | 2 | 1.670 | 1.685 | +0.90% |
+| 128 | 4 | 0.178 | 0.178 | +0.02% |
+| 512 | 4 | 0.490 | 0.487 | -0.71% |
+| 1024 | 4 | 0.707 | 0.708 | +0.02% |
+| 2048 | 4 | 1.373 | 1.381 | +0.58% |
+| 4096 | 4 | 2.753 | 2.762 | +0.32% |
+| 128 | 8 | 0.290 | 0.287 | -1.07% |
+| 512 | 8 | 0.820 | 0.817 | -0.33% |
+| 1024 | 8 | 1.191 | 1.186 | -0.46% |
+| 2048 | 8 | 2.383 | 2.385 | +0.08% |
+| 4096 | 8 | 4.917 | 4.909 | -0.15% |
+
+The [preparation samples](history/grouped-pr70/cache.csv) include the
+[reservation timings](history/grouped-pr70/reserve.csv) once per depth.
+The latter measure host submission. Pending device work completes at
+the next synchronization. To inspect saved results, run
+`python3 -B benchmarks/performance/grouped_reserve.py benchmarks/performance/history/grouped-pr70`.
+
+To collect a new run on Linux with CUDA, export the archived #69 report
+to `cache69.sqlite` and run the following commands.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+d=$(mktemp -d)
+"$p" --check-cache > "$d/verify.log"
+"$p" --cache > "$d/cache.csv" 2> "$d/reserve.csv"
+"$p" --refresh-one > "$d/one.csv"
+"$p" --refresh-five > "$d/five.csv"
+nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+  --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --cache
+python3 -B benchmarks/performance/grouped_reserve.py "$d" --traces cache69.sqlite "$d/cache.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

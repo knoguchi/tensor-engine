@@ -82,6 +82,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     if check_cache || refresh.is_some() || mode.as_deref() == Some("--cache") {
         if !check_cache {
             println!("rows,stages,iteration,prepare_ns,elapsed_ns,cache_bytes");
+            eprintln!("stages,reserve_ns,scratch_bytes");
         }
         for depth in [2, 4, 8] {
             let plan: Vec<_> = [(&up, 0), (&down, 0)]
@@ -104,13 +105,27 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                     );
                 }
             }
-            let mut cache = tensor_engine_cuda::GroupedGraphCache::new(
+            let counts = [128, 512, 1024, 2048, 4096];
+            let lengths = counts.map(|rows| [rows * selections]);
+            let shapes: Vec<_> = counts
+                .iter()
+                .zip(&lengths)
+                .map(|(rows, ids)| (rows * k, ids.as_slice()))
+                .collect();
+            let start = Instant::now();
+            let mut cache = tensor_engine_cuda::GroupedGraphCache::with_shapes(
                 &mut device,
                 &plan,
                 refresh.unwrap_or(5),
+                &shapes,
             )?;
+            // Include reservation in the first preparation sample. CUDA
+            // allocations are stream ordered, so the first upload also
+            // accounts for outstanding work. Do not time input generation.
+            let mut reserve_ns = start.elapsed().as_nanos();
+            eprintln!("{depth},{reserve_ns},{}", cache.bytes());
             for iteration in 0..=if check_cache { 1 } else { 5 } {
-                for rows in [128, 512, 1024, 2048, 4096] {
+                for rows in counts {
                     let prepare = if iteration == 0 || refresh.is_some() {
                         let (x, ids) = inputs(rows);
                         let start = Instant::now();
@@ -118,7 +133,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                             cache.prepare(&x, &[&ids])?,
                             iteration != 0 && refresh == Some(5)
                         );
-                        start.elapsed().as_nanos()
+                        start.elapsed().as_nanos() + std::mem::take(&mut reserve_ns)
                     } else {
                         0
                     };
