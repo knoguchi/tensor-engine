@@ -71,6 +71,22 @@ several rows. Freed scratch buffers can be reused during this call.
 The pool limits retained free capacity to 32 MiB. Live intermediates and
 kernel workspaces are additional memory.
 
+### Planning a recorded graph
+
+`StoragePlan::new` runs the same ownership and last-reader analysis for a
+resolved graph and a row count without borrowing input data. It uses the
+declared input cardinalities. A recorder follows the original operations, so
+it materializes slices and gathers and shares storage across reshapes.
+`owner` identifies the logical storage, `byte_len` gives the value size and
+`last_use` accounts for all aliases. Exported owners live through output
+delivery, including exports through a reshape.
+
+The CUDA graph pipeline plans at the maximum requested row count. It maps
+logical owners to physical buffers and reuses equal-sized temporary buffers
+only when the previous owner's final read precedes the new write. The
+compute stream enforces that ordering. Separate I/O slots and stream
+dependencies protect data still in transit.
+
 ## Keep packed weights on the CPU
 
 A CPU product with 12 rows or more first copies its right matrix into panels.

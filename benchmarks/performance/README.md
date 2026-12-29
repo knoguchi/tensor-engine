@@ -1625,6 +1625,48 @@ For a new report, save unprofiled session and pipeline stdout under
 Pass the new timing directory and `--traces DIRECTORY` containing the matching
 SQLite tree to the report script. It creates per-visit trace CSVs once.
 
+## Shared storage planning for CUDA replay
+
+[PR #78](https://github.com/knoguchi/tensor-engine/pull/78) moves ownership,
+size and last-reader analysis into the runtime planner. The CUDA pipeline
+still assigns physical buffers at construction. This comparison uses the
+same graph, visit orders, timing protocol and reusable host output storage
+as the preceding experiment. Only the new pipeline was timed on black.
+Positive changes indicate longer warm execution times. First use includes
+construction and the cold sequence for #78.
+
+| Order | Budget B | #77 ms | #78 ms | Change | First ms | Graphs | Live MiB | Pool MiB | Pinned MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 34605060 | 4.561 | 4.653 | +2.0% | 39.860 | 5 | 33.00 | 64 | 16 |
+| uniform | 35129348 | 4.547 | 4.572 | +0.6% | 41.201 | 6 | 33.50 | 64 | 16.25 |
+| uniform | 36702212 | 4.338 | 4.327 | -0.3% | 40.138 | 7 | 35.00 | 64 | 17 |
+| uniform | 38799364 | 4.351 | 4.354 | +0.1% | 40.291 | 8 | 37.00 | 64 | 18 |
+| uniform | 42993668 | 3.658 | 3.648 | -0.3% | 41.338 | 9 | 41.00 | 64 | 20 |
+| uniform | 51382276 | 3.661 | 3.632 | -0.8% | 41.582 | 10 | 49.00 | 64 | 24 |
+| skew | 34605060 | 5.555 | 5.714 | +2.9% | 41.471 | 5 | 33.00 | 64 | 16 |
+| skew | 35129348 | 5.558 | 5.548 | -0.2% | 45.321 | 6 | 33.50 | 64 | 16.25 |
+| skew | 36702212 | 4.283 | 4.265 | -0.4% | 40.718 | 7 | 35.00 | 64 | 17 |
+| skew | 38799364 | 4.271 | 4.261 | -0.2% | 41.118 | 8 | 37.00 | 64 | 18 |
+| skew | 42993668 | 4.269 | 4.296 | +0.6% | 43.674 | 9 | 41.00 | 64 | 20 |
+| skew | 51382276 | 4.311 | 4.278 | -0.8% | 43.636 | 10 | 49.00 | 64 | 24 |
+
+All 468 batch outputs matched DeviceSession exactly. Peak live bytes, pool
+reservation, pinned memory and graph instantiations matched the saved #77
+results in every cell. Nsight Systems counted 30 launches per uniform run
+and 48 per skew run including the cold sequence.
+
+The smallest budget showed the largest slowdowns. Five additional #78
+processes per order at that budget gave medians of warm medians of 4.568 ms
+(uniform, +0.2%) and 5.593 ms (skew, +0.7%). The original measurements
+remain in the table. The follow-up does not establish a consistent 2–3%
+regression or a speedup.
+
+Run `python3 benchmarks/performance/graph_storage.py` to compare the
+[saved results](history/graph-pr78/metadata.json). For a new run, use
+the preceding replay procedure with `--reuse`, saving `check` stderr as
+`verify.log` alongside each `pipeline.csv`. Pass the new root and
+`--traces DIRECTORY` with the pipeline SQLite files to the script.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
