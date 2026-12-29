@@ -19,7 +19,7 @@ def visits():
                 yield rows, depth, iteration
 
 
-def extract(path, output):
+def extract(path, output, *, shared=False):
     with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
         launches = iter(db.execute("""
             SELECT r.correlationId FROM CUPTI_ACTIVITY_KIND_RUNTIME r
@@ -68,7 +68,9 @@ def extract(path, output):
         nodes = [n for c, n in kernels if c == launch]
         if len(nodes) != 2 * depth + 2 + int(rows < 1024):
             raise ValueError("unexpected graph size")
-        if graphs.setdefault((rows, depth), nodes) != nodes:
+        # Growth can rebind earlier shapes while populating shared scratch.
+        # Once the first cycle ends, every hit must reuse its graph.
+        if (iteration or not shared) and graphs.setdefault((rows, depth), nodes) != nodes:
             raise ValueError("graph replaced")
         result = copy(2, rows * 512 * 4)
         status = copy(2, 4)
@@ -93,21 +95,26 @@ def load(path):
     return data
 
 
-def results(directory, baseline):
-    old = dict(samples(baseline, baseline / "memory67.csv"))
+def replay(directory, *, shared=False):
     cache, one, five, trace = [load(directory / name) for name in
                                ("cache.csv", "one.csv", "five.csv", "trace.csv")]
     groups, nodes = {}, {}
     for row, a, b, event in zip(cache, one, five, trace, strict=True):
         r, n, i, prepare, elapsed, size = row
         key = r, n
-        if event[-1] != size + 34 * MIB + 4 or nodes.setdefault(key, event[-2]) != event[-2]:
+        check_node = i or not shared
+        if event[-1] != size + 34 * MIB + 4 or (check_node and nodes.setdefault(key, event[-2]) != event[-2]):
             raise ValueError("wrong live bytes or graph identity")
         if size != b[-1] or a[-1] > size or (prepare == 0) != (i > 0):
             raise ValueError("invalid cache size or setup")
         if i:
             groups.setdefault(key, []).append((elapsed, a[3] + a[4], b[3] + b[4], event[-1]))
-    for key, group in groups.items():
+    return groups
+
+
+def results(directory, baseline):
+    old = dict(samples(baseline, baseline / "memory67.csv"))
+    for key, group in replay(directory).items():
         ms, _, peak, _ = old[key]
         hits, single, many, live = zip(*group)
         yield (*key, ms, median(hits) / 1e6, peak, max(live) / MIB,
