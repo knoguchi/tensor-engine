@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_eviction import compare as eviction_report
 from grouped_budget import BUDGETS, report as budget_report
 from grouped_reserve import prepare_ms, results as reserve_results
 from grouped_shared import compare as shared_comparison
@@ -80,6 +81,15 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_eviction(self):
+        root = Path(__file__).parent / "history" / "grouped-pr72"
+        cases = list(eviction_report(root))
+        for mode, hits in (("uniform", [15, 30, 45, 75, 75]), ("skew", [57, 72, 90, 120, 120])):
+            runs = [(total, data) for name, _, total, data in cases if name == mode]
+            self.assertEqual([data[3] for _, data in runs], hits)
+            for total, data in runs:
+                self.assertEqual(data[2] + data[3], total)
 
     def test_grouped_budget(self):
         history = Path(__file__).parent / "history"
