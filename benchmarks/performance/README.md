@@ -187,6 +187,53 @@ python3 benchmarks/performance/grouped.py "$d" --trace "$d/grouped.sqlite"
 
 Omit `--trace` to summarize a directory with an existing `kernels.csv`.
 
+## Grouped GEMM followed by reduction
+
+[PR #59 timings](history/grouped-pr59/pipeline.csv) and
+[Nsight Systems copies](history/grouped-pr59/copies.csv) were collected
+on black at `bb005cf` using the same fixture as PR #58. Both paths
+keep the 17 MiB bank resident, upload F32 inputs and group IDs, run
+grouped GEMM, sum the eight selections on the GPU and return one
+1024-element F32 row per input. All outputs matched exactly.
+
+- **Host** uses the PR #58 host API and uploads the intermediate for reduction.
+- **Device** passes a graph buffer directly to the same CUDA reduction.
+
+PR #58 recorded the product alone (40.0856 ms at 4096 rows with resident
+weights). It had no reduction timings. Both pipeline paths ran in one
+PR #59 binary with alternating execution order. Times include the final
+download and synchronization. The table shows medians of five runs per
+path after one warmup. A separate trace verifies host-to-device (H2D)
+and device-to-host (D2H) bytes for each invocation.
+
+| Rows | Host ms | Device ms | Speedup | Host H2D / D2H MiB | Device H2D / D2H MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.8281 | 0.1385 | 5.98× | 4.254 / 4.5 | 0.254 / 0.5 |
+| 512 | 2.7437 | 0.3918 | 7.00× | 17.016 / 18 | 1.016 / 2 |
+| 1024 | 12.6534 | 0.6764 | 18.71× | 34.031 / 36 | 2.031 / 4 |
+| 2048 | 25.8945 | 1.2778 | 20.26× | 68.062 / 72 | 4.062 / 8 |
+| 4096 | 54.4153 | 2.4741 | 21.99× | 136.125 / 144 | 8.125 / 16 |
+
+At 4096 rows the intermediate occupies 128 MiB. Avoiding both copies
+saves 256 MiB per invocation, reducing total transfers by 91.4%.
+The speedup applies to this pipeline. The GEMM kernel is unchanged.
+
+Run from the repository root on Linux with CUDA and Nsight Systems.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_pipeline
+d=$(mktemp -d)
+p=target/release/examples/grouped_pipeline
+"$p" > "$d/pipeline.csv"
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --export=sqlite \
+  -o "$d/pipeline" "$p"
+python3 -B benchmarks/performance/grouped_pipeline.py "$d" --trace "$d/pipeline.sqlite"
+```
+
+Omit `--trace` to summarize the saved samples with their existing
+`copies.csv`. The script checks all 241 copy events including warmups
+and the initial weight upload, then excludes setup from the table.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

@@ -144,6 +144,18 @@ number of matrices. For two rows, IDs `[2, 0, 1, 1]` select matrices
 quantizes rows to Q8_1, groups work by matrix and returns four F32 rows
 of length N in selection order. Repeated IDs retain separate outputs.
 
+To consume the product on the GPU, call
+`device.grouped_matmul_q81_device(&x, &bank, &ids)?`. It returns a
+`GraphBuffer` on the same stream. Pass it to
+`tensor_engine_runtime::Device::enqueue` with an F32 operand of shape
+`[selections, N]` and one batch row per input row. The buffer owns its
+storage. It can feed multiple operations on this device. Finish the
+queue and read only the values needed on the host.
+
+The [pipeline example](examples/grouped_pipeline.rs) sums selections on
+the GPU and checks the result against the host round trip. Inputs and
+IDs still come from host memory.
+
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
 pipeline loads above 4096 assignments.
