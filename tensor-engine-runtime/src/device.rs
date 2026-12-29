@@ -452,10 +452,10 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let decisions = self
             .costs
             .as_ref()
-            .filter(|_| resident.is_none() && self.host_inputs.is_empty())
+            .filter(|_| budget > 0 && resident.is_none() && self.host_inputs.is_empty())
             .and_then(|model| {
-                model.place(graph, &plan, inputs, self.device, budget, |v| {
-                    (host.available(v), placement.get(v).is_some())
+                model.place(graph, &plan, inputs, self.device, &placement, |v| {
+                    weight_key(v).is_some()
                 })
             });
         let device = &mut *self.device;

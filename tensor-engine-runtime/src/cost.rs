@@ -1,5 +1,5 @@
 //! Placement of recorded operations by minimum s-t cut.
-use crate::{Device, DeviceOp, Operand, Plan};
+use crate::{Device, DeviceOp, Operand, Plan, placement::Placement};
 use std::collections::{BTreeMap, VecDeque};
 use tensor_engine_core::{DType, TensorBatch};
 use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
@@ -92,16 +92,18 @@ impl CostModel {
         plan: &Plan<'_>,
         inputs: &[TensorBatch<'_>],
         device: &D,
-        budget: usize,
-        location: impl Fn(ValueId) -> (bool, bool),
+        placement: &Placement<'_, std::sync::Arc<D::Buffer>>,
+        retained: impl Fn(ValueId) -> bool,
     ) -> Option<Vec<bool>> {
-        if budget == 0 || plan.fused.iter().any(Option::is_some) {
+        if plan.fused.iter().any(Option::is_some) {
             return None;
         }
         let ir = graph.graph();
         let n = plan.storage.len();
         let mut cut = Cut::new(3 * n + 2);
         let mut readers = vec![Vec::new(); n];
+        let mut steps = Vec::new();
+        let mut max_workspace = 0;
         for (id, node) in ir
             .nodes()
             .filter(|(id, _)| ir.is_required(*id) && !plan.skip[id.index()])
@@ -136,20 +138,24 @@ impl CostModel {
             };
             let (cpu, gpu) = self.lookup(&op)?;
             let reads = plan.reads(id, node);
-            let fits = device
-                .workspace(&op)
-                .and_then(|w| {
-                    reads.iter().try_fold(
-                        budget.checked_sub(w)?.checked_sub(plan.byte_len[i])?,
-                        |left, v| left.checked_sub(plan.byte_len[v.index()]),
-                    )
-                })
+            let workspace = device.workspace(&op);
+            let fits = workspace
+                .and_then(|w| placement.room(&reads, plan.byte_len[i], w))
                 .is_some();
-            cut.edge(HOST, i + 2, if fits { gpu.into() } else { INF });
-            cut.edge(i + 2, GPU, cpu.into());
-            for owner in reads {
+            let workspace = workspace.unwrap_or(0);
+            max_workspace = max_workspace.max(workspace);
+            for owner in &reads {
                 readers[owner.index()].push(i + 2);
             }
+            steps.push(Step {
+                id,
+                cpu,
+                gpu,
+                workspace,
+                reads,
+            });
+            cut.edge(HOST, i + 2, if fits { gpu.into() } else { INF });
+            cut.edge(i + 2, GPU, cpu.into());
         }
         for &out in ir.outputs() {
             readers[plan.storage[out.index()].index()].push(HOST);
@@ -160,12 +166,10 @@ impl CostModel {
                 continue;
             }
             let producer = if matches!(node, Node::Input { .. }) {
-                match location(id) {
-                    (true, true) => continue,
-                    (true, false) => HOST,
-                    (false, true) => GPU,
-                    _ => return None,
+                if placement.get(id).is_some() {
+                    continue;
                 }
+                HOST
             } else {
                 i + 2
             };
@@ -174,7 +178,7 @@ impl CostModel {
             let up = n + 2 + i;
             let down = 2 * n + 2 + i;
             let bytes = plan.byte_len[i];
-            if producer != GPU && readers[i].iter().any(|&r| r != HOST) {
+            if readers[i].iter().any(|&r| r != HOST) {
                 cut.edge(producer, up, (*self.uploads.get(&bytes)?).into());
                 for &r in &readers[i] {
                     cut.edge(up, r, INF);
@@ -187,9 +191,115 @@ impl CostModel {
                 }
             }
         }
-        let host = cut.solve();
-        Some(host[2..2 + n].iter().map(|&v| !v).collect())
+        let (host, lower_bound) = cut.solve();
+        let mut decisions: Vec<_> = host[2..2 + n].iter().map(|&v| !v).collect();
+        if steps.len() > 1 && !placement.fits_all(max_workspace) {
+            // The cut prices one transfer per owner. Under pressure, replay
+            // its decisions on the same ledger used for real evictions.
+            let score =
+                |choices: &[bool]| self.estimate(ir, plan, placement, &steps, choices, &retained);
+            // The unconstrained cut is a lower bound. If no additional
+            // transfers were needed, no alternative can improve its score.
+            if let Some(mut best) = score(&decisions)
+                && best > lower_bound
+            {
+                // Bound planning work on large graphs. Try moving individual
+                // producers or readers to CPU, as well as the whole graph.
+                let mut winner = decisions.clone();
+                for step in steps.iter().filter(|s| !host[s.id.index() + 2]).take(32) {
+                    let i = step.id.index();
+                    decisions[i] = false;
+                    if let Some(ns) = score(&decisions)
+                        && ns < best
+                    {
+                        winner.clone_from(&decisions);
+                        best = ns;
+                    }
+                    decisions[i] = true;
+                }
+                if steps.iter().map(|s| u128::from(s.cpu)).sum::<u128>() < best {
+                    winner.fill(false);
+                }
+                decisions = winner;
+            }
+        }
+        Some(decisions)
     }
+    /// Simulate a complete call, including cache hits, final exports and
+    /// host copies that survive subsequent device-side eviction.
+    fn estimate<B>(
+        &self,
+        ir: &tensor_engine_ir::Graph,
+        plan: &Plan<'_>,
+        placement: &Placement<'_, B>,
+        steps: &[Step],
+        choices: &[bool],
+        retained: &impl Fn(ValueId) -> bool,
+    ) -> Option<u128> {
+        let mut state = placement.snapshot();
+        let mut local: Vec<_> = ir
+            .nodes()
+            .map(|(_, node)| matches!(node, Node::Input { .. }))
+            .collect();
+        let mut cost = 0u128;
+        for step in steps {
+            let i = step.id.index();
+            if choices[i] {
+                cost += u128::from(step.gpu);
+                let victims =
+                    state.victims(&step.reads, plan.byte_len[i], step.workspace, |v| {
+                        local[v.index()]
+                    })?;
+                for v in victims {
+                    let j = v.index();
+                    if !local[j] {
+                        cost += u128::from(*self.downloads.get(&plan.byte_len[j])?);
+                        local[j] = true;
+                    }
+                    state.remove(v);
+                }
+                for &v in &step.reads {
+                    if state.get(v).is_none() {
+                        cost += u128::from(*self.uploads.get(&plan.byte_len[v.index()])?);
+                        state.insert(v, ());
+                    }
+                }
+                state.insert(step.id, ());
+            } else {
+                cost += u128::from(step.cpu);
+                for &v in &step.reads {
+                    let j = v.index();
+                    if !local[j] {
+                        cost += u128::from(*self.downloads.get(&plan.byte_len[j])?);
+                        local[j] = true;
+                    }
+                }
+                local[i] = true;
+            }
+            for &v in &step.reads {
+                state.consumed(v, step.id);
+                if plan.last_use[v.index()] == i && !retained(v) {
+                    state.remove(v);
+                }
+            }
+        }
+        for &v in ir.outputs() {
+            let j = plan.storage[v.index()].index();
+            if !local[j] {
+                cost += u128::from(*self.downloads.get(&plan.byte_len[j])?);
+                local[j] = true;
+            }
+        }
+        Some(cost)
+    }
+}
+
+struct Step {
+    id: ValueId,
+    cpu: u64,
+    gpu: u64,
+    workspace: usize,
+    reads: Vec<ValueId>,
 }
 
 const HOST: usize = 0;
@@ -222,7 +332,8 @@ impl Cut {
     }
     // Edmonds-Karp. After the last augmentation the vertices reachable
     // from HOST form the CPU side of the minimum cut.
-    fn solve(mut self) -> Vec<bool> {
+    fn solve(mut self) -> (Vec<bool>, u128) {
+        let mut total = 0;
         let mut parent = vec![None; self.0.len()];
         let mut queue = VecDeque::new();
         loop {
@@ -242,7 +353,7 @@ impl Cut {
                 }
             }
             if parent[GPU].is_none() {
-                return parent.iter().map(Option::is_some).collect();
+                return (parent.iter().map(Option::is_some).collect(), total);
             }
             let mut flow = INF;
             let mut b = GPU;
@@ -251,6 +362,7 @@ impl Cut {
                 flow = flow.min(self.0[a][j].left);
                 b = a;
             }
+            total += flow;
             b = GPU;
             while b != HOST {
                 let (a, j) = parent[b].unwrap();

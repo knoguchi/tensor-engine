@@ -53,6 +53,39 @@ impl<'a, B> Placement<'a, B> {
         }
     }
 
+    /// Copy only bookkeeping. Planning must never retain or move real buffers.
+    pub fn snapshot(&self) -> Placement<'a, ()> {
+        Placement {
+            sizes: self.sizes,
+            budget: self.budget,
+            used: self.used,
+            stats: self.stats,
+            evicted: Vec::new(),
+            resident: self
+                .resident
+                .iter()
+                .map(|(&i, &(id, _))| (i, (id, ())))
+                .collect(),
+            readers: self.readers.clone(),
+        }
+    }
+
+    /// Remaining capacity after protecting every distinct input, the
+    /// output, and the backend's workspace for one operation.
+    pub fn room(&self, reads: &[ValueId], output: usize, workspace: usize) -> Option<usize> {
+        reads.iter().try_fold(
+            self.budget.checked_sub(output)?.checked_sub(workspace)?,
+            |room, id| room.checked_sub(self.sizes[id.index()]),
+        )
+    }
+
+    pub fn fits_all(&self, max_workspace: usize) -> bool {
+        self.sizes
+            .iter()
+            .try_fold(max_workspace, |n, b| n.checked_add(*b))
+            .is_some_and(|size| size <= self.budget)
+    }
+
     pub fn get(&self, id: ValueId) -> Option<&B> {
         self.resident.get(&id.index()).map(|(_, buffer)| buffer)
     }
@@ -109,11 +142,11 @@ impl<'a, B> Placement<'a, B> {
         workspace: usize,
         has_host: impl Fn(ValueId) -> bool,
     ) -> Option<Vec<ValueId>> {
-        let mut room = self.budget.checked_sub(output)?.checked_sub(workspace)?;
+        let room = self.room(reads, output, workspace)?;
         let mut other = self.used;
         for &owner in reads {
             let bytes = self.sizes[owner.index()];
-            room = room.checked_sub(bytes)?;
+
             if self.get(owner).is_some() {
                 other -= bytes;
             }
