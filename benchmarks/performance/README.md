@@ -623,6 +623,70 @@ python3 -B benchmarks/performance/grouped_workspace.py "$d" --traces \
   mem63.sqlite auto64.sqlite "$d/transient-sum.sqlite" "$d/sum.sqlite"
 ```
 
+## Grouped GEMM with borrowed outputs
+
+PR #66 reuses the first quantizer's storage, the routing table and the final
+output. The ordered reduction below 1024 rows also reuses the intermediate
+product for its expanded rows. Callers can borrow the result until the next
+workspace use or request an independent result through the existing API.
+
+On black, Nsight Systems recorded zero GPU allocations in all 75 measured
+calls after warmup. The 4096-row four-stage median fell by 0.88%. Across
+15 cases, 14 medians fell and one rose by 1.42% (128 rows, four stages).
+Small timing differences may reflect run-to-run variation.
+
+| Rows | Stages | #65 ms | #66 ms | Change | Allocations | Peak MiB | Retained MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.111 | 0.103 | -7.03% | 4 → 0 | 41.63 → 39.67 | 5.12 → 5.42 |
+| 128 | 4 | 0.160 | 0.162 | +1.42% | 4 → 0 | 41.63 → 39.67 | 5.12 → 5.42 |
+| 128 | 8 | 0.274 | 0.270 | -1.55% | 4 → 0 | 41.63 → 39.67 | 5.12 → 5.42 |
+| 512 | 2 | 0.352 | 0.339 | -3.86% | 4 → 0 | 64.52 → 56.57 | 20.50 → 21.56 |
+| 512 | 4 | 0.520 | 0.503 | -3.10% | 4 → 0 | 64.52 → 56.57 | 20.50 → 21.56 |
+| 512 | 8 | 0.846 | 0.833 | -1.62% | 4 → 0 | 64.52 → 56.57 | 20.50 → 21.56 |
+| 1024 | 2 | 0.494 | 0.481 | -2.49% | 3 → 0 | 79.10 → 79.10 | 41.00 → 43.07 |
+| 1024 | 4 | 0.737 | 0.723 | -1.90% | 3 → 0 | 79.10 → 79.10 | 41.00 → 43.07 |
+| 1024 | 8 | 1.220 | 1.210 | -0.84% | 3 → 0 | 79.10 → 79.10 | 41.00 → 43.07 |
+| 2048 | 2 | 0.916 | 0.899 | -1.91% | 3 → 0 | 124.21 → 124.21 | 82.00 → 86.14 |
+| 2048 | 4 | 1.419 | 1.409 | -0.73% | 3 → 0 | 124.21 → 124.21 | 82.00 → 86.14 |
+| 2048 | 8 | 2.439 | 2.429 | -0.40% | 3 → 0 | 124.21 → 124.21 | 82.00 → 86.14 |
+| 4096 | 2 | 1.765 | 1.711 | -3.07% | 3 → 0 | 214.41 → 214.41 | 164.00 → 172.29 |
+| 4096 | 4 | 2.817 | 2.792 | -0.88% | 3 → 0 | 214.41 → 214.41 | 164.00 → 172.29 |
+| 4096 | 8 | 4.994 | 4.919 | -1.51% | 3 → 0 | 214.41 → 214.41 | 164.00 → 172.29 |
+
+The last three columns compare #65 → #66. Peak is the maximum live CUDA
+pool allocation total during a measured call, including weights, inputs,
+IDs and status. It excludes unused pool reservations and driver overhead.
+Retained counts only workspace buffers between calls. At 4096 rows,
+keeping the 8 MiB output and 0.29 MiB routing table increases retained
+bytes while peak usage stays flat. Short chains with ordered reduction
+need less peak memory because the final expanded rows reuse scratch.
+
+The [saved timings](history/grouped-pr66/chain.csv) use one warmup and
+five unprofiled calls per shape, including output download and ID check.
+The [memory samples](history/grouped-pr66/memory66.csv) come from a
+separate profile. Both versions use the same kernels and transfer volumes.
+The comparison uses the saved #65 timings and the SQLite export of its
+`sum.nsys-rep`. No baseline rerun is needed.
+
+```sh
+python3 -B benchmarks/performance/grouped_replay.py benchmarks/performance/history/grouped-pr66
+```
+
+To reproduce on Linux with CUDA, supply the archived #65 trace as
+`sum65.sqlite` and use the #66 revision in the saved metadata.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+d=$(mktemp -d)
+"$p" --check-sum > "$d/verify.log"
+"$p" --sum > "$d/chain.csv"
+nsys profile --cuda-memory-usage=true --sample=none --cpuctxsw=none \
+  --trace=cuda --export=sqlite -o "$d/sum" "$p" --sum
+python3 -B benchmarks/performance/grouped_auto.py "$d" --trace "$d/sum.sqlite"
+python3 -B benchmarks/performance/grouped_replay.py "$d" --traces sum65.sqlite "$d/sum.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

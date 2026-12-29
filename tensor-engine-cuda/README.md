@@ -208,17 +208,28 @@ and reduce it in selection order as in PR #62.
 You can pass the sum to another graph operation or download just the
 sum. Check `finish` for deferred ID errors before accepting results.
 For repeated sums on the same stream, create a
-`tensor_engine_cuda::GroupedWorkspace::default()` outside the loop and call
-`device.enqueue_grouped_q81_chain_sum_with_workspace(&x, &stages, &mut workspace)?`.
-The workspace keeps one intermediate F32 product and one packed Q8_1
-buffer. Both grow as needed. Each call reads the current IDs and returns
-an independent output. Check `finish` as usual. Use `workspace.bytes()` to
-track retained storage and drop the workspace to release it. The original
-method still releases scratch after each call.
+`tensor_engine_cuda::GroupedWorkspace::default()` outside the loop.
+Choose the output lifetime to suit the caller.
 
-Run the [chain example](examples/grouped_chain.rs) with `--sum` for reuse,
-`--transient-sum` for per-call scratch or `--check-sum` to compare against
-CPU sums.
+- `device.enqueue_grouped_q81_chain_sum_borrowed(&x, &stages, &mut workspace)?`
+  returns a `&GraphBuffer`. Queue consumers on the same stream before
+  reusing the workspace. Rust prevents a second mutable borrow while the
+  result is still in use. Repeating the same shapes after warmup requires
+  no GPU allocations.
+- `device.enqueue_grouped_q81_chain_sum_with_workspace(&x, &stages, &mut workspace)?`
+  allocates an independent output that can outlive the workspace.
+- `device.enqueue_grouped_q81_chain_sum(&x, &stages)?` releases scratch
+  after each call.
+
+The workspace reuses F32 products, packed Q8_1 activations and routing
+storage. Each call reads the current inputs and validates IDs again.
+Scratch grows as needed. The borrowed output is replaced when its element
+count changes. Check `finish` for deferred errors. Use `workspace.bytes()`
+to track retained storage and drop the workspace to release it.
+
+Run the [chain example](examples/grouped_chain.rs) with `--sum` for borrowed
+outputs, `--transient-sum` for per-call scratch or `--check-sum` to compare
+against CPU sums.
 
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices

@@ -64,11 +64,8 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             // paths never download the expanded output.
             if verify {
                 let full = device.enqueue_grouped_q81_chain(&x, &stages)?;
-                let actual = device.enqueue_grouped_q81_chain_sum_with_workspace(
-                    &x,
-                    &stages,
-                    &mut workspace,
-                )?;
+                let actual =
+                    device.enqueue_grouped_q81_chain_sum_borrowed(&x, &stages, &mut workspace)?;
                 device.finish()?;
                 let full = device.graph_stream().clone_dtoh(full.values()).unwrap();
                 let actual = device.graph_stream().clone_dtoh(actual.values()).unwrap();
@@ -105,26 +102,31 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         "host"
                     };
                     let start = Instant::now();
+                    let owned;
                     let last = if reuse {
-                        device.enqueue_grouped_q81_chain_sum_with_workspace(
+                        device.enqueue_grouped_q81_chain_sum_borrowed(
                             &x,
                             &stages,
                             &mut workspace,
                         )?
-                    } else if sum {
-                        device.enqueue_grouped_q81_chain_sum(&x, &stages)?
-                    } else if resident {
-                        device.enqueue_grouped_q81_chain(&x, &stages)?
                     } else {
-                        let mut result = device.enqueue_grouped_q81(&x, &up, &ids)?;
-                        for &(weights, indices) in &stages[1..] {
-                            let host = device.graph_stream().clone_dtoh(result.values()).unwrap();
-                            device.finish()?;
-                            let input =
-                                Runtime::upload(&mut device, BufferView::from_slice(&host))?;
-                            result = device.enqueue_grouped_q81(&input, weights, indices)?;
-                        }
-                        result
+                        owned = if sum {
+                            device.enqueue_grouped_q81_chain_sum(&x, &stages)?
+                        } else if resident {
+                            device.enqueue_grouped_q81_chain(&x, &stages)?
+                        } else {
+                            let mut result = device.enqueue_grouped_q81(&x, &up, &ids)?;
+                            for &(weights, indices) in &stages[1..] {
+                                let host =
+                                    device.graph_stream().clone_dtoh(result.values()).unwrap();
+                                device.finish()?;
+                                let input =
+                                    Runtime::upload(&mut device, BufferView::from_slice(&host))?;
+                                result = device.enqueue_grouped_q81(&input, weights, indices)?;
+                            }
+                            result
+                        };
+                        &owned
                     };
                     let output = device.graph_stream().clone_dtoh(last.values()).unwrap();
                     device.finish()?;

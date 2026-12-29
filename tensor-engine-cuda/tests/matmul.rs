@@ -1077,7 +1077,8 @@ fn grouped_workspace_reuses_storage_without_reusing_values() {
         let actual = gpu
             .enqueue_grouped_q81_chain_sum_with_workspace(&x, &stages, &mut workspace)
             .unwrap();
-        capacity = capacity.max(rows * 4 * (64 * 4 + 2 * 36));
+        let routes = tensor_engine_cuda::GroupLayout::new((rows * 4) as u32, 2).unwrap();
+        capacity = capacity.max(rows * 4 * (64 * 4 + 2 * 36) + routes.words() * 4);
         assert_eq!(workspace.bytes(), capacity);
         pending.push((expected, actual));
     }
@@ -1090,13 +1091,29 @@ fn grouped_workspace_reuses_storage_without_reusing_values() {
     }
     let x = Runtime::upload(&mut gpu, BufferView::from_slice(&[1f32; 64])).unwrap();
     let bad = Runtime::upload(&mut gpu, BufferView::from_slice(&[2u32])).unwrap();
-    gpu.enqueue_grouped_q81_chain_sum_with_workspace(
-        &x,
-        &[(&bank, &bad), (&bank, &bad)],
-        &mut workspace,
-    )
-    .unwrap();
+    gpu.enqueue_grouped_q81_chain_sum_borrowed(&x, &[(&bank, &bad), (&bank, &bad)], &mut workspace)
+        .unwrap();
     assert_eq!(gpu.finish().unwrap_err().code(), ErrorCode::IndexOutOfRange);
+    // Exercise both reduction paths, changing IDs and activations between
+    // calls and shrinking the result after a much larger allocation.
+    for (rows, id) in [(1024, 0u32), (1024, 1), (2, 1), (2, 0)] {
+        let data = values(rows * 64, 11 + id);
+        let x = Runtime::upload(&mut gpu, BufferView::from_slice(&data)).unwrap();
+        let ids = vec![id; rows * 2];
+        let a = Runtime::upload(&mut gpu, BufferView::from_slice(&ids)).unwrap();
+        let expected = gpu
+            .enqueue_grouped_q81_chain_sum(&x, &[(&bank, &a)])
+            .unwrap();
+        let borrowed = gpu
+            .enqueue_grouped_q81_chain_sum_borrowed(&x, &[(&bank, &a)], &mut workspace)
+            .unwrap();
+        gpu.finish().unwrap();
+        assert_eq!(borrowed.values().len(), rows * 64);
+        assert_eq!(
+            gpu.graph_stream().clone_dtoh(expected.values()).unwrap(),
+            gpu.graph_stream().clone_dtoh(borrowed.values()).unwrap()
+        );
+    }
     std::thread::spawn(move || drop(workspace)).join().unwrap();
     gpu.finish().unwrap();
 }
