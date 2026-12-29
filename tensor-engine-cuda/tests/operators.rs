@@ -288,6 +288,11 @@ fn every_operator_matches_the_cpu() {
     ];
     check(device, &selected.replace("Int8", "Q8_0"), 1, &inputs);
 
+    // The last warp tile has one live row. The final block also has idle warps.
+    let product = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";
+    let inputs = [Input::f32(&[96], 17, false), Input::i8(&[96, 160])];
+    check(device, product, 17, &inputs);
+
     // More rows than a grid has blocks.
     let product = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";
     let inputs = [Input::f32(&[4], 70000, false), Input::i8(&[4, 2])];

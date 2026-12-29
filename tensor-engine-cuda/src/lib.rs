@@ -40,8 +40,7 @@ use tensor_engine_core::{
     TensorDescriptor, TensorError, infer_matmul,
 };
 
-/// Kernels. Each output element is one thread, except in `quantize`, where
-/// one thread rounds one group of up to 32 values of the left operand.
+/// Compiled CUDA kernels. The quantizer rounds groups of up to 32 values.
 ///
 /// `lhs_period` is 0 when the left operand has a row for every output row,
 /// and otherwise the number of rows it is stored with, since a constant
@@ -70,6 +69,7 @@ pub struct Device {
     kernel_f64: CudaFunction,
     quantize: CudaFunction,
     kernel_i8: CudaFunction,
+    kernel_i8_mma: CudaFunction,
     kernel_q8: CudaFunction,
     strided: strided::Functions,
     expression: expression::Functions,
@@ -286,6 +286,30 @@ struct Dims {
     lhs_period: u32,
 }
 
+// Four independent 16×32 warp tiles. Both strides must permit aligned
+// word loads and complete MMA fragments. Leave tall grids to the
+// chunked graph implementation when they exceed CUDA's Y limit.
+fn int8_mma_grid(rows: u32, k: u32, cols: u32) -> Option<LaunchConfig> {
+    let y = rows.div_ceil(16);
+    (rows >= 8 && y <= 65535 && k.is_multiple_of(32) && cols.is_multiple_of(32)).then_some(
+        LaunchConfig {
+            grid_dim: (cols.div_ceil(128), y, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        },
+    )
+}
+
+impl Dims {
+    fn scalar_grid(self) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: (self.m.div_ceil(BLOCK), self.rows.div_ceil(BLOCK), 1),
+            block_dim: (BLOCK, BLOCK, 1),
+            shared_mem_bytes: 0,
+        }
+    }
+}
+
 impl Device {
     /// Opens the first CUDA device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
@@ -362,6 +386,7 @@ impl Device {
             kernel_f64: function("matmul_f64")?,
             quantize: function("quantize")?,
             kernel_i8: function("matmul_i8")?,
+            kernel_i8_mma: function("matmul_i8_mma")?,
             kernel_q8: function("matmul_q8")?,
         })
     }
@@ -493,14 +518,23 @@ impl Device {
             }
             Buffer::I8(weights) => {
                 let lhs_values = lhs.data.as_slice::<f32>()?;
+                let launch = match int8_mma_grid(dims.rows, dims.n, dims.m) {
+                    Some(grid) => (&self.kernel_i8_mma, grid),
+                    None => (&self.kernel_i8, dims.scalar_grid()),
+                };
                 let computed =
-                    self.run_quantized(&self.kernel_i8, lhs_values, weights, dims, out_elements)?;
+                    self.run_quantized(launch, lhs_values, weights, dims, out_elements)?;
                 write_output(output, &computed)
             }
             Buffer::Q8(weights) => {
                 let lhs_values = lhs.data.as_slice::<f32>()?;
-                let computed =
-                    self.run_quantized(&self.kernel_q8, lhs_values, weights, dims, out_elements)?;
+                let computed = self.run_quantized(
+                    (&self.kernel_q8, dims.scalar_grid()),
+                    lhs_values,
+                    weights,
+                    dims,
+                    out_elements,
+                )?;
                 write_output(output, &computed)
             }
         }
@@ -521,11 +555,7 @@ impl Device {
             .alloc_zeros::<T>(out_elements)
             .map_err(|e| driver_error("allocate output", &e))?;
 
-        let config = LaunchConfig {
-            grid_dim: (dims.m.div_ceil(BLOCK), dims.rows.div_ceil(BLOCK), 1),
-            block_dim: (BLOCK, BLOCK, 1),
-            shared_mem_bytes: 0,
-        };
+        let config = dims.scalar_grid();
         let mut builder = self.stream.launch_builder(kernel);
         builder
             .arg(&lhs_buffer)
@@ -548,7 +578,7 @@ impl Device {
     /// 8-bit weights.
     fn run_quantized<W: DeviceRepr>(
         &self,
-        kernel: &CudaFunction,
+        (kernel, config): (&CudaFunction, LaunchConfig),
         lhs: &[f32],
         weights: &CudaSlice<W>,
         dims: Dims,
@@ -592,11 +622,6 @@ impl Device {
         unsafe { builder.launch(rounding) }
             .map_err(|e| driver_error("launch the rounding kernel", &e))?;
 
-        let config = LaunchConfig {
-            grid_dim: (dims.m.div_ceil(BLOCK), dims.rows.div_ceil(BLOCK), 1),
-            block_dim: (BLOCK, BLOCK, 1),
-            shared_mem_bytes: 0,
-        };
         let mut builder = self.stream.launch_builder(kernel);
         builder
             .arg(&quantized)

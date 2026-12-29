@@ -129,6 +129,72 @@ extern "C" __global__ void matmul_i8(
     out[(size_t)row * m + col] = acc;
 }
 
+/// A warp computes 16 rows by 32 columns. Both matrix dimensions along
+/// the weight axes are multiples of 32. No packed copy of W is needed.
+extern "C" __global__ void matmul_i8_mma(
+    const signed char *q, const float *scales, const signed char *w, float *out,
+    unsigned rows, unsigned n, unsigned m, unsigned blocks, unsigned lhs_period)
+{
+    const unsigned lane = threadIdx.x, group = lane / 4, part = lane % 4;
+    const unsigned col = (blockIdx.x * blockDim.y + threadIdx.y) * 32;
+    if (col >= m) return; // warp uniform, including the last partial block
+    const unsigned row = blockIdx.y * 16 + group;
+    unsigned src[2];
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        // All lanes participate in MMA. Only live rows are stored below.
+        const unsigned r = min(row + 8 * i, rows - 1);
+        src[i] = lhs_period ? r % lhs_period : r;
+    }
+    float sum[2][2][4] = {};
+    for (unsigned b = 0; b < blocks; ++b) {
+        int dot[2][2][4] = {};
+        #pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned k = b * GROUP + half * 16 + part * 4;
+            // A lane loads four adjacent columns from four K rows.
+            // Transpose their bytes into four signed column fragments.
+            unsigned v[4];
+            #pragma unroll
+            for (unsigned t = 0; t < 4; ++t)
+                v[t] = *reinterpret_cast<const unsigned *>(w + (size_t)(k + t) * m + col + group * 4);
+            #pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const unsigned lo = __byte_perm(v[0], v[1], 0x40 + j * 0x11);
+                const unsigned hi = __byte_perm(v[2], v[3], 0x40 + j * 0x11);
+                const unsigned rhs = __byte_perm(lo, hi, 0x5410);
+                #pragma unroll
+                for (unsigned i = 0; i < 2; ++i) {
+                    const unsigned lhs = *reinterpret_cast<const unsigned *>(q + (size_t)src[i] * n + k);
+                    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                        "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                        : "+r"(dot[i][0][j]), "+r"(dot[i][1][j]) : "r"(lhs), "r"(rhs));
+                }
+            }
+        }
+        // Keep the same group boundaries and FMA order as matmul_i8.
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const float scale = scales[(size_t)src[i] * blocks + b];
+            #pragma unroll
+            for (unsigned u = 0; u < 2; ++u)
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j)
+                    sum[i][u][j] = fmaf((float)dot[i][u][j], scale, sum[i][u][j]);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        if (row + i * 8 >= rows) continue;
+        #pragma unroll
+        for (unsigned u = 0; u < 2; ++u) {
+            float *p = out + (size_t)(row + i * 8) * m + col + part * 8 + u * 4;
+            *reinterpret_cast<float4 *>(p) = make_float4(
+                sum[i][u][0], sum[i][u][1], sum[i][u][2], sum[i][u][3]);
+        }
+    }
+}
+
 /// Products of quantized rows and `Q8_0` weights. Each column is a run of
 /// 34-byte blocks: a half-precision scale, then 32 values.
 extern "C" __global__ void matmul_q8(
