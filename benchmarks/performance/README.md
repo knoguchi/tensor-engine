@@ -1549,6 +1549,82 @@ done
 python3 -B benchmarks/performance/grouped_download.py "$root" --traces "$root"
 ```
 
+## Replaying a general CUDA tensor graph
+
+[PR #77](https://github.com/knoguchi/tensor-engine/pull/77) compares
+`DeviceSession` with `GraphPipeline` on black. Both execute the same
+Float32 graph `sqrt((XW + b)² + 1)` with 512 features and cached weights
+and bias. Each visit uploads fresh inputs and returns all outputs. Uniform
+order visits 128, 512, 1024, 2048 and 4096 rows. Skew order visits 128, 512,
+1024, 512, 2048, 512, 4096 and 512 rows. Times cover a full sequence,
+including host staging, transfers and the final drain. First use includes
+construction and one sequence, excluding input generation and device creation.
+Warm times are medians of five more sequences in separate unprofiled processes
+for each path. The primary comparison reuses host output vectors on both paths.
+
+| Order | Live MiB (replay) | Session ms | Replay ms | Time change | Upload | Download | Three-way |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 33.00 | 3.876 | 4.561 | +17.7% | 0.0% | 0.0% | 0.0% |
+| uniform | 33.50 | 3.804 | 4.547 | +19.5% | 0.0% | 0.0% | 0.0% |
+| uniform | 35.00 | 3.813 | 4.338 | +13.8% | 3.6% | 6.4% | 1.9% |
+| uniform | 37.00 | 3.817 | 4.351 | +14.0% | 3.6% | 6.5% | 1.9% |
+| uniform | 41.00 | 3.862 | 3.658 | -5.3% | 13.7% | 26.4% | 12.3% |
+| uniform | 49.00 | 3.837 | 3.661 | -4.6% | 13.7% | 26.2% | 12.2% |
+| skew | 33.00 | 4.903 | 5.555 | +13.3% | 0.0% | 0.0% | 0.0% |
+| skew | 33.50 | 4.976 | 5.558 | +11.7% | 0.0% | 0.0% | 0.0% |
+| skew | 35.00 | 4.866 | 4.283 | -12.0% | 19.5% | 20.3% | 18.5% |
+| skew | 37.00 | 4.858 | 4.271 | -12.1% | 19.3% | 20.3% | 18.5% |
+| skew | 41.00 | 4.903 | 4.269 | -12.9% | 19.3% | 20.1% | 18.4% |
+| skew | 49.00 | 5.008 | 4.311 | -13.9% | 19.6% | 20.1% | 18.4% |
+
+Session live memory stayed at 17 MiB. The smallest winning secondary slot
+held 2048 rows for uniform order and only 512 for skew order. In the latter
+case every other input fits that slot. Increasing capacity beyond these
+points bought little. A 128-row slot went unused because the first batch
+always uses the main slot. First use took 39.7–43.5 ms for replay and
+32.0–35.4 ms for the session.
+
+Host allocation matters. In the original run with fresh output vectors at
+49 MiB, uniform order took 3.640 vs 4.357 ms, but skew order took 7.647 vs
+5.401 ms despite 18.8% three-way overlap. Prefer `run_into` for repeated
+sequences. Across both experiments all 936 batch comparisons had zero
+maximum absolute difference.
+
+The budget covers tensor storage. One slot needs 33 MiB plus 2052 bytes for
+this graph, including weights, bias, scalar, two live temporary buffers and
+one input/output pair. Each additional slot row costs 4096 bytes. Nsight
+reports four more live bytes for the device status word. The CUDA pool
+reserves 32 MiB for the session and 64 MiB for replay. These figures exclude
+other driver allocations. Replay also pins 16–24 MiB of host staging memory.
+
+In separate Nsight Systems runs, each transfer percentage is the fraction of
+warm DMA time in that direction overlapping any GPU kernel. Three-way overlap
+uses download time as its denominator and requires simultaneous upload,
+compute and download. The session recorded zero overlap. The report excludes
+weight upload and checks kernel counts, graph launches, sizes and visit order.
+
+Reproduce the [saved measurements](history/graph-pr77/metadata.json) with
+the following commands. Omit `--skew` for uniform order. Use the revisions in
+the metadata for the original allocation and reuse experiments.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example graph_pipeline
+p=target/release/examples/graph_pipeline
+for n in 34605060 35129348 36702212 38799364 42993668 51382276; do
+  for mode in check session pipeline; do
+    "$p" "$mode" "$n" --skew --reuse
+  done
+done
+python3 benchmarks/performance/graph_pipeline.py
+python3 benchmarks/performance/graph_pipeline.py benchmarks/performance/history/graph-pr77/reuse
+```
+
+For a new report, save unprofiled session and pipeline stdout under
+`ORDER/BUDGET/MODE.csv`. Repeat each command under
+`nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none --cpuctxsw=none --trace=cuda --export=sqlite -o ORDER/BUDGET/MODE`.
+Pass the new timing directory and `--traces DIRECTORY` containing the matching
+SQLite tree to the report script. It creates per-visit trace CSVs once.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

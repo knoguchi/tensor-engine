@@ -93,7 +93,7 @@ impl Device {
                 block_dim: (32, 8, 1),
                 shared_mem_bytes: 0,
             };
-            let mut launch = self.stream.launch_builder(&self.gemv);
+            let mut launch = self.kernel_stream().launch_builder(&self.gemv);
             launch.arg(x).arg(w).arg(out).arg(&k).arg(&n);
             // SAFETY: checked dimensions, one block per 32 columns, eight warps.
             unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch GEMV", &e))?;
@@ -112,7 +112,7 @@ impl Device {
                 block_dim: (BLOCK, BLOCK, 1),
                 shared_mem_bytes: 0,
             };
-            let mut launch = self.stream.launch_builder(&self.kernel_f32);
+            let mut launch = self.kernel_stream().launch_builder(&self.kernel_f32);
             launch
                 .arg(x)
                 .arg(w)

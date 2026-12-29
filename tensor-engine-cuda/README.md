@@ -458,6 +458,32 @@ at host transfers, checked selection status reads and session completion.
 Dense graph kernels overwrite their full output, so allocation skips the
 initial zero fill. Profiling still waits after each operation.
 
+### Repeated batches with CUDA Graphs
+
+For a fixed Float32 DAG, call `GraphPipeline::new` with a mutable device,
+the resolved graph, shared input slices in declaration order, allowed positive
+row counts and a device byte budget. Submit an ordered slice of `GraphBatch`
+values, each with a planned row count and per-row input slices in declaration
+order. `run` returns host values indexed by batch, output and element. Keep
+the result and pass it to `run_into` on subsequent calls to reuse host storage.
+See the [runnable benchmark](https://github.com/knoguchi/tensor-engine/blob/develop/tensor-engine-cuda/examples/graph_pipeline.rs).
+
+The plan uploads shared inputs once and records one executable per supported
+row count per slot. It shares intermediate storage across sizes and recycles
+equal-sized buffers after their last read. The first I/O slot fits the largest
+batch. The second fits the largest planned size affordable with the remaining
+budget. Separate streams can upload the next input and download the previous
+output while the current graph runs. When the next batch cannot alternate,
+the pipeline drains before continuing. A single slot still permits replay.
+
+`bytes()` counts tensor allocations, excluding driver, allocator and graph
+overhead. `pinned_bytes()` counts host staging only. `graph_count()` counts
+executables. Construction fails if even one full slot cannot fit. Use
+`DeviceSession` for mixed placement or unsupported graphs. Replay requires
+nonempty Float32 tensors, per-row inputs and computed per-row outputs.
+It supports dense CUDA kernels, reshape aliases and strided operations
+requiring no extra workspace, including reductions and softmax.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

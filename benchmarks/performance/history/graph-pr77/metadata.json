@@ -1,0 +1,28 @@
+{
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsight_systems": "2025.5.2",
+  "example": "tensor-engine-cuda/examples/graph_pipeline.rs",
+  "uniform": [128, 512, 1024, 2048, 4096],
+  "skew": [128, 512, 1024, 512, 2048, 512, 4096, 512],
+  "budget_bytes": [34605060, 35129348, 36702212, 38799364, 42993668, 51382276],
+  "cycles": {"cold": 1, "warm": 5},
+  "archive_directory": "~/.local/share/tensor-engine/profiles/graph-pr77",
+  "experiments": [
+    {
+      "directory": ".",
+      "revision": "1e9c0f4f81e78bb2842862fc30e4b338dc2fe2e3",
+      "arguments": "MODE BUDGET [--skew]",
+      "archive": "pipeline.tar.gz",
+      "sha256": "989fb21eb548cfe1b7b08e4a9eda5dac1860d8d83c4ebe2fd82d684b0f5473e4"
+    },
+    {
+      "directory": "reuse",
+      "revision": "9e2cfbd9b20c4bc40fd762fc40bb6073a8f19ec0",
+      "arguments": "MODE BUDGET [--skew] --reuse",
+      "archive": "reuse.tar.gz",
+      "sha256": "654f1724763468fc90f4d1422d8849ec6ed4418d68986d680e73c5c415c05b67"
+    }
+  ]
+}

@@ -524,7 +524,7 @@ impl Device {
             return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA sum buffers"));
         }
         let mut launch = self
-            .grouped_stream()
+            .kernel_stream()
             .launch_builder(&self.strided.reduce_sum);
         launch
             .arg(input.values())
@@ -562,6 +562,18 @@ impl Device {
             }
         }
         let mut out = GraphBuffer::uninit(&self.stream, op.output.byte_size(op.rows)?)?;
+        self.strided_into(call, op, inputs, &mut out)?;
+        Ok(out)
+    }
+
+    pub(super) fn strided_into(
+        &mut self,
+        call: Call,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        out: &mut GraphBuffer,
+    ) -> Result<(), TensorError> {
+        let stream = self.kernel_stream().clone();
         let count = elements(op.output, op.rows) as u32;
         let functions = &self.strided;
         let launched = |result: Result<_, _>| {
@@ -576,7 +588,7 @@ impl Device {
                     let Some(space) = space.filter(|space| space.count > 0) else {
                         continue;
                     };
-                    let mut launch = self.stream.launch_builder(&functions.map);
+                    let mut launch = stream.launch_builder(&functions.map);
                     launch
                         .arg(inputs[index].values())
                         .arg(last.values())
@@ -588,7 +600,7 @@ impl Device {
                 }
             }
             Call::MatMul { batch, rows, k, m } => {
-                let mut launch = self.stream.launch_builder(&functions.matmul);
+                let mut launch = stream.launch_builder(&functions.matmul);
                 launch
                     .arg(inputs[0].values())
                     .arg(inputs[1].values())
@@ -615,7 +627,7 @@ impl Device {
                     &functions.gather_32
                 };
                 self.check_status = true;
-                let mut launch = self.stream.launch_builder(function);
+                let mut launch = stream.launch_builder(function);
                 launch
                     .arg(inputs[0].values())
                     .arg(inputs[1].values())
@@ -632,10 +644,10 @@ impl Device {
                 launched(unsafe { launch.launch(threads(count)) })?;
             }
             Call::ReduceSum { len, inner } => {
-                self.launch_reduce_sum(inputs[0], &mut out, count, len, inner)?;
+                self.launch_reduce_sum(inputs[0], out, count, len, inner)?;
             }
             Call::Softmax { lines, len } => {
-                let mut launch = self.stream.launch_builder(&functions.softmax);
+                let mut launch = stream.launch_builder(&functions.softmax);
                 launch
                     .arg(inputs[0].values())
                     .arg(out.values_mut())
@@ -650,7 +662,7 @@ impl Device {
                 indices,
             } => {
                 let indices = u32::from(indices);
-                let mut launch = self.stream.launch_builder(&functions.top_k);
+                let mut launch = stream.launch_builder(&functions.top_k);
                 launch
                     .arg(inputs[0].values())
                     .arg(out.values_mut())
@@ -666,7 +678,7 @@ impl Device {
                 let scales: CudaSlice<f32> = unsafe { self.stream.alloc(call.scales()) }
                     .map_err(|e| driver_error("allocate scales", &e))?;
                 let groups = call.groups();
-                let mut launch = self.stream.launch_builder(&self.quantize);
+                let mut launch = stream.launch_builder(&self.quantize);
                 launch
                     .arg(inputs[0].values())
                     .arg(quantized.values())
@@ -681,7 +693,7 @@ impl Device {
                     && call.matrices == 0
                     && let Some(grid) = super::int8_mma_grid(call.rows, call.k, call.m)
                 {
-                    let mut launch = self.stream.launch_builder(&self.kernel_i8_mma);
+                    let mut launch = stream.launch_builder(&self.kernel_i8_mma);
                     launch
                         .arg(quantized.values())
                         .arg(&scales)
@@ -696,7 +708,7 @@ impl Device {
                     // and the same complete quantization groups as Device::matmul.
                     launched(unsafe { launch.launch(grid) })?;
                     self.graph_kernel = Some("Int8_MMA");
-                    return Ok(out);
+                    return Ok(());
                 }
 
                 self.check_status |= call.matrices != 0;
@@ -707,7 +719,7 @@ impl Device {
                     &functions.rows_i8
                 };
                 for first in (0..call.rows).step_by(MAX_GRID as usize) {
-                    let mut launch = self.stream.launch_builder(function);
+                    let mut launch = stream.launch_builder(function);
                     launch
                         .arg(quantized.values())
                         .arg(&scales)
@@ -733,6 +745,6 @@ impl Device {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
