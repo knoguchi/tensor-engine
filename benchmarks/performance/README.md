@@ -280,6 +280,68 @@ python3 -B benchmarks/performance/grouped_pipeline.py "$d" \
   --baseline benchmarks/performance/history/grouped-pr59 --trace "$d/pipeline.sqlite"
 ```
 
+## Multi-stage grouped GEMM
+
+[PR #61 timings](history/grouped-pr61/chain.csv) on black at `76e6821`
+compare two ways of running the same chain on an RTX 4070 Ti SUPER.
+The first product selects eight of 32 matrices per input row. Each
+later product reuses those IDs and processes one matrix per selection.
+The chain alternates 512 × 1024 and 1024 × 512 Q8_0 banks, quantizing
+F32 input to Q8_1 at each stage. Both paths preload the banks, initial
+input and IDs. Each returns the complete F32 output of shape
+`[rows, 8, 512]`. PR #60 reduced selections before download, so its
+timings cover a different workload.
+
+- **Host** downloads each product and checks the ID status. It uploads
+  the intermediate again for the next CUDA product.
+- **Device** queues all products on one stream, downloads only the
+  final result and checks one shared ID status.
+
+Times are medians of five runs per path after one warmup, with order
+alternating after each pair. Timing includes final download and finish.
+All outputs matched exactly. The [Nsight Systems copies](history/grouped-pr61/copies.csv)
+come from a separate run. The script checks all 1,362 events including
+setup and warmups. The table reports transfers per invocation rounded
+to whole MiB, including four status bytes per finish.
+
+| Rows | Stages | Host ms | Device ms | Speedup | Host H2D / D2H MiB | Device H2D / D2H MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 1.010 | 0.296 | 3.42× | 4 / 6 | 0 / 2 |
+| 128 | 4 | 2.262 | 0.372 | 6.07× | 10 / 12 | 0 / 2 |
+| 128 | 8 | 4.722 | 0.528 | 8.94× | 22 / 24 | 0 / 2 |
+| 512 | 2 | 3.444 | 0.936 | 3.68× | 16 / 24 | 0 / 8 |
+| 512 | 4 | 7.774 | 1.147 | 6.78× | 40 / 48 | 0 / 8 |
+| 512 | 8 | 16.798 | 1.659 | 10.13× | 88 / 96 | 0 / 8 |
+| 1024 | 2 | 15.994 | 2.177 | 7.35× | 32 / 48 | 0 / 16 |
+| 1024 | 4 | 31.399 | 2.456 | 12.78× | 80 / 96 | 0 / 16 |
+| 1024 | 8 | 64.604 | 3.113 | 20.75× | 176 / 192 | 0 / 16 |
+| 2048 | 2 | 36.985 | 10.119 | 3.66× | 64 / 96 | 0 / 32 |
+| 2048 | 4 | 78.688 | 10.595 | 7.43× | 160 / 192 | 0 / 32 |
+| 2048 | 8 | 158.929 | 11.563 | 13.75× | 352 / 384 | 0 / 32 |
+| 4096 | 2 | 74.076 | 22.087 | 3.35× | 128 / 192 | 0 / 64 |
+| 4096 | 4 | 157.631 | 23.181 | 6.80× | 320 / 384 | 0 / 64 |
+| 4096 | 8 | 326.433 | 25.939 | 12.58× | 704 / 768 | 0 / 64 |
+
+At 4096 rows and eight stages the seven intermediates total 704 MiB.
+Eliminating their round trips saves 1,408 MiB plus 28 status bytes
+per call. The remaining 64 MiB output and four-byte status are the
+same size for every tested depth at 4096 rows. Speedups include the
+cost of host allocation and synchronization at stage boundaries.
+
+Run from the repository root on Linux with CUDA and Nsight Systems.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+d=$(mktemp -d)
+p=target/release/examples/grouped_chain
+"$p" > "$d/chain.csv"
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --export=sqlite \
+  -o "$d/chain" "$p"
+python3 -B benchmarks/performance/grouped_chain.py "$d" --trace "$d/chain.sqlite"
+```
+
+Omit `--trace` to summarize an existing directory with `copies.csv`.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

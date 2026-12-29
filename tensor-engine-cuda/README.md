@@ -171,6 +171,23 @@ The [pipeline example](examples/grouped_pipeline.rs) sums selections on
 the GPU. Run it with `--resident-inputs` to upload inputs once and
 compare the result against the host-input API.
 
+### Chaining grouped products
+
+Call `device.enqueue_grouped_q81_chain(&x, &[(&up, &ids), (&down, &ids)])?`
+to queue two products and receive the final `GraphBuffer`. Pass any
+nonempty list of bank and ID pairs. Each selection becomes an input
+row of the next stage. Reusing the same IDs means one selection per
+row after the first stage. Different stages may use different IDs.
+
+The method checks all buffer lengths, stream ownership and adjacent
+matrix widths before launching. Each stage quantizes its F32 input
+to Q8_1. Intermediate allocations are released after their consumers
+are queued. Check `finish` before accepting the final result. One
+four-byte status covers all queued stages.
+
+The [chain example](examples/grouped_chain.rs) compares resident
+intermediates with a host round trip after each product.
+
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
 pipeline loads above 4096 assignments.

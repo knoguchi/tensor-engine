@@ -205,17 +205,66 @@ impl Device {
         bank: &Q81Bank,
         ids: &GraphBuffer,
     ) -> Result<GraphBuffer, TensorError> {
-        for input in [x, ids] {
+        self.enqueue_grouped_q81_chain(x, &[(bank, ids)])
+    }
+
+    /// Queue one or more grouped products without host transfers between stages.
+    /// Each stage takes a bank and its own contiguous UInt32 ID buffer. Each
+    /// selection produces one input row for the next stage, whose K must equal
+    /// the previous N. Only the final F32 buffer is returned.
+    ///
+    /// Shapes and stream ownership are checked before launching any stage.
+    /// As with [Device::enqueue_grouped_q81], check IDs at finish and discard
+    /// the entire result if any stage reported an invalid ID.
+    pub fn enqueue_grouped_q81_chain(
+        &mut self,
+        x: &GraphBuffer,
+        stages: &[(&Q81Bank, &GraphBuffer)],
+    ) -> Result<GraphBuffer, TensorError> {
+        let words = |input: &GraphBuffer| {
             if !input.is_on(self) || !input.byte_len().is_multiple_of(4) {
                 return Err(error(
                     ErrorCode::InvalidBuffer,
                     "expected whole words on the grouped product stream",
                 ));
             }
+            to_u32(input.byte_len() / 4)
+        };
+        let (&(first, ids), rest) = stages
+            .split_first()
+            .ok_or_else(|| error(ErrorCode::ShapeMismatch, "empty grouped product chain"))?;
+        let first_layout = self.grouped_layout(first, words(x)?, words(ids)?)?;
+        let mut previous = (first.n, first_layout.routes);
+        let mut layouts = Vec::with_capacity(rest.len());
+        for &(bank, indices) in rest {
+            let (width, rows) = previous;
+            if width != bank.k {
+                return Err(error(
+                    ErrorCode::ShapeMismatch,
+                    "incompatible grouped product widths",
+                ));
+            }
+            let pairs = words(indices)?;
+            // The preceding layout already checked rows * width.
+            layouts.push(self.grouped_layout(bank, rows * width, pairs)?);
+            previous = (bank.n, pairs);
         }
-        let count = to_u32(x.byte_len() / 4)?;
-        let pairs = to_u32(ids.byte_len() / 4)?;
-        let layout = self.grouped_layout(bank, count, pairs)?;
+        let mut result = self.enqueue_grouped_stage(x, first, ids, first_layout)?;
+        for (&(bank, indices), layout) in rest.iter().zip(layouts) {
+            result = self.enqueue_grouped_stage(&result, bank, indices, layout)?;
+        }
+        Ok(result)
+    }
+
+    fn enqueue_grouped_stage(
+        &mut self,
+        x: &GraphBuffer,
+        bank: &Q81Bank,
+        ids: &GraphBuffer,
+        layout: GroupLayout,
+    ) -> Result<GraphBuffer, TensorError> {
+        let count = (x.byte_len() / 4) as u32;
+        let pairs = layout.routes;
         let data = self.pack_q81_device(x.values(), count, bank.k)?;
         let mut routes = self.route_buffer(layout)?;
         let mut copy = self.stream.launch_builder(&self.grouped.checked_ids);

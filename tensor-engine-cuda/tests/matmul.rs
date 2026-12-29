@@ -928,3 +928,50 @@ fn grouped_q81_graph_inputs_and_deferred_errors() {
         next
     );
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_q81_chain_checks_widths_and_preserves_routes() {
+    use tensor_engine_runtime::Device as Runtime;
+    let mut gpu = Device::new().unwrap();
+    let bank = |k, n| {
+        let blocks = q8_weights(k, 2 * n, 17);
+        gpu.upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, k, n]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap()
+    };
+    let up = bank(64, 128);
+    let down = bank(128, 64);
+    let x = values(128, 7);
+    let a = [1u32, 0, 0, 1];
+    let b = [0u32, 1, 1, 1];
+    let y = gpu.grouped_matmul_q81(&x, &up, &a).unwrap();
+    let expected = gpu.grouped_matmul_q81(&y, &down, &b).unwrap();
+    let x = Runtime::upload(&mut gpu, BufferView::from_slice(&x)).unwrap();
+    let a = Runtime::upload(&mut gpu, BufferView::from_slice(&a)).unwrap();
+    let b = Runtime::upload(&mut gpu, BufferView::from_slice(&b)).unwrap();
+    let bad = Runtime::upload(&mut gpu, BufferView::from_slice(&[0u32, 1, 2, 1])).unwrap();
+    assert!(gpu.enqueue_grouped_q81_chain(&x, &[]).is_err());
+    // A flat reinterpretation as twice as many 64-wide rows would fit these IDs.
+    let more = Runtime::upload(&mut gpu, BufferView::from_slice(&[0u32; 8])).unwrap();
+    assert!(
+        gpu.enqueue_grouped_q81_chain(&x, &[(&up, &bad), (&up, &more)])
+            .is_err()
+    );
+    gpu.finish().unwrap();
+    gpu.enqueue_grouped_q81_chain(&x, &[(&up, &a), (&down, &bad), (&up, &a)])
+        .unwrap();
+    assert_eq!(gpu.finish().unwrap_err().code(), ErrorCode::IndexOutOfRange);
+    let result = gpu
+        .enqueue_grouped_q81_chain(&x, &[(&up, &a), (&down, &b)])
+        .unwrap();
+    gpu.finish().unwrap();
+    assert_eq!(
+        gpu.graph_stream().clone_dtoh(result.values()).unwrap(),
+        expected
+    );
+}

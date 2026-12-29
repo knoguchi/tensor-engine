@@ -1,0 +1,11 @@
+{
+  "revision": "76e6821b3bb546b6bd6ba75108251985e02c6371",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr61-76e6821/chain.tar.gz",
+  "sha256": "182a49259743976ca50bb18dd16223f3c9c84357e0bcf1a595be49d6a88dab72"
+}
