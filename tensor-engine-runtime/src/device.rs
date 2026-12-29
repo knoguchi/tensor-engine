@@ -185,6 +185,7 @@ pub struct DeviceSession<'d, D: Device> {
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     cache: DeviceCache<D::Buffer>,
     profile: Option<Vec<OpProfile>>,
+    costs: Option<Arc<super::CostModel>>,
     host_inputs: std::collections::BTreeSet<usize>,
 }
 
@@ -201,6 +202,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             fusion: None,
             cache,
             profile: None,
+            costs: None,
             host_inputs: Default::default(),
         }
     }
@@ -208,6 +210,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// End the session and keep its shared inputs on the device.
     pub fn into_cache(self) -> DeviceCache<D::Buffer> {
         self.cache
+    }
+
+    /// Enable calibrated placement for ordinary host-output calls. Passing
+    /// None restores capacity-based placement. Resident calls and graphs
+    /// with forced host inputs or missing measurements use ordinary placement.
+    pub fn set_cost_model(&mut self, model: Option<Arc<super::CostModel>>) {
+        self.costs = model;
     }
 
     /// Install optional single-row kernels for subsequent executions.
@@ -430,6 +439,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         // now participate in exactly the same victim selection as fresh uploads.
         self.cache.weights.clear();
         self.cache.bytes = 0;
+        let decisions = self
+            .costs
+            .as_ref()
+            .filter(|_| resident.is_none() && self.host_inputs.is_empty())
+            .and_then(|model| {
+                model.place(graph, &plan, inputs, self.device, budget, |v| {
+                    (host.available(v), placement.get(v).is_some())
+                })
+            });
         let device = &mut *self.device;
         for (id, node) in ir.nodes() {
             if !ir.is_required(id) || plan.skip[id.index()] {
@@ -485,21 +503,23 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     rows
                 },
             };
-            let victims =
-                if budget == 0 || (!self.host_inputs.is_empty() && reads.iter().any(host_only)) {
-                    None
-                } else if fused.is_some() {
-                    Some(0)
-                } else if selection.is_some() {
-                    device.selected_workspace(&op)
-                } else {
-                    device.workspace(&op)
-                }
-                .and_then(|workspace| {
-                    placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
-                        host.available(owner)
-                    })
-                });
+            let victims = if budget == 0
+                || decisions.as_ref().is_some_and(|d| !d[id.index()])
+                || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
+            {
+                None
+            } else if fused.is_some() {
+                Some(0)
+            } else if selection.is_some() {
+                device.selected_workspace(&op)
+            } else {
+                device.workspace(&op)
+            }
+            .and_then(|workspace| {
+                placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
+                    host.available(owner)
+                })
+            });
             let on_device = victims.is_some();
             if let Some(victims) = victims {
                 for owner in victims {
