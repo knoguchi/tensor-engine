@@ -152,9 +152,24 @@ To consume the product on the GPU, call
 storage. It can feed multiple operations on this device. Finish the
 queue and read only the values needed on the host.
 
+When the inputs already reside on the GPU, use
+`device.enqueue_grouped_q81(&x, &bank, &ids)?`. Both inputs are
+`GraphBuffer` values on the same stream. Supply contiguous F32
+activations and UInt32 IDs in row order. Graph buffers carry bytes
+without dtype metadata, so the caller must use the correct element
+types. The method checks lengths and stream ownership immediately.
+It leaves both inputs unchanged. You can pass a previous grouped
+product as the next activation buffer.
+
+The GPU checks every ID before routing. Invalid IDs temporarily select
+group zero to keep every output initialized. Call
+`tensor_engine_runtime::Device::finish` before using the results on the
+host. On `IndexOutOfRange`, discard the results of the queued work.
+The status check transfers four bytes once per finish.
+
 The [pipeline example](examples/grouped_pipeline.rs) sums selections on
-the GPU and checks the result against the host round trip. Inputs and
-IDs still come from host memory.
+the GPU. Run it with `--resident-inputs` to upload inputs once and
+compare the result against the host-input API.
 
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
