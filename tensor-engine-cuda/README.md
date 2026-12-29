@@ -279,6 +279,30 @@ the next launch and discard results if `finish` reports an invalid ID.
 The [chain example](examples/grouped_chain.rs) accepts `--graph` and
 `--check-graph` for replay timing and CPU verification.
 
+### Cache several shapes
+
+Create one `GroupedGraphCache::new(&mut device, &plan, capacity)?` for
+a fixed sequence of banks and ID slots. The positive capacity counts
+shapes. Each key contains the input element count and the ordered list
+of ID slot lengths. Widths are fixed by the banks.
+
+- Call `cache.prepare(&x, &[&ids])?` to upload current host values. It
+  returns false after capturing a new shape and true after refreshing
+  a resident shape. On a hit the next launch checks the new IDs.
+- Call `cache.get(x.len(), &[ids.len()])` to borrow the matching
+  `GroupedGraph` without copying data. It returns `None` on a miss.
+  A hit reuses the last values unless you update them. Call `launch`
+  and `finish` as above. Release the borrow before switching shapes.
+- Both operations promote a hit to most recently used. A full cache
+  drops the least recently used entry before allocating a replacement.
+  A failed capture can therefore leave a free slot.
+
+Each shape keeps its own input, ID slots, scratch and output. Check
+`cache.bytes()` for their combined device storage. Shared bank weights,
+driver metadata and unused pool capacity are excluded. Drop the cache
+to release all entries or change the plan. See the
+[alternating shape benchmark](../benchmarks/performance/README.md#grouped-graph-shape-cache).
+
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
 pipeline loads above 4096 assignments.

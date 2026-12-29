@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_cache import cycles, results as cache_results
 from grouped_graph import results as graph_results
 from grouped_replay import results as replay_results
 from grouped_workspace import profile, results as workspace_results
@@ -76,6 +77,14 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_cache(self):
+        history = Path(__file__).parent / "history"
+        directory = history / "grouped-pr68"
+        data = list(cache_results(directory, history / "grouped-pr67"))
+        self.assertEqual(len(data), 15)
+        self.assertEqual({row[5] for row in data}, {(360672512 + 4) / 2**20 + 34})
+        self.assertEqual(list(cycles(directory))[1], (4, 5.561785, 16.512794, 6.654778))
 
     def test_grouped_graph(self):
         history = Path(__file__).parent / "history"
