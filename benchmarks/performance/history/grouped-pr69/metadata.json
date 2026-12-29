@@ -1,0 +1,13 @@
+{
+  "revision": "aa42591b6d39be273974acb246330e278665a735",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr69/shared.tar.gz",
+  "sha256": "503098407d9d841ffbe67dab482897580a15c968f598a6ec67eb85097766a049",
+  "baseline": "grouped-pr68",
+  "setup": "five shapes per stage count in ascending order, one initial cycle then five measured cycles"
+}

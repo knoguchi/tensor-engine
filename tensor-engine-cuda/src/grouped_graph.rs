@@ -12,7 +12,7 @@ pub struct GroupedGraph<'a> {
     device: &'a mut Device,
     x: &'a mut GraphBuffer,
     ids: &'a mut [GraphBuffer],
-    workspace: &'a mut GroupedWorkspace,
+    output: &'a GraphBuffer,
     _banks: PhantomData<&'a Q81Bank>,
 }
 
@@ -54,6 +54,25 @@ impl Device {
         // enqueue only writes into this workspace's existing buffers.
         self.enqueue_grouped_q81_chain_sum_borrowed(x, &bound, workspace)?;
         self.finish()?;
+        let graph = self.record_grouped(x, &bound, workspace)?;
+        Ok(GroupedGraph {
+            graph: Rc::new(graph),
+            device: self,
+            x,
+            ids,
+            output: workspace.output.as_ref().expect("captured output"),
+            _banks: PhantomData,
+        })
+    }
+
+    // Only record after a successful warmup or when rebinding a previously
+    // captured shape into scratch at least as large in every dimension.
+    fn record_grouped(
+        &mut self,
+        x: &GraphBuffer,
+        bound: &[(&Q81Bank, &GraphBuffer)],
+        workspace: &mut GroupedWorkspace,
+    ) -> Result<CudaGraph, TensorError> {
         // Capture on an isolated stream so legacy default streams also work.
         // No work executes there. All launches, reads and frees stay ordered
         // on the original stream, without capturing cudarc's cross-stream waits.
@@ -74,7 +93,7 @@ impl Device {
             .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
             .map_err(|e| driver_error("begin grouped capture", &e))?;
         self.recording = Some(stream.clone());
-        let recorded = self.enqueue_grouped_q81_chain_sum_borrowed(x, &bound, workspace);
+        let recorded = self.enqueue_grouped_q81_chain_sum_borrowed(x, bound, workspace);
         // Recording queues no live work. Always end capture on submission errors.
         self.recording = None;
         self.check_status = false;
@@ -83,14 +102,7 @@ impl Device {
         let graph = graph
             .map_err(|e| driver_error("instantiate grouped graph", &e))?
             .ok_or_else(|| error(ErrorCode::Internal, "empty grouped graph"))?;
-        Ok(GroupedGraph {
-            graph: Rc::new(graph),
-            device: self,
-            x,
-            ids,
-            workspace,
-            _banks: PhantomData,
-        })
+        Ok(graph)
     }
 }
 
@@ -159,7 +171,7 @@ impl GroupedGraph<'_> {
         }
         .map_err(|e| driver_error("launch grouped graph", &e))?;
         self.device.check_status = true;
-        Ok(self.workspace.output.as_ref().expect("captured output"))
+        Ok(self.output)
     }
 
     /// Wait for pending launches and check their sticky ID error flag.
@@ -174,7 +186,7 @@ struct Entry {
     graph: Rc<CudaGraph>,
     x: GraphBuffer,
     ids: Vec<GraphBuffer>,
-    workspace: GroupedWorkspace,
+    output: GraphBuffer,
 }
 
 impl Entry {
@@ -188,17 +200,18 @@ impl Entry {
             device,
             x: &mut self.x,
             ids: &mut self.ids,
-            workspace: &mut self.workspace,
+            output: &self.output,
             _banks: PhantomData,
         }
     }
 }
 
 /// A bounded LRU of summed graphs for one device and fixed bank/slot sequence.
-/// Entries own independent inputs, ID slots, scratch and output. Drop the
-/// cache to release all entries and regain access to the device.
+/// Entries own independent inputs, ID slots and outputs. All launches are
+/// serialized on the device stream and share scratch until the cache drops.
 pub struct GroupedGraphCache<'a> {
     entries: VecDeque<Entry>,
+    scratch: GroupedWorkspace,
     device: &'a mut Device,
     stages: Vec<(&'a Q81Bank, usize)>,
     capacity: usize,
@@ -219,6 +232,7 @@ impl<'a> GroupedGraphCache<'a> {
         }
         Ok(Self {
             entries: VecDeque::new(),
+            scratch: GroupedWorkspace::default(),
             device,
             stages: stages.to_vec(),
             capacity,
@@ -227,7 +241,9 @@ impl<'a> GroupedGraphCache<'a> {
 
     /// Upload the current values. Returns true when the shape was already
     /// captured. On a miss the oldest entry is evicted before allocating
-    /// replacement storage, even if capture subsequently fails.
+    /// replacement storage. Growing shared scratch re-records existing
+    /// graphs. A recording failure invalidates the cache. Prepare the
+    /// largest shape first when known to avoid intermediate growth.
     pub fn prepare(&mut self, x: &[f32], ids: &[&[u32]]) -> Result<bool, TensorError> {
         if let Some(i) = self
             .entries
@@ -259,17 +275,43 @@ impl<'a> GroupedGraphCache<'a> {
             .iter()
             .map(|&v| Runtime::upload(self.device, BufferView::from_slice(v)))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut workspace = GroupedWorkspace::default();
+        // Don't leave any executable reachable if growing scratch or
+        // recording fails. A failed enqueue may have dropped a buffer even
+        // when the requested shape was smaller than the previous one.
+        let mut entries = std::mem::take(&mut self.entries);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let before = scratch.bytes();
         let graph = self
             .device
-            .capture_grouped_q81_chain_sum(&mut x, &mut ids, &self.stages, &mut workspace)?
+            .capture_grouped_q81_chain_sum(&mut x, &mut ids, &self.stages, &mut scratch)?
             .graph;
-        self.entries.push_back(Entry {
+        let output = scratch.output.take().expect("captured output");
+        // Each scratch buffer only grows. Growth changes device addresses
+        // embedded in CUDA Graphs. Re-record without executing old inputs
+        // or touching their deferred ID status. Hits never take this path.
+        if scratch.bytes() > before {
+            for _ in 0..entries.len() {
+                let mut entry = entries.pop_front().unwrap();
+                let bound: Vec<_> = self
+                    .stages
+                    .iter()
+                    .map(|&(bank, slot)| (bank, &entry.ids[slot]))
+                    .collect();
+                scratch.output = Some(entry.output);
+                let updated = self.device.record_grouped(&entry.x, &bound, &mut scratch)?;
+                entry.output = scratch.output.take().expect("captured output");
+                entry.graph = Rc::new(updated);
+                entries.push_back(entry);
+            }
+        }
+        entries.push_back(Entry {
             graph,
             x,
             ids,
-            workspace,
+            output,
         });
+        self.scratch = scratch;
+        self.entries = entries;
         Ok(false)
     }
 
@@ -288,13 +330,15 @@ impl<'a> GroupedGraphCache<'a> {
     /// Device bytes retained by all entries, excluding shared banks, the
     /// device status word, pool reservations and driver graph metadata.
     pub fn bytes(&self) -> usize {
-        self.entries
-            .iter()
-            .map(|e| {
-                e.x.byte_len()
-                    + e.ids.iter().map(GraphBuffer::byte_len).sum::<usize>()
-                    + e.workspace.bytes()
-            })
-            .sum()
+        self.scratch.bytes()
+            + self
+                .entries
+                .iter()
+                .map(|e| {
+                    e.x.byte_len()
+                        + e.ids.iter().map(GraphBuffer::byte_len).sum::<usize>()
+                        + e.output.byte_len()
+                })
+                .sum::<usize>()
     }
 }

@@ -836,6 +836,91 @@ nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
 python3 -B benchmarks/performance/grouped_cache.py "$d" --trace "$d/cache.sqlite"
 ```
 
+## Shared scratch across grouped graphs
+
+PR #69 shares the F32 intermediate, Q8_1 packing buffer and route table
+across shapes in a single cache. Inputs, ID slots and outputs remain
+private to each shape. All launches run in order on the device stream.
+
+On black, the peak live CUDA pool allocation fell **39.41%** with five
+shapes. The cache saved 148.94 MiB. The pool reserved less memory too.
+The [Nsight Systems counters](history/grouped-pr69/pool.csv) include
+initialization and replay. These figures exclude CUDA driver metadata.
+
+| Metric | #68 | #69 |
+| --- | ---: | ---: |
+| Cache storage, MiB | 343.96 | 195.02 |
+| Peak live pool including banks and status, MiB | 377.96 | 229.02 |
+| Peak reserved pool, MiB | 384 | 320 |
+| Graph instantiations during initial cycles | 15 | 45 |
+| Graph instantiations during 75 warm hits | 0 | 0 |
+
+### Alternating cycles
+
+Each depth visits 128, 512, 1024, 2048 and 4096 rows in order.
+Numbers run from #68 to #69. Cold is the first cycle including uploads,
+setup and first launches. Other columns show median times for the next
+five cycles. Resident reuses inputs on the GPU. Refresh uploads input
+and IDs every time with capacity five or one. All paths include output
+download and the ID check. The #68 results come from saved data.
+
+| Stages | Cold ms | Resident ms | Change | Refresh 5 ms | Change | Refresh 1 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 7.103 → 7.310 | 3.496 → 3.473 | -0.64% | 4.734 → 4.732 | -0.04% | 12.658 → 6.663 |
+| 4 | 16.666 → 15.573 | 5.562 → 5.510 | -0.93% | 6.655 → 6.493 | -2.43% | 16.513 → 10.620 |
+| 8 | 25.025 → 23.826 | 9.618 → 9.591 | -0.28% | 10.545 → 10.467 | -0.74% | 23.892 → 18.658 |
+
+The five-entry resident cycle changed by less than 1% at each depth.
+Individual timings can vary between runs. With capacity one, the cache
+retains scratch even when the largest entry is evicted. This saves
+repeated allocation work but can retain more bytes for a small shape.
+
+The ascending order grows scratch four times per depth. Rebinding
+earlier shapes adds 30 graph instantiations in total. The cache records
+these graphs without running the earlier shapes again. Preparing the
+largest requirements first avoids this growth. Each cold cycle is a
+single observation. The [warm trace](history/grouped-pr69/trace.csv)
+shows stable graph nodes per shape, no pool allocations and no input
+uploads on all 75 resident hits.
+
+### Per-shape resident replay
+
+| Rows | Stages | #68 ms | #69 ms | Change | Live MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.129 | 0.129 | +0.02% | 377.96 → 229.02 |
+| 512 | 2 | 0.329 | 0.322 | -2.09% | 377.96 → 229.02 |
+| 1024 | 2 | 0.482 | 0.476 | -1.30% | 377.96 → 229.02 |
+| 2048 | 2 | 0.873 | 0.870 | -0.44% | 377.96 → 229.02 |
+| 4096 | 2 | 1.683 | 1.670 | -0.77% | 377.96 → 229.02 |
+| 128 | 4 | 0.179 | 0.178 | -0.38% | 377.96 → 229.02 |
+| 512 | 4 | 0.485 | 0.490 | +1.02% | 377.96 → 229.02 |
+| 1024 | 4 | 0.718 | 0.707 | -1.48% | 377.96 → 229.02 |
+| 2048 | 4 | 1.384 | 1.373 | -0.78% | 377.96 → 229.02 |
+| 4096 | 4 | 2.796 | 2.753 | -1.54% | 377.96 → 229.02 |
+| 128 | 8 | 0.291 | 0.290 | -0.40% | 377.96 → 229.02 |
+| 512 | 8 | 0.813 | 0.820 | +0.86% | 377.96 → 229.02 |
+| 1024 | 8 | 1.186 | 1.191 | +0.47% | 377.96 → 229.02 |
+| 2048 | 8 | 2.398 | 2.383 | -0.63% | 377.96 → 229.02 |
+| 4096 | 8 | 4.928 | 4.917 | -0.23% | 377.96 → 229.02 |
+
+To compare saved samples, run
+`python3 -B benchmarks/performance/grouped_shared.py benchmarks/performance/history/grouped-pr69`.
+To reproduce on Linux with CUDA and Nsight Systems, export the saved
+#68 report to `cache68.sqlite` and collect the new run.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+d=$(mktemp -d)
+"$p" --check-cache > "$d/verify.log"
+"$p" --cache > "$d/cache.csv"
+"$p" --refresh-one > "$d/one.csv"
+"$p" --refresh-five > "$d/five.csv"
+nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+  --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --cache
+python3 -B benchmarks/performance/grouped_shared.py "$d" --traces cache68.sqlite "$d/cache.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

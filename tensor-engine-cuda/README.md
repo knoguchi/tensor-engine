@@ -295,13 +295,21 @@ of ID slot lengths. Widths are fixed by the banks.
   and `finish` as above. Release the borrow before switching shapes.
 - Both operations promote a hit to most recently used. A full cache
   drops the least recently used entry before allocating a replacement.
-  A failed capture can therefore leave a free slot.
 
-Each shape keeps its own input, ID slots, scratch and output. Check
-`cache.bytes()` for their combined device storage. Shared bank weights,
-driver metadata and unused pool capacity are excluded. Drop the cache
-to release all entries or change the plan. See the
-[alternating shape benchmark](../benchmarks/performance/README.md#grouped-graph-shape-cache).
+Each shape keeps its input, ID slots and exact-size output. All shapes
+share one intermediate F32 product, packed Q8_1 buffer and route table.
+The device stream serializes access. Scratch grows to the largest
+requirement of each buffer and survives LRU eviction. A larger shape
+can move device addresses, so the cache records existing graphs again
+before they can run. When possible, prepare the shape with the largest
+scratch requirements first. A failed capture or rebind clears the
+affected cache to avoid replaying stale addresses.
+
+Use `cache.bytes()` to count shared scratch once plus all resident input,
+ID and output storage. Shared bank weights, status, driver metadata and
+unused pool capacity are excluded. Drop the cache to release the scratch
+and entries or change the plan. See the
+[shared scratch benchmark](../benchmarks/performance/README.md#shared-scratch-across-grouped-graphs).
 
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
