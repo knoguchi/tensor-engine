@@ -1,7 +1,7 @@
 use std::{thread, time::Instant};
 use tensor_engine_core::{
-    BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
-    TensorError,
+    BufferView, DType, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError,
 };
 use tensor_engine_cuda::Device as Cuda;
 use tensor_engine_ir::{Graph, ResolvedGraph};
@@ -53,7 +53,11 @@ impl Work<'_> {
         match gpu {
             None => tensor_engine_cpu::matmul(&args[1], &args[0], &mut out),
             Some(device) => {
-                let w = device.gpu.upload(&args[0])?;
+                let w = if args[0].descriptor.dtype == DType::Q8_0 {
+                    device.gpu.upload_q81(&args[0])?
+                } else {
+                    device.gpu.upload(&args[0])?
+                };
                 device.gpu.matmul(&args[1], &w, &mut out)?;
                 device.counts.h2d = args[0].data.byte_len() + size_of_val(x);
                 device.counts.d2h = size_of_val(y);
@@ -121,7 +125,7 @@ pub fn run() -> Result<(), TensorError> {
         splits.extend([0, rows / 3, rows / 3 * 2]);
     }
     let graph: Option<Graph> = match kind {
-        "direct" | "int8" | "stream" => None,
+        "direct" | "int8" | "q8" | "stream" => None,
         "pipeline" | "int8-pipeline" => {
             let dtype = if kind == "pipeline" {
                 "Float32"
@@ -161,8 +165,23 @@ pub fn run() -> Result<(), TensorError> {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             ((seed >> 16) % 7) as i8 - 3
         };
-        let (wf, wi);
-        let mut inputs = if matches!(kind, "int8" | "int8-pipeline") {
+        let (wf, wi, wq);
+        let mut inputs = if kind == "q8" {
+            assert!(k.is_multiple_of(32));
+            // Unit activation scales make the CPU and Q8_1 rounding rules
+            // agree. Vary the signed weight scale along K and across columns.
+            wq = (0..width * (k / 32))
+                .map(|i| Q8Block {
+                    scale: if i % 3 == 0 { 0x3800u16 } else { 0xbc00u16 }.to_le_bytes(),
+                    values: std::array::from_fn(&mut weight),
+                })
+                .collect::<Vec<_>>();
+            vec![shared(
+                DType::Q8_0,
+                &[k, width],
+                BufferView::from_slice(&wq),
+            )]
+        } else if matches!(kind, "int8" | "int8-pipeline") {
             wi = (0..k * width).map(&mut weight).collect::<Vec<_>>();
             vec![shared(
                 DType::Int8,

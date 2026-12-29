@@ -2152,3 +2152,42 @@ python3 benchmarks/granite/nsight/report.py "$history/granite-pr31" \
 For a new capture follow the PR 27 procedure at `275f048` with
 `--reuse-llama "$history/granite-pr30.json.gz"` and
 `BASELINE="$history/granite-pr30"`.
+
+## PR 33 shared Q8_1 dense GEMM
+
+Granite now obtains the Tensor Core kernels for Q, K, V and output
+projections from the [CUDA backend](../../tensor-engine-cuda/README.md#q8_1-activations-and-q8_0-weights).
+The session still supplies packed weights and activations on its own
+stream. Decode retains DP4A and the grouped expert path is unchanged.
+
+The [PR 33 sweep](../performance/history/granite-pr33.json.gz) at
+`b1ff4df` reused both llama.cpp controls from [PR 31](../performance/history/granite-pr31.json.gz).
+PR 32 measured generic Int8 only. Black used Granite Q8_0, Q8_1 activations,
+F32 KV and a 6144 MiB budget on the RTX 4070 Ti SUPER. Rates are medians
+of five passes after one warmup, each with 128 fixed decode tokens.
+The last column compares PR 33 with FA on.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR 31 | PR 33 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 26,045.93 | 25,893.09 | -0.59% | 18,490.71 | 18,792.73 | +37.78% |
+| 512 | 51,295.31 | 51,333.74 | +0.07% | 37,736.87 | 46,509.82 | +10.37% |
+| 1024 | 63,613.74 | 63,579.09 | -0.05% | 30,896.55 | 56,950.15 | +11.64% |
+| 2048 | 60,168.67 | 60,298.88 | +0.22% | 24,369.32 | 54,400.72 | +10.84% |
+| 4096 | 55,314.51 | 55,497.67 | +0.33% | 13,969.28 | 44,922.89 | +23.54% |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR 31 | PR 33 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 746.16 | 745.31 | -0.11% | 615.64 | 596.42 | +24.96% |
+| 512 | 679.46 | 680.27 | +0.12% | 556.15 | 529.25 | +28.53% |
+| 1024 | 619.14 | 618.50 | -0.10% | 518.09 | 477.64 | +29.49% |
+| 2048 | 529.64 | 529.83 | +0.04% | 454.99 | 402.26 | +31.72% |
+| 4096 | 410.02 | 410.97 | +0.23% | 363.97 | 303.51 | +35.41% |
+
+All 645 top-1 predictions matched PR 31. The largest prefill decrease
+was 0.59% at 128 tokens. Decode stayed within ±0.25%. These runs show
+similar Granite throughput overall. The [generic benchmark](../performance/README.md#dense-q8_0-products)
+measures the separate benefit of making this kernel available to other users.

@@ -67,11 +67,13 @@ class PromptSweepTest(unittest.TestCase):
     def test_multiwarp_sweeps(self):
         for revision in (27, 28, 29, 30, 31):
             with self.subTest(revision=revision):
-                self.check_multiwarp_sweep(revision)
+                self.check_multiwarp_sweep(revision, revision - 1)
+        # PR 32 only measured generic Int8.
+        self.check_multiwarp_sweep(33, 31)
 
-    def check_multiwarp_sweep(self, revision):
+    def check_multiwarp_sweep(self, revision, baseline):
         history = HERE.parent / "performance/history"
-        previous = read(history / f"granite-pr{revision-1}.json.gz")
+        previous = read(history / f"granite-pr{baseline}.json.gz")
         report = read(history / f"granite-pr{revision}.json.gz")
         validate_controls(previous, report["metadata"])
         for n in LENGTHS:

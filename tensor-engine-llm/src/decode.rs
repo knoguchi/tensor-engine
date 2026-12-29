@@ -330,9 +330,11 @@ impl<D: Backend> Decoder<'_, D> {
                             &$k,
                             &$n
                         );
-                    } else if let Some((kernel, cfg)) =
-                        quantized.and_then(|q| q.dense.select($batch, $k, $n))
-                    {
+                    } else if let Some(q81) = quantized {
+                        let (kernel, cfg) = q81
+                            .dense
+                            .select($batch, $k, $n)
+                            .expect("validated Q8_1 dimensions and row grid");
                         launch!(*kernel, cfg, &*$a, $b, &mut *$out, &$batch, &$k, &$n);
                     } else {
                         launch!(

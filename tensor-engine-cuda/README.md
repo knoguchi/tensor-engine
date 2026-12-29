@@ -103,6 +103,34 @@ into Int32 before applying the original Float32 scale for each group
 of 32. The final tile masks stores for missing rows. Repeated constant
 inputs use the original row period.
 
+## Q8_1 activations and Q8_0 weights
+
+For a constant Q8_0 matrix of shape K × N, use
+`let w = device.upload_q81(&weights)?;` and pass `&w` to
+`device.matmul(&x, &w, &mut output)?;`. Upload splits the column-major
+34-byte GGUF blocks into signed codes and binary16 scales on the GPU.
+It temporarily needs two copies. The resident matrix uses the original
+byte count. Reuse it across calls to amortize packing.
+
+This API opts into Q8_1 rounding for finite Float32 inputs. Within
+each group of 32, the scale is the largest magnitude divided by 127.
+Codes round to nearest with ties away from zero. The scale and scaled
+sum are stored in binary16, so very small or large scales can underflow
+or overflow. The ordinary `Device::upload` path retains Float32
+activation scales and ties-to-even rounding.
+
+A Tensor Core tile accumulates 32 signed products in Int32, then
+applies both scales and accumulates in Float32. K must be a positive
+multiple of 32. With K divisible by 128 and complete 32-column tiles,
+the backend selects 32 × 32, 32 × 64 or 64 × 128 tiles. Other shapes
+use a warp kernel with masked stores. The launch grid allows 65,535
+row tiles. Constant batches reuse one computed result.
+
+Custom graphs with resident packed buffers can obtain the kernel
+and launch configuration from `Device::q81_gemm().select(m, k, n)`.
+See `Q81Gemm::select` for the buffer layout and argument order.
+This path requires no host transfer or additional device workspace.
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime

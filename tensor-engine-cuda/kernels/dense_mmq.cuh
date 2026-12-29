@@ -116,3 +116,49 @@ extern "C" __global__ __launch_bounds__(256, 2) void q81_dense_64x128(
     const signed char *x, const signed char *w, float *out, unsigned m, unsigned k, unsigned n) {
     dense_mmq<64,128,4,4>(x,w,out,m,k,n);
 }
+
+// Split column-major GGUF blocks once on upload. Each lane copies one
+// aligned pair of bytes. The output has exactly the original byte count.
+extern "C" __global__ void split_q80(const unsigned short *blocks,
+                                     unsigned short *packed, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned b = i / 16;
+    if (b >= count) return;
+    packed[i] = blocks[(size_t)b*17 + 1 + i%16];
+    if (i%16 == 0) packed[(size_t)count*16 + b] = blocks[(size_t)b*17];
+}
+
+// One warp per 8 x 8 tile for short K groups or a partial column tile.
+// Inactive lanes still supply valid fragments to both MMA instructions.
+extern "C" __global__ void q81_matrix(const signed char *x, const signed char *w,
+                                      float *out, unsigned m, unsigned k, unsigned n) {
+    const unsigned group = threadIdx.x/4, pair = threadIdx.x%4*2;
+    const unsigned row = blockIdx.z*32 + threadIdx.y/4*8 + group;
+    const unsigned col = blockIdx.x*32 + threadIdx.y%4*8;
+    const signed char *a = x + (size_t)min(row,m-1)*(k/32*36);
+    const signed char *b = w + (size_t)min(col+group,n-1)*k;
+    const unsigned short *scales = reinterpret_cast<const unsigned short *>(w+(size_t)n*k);
+    float sum[2] = {};
+    for (unsigned base=0; base<k; base+=32) {
+        int dot[2] = {};
+        #pragma unroll
+        for (unsigned z=0; z<32; z+=16) {
+            const unsigned p = base+z+pair*2;
+            const int ax = *reinterpret_cast<const int *>(a+p);
+            const int bx = *reinterpret_cast<const int *>(b+p);
+            asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                : "+r"(dot[0]), "+r"(dot[1]) : "r"(ax), "r"(bx));
+        }
+        const float sa = activation_scale(a,k,base);
+        #pragma unroll
+        for (unsigned u=0; u<2; ++u) {
+            const size_t c = min(col+pair+u,n-1);
+            const float sb = __half2float(__ushort_as_half(scales[c*(k/32)+base/32]));
+            sum[u] = fmaf(float(dot[u]),sa*sb,sum[u]);
+        }
+    }
+    if (row < m)
+        for (unsigned u=0; u<2; ++u)
+            if (col+pair+u < n) out[(size_t)row*n+col+pair+u] = sum[u];
+}

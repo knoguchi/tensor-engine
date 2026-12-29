@@ -1,9 +1,10 @@
 import io
+from pathlib import Path
 import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
 
-from compare import compare, summarize
+from compare import compare, load, summarize
 from run import cases, read_samples
 
 
@@ -28,6 +29,19 @@ class Reports(unittest.TestCase):
         for _, rows, k, width, tiles in cases("large"):
             self.assertEqual(rows % 3, 0)
             self.assertEqual(k * width * tiles * 4, 17 * 1024**3)
+
+    def test_q8_comparison(self):
+        history = Path(__file__).parent / "history/cuda-q81"
+        before, after = [load(history / f"{name}.json.gz") for name in ("before", "after")]
+        for report in (before, after):
+            self.assertEqual(report["metadata"]["profile"], "q8")
+            self.assertFalse(report["metadata"]["dirty"])
+            self.assertEqual({(s["kind"], s["rows"], s["k"], s["width"], s["tiles"])
+                              for s in report["samples"]}, set(cases("q8")))
+            self.assertEqual(max(s["max_abs_error"] for s in report["samples"]), 0)
+        old, new = summarize(before), summarize(after)
+        self.assertEqual(len(new), 24)
+        self.assertEqual({k: v[1] for k, v in old.items()}, {k: v[1] for k, v in new.items()})
 
     def test_latency_change(self):
         new = deepcopy(self.report)
