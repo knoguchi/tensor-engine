@@ -19,6 +19,10 @@ SHAPES = [(3, 128, 128), (96, 1024, 1024), (768, 1024, 1024),
 
 
 def cases(profile):
+    if profile in ("int8", "int8-pipeline"):
+        for rows, k, n in SHAPES:
+            yield profile, rows, k, n, 1
+        return
     if profile == "large":
         yield "stream", 3, 16384, 1024, 272
         return
@@ -76,7 +80,7 @@ def read_samples(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["smoke", "release", "large", "budget", "residency"])
+    parser.add_argument("profile", choices=["smoke", "release", "int8", "int8-pipeline", "large", "budget", "residency"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--repeats", type=int)

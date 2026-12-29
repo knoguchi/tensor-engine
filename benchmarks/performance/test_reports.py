@@ -22,6 +22,9 @@ class Reports(unittest.TestCase):
 
     def test_matrix(self):
         self.assertEqual(len(list(cases("release"))), 25)
+        self.assertEqual(list(cases("int8")), [c for c in cases("release") if c[0] == "int8"])
+        self.assertEqual(list(cases("int8-pipeline")),
+                         [("int8-pipeline", *c[1:]) for c in cases("int8")])
         for _, rows, k, width, tiles in cases("large"):
             self.assertEqual(rows % 3, 0)
             self.assertEqual(k * width * tiles * 4, 17 * 1024**3)

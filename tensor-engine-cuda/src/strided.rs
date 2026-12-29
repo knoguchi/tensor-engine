@@ -652,6 +652,28 @@ impl Device {
                 // SAFETY: a thread for each group of the stored rows.
                 launched(unsafe { launch.launch(threads(call.scales() as u32)) })?;
 
+                if !call.is_q8
+                    && call.matrices == 0
+                    && let Some(grid) = super::int8_mma_grid(call.rows, call.k, call.m)
+                {
+                    let mut launch = self.stream.launch_builder(&self.kernel_i8_mma);
+                    launch
+                        .arg(quantized.values())
+                        .arg(&scales)
+                        .arg(inputs[1].values())
+                        .arg(out.values_mut())
+                        .arg(&call.rows)
+                        .arg(&call.k)
+                        .arg(&call.m)
+                        .arg(&groups)
+                        .arg(&call.period);
+                    // SAFETY: a single dense bank, whole aligned buffers,
+                    // and the same complete quantization groups as Device::matmul.
+                    launched(unsafe { launch.launch(grid) })?;
+                    self.graph_kernel = Some("Int8_MMA");
+                    return Ok(out);
+                }
+
                 self.check_status |= call.matrices != 0;
                 let indices = inputs[inputs.len() - 1];
                 let function = if call.is_q8 {

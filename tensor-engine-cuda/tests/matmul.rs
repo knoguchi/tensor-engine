@@ -598,6 +598,12 @@ fn check_8bit_against_cpu(
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn int8_matches_cpu() {
     let device = Device::new().unwrap();
+    // Complete K groups, partially populated blocks, and repeated LHS rows.
+    for (rows, n, m) in [(8, 32, 32), (17, 96, 160), (32, 128, 128), (19, 1024, 64)] {
+        let weights = Weights::Int8(int8_weights(n, m, 173));
+        check_8bit_against_cpu(&device, &weights, &[n], false, rows, n, m);
+        check_8bit_against_cpu(&device, &weights, &[3, n], true, rows, n, m);
+    }
     for rows in [1, 2, 13, 40] {
         for n in [1, 7, 32, 100] {
             for m in [1, 3, 16, 33] {
