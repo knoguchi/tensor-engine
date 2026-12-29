@@ -1,6 +1,6 @@
 //! One-batch lookahead for host input streams.
 use super::*;
-use cudarc::driver::PinnedHostSlice;
+use cudarc::driver::{CudaView, DeviceSlice, PinnedHostSlice};
 
 /// Host F32 input and one ID slice per planned routing slot.
 pub struct GroupedBatch<'a> {
@@ -9,11 +9,12 @@ pub struct GroupedBatch<'a> {
 }
 
 /// Ordered batches with a budgeted second input slot. Graphs are tied
-/// to a slot's addresses. Scratch and the sum buffer stay on one stream.
+/// to a slot's addresses. Both slots share scratch on the compute stream.
 pub struct GroupedPipeline<'a> {
     cache: SharedGroupedGraphCache<'a>,
     spare: Option<Slot>,
     staging: Option<Staging>,
+    download: Option<Download>,
     bytes: usize,
 }
 
@@ -33,6 +34,76 @@ impl Slot {
                     .copied()
                     .eq(batch.ids.iter().map(|v| v.len()))
         })
+    }
+}
+
+// The other slot owns a separate device output. Only one download is
+// outstanding, so the two outputs can share a single pinned host buffer.
+struct Download {
+    other: Option<GraphBuffer>,
+    stream: Arc<CudaStream>,
+    host: PinnedHostSlice<f32>,
+    pending: usize,
+}
+
+impl Download {
+    fn new(
+        cache: &SharedGroupedGraphCache<'_>,
+        staging: &Staging,
+        words: usize,
+    ) -> Result<Self, TensorError> {
+        let ctx = staging.stream.context();
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| driver_error("create download stream", &e))?;
+        let max = cache.workspace.output.as_ref().unwrap().values().len();
+        // SAFETY: read only the prefix filled by a completed D2H copy.
+        // Use cacheable memory because the CPU consumes each result.
+        let host = unsafe { ctx.alloc_pinned_with_flags(max, 0) }
+            .map_err(|e| driver_error("pin grouped output", &e))?;
+        let other = Some(GraphBuffer::uninit(&cache.device.stream, words * 4)?);
+        Ok(Self {
+            other,
+            stream,
+            host,
+            pending: 0,
+        })
+    }
+
+    fn queue(&mut self, out: &CudaView<'_, f32>) -> Result<(), TensorError> {
+        debug_assert_eq!(self.pending, 0);
+        self.stream
+            .join(out.stream())
+            .map_err(|e| driver_error("wait for grouped sums", &e))?;
+        // cudarc copies the destination length, even for a smaller view.
+        let host = self
+            .host
+            .as_mut_slice()
+            .map_err(|e| driver_error("stage sums", &e))?;
+        self.stream
+            .memcpy_dtoh(out, &mut host[..out.len()])
+            .map_err(|e| driver_error("download grouped output", &e))?;
+        self.pending = out.len();
+        Ok(())
+    }
+
+    fn collect(&mut self, results: &mut Vec<Vec<f32>>) -> Result<(), TensorError> {
+        if self.pending != 0 {
+            self.drain()?;
+            let host = self
+                .host
+                .as_slice()
+                .map_err(|e| driver_error("read grouped sums", &e))?;
+            results.push(host[..self.pending].to_vec());
+            self.pending = 0;
+        }
+        Ok(())
+    }
+
+    fn drain(&self) -> Result<(), TensorError> {
+        self.stream
+            .synchronize()
+            .map_err(|e| driver_error("finish grouped download", &e))
     }
 }
 
@@ -108,12 +179,16 @@ impl Drop for GroupedPipeline<'_> {
         if let Some(staging) = &self.staging {
             let _ = staging.drain();
         }
+        if let Some(download) = &self.download {
+            let _ = download.drain();
+        }
     }
 }
 
 impl<'a> GroupedPipeline<'a> {
-    /// Reserve the shared plan, then fit a second input and ID slots in
-    /// the remaining budget. If no shape fits, use serial uploads.
+    /// Reserve the shared plan, then fit a second set of inputs, IDs and
+    /// sums within the remaining budget. Fall back to upload-only overlap
+    /// if a second output cannot fit, or serial copies if neither fits.
     pub fn new(
         device: &'a mut Device,
         stages: &[(&'a Q81Bank, usize)],
@@ -122,6 +197,12 @@ impl<'a> GroupedPipeline<'a> {
     ) -> Result<Self, TensorError> {
         let cache = SharedGroupedGraphCache::new(device, stages, shapes, budget)?;
         let mut bytes = cache.bytes();
+        let mut sums = 0;
+        let available = (budget - bytes) / 4;
+        let paired = cache
+            .plans
+            .iter()
+            .any(|p| p.shape.0 + p.shape.1.iter().sum::<usize>() + p.sums <= available);
         let mut x = 0;
         let mut ids = vec![0; cache.ids.len()];
         let mut candidates: Vec<_> = cache.plans.iter().collect();
@@ -133,7 +214,9 @@ impl<'a> GroupedPipeline<'a> {
                 .zip(&plan.shape.1)
                 .map(|(&a, &b)| a.max(b))
                 .collect();
-            if next + lengths.iter().sum::<usize>() <= (budget - bytes) / 4 {
+            let output = if paired { sums.max(plan.sums) } else { 0 };
+            if next + lengths.iter().sum::<usize>() + output <= available {
+                sums = output;
                 x = next;
                 ids = lengths;
             }
@@ -144,7 +227,11 @@ impl<'a> GroupedPipeline<'a> {
             let plans = cache
                 .plans
                 .iter()
-                .filter(|p| p.shape.0 <= x && p.shape.1.iter().zip(&ids).all(|(a, b)| a <= b))
+                .filter(|p| {
+                    (!paired || p.sums <= sums)
+                        && p.shape.0 <= x
+                        && p.shape.1.iter().zip(&ids).all(|(a, b)| a <= b)
+                })
                 .map(|p| SharedPlan {
                     shape: p.shape.clone(),
                     sums: p.sums,
@@ -160,7 +247,14 @@ impl<'a> GroupedPipeline<'a> {
             let staging = Staging::new(cache.device, &cache.x, &cache.ids)?;
             (Some(Slot { plans, x, ids }), Some(staging))
         };
+        let download = if sums > 0 {
+            bytes += sums * 4;
+            Some(Download::new(&cache, staging.as_ref().unwrap(), sums)?)
+        } else {
+            None
+        };
         Ok(Self {
+            download,
             cache,
             spare,
             staging,
@@ -173,11 +267,11 @@ impl<'a> GroupedPipeline<'a> {
         self.bytes
     }
 
-    /// Pinned host bytes used to stage the next batch.
+    /// Pinned host bytes used for upload and download staging.
     pub fn pinned_bytes(&self) -> usize {
         self.staging.as_ref().map_or(0, |s| {
             4 * (s.x.len() + s.ids.iter().map(|v| v.len()).sum::<usize>())
-        })
+        }) + self.download.as_ref().map_or(0, |d| d.host.len() * 4)
     }
 
     fn swap(&mut self) {
@@ -185,6 +279,9 @@ impl<'a> GroupedPipeline<'a> {
         std::mem::swap(&mut self.cache.x, &mut slot.x);
         std::mem::swap(&mut self.cache.ids, &mut slot.ids);
         std::mem::swap(&mut self.cache.plans, &mut slot.plans);
+        if let Some(d) = &mut self.download {
+            std::mem::swap(&mut self.cache.workspace.output, &mut d.other);
+        }
         self.cache.uploaded = None;
     }
 
@@ -209,7 +306,15 @@ impl<'a> GroupedPipeline<'a> {
         if result.is_err() {
             let compute = self.cache.finish();
             let transfer = self.staging.as_ref().map(Staging::drain).transpose();
-            if compute.is_err() || transfer.is_err() {
+            let download = self
+                .download
+                .as_mut()
+                .map(|d| {
+                    d.pending = 0;
+                    d.drain()
+                })
+                .transpose();
+            if compute.is_err() || transfer.is_err() || download.is_err() {
                 self.cache.valid = false;
             }
         }
@@ -230,10 +335,24 @@ impl<'a> GroupedPipeline<'a> {
         for (i, batch) in batches.iter().enumerate() {
             let lengths: Vec<_> = batch.ids.iter().map(|v| v.len()).collect();
             if ready {
+                if self.download.is_some() {
+                    let staging = self.staging.as_ref().unwrap();
+                    // Only the previous graph reads the next upload target.
+                    // Fence before launching this graph to keep it independent.
+                    staging.drain()?;
+                    staging
+                        .stream
+                        .join(&stream)
+                        .map_err(|e| driver_error("wait for slot", &e))?;
+                }
                 self.swap();
                 *secondary = !*secondary;
                 self.cache.uploaded = Some((batch.x.len(), lengths.clone()));
             } else {
+                // Consecutive uses of one slot must retire its old output.
+                if let Some(d) = &mut self.download {
+                    d.collect(&mut outputs)?;
+                }
                 self.cache.upload(batch.x, batch.ids)?;
             }
             let (_, out) = self.cache.run(batch.x.len(), &lengths)?;
@@ -245,6 +364,17 @@ impl<'a> GroupedPipeline<'a> {
                 s.queue(next, slot)?;
                 ready = true;
             }
+            if let Some(d) = &mut self.download {
+                // While graph i and upload i+1 run, retire download i-1.
+                // It must finish before the following graph can reuse its slot.
+                d.collect(&mut outputs)?;
+                if ready {
+                    d.queue(&out)?;
+                    continue;
+                }
+            }
+            // When there is no following independent compute, download
+            // directly to the final host vector and avoid an extra copy.
             outputs.push(
                 stream
                     .clone_dtoh(&out)

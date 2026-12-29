@@ -1589,9 +1589,14 @@ fn grouped_pipeline_overlaps_fresh_batches_and_drains_errors() {
         },
     ];
     let mut expected = None;
-    for extra in [0, 67 * 4 - 1, 67 * 4, 134 * 4] {
+    for extra in [0, 67 * 4 - 1, 67 * 4, 131 * 4, 262 * 4 - 1, 262 * 4] {
         let mut pipe = GroupedPipeline::new(&mut gpu, &plan, shapes, min + extra).unwrap();
-        assert_eq!(pipe.bytes(), min + if extra < 67 * 4 { 0 } else { extra });
+        let used = [0, 67 * 4, 131 * 4, 262 * 4]
+            .into_iter()
+            .filter(|&n| n <= extra)
+            .max()
+            .unwrap();
+        assert_eq!(pipe.bytes(), min + used);
         assert!(pipe.run(&[]).unwrap().is_empty());
         let out = pipe.run(&batches).unwrap();
         assert!(out[0].iter().any(|&v| v != 0.));
@@ -1611,6 +1616,28 @@ fn grouped_pipeline_overlaps_fresh_batches_and_drains_errors() {
             pipe.run(&invalid).unwrap_err().code(),
             ErrorCode::IndexOutOfRange
         );
+        // Fail after the first download and the second upload are queued.
+        // A subsequent run must never expose a previous or partial sum.
+        let bad_shape = [
+            GroupedBatch {
+                x: &x,
+                ids: &[&[0, 1], &[1, 0, 0, 1]],
+            },
+            GroupedBatch {
+                x: &x[..64],
+                ids: &[&[0], &[1, 0]],
+            },
+            GroupedBatch {
+                x: &x[..32],
+                ids: &[&[0], &[1, 0]],
+            },
+        ];
+        assert_eq!(
+            pipe.run(&bad_shape).unwrap_err().code(),
+            ErrorCode::ShapeMismatch
+        );
+        assert_eq!(pipe.run(&batches[..1]).unwrap(), out[..1]);
+        assert_eq!(pipe.run(&batches[..3]).unwrap(), out[..3]);
         assert_eq!(pipe.run(&batches).unwrap(), out);
     }
 }
