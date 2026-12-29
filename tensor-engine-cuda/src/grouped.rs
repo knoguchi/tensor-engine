@@ -560,6 +560,62 @@ impl Device {
         Ok(routes)
     }
 
+    // Compute each buffer's high-water mark before allocating anything.
+    // A smaller ordered shape can need more product space than a fused one.
+    pub(super) fn grouped_scratch(
+        &self,
+        stages: &[(&Q81Bank, usize)],
+        shapes: &[(usize, &[usize])],
+    ) -> Result<GroupedWorkspace, TensorError> {
+        let mut product = 0;
+        let mut packed = 0;
+        let mut routes = 0;
+        for &(elements, lengths) in shapes {
+            let mut count = to_u32(elements)?;
+            let mut width = stages[0].0.k;
+            let rows = count / width;
+            for (i, &(bank, slot)) in stages.iter().enumerate() {
+                if bank.k != width {
+                    return Err(error(
+                        ErrorCode::ShapeMismatch,
+                        "incompatible grouped product widths",
+                    ));
+                }
+                let pairs = to_u32(*lengths.get(slot).ok_or_else(|| {
+                    error(ErrorCode::IndexOutOfRange, "missing grouped ID buffer")
+                })?)?;
+                let layout = self.grouped_layout(bank, count, pairs)?;
+                routes = routes.max(layout.words());
+                packed = packed.max(count as usize / 32 * 36);
+                width = bank.n;
+                count = pairs * width; // checked by grouped_layout
+                if i + 1 < stages.len() || (pairs > rows && !fuse_sum(rows as usize)) {
+                    product = product.max(count as usize);
+                }
+            }
+        }
+        let mut scratch = GroupedWorkspace::default();
+        if product > 0 {
+            scratch.product = Some(GraphBuffer::uninit(&self.stream, product * 4)?);
+        }
+        if packed > 0 {
+            // SAFETY: each pack kernel writes the complete active prefix
+            // before its product consumes it. Spare capacity is never read.
+            scratch.packed = Some(
+                unsafe { self.stream.alloc::<u8>(packed) }
+                    .map_err(|e| driver_error("reserve grouped activations", &e))?,
+            );
+        }
+        if routes > 0 {
+            // SAFETY: checked_routes clears the active range on every use.
+            scratch.routes = Some(
+                unsafe { self.stream.alloc::<u32>(routes) }
+                    .map_err(|e| driver_error("reserve grouped routes", &e))?,
+            );
+        }
+        Ok(scratch)
+    }
+
     fn grouped_layout(
         &self,
         bank: &Q81Bank,

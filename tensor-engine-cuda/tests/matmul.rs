@@ -1316,3 +1316,68 @@ fn grouped_cache_shares_scratch_across_growth_and_recovers_from_failure() {
     drop(cache);
     gpu.finish().unwrap();
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_cache_reserves_each_scratch_maximum_before_capture() {
+    use tensor_engine_cuda::{GroupLayout, GroupedGraphCache};
+    let mut gpu = Device::new().unwrap();
+    let blocks = q8_weights(64, 2 * 64, 11);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let plan = [(&bank, 0), (&bank, 1)];
+    for (elements, lengths) in [
+        (64, &[1][..]),
+        (65, &[1, 2]),
+        (64, &[2, 3]),
+        (usize::MAX, &[1, 2]),
+        (64, &[1, usize::MAX]),
+    ] {
+        assert!(
+            GroupedGraphCache::with_shapes(&mut gpu, &plan, 2, &[(elements, lengths)]).is_err()
+        );
+    }
+    // The ordered chain needs 4096 rows of F32 products. The larger
+    // input uses fusion and needs only 2048 intermediate rows, but its
+    // packed activations and route table require the largest allocations.
+    let shapes: &[(usize, &[usize])] = &[(512 * 64, &[1024, 4096]), (1024 * 64, &[2048, 8192])];
+    let mut cache = GroupedGraphCache::with_shapes(&mut gpu, &plan, 3, shapes).unwrap();
+    let mut bytes = 4096 * 64 * 4 + 2048 * 2 * 36 + GroupLayout::new(8192, 2).unwrap().words() * 4;
+    assert_eq!(cache.bytes(), bytes);
+    for &(elements, slots) in shapes {
+        assert!(cache.get(elements, slots).is_none());
+        let ids = [vec![0; slots[0]], vec![1; slots[1]]];
+        assert!(
+            !cache
+                .prepare(&values(elements, 3), &[&ids[0], &ids[1]])
+                .unwrap()
+        );
+        bytes += (2 * elements + slots[0] + slots[1]) * 4;
+        assert_eq!(cache.bytes(), bytes);
+    }
+    // A new shape beyond the hint must still grow and rebind safely.
+    assert!(
+        !cache
+            .prepare(&values(2048 * 64, 7), &[&vec![0; 4096], &vec![1; 16384]])
+            .unwrap()
+    );
+    for &(elements, slots) in shapes {
+        let mut graph = cache.get(elements, slots).unwrap();
+        let out = graph.launch().unwrap().values();
+        assert_eq!(out.len(), elements);
+        assert!(
+            out.stream()
+                .clone_dtoh(out)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        graph.finish().unwrap();
+    }
+}

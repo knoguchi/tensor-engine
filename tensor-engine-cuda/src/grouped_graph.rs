@@ -239,6 +239,22 @@ impl<'a> GroupedGraphCache<'a> {
         })
     }
 
+    /// Reserve shared scratch before capturing any graphs. Each shape is
+    /// (F32 input element count, ordered UInt32 slot lengths), as in [Self::get].
+    /// Supply the largest requirements or all expected shapes. No inputs,
+    /// outputs or graph entries are created until [Self::prepare]. Shapes
+    /// beyond the reservation still grow scratch and rebind existing graphs.
+    pub fn with_shapes(
+        device: &'a mut Device,
+        stages: &[(&'a Q81Bank, usize)],
+        capacity: usize,
+        shapes: &[(usize, &[usize])],
+    ) -> Result<Self, TensorError> {
+        let mut cache = Self::new(device, stages, capacity)?;
+        cache.scratch = cache.device.grouped_scratch(stages, shapes)?;
+        Ok(cache)
+    }
+
     /// Upload the current values. Returns true when the shape was already
     /// captured. On a miss the oldest entry is evicted before allocating
     /// replacement storage. Growing shared scratch re-records existing
