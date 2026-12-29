@@ -1,0 +1,10 @@
+{
+  "revision": "ca6e79177b29b212a735b12de46c326ab3cd15f9",
+  "dirty": false,
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER, 16376 MiB, 595.112.07",
+  "repeats": 5,
+  "warmups": 1,
+  "host": "black",
+  "archive": "~/.local/share/tensor-engine/profiles/granite-pr58-ca6e791/grouped.tar.gz",
+  "sha256": "c08e6eea9b0a5bd8eb40acd0ced34e8b05d211721e53a120c7d565c138337dac"
+}

@@ -398,6 +398,11 @@ Single-token decode and the final vocabulary projection retain DP4A.
 
 ## CUDA prefill expert products
 
+Granite calls the [CUDA backend](../tensor-engine-cuda/README.md#grouped-q8-products)
+to group assignments once and reuse the descriptors for both products.
+Down uses the backend's F32 output kernel. Gate and up share the same
+tile implementation with a fused SwiGLU output stage in this crate.
+
 With Q8_1 activations, each block of eight warps computes a 64-row
 by 128-column tile. One routing pass groups up to 8192 assignments at
 a time into 64-row descriptors. Both projections scatter results back

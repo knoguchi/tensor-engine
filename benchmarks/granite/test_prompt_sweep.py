@@ -70,6 +70,7 @@ class PromptSweepTest(unittest.TestCase):
                 self.check_multiwarp_sweep(revision, revision - 1)
         # PR #56 only measured generic Int8.
         self.check_multiwarp_sweep(57, 55)
+        self.check_multiwarp_sweep(58, 57)
 
     def check_multiwarp_sweep(self, revision, baseline):
         history = HERE.parent / "performance/history"

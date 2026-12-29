@@ -2205,3 +2205,37 @@ All 645 top-1 predictions matched PR #55. The largest prefill decrease
 was 0.59% at 128 tokens. Decode stayed within ±0.25%. These runs show
 similar Granite throughput overall. The [generic benchmark](../performance/README.md#dense-q8_0-products)
 measures the separate benefit of making this kernel available to other users.
+
+## PR #58 shared grouped GEMM
+
+The [PR #58 sweep](../performance/history/granite-pr58.json.gz) at
+`ca6e791` reused [PR #57](../performance/history/granite-pr57.json.gz)
+and its two llama.cpp CUDA controls. Black ran Granite 3.1 1B A400M
+with Q8_0 weights, Q8_1 activations, F32 KV and a 6144 MiB budget on
+an RTX 4070 Ti SUPER. Each rate is the median of five passes after
+one warmup with 128 fixed decode tokens per pass.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR #57 | PR #58 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 25,893.09 | 26,082.71 | +0.73% | 18,490.71 | 18,792.73 | +38.79% |
+| 512 | 51,333.74 | 51,400.67 | +0.13% | 37,736.87 | 46,509.82 | +10.52% |
+| 1024 | 63,579.09 | 63,880.67 | +0.47% | 30,896.55 | 56,950.15 | +12.17% |
+| 2048 | 60,298.88 | 60,553.09 | +0.42% | 24,369.32 | 54,400.72 | +11.31% |
+| 4096 | 55,497.67 | 56,223.50 | +1.31% | 13,969.28 | 44,922.89 | +25.16% |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR #57 | PR #58 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 745.31 | 746.58 | +0.17% | 615.64 | 596.42 | +25.18% |
+| 512 | 680.27 | 680.66 | +0.06% | 556.15 | 529.25 | +28.61% |
+| 1024 | 618.50 | 619.84 | +0.22% | 518.09 | 477.64 | +29.77% |
+| 2048 | 529.83 | 529.44 | -0.07% | 454.99 | 402.26 | +31.62% |
+| 4096 | 410.97 | 410.94 | -0.01% | 363.97 | 303.51 | +35.40% |
+
+All 645 top-1 predictions matched PR #57. Prefill rose by 0.13–1.31%
+and decode stayed within ±0.22%. Small differences between runs may
+reflect timing variation. The [standalone results](../performance/README.md#grouped-q8-products)
+compare grouped and selected products outside Granite.

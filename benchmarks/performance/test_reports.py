@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 
 from compare import compare, load, summarize
+from grouped import summary
 from run import cases, read_samples
 
 
@@ -20,6 +21,11 @@ class Reports(unittest.TestCase):
                          "cpu": "A", "dirty": False, "repeats": 3},
             "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
         }
+
+    def test_grouped(self):
+        results = summary(Path(__file__).parent / "history/grouped-pr58")
+        self.assertEqual([r[0] for r in results], [128, 512, 1024, 2048, 4096])
+        self.assertTrue(all(t > 0 for row in results for t in row[1:]))
 
     def test_matrix(self):
         self.assertEqual(len(list(cases("release"))), 25)

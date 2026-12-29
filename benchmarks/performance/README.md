@@ -146,6 +146,47 @@ for cpus in 8,10 16,17; do
 done
 ```
 
+## Grouped Q8 products
+
+[PR #58 samples](history/grouped-pr58/grouped.csv) on black compare two CUDA paths
+at `ca6e791`. PR #57 and llama.cpp have no standalone baseline for this
+fixture. Each input row selects eight of 32 Q8_0 matrices with K = 512
+and N = 1024. The selected graph fuses gather and matmul. The grouped
+API quantizes to Q8_1 and reorders work by matrix. The fixture makes both
+quantizers exact and checks every output during warmup.
+
+The first three times include host inputs and host results. Selected
+and Grouped upload weights on each call. Resident reuses the packed bank.
+Each value is a median of five runs with rotating order after one warmup.
+The last three columns measure individual kernels in a separate Nsight
+Systems run. They exclude transfers and quantization.
+
+| Rows | Selected ms | Grouped ms | Resident ms | Selected kernel ms | Grouped kernel ms | Routes ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2.9791 | 1.6308 | 0.4302 | 1.2633 | 0.0211 | 0.0022 |
+| 512 | 9.2273 | 2.7542 | 1.4736 | 5.0400 | 0.0644 | 0.0053 |
+| 1024 | 14.8787 | 11.3338 | 10.1611 | 10.0764 | 0.0869 | 0.0094 |
+| 2048 | 28.4321 | 21.2516 | 19.8077 | 20.1478 | 0.1693 | 0.0095 |
+| 4096 | 56.4286 | 41.1086 | 40.0856 | 40.2905 | 0.3306 | 0.0100 |
+
+At 4096 rows, grouping cuts wall time by 27% with uploads and 29% with
+resident weights. The product alone takes 0.33 ms. Returning 128 MiB of
+F32 results and other costs outside the product limit end-to-end gains.
+Granite keeps these intermediates on the GPU.
+
+Run from the repository root on Linux with CUDA and Nsight Systems.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped
+d=$(mktemp -d)
+target/release/examples/grouped > "$d/grouped.csv"
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --export=sqlite \
+  -o "$d/grouped" target/release/examples/grouped
+python3 benchmarks/performance/grouped.py "$d" --trace "$d/grouped.sqlite"
+```
+
+Omit `--trace` to summarize a directory with an existing `kernels.csv`.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
