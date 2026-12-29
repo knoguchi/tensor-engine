@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from graph_buffers import compare as buffer_report
 from graph_storage import compare as storage_report
 from graph_pipeline import compare as graph_report, LIMITS
 from grouped_shared_io import MINIMUM, compare as shared_io_report
@@ -39,6 +40,15 @@ class Reports(unittest.TestCase):
                          "cpu": "A", "dirty": False, "repeats": 3},
             "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
         }
+
+    def test_persistent_buffers(self):
+        rows = list(buffer_report())
+        self.assertEqual(len(rows), 12)
+        for order, budget, a, b, old, new in rows:
+            with self.subTest(order=order, budget=budget):
+                self.assertTrue(a > 0 and b > 0)
+                self.assertEqual(old[2], new[2])
+                self.assertEqual(old[6:], new[6:])
 
     def test_shared_storage(self):
         rows = list(storage_report())

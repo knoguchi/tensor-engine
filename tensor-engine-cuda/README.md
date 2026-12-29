@@ -469,8 +469,9 @@ the result and pass it to `run_into` on subsequent calls to reuse host storage.
 See the [runnable benchmark](https://github.com/knoguchi/tensor-engine/blob/develop/tensor-engine-cuda/examples/graph_pipeline.rs).
 
 The plan uploads shared inputs once and records one executable per supported
-row count per slot. It shares intermediate storage across sizes and recycles
-equal-sized buffers after their last read. The first I/O slot fits the largest
+row count per slot. It allocates all tensor buffers before the first capture. The runtime
+assigns each temporary to the smallest available buffer that fits after
+its previous value’s last read. The first I/O slot fits the largest
 batch. The second fits the largest planned size affordable with the remaining
 budget. Separate streams can upload the next input and download the previous
 output while the current graph runs. When the next batch cannot alternate,

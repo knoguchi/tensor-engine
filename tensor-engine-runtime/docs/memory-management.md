@@ -81,11 +81,21 @@ it materializes slices and gathers and shares storage across reshapes.
 `last_use` accounts for all aliases. Exported owners live through output
 delivery, including exports through a reshape.
 
-The CUDA graph pipeline plans at the maximum requested row count. It maps
-logical owners to physical buffers and reuses equal-sized temporary buffers
-only when the previous owner's final read precedes the new write. The
-compute stream enforces that ordering. Separate I/O slots and stream
-dependencies protect data still in transit.
+### Persistent physical buffers
+
+`BufferPlan::new` uses the logical plan at the maximum batch size to bind
+each materialized tensor to a physical slot. `binding` follows reshapes to
+the slot of the underlying owner. Once the last reader precedes the next
+writer, the smallest free scratch slot with sufficient capacity can hold
+the new value. A smaller value uses only the prefix. Constants, inputs
+and exported storage stay out of this reuse pool.
+
+The backend walks `allocations()` before recording any graph. Allocate
+`Allocation::Common` once for all sizes and multiply each `Allocation::Io`
+width by the capacity of each I/O slot. The CUDA graph pipeline holds these
+addresses until its executables are dropped. It orders scratch accesses
+on one compute stream and fences I/O across streams. A backend with parallel
+compute streams must enforce the same read-before-write dependencies.
 
 ## Keep packed weights on the CPU
 

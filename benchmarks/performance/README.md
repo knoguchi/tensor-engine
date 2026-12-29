@@ -1667,6 +1667,59 @@ the preceding replay procedure with `--reuse`, saving `check` stderr as
 `verify.log` alongside each `pipeline.csv`. Pass the new root and
 `--traces DIRECTORY` with the pipeline SQLite files to the script.
 
+## Persistent buffer bindings for CUDA Graphs
+
+[PR #79](https://github.com/knoguchi/tensor-engine/pull/79) uses a runtime
+buffer plan for all recorded sizes and allocates both I/O lanes before
+capture. A recorder shares a stream and cuBLAS handle across the captures.
+The baseline is the saved primary #78 pipeline run with host output reuse.
+The graph, orders, GPU and budgets match the preceding experiment. Init is
+the constructor alone, measured once per process. Warm is the median of
+five sequences after one cold sequence. Positive changes mean longer warm
+execution times.
+
+| Order | Budget B | Init #78 ms | Init #79 ms | Warm #78 ms | Warm #79 ms | Change | Live MiB | Graphs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 34605060 | 31.856 | 32.954 | 4.653 | 4.561 | -2.0% | 33.00 | 5 |
+| uniform | 35129348 | 33.076 | 33.143 | 4.572 | 4.542 | -0.7% | 33.50 | 6 |
+| uniform | 36702212 | 32.419 | 34.061 | 4.327 | 4.395 | +1.6% | 35.00 | 7 |
+| uniform | 38799364 | 32.559 | 34.012 | 4.354 | 4.344 | -0.2% | 37.00 | 8 |
+| uniform | 42993668 | 34.420 | 34.520 | 3.648 | 3.681 | +0.9% | 41.00 | 9 |
+| uniform | 51382276 | 34.808 | 35.703 | 3.632 | 3.752 | +3.3% | 49.00 | 10 |
+| skew | 34605060 | 31.882 | 33.193 | 5.714 | 5.571 | -2.5% | 33.00 | 5 |
+| skew | 35129348 | 35.380 | 33.523 | 5.548 | 5.572 | +0.4% | 33.50 | 6 |
+| skew | 36702212 | 32.419 | 33.668 | 4.265 | 4.312 | +1.1% | 35.00 | 7 |
+| skew | 38799364 | 32.883 | 33.891 | 4.261 | 4.305 | +1.0% | 37.00 | 8 |
+| skew | 42993668 | 35.097 | 34.762 | 4.296 | 4.386 | +2.1% | 41.00 | 9 |
+| skew | 51382276 | 35.311 | 36.479 | 4.278 | 4.328 | +1.2% | 49.00 | 10 |
+
+The fixed-width benchmark already reused equal-sized temporaries in #78.
+Both versions used the same peak live device bytes and graph counts in every
+row, a 64 MiB device pool and 16–24 MiB of pinned staging memory. In #79
+all tensor allocations via `cuMemAllocAsync` precede the first capture.
+This check excludes internal library allocations and host buffers.
+Every one of the 468 batch comparisons matched DeviceSession exactly.
+
+A separate CUDA test uses widths four and two. Reusing a dead 48-byte
+temporary for a 24-byte slice leaves room for a second I/O lane at a
+192-byte budget. The test verifies three executables and fresh outputs
+through repeated runs. This example illustrates capacity reuse beyond
+what the uniform-width timing graph exercises.
+
+The median paired change was +3.2% for construction and +1.0% for warm
+execution. At 49 MiB, five extra processes per order gave median constructor
+times of 36.022 and 36.132 ms (uniform and skew), down from 36.987 and
+37.914 ms with a separate recorder per capture. Both remain above the
+saved #78 values. The final warm medians across those processes were 3.671
+and 4.323 ms, about 1% slower than #78. These runs do not establish a
+throughput improvement.
+
+Run `python3 benchmarks/performance/graph_buffers.py` for the final results.
+Pass `benchmarks/performance/history/graph-pr79/reuse` for the initial
+version with separate recorders. The [measurement metadata](history/graph-pr79/metadata.json)
+identifies both revisions and the saved Nsight Systems archives. To collect
+another run use the same procedure as #78 with the new report script.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
