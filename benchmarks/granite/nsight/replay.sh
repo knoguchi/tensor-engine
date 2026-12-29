@@ -15,12 +15,12 @@ if [[ ${LONG_PREFILL:-0} == 1 ]]; then
     phases=(prefill)
     extract_args+=(--long-prefill)
     default_revision=4c02aadbf4140a67e86fdf47acedd486afa7e6e8
-    BASELINE=${BASELINE:-$repo/benchmarks/performance/history/granite-pr25}
+    BASELINE=${BASELINE:-$repo/benchmarks/performance/history/granite-pr49}
 fi
 if [[ ${ENGINE_ONLY:-0} == 1 ]]; then
     backends=(engine)
     extract_args+=(--engine-only)
-    report_args=(--baseline "${BASELINE:-$repo/benchmarks/performance/history/granite-pr19}")
+    report_args=(--baseline "${BASELINE:-$repo/benchmarks/performance/history/granite-pr38}")
     default_revision=$(git -C "$repo" rev-parse HEAD)
 fi
 git clone --quiet --no-hardlinks "$repo" work

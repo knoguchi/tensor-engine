@@ -8,7 +8,7 @@ from prompt_sweep import DECODE, HERE, LENGTHS, MODES, REPEATS, parse_sample, re
 class PromptSweepTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.report = read(HERE.parent / "performance/history/granite-pr24.json.gz")
+        cls.report = read(HERE.parent / "performance/history/granite-pr48.json.gz")
 
     def test_saved_rates_and_fixture(self):
         meta = self.report["metadata"]
@@ -48,7 +48,7 @@ class PromptSweepTest(unittest.TestCase):
                 parse_sample(512, "flash", text, log.replace(marker, ""))
 
     def test_engine_flash_sweep(self):
-        report = read(HERE.parent / "performance/history/granite-pr26.json.gz")
+        report = read(HERE.parent / "performance/history/granite-pr50.json.gz")
         validate_controls(self.report, report["metadata"])
         for n in LENGTHS:
             row = report["samples"][str(n)]
@@ -65,11 +65,11 @@ class PromptSweepTest(unittest.TestCase):
             self.assertEqual(sample["decode_tok_s"], median(DECODE * 1e9 / sum(ts) for ts in sample["decode_ns"]))
 
     def test_multiwarp_sweeps(self):
-        for revision in (27, 28, 29, 30, 31):
+        for revision in (51, 52, 53, 54, 55):
             with self.subTest(revision=revision):
                 self.check_multiwarp_sweep(revision, revision - 1)
-        # PR 32 only measured generic Int8.
-        self.check_multiwarp_sweep(33, 31)
+        # PR #56 only measured generic Int8.
+        self.check_multiwarp_sweep(57, 55)
 
     def check_multiwarp_sweep(self, revision, baseline):
         history = HERE.parent / "performance/history"

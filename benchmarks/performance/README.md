@@ -106,8 +106,8 @@ weight matrix. The [baseline](history/cuda-q81/before.json.gz) at
 `b33db4c` adds the fixture to develop after PRs 31 and 32. It uses
 `Device::upload` and the original Float32 activation scales. The
 [Q8_1 run](history/cuda-q81/after.json.gz) at `b1ff4df` selects
-`Device::upload_q81`. PR 31 had no generic Q8_0 sweep. For the application
-comparison see [Granite PR 33](../granite/README.md#pr-33-shared-q8_1-dense-gemm).
+`Device::upload_q81`. PR #55 had no generic Q8_0 sweep. For the application
+comparison see [Granite PR #57](../granite/README.md#pr-57-shared-q8_1-dense-gemm).
 
 GPU-only median milliseconds on black (RTX 4070 Ti SUPER) include
 uploading both inputs, splitting weights for Q8_1, activation packing,
