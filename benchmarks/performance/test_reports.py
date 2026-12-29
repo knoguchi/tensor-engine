@@ -7,6 +7,7 @@ from copy import deepcopy
 from compare import compare, load, summarize
 from grouped import summary
 from grouped_shared_io import MINIMUM, compare as shared_io_report
+from grouped_overlap import FULL, compare as overlap_report
 from grouped_warmup import compare as warmup_report
 from grouped_eviction import compare as eviction_report
 from grouped_budget import BUDGETS, report as budget_report
@@ -83,6 +84,19 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_overlap(self):
+        root = Path(__file__).parent / "history" / "grouped-pr75"
+        cases = list(overlap_report(root))
+        self.assertEqual(len(cases), 16)
+        for _, budget, old, (times, fraction, held, _, _, pinned) in cases:
+            self.assertEqual(old is not None, budget in (MINIMUM, *BUDGETS))
+            self.assertEqual(fraction == 0, budget == MINIMUM)
+            self.assertEqual(pinned == 0, budget == MINIMUM)
+            self.assertTrue(all(t > 0 for t in times))
+            self.assertLessEqual(held * 2**20, budget)
+            if budget >= FULL:
+                self.assertEqual(held * 2**20, FULL)
 
     def test_grouped_shared_io(self):
         root = Path(__file__).parent / "history" / "grouped-pr74"

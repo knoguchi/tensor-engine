@@ -1325,6 +1325,108 @@ done
 python3 -B benchmarks/performance/grouped_shared_io.py "$root" --traces "$root"
 ```
 
+## Grouped transfer overlap
+
+At 256 MiB the [#75 pipeline](../../tensor-engine-cuda/README.md#overlap-grouped-uploads-and-computation)
+cut uniform 2/4/8-stage cycle times by 12.9%, 15.5% and 9.5% against
+[saved #74 refresh timings](history/grouped-pr74/metadata.json).
+The eight-stage cycle fell from 10.345 to 9.358 ms. Against the #75
+serial control with identical changing data it fell 14.2%. Peak live
+GPU allocations increased by 8.125 MiB to 222.54 MiB. The CUDA pool
+still reserved 224 MiB. Staging also pins 8.125 MiB of host memory.
+
+The [#75 sweep](history/grouped-pr75/metadata.json) used black and the
+same five shape sizes. Every visit rotates the activation values, sets
+the first element from the visit number and offsets the IDs modulo 32.
+The #74 refresh run transferred the same values for each shape. The
+minimum-budget #75 control isolates the effect of enabling prefetch
+with the new workload. The second slot fits 128 rows at 181 MiB,
+1024 at 184 MiB and 4096 at 197,694,464 bytes (188.54 MiB).
+At 181 MiB most transfers still run serially.
+
+Stage columns give **#74 / #75** median wall milliseconds per warm
+cycle. Uniform visits 128, 512, 1024, 2048 and 4096 rows. Skew inserts
+512 rows between every pair of larger visits and after 4096. #75 uses
+one cold cycle in the same order and five timed cycles. The timer
+includes host staging, uploads, computation, all output downloads and
+error checks. It excludes input generation and pipeline construction.
+#75 keeps the complete cycle of host results until return. The pinned
+column excludes ordinary host vectors. Cache, live and pool peaks refer
+to #75. #74 used 180.41, 214.41 and 224 MiB respectively at every
+matching budget. No #74 sample exists for the two added budgets.
+
+| Order | Budget B | 2 ms | 4 ms | 8 ms | H2D overlap | Cache MiB | Live MiB | Pool MiB | Pinned MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 189174784 | 4.579 / 4.780 | 6.659 / 6.817 | 10.700 / 10.902 | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| uniform | 189792256 | 4.553 / 4.633 | 6.575 / 6.571 | 10.659 / 10.645 | 4.0% | 180.67 | 214.67 | 224 | 8.125 |
+| uniform | 192937984 | — / 4.555 | — / 6.608 | — / 10.607 | 12.6% | 182.44 | 216.44 | 224 | 8.125 |
+| uniform | 197694464 | — / 3.885 | — / 5.400 | — / 9.341 | 51.2% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 199229440 | 4.597 / 4.535 | 6.575 / 7.643 | 10.602 / 10.894 | 33.3% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497919 | 4.534 / 4.076 | 6.646 / 5.494 | 10.783 / 9.403 | 37.9% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497920 | 4.504 / 3.960 | 6.429 / 5.573 | 10.420 / 9.624 | 59.8% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 268435456 | 4.517 / 3.936 | 6.437 / 5.441 | 10.345 / 9.358 | 60.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 189174784 | 5.606 / 6.139 | 8.034 / 8.535 | 12.941 / 13.461 | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| skew | 189792256 | 5.852 / 5.968 | 8.344 / 8.402 | 13.395 / 13.270 | 3.5% | 180.67 | 214.67 | 224 | 8.125 |
+| skew | 192937984 | — / 5.763 | — / 7.856 | — / 12.424 | 36.4% | 182.44 | 216.44 | 224 | 8.125 |
+| skew | 197694464 | — / 5.396 | — / 7.505 | — / 12.011 | 40.7% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 199229440 | 5.642 / 5.444 | 8.081 / 7.779 | 12.981 / 12.138 | 37.1% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497919 | 5.749 / 5.492 | 8.278 / 7.655 | 13.351 / 12.295 | 35.9% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497920 | 5.642 / 5.414 | 8.115 / 7.603 | 12.963 / 11.943 | 35.4% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 268435456 | 5.652 / 5.386 | 8.066 / 7.569 | 13.008 / 12.276 | 39.2% | 188.54 | 222.54 | 224 | 8.125 |
+
+The first 190 MiB uniform run regressed at four and eight stages. It
+is retained above. Three additional #75 runs at that budget produced
+eight-stage medians of 9.624, 9.340 and 9.333 ms, and four-stage medians
+of 5.559, 5.414 and 5.408 ms. The cause of the variation remains
+unconfirmed. Files `repeat1.csv` through `repeat3.csv` retain the samples.
+
+### Check the overlap
+
+Nsight Systems ran separately from wall timing. The overlap column is
+the fraction of warm input and ID copy time intersecting the union of
+GPU kernel intervals across all depths. It excludes bank setup, CPU
+staging and downloads. No warm visit instantiated a graph. At 256 MiB
+the average copy and overlapping kernel times per visit were as follows.
+
+| Rows | Uniform copy µs | Overlap µs | Skew copy µs | Overlap µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 16.31 | 0.00 | 16.19 | 0.00 |
+| 512 | 64.88 | 46.63 | 60.17 | 55.59 |
+| 1024 | 130.71 | 94.10 | 129.70 | 89.88 |
+| 2048 | 266.90 | 156.34 | 263.16 | 98.44 |
+| 4096 | 529.12 | 307.33 | 506.98 | 42.55 |
+
+The first upload has no preceding computation. In the skew sequence a
+512-row computation leaves less time to hide the 4096-row upload.
+`copies.csv` stores both intervals as durations per visit. `budget.csv`
+records graph instantiations and device memory from the same trace.
+
+Run `python3 -B benchmarks/performance/grouped_overlap.py` for the
+saved comparison. For a new sweep use Bash on Linux with CUDA and
+Nsight Systems. Check the serial, partial and full allocations against
+host reductions of separate GPU products.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+root=$(mktemp -d)
+for mode in uniform skew; do
+  args=()
+  if [ "$mode" = skew ]; then args=(--skew); fi
+  for n in 189174784 189792256 192937984 197694464 199229440 204497919 204497920 268435456; do
+    d="$root/$mode/$n"
+    mkdir -p "$d"
+    "$p" --pipeline "$n" "${args[@]}" > "$d/times.csv"
+    nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+      --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --pipeline "$n" "${args[@]}"
+    if [ "$n" -le 197694464 ]; then
+      "$p" --check-pipeline "$n" "${args[@]}" > "$d/check.csv" 2> "$d/verify.log"
+    fi
+  done
+done
+python3 -B benchmarks/performance/grouped_overlap.py "$root" --traces "$root"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
