@@ -101,11 +101,21 @@ impl Device {
         k: u32,
     ) -> Result<CudaSlice<u8>, TensorError> {
         let x = self.upload_values(values)?;
+        self.pack_q81_device(&x, count, k)
+    }
+
+    pub(super) fn pack_q81_device(
+        &self,
+        x: &CudaSlice<f32>,
+        count: u32,
+        k: u32,
+    ) -> Result<CudaSlice<u8>, TensorError> {
+        debug_assert_eq!(x.len(), count as usize);
         // SAFETY: one warp initializes all 36 bytes per group before GEMM.
         let mut packed = unsafe { self.stream.alloc::<u8>(count as usize / 32 * 36) }
             .map_err(|e| driver_error("allocate Q8_1 rows", &e))?;
         let mut pack = self.stream.launch_builder(&self.q81.pack);
-        pack.arg(&x).arg(&mut packed).arg(&count).arg(&k);
+        pack.arg(x).arg(&mut packed).arg(&count).arg(&k);
         // SAFETY: K is a multiple of 32 and the count covers whole warps.
         unsafe { pack.launch(LaunchConfig::for_num_elems(count)) }
             .map_err(|e| driver_error("quantize Q8_1", &e))?;

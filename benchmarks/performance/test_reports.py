@@ -6,7 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
-from grouped_pipeline import summary as pipeline_summary
+from grouped_pipeline import compare_inputs, summary as pipeline_summary
 from run import cases, read_samples
 
 
@@ -35,6 +35,14 @@ class Reports(unittest.TestCase):
             self.assertEqual(h2, rows * (512 + 8) * 4)
             self.assertEqual(d2, rows * 1024 * 4)
             self.assertEqual((h - h2, d - d2), (8 * d2, 8 * d2))
+
+    def test_resident_inputs(self):
+        history = Path(__file__).parent / "history"
+        samples = list(compare_inputs(history / "grouped-pr60", history / "grouped-pr59"))
+        self.assertEqual(len(samples), 5)
+        for rows, _, _, h, d, h2, d2 in samples:
+            self.assertEqual((h, d), (rows * (512 + 8) * 4, rows * 1024 * 4))
+            self.assertEqual((h2, d2), (0, d + 4))
 
     def test_matrix(self):
         self.assertEqual(len(list(cases("release"))), 25)

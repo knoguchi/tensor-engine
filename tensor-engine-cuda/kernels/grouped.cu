@@ -1,6 +1,18 @@
 #include <cuda_fp16.h>
 #include "grouped_mmq.cuh"
 
+// Copy into the route workspace without modifying the producer's buffer.
+// Substitute a valid group so every output is initialized even on error.
+// The graph reports the sticky index error at the next finish.
+extern "C" __global__ void q81_checked_ids(const unsigned *ids, unsigned *routes,
+    unsigned *status, unsigned pairs, unsigned groups) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const unsigned id = ids[i];
+    if (id >= groups) atomicExch(status, 1u);
+    routes[i] = id < groups ? id : 0;
+}
+
 extern "C" __global__ void q81_routes(unsigned *ids, unsigned pairs) {
     const unsigned group_id = blockIdx.y;
     const unsigned tid = threadIdx.y*32 + threadIdx.x;

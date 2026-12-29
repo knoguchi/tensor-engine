@@ -234,6 +234,52 @@ Omit `--trace` to summarize the saved samples with their existing
 `copies.csv`. The script checks all 241 copy events including warmups
 and the initial weight upload, then excludes setup from the table.
 
+## Resident grouped inputs and IDs
+
+[PR #60 timings](history/grouped-pr60/pipeline.csv) at `d31a3e3` on black
+use the same grouped product and CUDA reduction as the
+[PR #59 device path](history/grouped-pr59/pipeline.csv). Both keep
+weights and intermediate outputs on the GPU and download the final
+F32 sum. PR #60 uploads the input rows and IDs once per shape before
+timing. Every invocation still quantizes the input, validates IDs,
+builds routes and runs both operations. This measures reuse or inputs
+from an upstream GPU operation. A fresh host input still costs an upload.
+
+The comparisons below use the saved PR #59 timings and the median of five
+PR #60 runs after one warmup. A separate untimed reference call per
+shape checked every result against the PR #59 API. All outputs matched.
+The [Nsight Systems trace events](history/grouped-pr60/copies.csv)
+include setup, reference and warmup. The table counts only transfers
+per timed invocation, including the four-byte status read at finish.
+
+| Rows | #59 ms | #60 ms | Time saved | #59 H2D bytes | #60 H2D bytes | #59 D2H bytes | #60 D2H bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.1385 | 0.1056 | 23.75% | 266,240 | 0 | 524,288 | 524,292 |
+| 512 | 0.3918 | 0.3095 | 21.00% | 1,064,960 | 0 | 2,097,152 | 2,097,156 |
+| 1024 | 0.6764 | 0.4998 | 26.11% | 2,129,920 | 0 | 4,194,304 | 4,194,308 |
+| 2048 | 1.2778 | 0.9740 | 23.78% | 4,259,840 | 0 | 8,388,608 | 8,388,612 |
+| 4096 | 2.4741 | 1.9187 | 22.45% | 8,519,680 | 0 | 16,777,216 | 16,777,220 |
+
+At 4096 rows, eliminating 8.125 MiB of uploads reduced total transfer
+volume by 33.68%. The 16 MiB final result accounts for nearly all
+remaining traffic. For 1024, 2048 and 4096 rows the first timed calls
+took 1.237, 2.091 and 4.184 ms respectively. Those samples remain in
+the data. The median improvement describes repeated use.
+
+Reproduce the comparison from the repository root on Linux with CUDA
+and Nsight Systems. Omit `--trace` to use an existing `copies.csv`.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_pipeline
+d=$(mktemp -d)
+p=target/release/examples/grouped_pipeline
+"$p" --resident-inputs > "$d/pipeline.csv"
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --export=sqlite \
+  -o "$d/pipeline" "$p" --resident-inputs
+python3 -B benchmarks/performance/grouped_pipeline.py "$d" \
+  --baseline benchmarks/performance/history/grouped-pr59 --trace "$d/pipeline.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
