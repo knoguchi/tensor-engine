@@ -1,0 +1,7 @@
+variant,dram__bytes_read.sum,dram__bytes_write.sum,lts__t_sector_hit_rate.pct,lts__t_sectors_lookup_miss.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum,smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio,smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio,gpu__time_duration.sum
+p,74858112,113638912,93.42,2341886,15259513,2340716,3.89,2.05,372448
+r,36864768,113369600,94.04,1152039,15214133,1151240,3.51,1.95,373536
+rp,37447040,113456768,96.60,1170843,15238393,1169822,2.90,1.83,372000
+rt,36852608,113472384,94.34,1152235,16365140,1151240,2.25,1.59,351648
+pt,76419456,113363072,93.66,2389940,16364162,2388886,2.68,1.56,341184
+rpt,37444608,113383424,96.86,1170639,16351973,1169756,2.19,1.58,329024

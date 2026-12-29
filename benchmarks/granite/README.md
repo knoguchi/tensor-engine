@@ -2036,3 +2036,119 @@ python3 benchmarks/granite/nsight/report.py "$history/granite-pr30" \
 For a new capture follow the PR 27 procedure at `da5c43b` with
 `--reuse-llama "$history/granite-pr29.json.gz"` and
 `BASELINE="$history/granite-pr29"`.
+
+## PR 31 expert Down locality and prefetch
+
+At 2048 tokens, prefill reached **60,169 tok/s**, up 2.86% over PR 30.
+At 4096 tokens the gain was 0.95%, putting Tensor Engine 23.13% ahead
+of llama.cpp CUDA with Flash Attention on this fixture. All 645
+fixed-input top-1 predictions matched PR 30.
+
+Black measured [Tensor Engine at 275f048](../performance/history/granite-pr31.json.gz)
+on the RTX 4070 Ti SUPER with Granite Q8_0, Q8_1 activations, F32 KV
+and a 6144 MiB budget. Rates are medians of five passes after one warmup,
+each with 128 fixed decode inputs. Both llama.cpp controls come from
+the [PR 30 sweep](../performance/history/granite-pr30.json.gz).
+The last column compares PR 31 with FA on.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR 30 | PR 31 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 26,076.25 | 26,045.93 | -0.12% | 18,490.71 | 18,792.73 | +38.60% |
+| 512 | 51,338.75 | 51,295.31 | -0.08% | 37,736.87 | 46,509.82 | +10.29% |
+| 1024 | 63,384.58 | 63,613.74 | +0.36% | 30,896.55 | 56,950.15 | +11.70% |
+| 2048 | 58,496.33 | 60,168.67 | +2.86% | 24,369.32 | 54,400.72 | +10.60% |
+| 4096 | 54,796.29 | 55,314.51 | +0.95% | 13,969.28 | 44,922.89 | +23.13% |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR 30 | PR 31 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 747.26 | 746.16 | -0.15% | 615.64 | 596.42 | +25.11% |
+| 512 | 680.26 | 679.46 | -0.12% | 556.15 | 529.25 | +28.38% |
+| 1024 | 619.24 | 619.14 | -0.02% | 518.09 | 477.64 | +29.62% |
+| 2048 | 529.71 | 529.64 | -0.01% | 454.99 | 402.26 | +31.67% |
+| 4096 | 410.89 | 410.02 | -0.21% | 363.97 | 303.51 | +35.09% |
+
+Decode varied by −0.01% to −0.21%, within the ±0.25% target.
+The first two prompts use synchronous staging. At 1024 tokens there
+is only one chunk, so reordering has no effect. Interleaving starts
+to matter at 2048 and 4096 tokens with two and four chunks respectively.
+
+### Separating weight reuse from latency hiding
+
+The [Down microbenchmark](../performance/history/granite-pr31/ablation.csv)
+uses 32,768 synthetic routes across 32 experts and an 8 × 160 × 4 grid.
+Compute sampled one launch per variant with cache flushing and unlocked
+clocks. The variants combine interleaved route chunks (`r`), a 128-byte
+L2 prefetch hint (`p`) and three shared stages (`t`).
+
+| Variant | DRAM read MB | L2 hit % | Long scoreboard | Time µs |
+| --- | ---: | ---: | ---: | ---: |
+| pt | 76.42 | 93.66 | 2.68 | 341 |
+| rp | 37.45 | 96.60 | 2.90 | 372 |
+| rt | 36.85 | 94.34 | 2.25 | 352 |
+| rpt | 37.44 | 96.86 | 2.19 | 329 |
+
+Interleaving nearly halved DRAM reads at fixed pipeline depth and
+prefetch policy. Adding a third stage to `rp` reduced stalls with
+similar traffic. The hint increased the aggregate hit rate even
+though `rpt` read slightly more bytes than `rt`. Prefetch requests
+change the mix of sectors counted in the hit rate. The comparison
+therefore includes absolute misses and DRAM bytes.
+
+### Nsight comparison with PR 30
+
+The [Systems timeline](../performance/history/granite-pr31/timeline.csv.gz)
+covers one 4096-token prefill with 412 launches, including 23 Down
+launches. Down saved 1.335 ms (14.32%). This single instrumented run
+and the five-pass throughput sweep measure different samples.
+
+| Component | PR 30 ms | PR 31 ms |
+| --- | ---: | ---: |
+| Gate, up, SwiGLU and packing | 16.631 | 16.564 |
+| Down | 9.323 | 7.988 |
+| Expert total | 26.231 | 24.825 |
+| Prefill wall time | 76.059 | 74.161 |
+
+[Compute counters](../performance/history/granite-pr31/counters.csv.gz)
+cover the first Down launch per configuration. Stalls are warp cycles
+per issued instruction. MB denotes one million bytes.
+
+| Down metric | PR 30 flushed | PR 31 flushed | PR 30 unflushed | PR 31 unflushed |
+| --- | ---: | ---: | ---: | ---: |
+| DRAM read MB | 74.60 | 37.39 | 74.39 | 37.20 |
+| DRAM write MB | 113.45 | 113.35 | 128.13 | 135.74 |
+| L2 sector misses | 2,335,460 | 1,168,320 | 2,324,310 | 1,161,102 |
+| L2 hit % | 88.18 | 96.87 | 88.22 | 96.90 |
+| Long scoreboard | 4.00 | 1.76 | 4.59 | 2.12 |
+| Barrier | 2.13 | 1.59 | 2.38 | 1.71 |
+| MIO throttle | 0.63 | 0.83 | 0.64 | 0.85 |
+| Tensor activity % | 25.07 | 30.02 | 23.65 | 28.55 |
+
+Down now uses 39 KiB of shared memory per block and 108 registers per
+thread, retaining two blocks per SM without spills. Ordinary shared
+load conflicts rose from zero to 100,905 for 16,344,279 load wavefronts
+with flushing. Store conflicts remained zero. Gate/Up kept its 26 KiB
+double buffer. The main gain came from fewer global reads, with some
+additional shared-memory pressure. Weight reuse depends on similar
+expert distributions across chunks.
+
+### Inspect and reproduce
+
+The [metadata](../performance/history/granite-pr31/metadata.json)
+records the path and SHA-256 of the archive on black. It contains
+the original profiles, sweep, sanitizer logs and microbenchmark sources
+and counters. Compare the portable exports locally.
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/prompt_sweep.py --show "$history/granite-pr31.json.gz"
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr31" \
+    --baseline "$history/granite-pr30" --counters all
+```
+
+For a new capture follow the PR 27 procedure at `275f048` with
+`--reuse-llama "$history/granite-pr30.json.gz"` and
+`BASELINE="$history/granite-pr30"`.

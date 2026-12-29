@@ -83,8 +83,10 @@ __device__ __forceinline__ ExpertSources expert_sources(
 template<int bytes, bool cache_l1 = true>
 __device__ __forceinline__ void stage_copy(unsigned *dst, const signed char *src) {
     const unsigned addr = __cvta_generic_to_shared(dst);
+    // Down streams 64 codes per stage. Request the adjacent half
+    // of the cache line for the following stage as well.
     if (!cache_l1)
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+        asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
     else
         asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" :: "r"(addr), "l"(src), "n"(bytes) : "memory");
 }
@@ -146,7 +148,14 @@ template<bool fused>
 __device__ __forceinline__ void expert_mmq(
     const signed char *x, const signed char *w, const signed char *up,
     const unsigned *ids, void *out, unsigned pairs, unsigned divisor, unsigned k, unsigned n) {
-    const Q81Tile &tile = reinterpret_cast<const Q81Tile *>(ids+pairs)[blockIdx.z*gridDim.y+blockIdx.y];
+    unsigned index = blockIdx.z*gridDim.y+blockIdx.y;
+#if __CUDA_ARCH__ >= 800
+    // Routes are sorted by expert within each chunk. Visit the same
+    // tile ordinal across chunks before advancing to the next ordinal.
+    // Similar route counts then put blocks sharing weights close together.
+    if (!fused) index = (index%gridDim.z)*gridDim.y + index/gridDim.z;
+#endif
+    const Q81Tile &tile = reinterpret_cast<const Q81Tile *>(ids+pairs)[index];
     const unsigned count = tile.count;
     if (!count) return;
     const unsigned warp = threadIdx.y, lane = threadIdx.x;
@@ -155,9 +164,15 @@ __device__ __forceinline__ void expert_mmq(
     float sum[8][2][2] = {};
 #if __CUDA_ARCH__ >= 800
     constexpr bool async_copy = true;
-    __shared__ ExpertStage stages[2];
+    __shared__ ExpertStage stages[fused ? 2 : 3];
     const auto sources = expert_sources<fused>(tile,x,w,up,divisor,k,n);
     stage_expert<fused>(stages[0],sources,k,0);
+    // Down keeps two groups in flight. Commit an empty second group
+    // for K=64 so wait_group 1 always waits for the current tile.
+    if (!fused) {
+        if (k>64) stage_expert<false>(stages[1],sources,k,64);
+        else asm volatile("cp.async.commit_group;" ::: "memory");
+    }
 #else
     constexpr bool async_copy = false;
     __shared__ __align__(16) unsigned stages[1][192][17];
@@ -169,14 +184,22 @@ __device__ __forceinline__ void expert_mmq(
     const unsigned c = blockIdx.x*128+src;
 #endif
     for (unsigned base=0; base<k; base+=64) {
-        const unsigned current = async_copy ? (base/64)%2 : 0;
+        const unsigned current = async_copy ? (base/64)%(fused ? 2 : 3) : 0;
 #if __CUDA_ARCH__ >= 800
         const ExpertStage &stage = stages[current];
         // Each thread waits for its own copies. The block barrier also
         // protects readers of the stage that will be reused next.
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (fused) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        else asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
-        if (base+64 < k) stage_expert<fused>(stages[current^1],sources,k,base+64);
+        if (fused) {
+            if (base+64 < k) stage_expert<true>(stages[current^1],sources,k,base+64);
+        } else if (base+128 < k) {
+            stage_expert<false>(stages[(current+2)%3],sources,k,base+128);
+        } else if (base+64 < k) {
+            // Drain the last real group on the next iteration.
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
 #else
         auto data = stages[current];
         const unsigned part = tid%4;

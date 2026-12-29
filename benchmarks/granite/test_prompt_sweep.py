@@ -65,7 +65,7 @@ class PromptSweepTest(unittest.TestCase):
             self.assertEqual(sample["decode_tok_s"], median(DECODE * 1e9 / sum(ts) for ts in sample["decode_ns"]))
 
     def test_multiwarp_sweeps(self):
-        for revision in (27, 28, 29, 30):
+        for revision in (27, 28, 29, 30, 31):
             with self.subTest(revision=revision):
                 self.check_multiwarp_sweep(revision)
 
