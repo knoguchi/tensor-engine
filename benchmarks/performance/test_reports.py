@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_budget import BUDGETS, report as budget_report
 from grouped_reserve import prepare_ms, results as reserve_results
 from grouped_shared import compare as shared_comparison
 from grouped_cache import cycles, results as cache_results
@@ -79,6 +80,15 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_budget(self):
+        history = Path(__file__).parent / "history"
+        data = [budget_report(history / "grouped-pr71" / str(n), n) for n in BUDGETS]
+        self.assertEqual([r[3] for r in data], [15, 45, 45, 75, 75])
+        self.assertEqual([r[-1] for r in data], [0, 0, 0, 172266496, 172266496])
+        self.assertEqual([r[1:3] for r in data[-2:]], [(15, 0), (15, 0)])
+        for pr in (69, 70):
+            self.assertEqual(budget_report(history / f"grouped-pr{pr}")[3], 75)
 
     def test_grouped_reservation(self):
         history = Path(__file__).parent / "history"

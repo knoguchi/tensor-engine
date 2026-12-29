@@ -305,7 +305,7 @@ graph resident, set capacity to at least the number of distinct shapes.
   A hit reuses the last values unless you update them. Call `launch`
   and `finish` as above. Release the borrow before switching shapes.
 - Both operations promote a hit to most recently used. A full cache
-  drops the least recently used entry before allocating a replacement.
+  evicts the least recently used entry when only the count limit binds.
 
 Each shape keeps its input, ID slots and exact-size output. All shapes
 share one intermediate F32 product, packed Q8_1 buffer and route table.
@@ -320,6 +320,25 @@ ID and output storage. Shared bank weights, status, driver metadata and
 unused pool capacity are excluded. Drop the cache to release the scratch
 and entries or change the plan. See the
 [reservation benchmark](../benchmarks/performance/README.md#preallocated-grouped-graph-scratch).
+
+### Set a grouped cache byte budget
+
+Use `GroupedGraphCache::with_budget(&mut device, &plan, capacity, &shapes, bytes)?`
+to bound the storage reported by `cache.bytes()`. Leave room separately
+for shared weights, status, other workloads and CUDA pool reservations.
+The constructor adds the maximum scratch requirements to the largest
+distinct planned entries up to capacity. If the total fits, it reserves
+scratch. Otherwise allocation starts on demand. An empty plan of shapes
+also starts on demand. The byte budget applies to unplanned inputs too.
+
+On a miss, `prepare` first checks whether the shape fits alone. If it
+does not, it returns `ResourceExhausted` without eviction. Under byte
+pressure the cache evicts the smallest entry that covers the shortage,
+preferring the oldest on ties. If none covers it, the largest goes first.
+When existing scratch alone prevents an otherwise feasible shape from
+fitting, the cache drops all graphs and resets scratch. Callers using
+`get` should be ready to upload evicted inputs again. See the
+[budget measurements](../benchmarks/performance/README.md#grouped-graph-cache-budgets).
 
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
