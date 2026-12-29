@@ -53,7 +53,11 @@ impl Work<'_> {
         match gpu {
             None => tensor_engine_cpu::matmul(&args[1], &args[0], &mut out),
             Some(device) => {
-                let w = device.gpu.upload(&args[0])?;
+                let w = if args[0].descriptor.dtype == DType::Q8_0 {
+                    device.gpu.upload_q81(&args[0])?
+                } else {
+                    device.gpu.upload(&args[0])?
+                };
                 device.gpu.matmul(&args[1], &w, &mut out)?;
                 device.counts.h2d = args[0].data.byte_len() + size_of_val(x);
                 device.counts.d2h = size_of_val(y);

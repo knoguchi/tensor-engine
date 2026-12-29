@@ -689,3 +689,7 @@ extern "C" __global__ void expression_long_sum(Expression e)
     }
     if (t == 0) ((float *)e.out)[out] = sums[0];
 }
+
+#include <cuda_fp16.h>
+#include "q81_pack.cuh"
+#include "dense_mmq.cuh"

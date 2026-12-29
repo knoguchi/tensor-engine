@@ -18,7 +18,7 @@ pub struct GraniteQ8 {
 pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
-    pub dense: DenseKernels,
+    pub dense: tensor_engine_cuda::Q81Gemm,
     pub experts: ExpertProducts,
     pub pipelined: Option<ExpertProducts>,
     pub qkv: CudaFunction,
@@ -188,7 +188,7 @@ impl GraniteQ8 {
                 Some(ActivationKernels {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
-                    dense: DenseKernels::load(&kernel)?,
+                    dense: device.q81_gemm().clone(),
                     experts: ExpertProducts {
                         glu: kernel("q81_expert_glu")?,
                         down: kernel("q81_expert_down")?,
@@ -201,7 +201,7 @@ impl GraniteQ8 {
                 None
             },
             vector: product("vector")?,
-            matrix: product("matrix")?,
+            matrix: kernel("q8_matrix")?,
             router: kernel("router_product")?,
             router_partial: kernel("router_partial")?,
             router_select: kernel("router_select")?,
@@ -223,46 +223,6 @@ impl GraniteQ8 {
             budget,
             bytes: self.bytes,
         })
-    }
-}
-
-// Each entry point has its own register and shared-memory footprint.
-// Small row counts need more independent blocks to fill the GPU.
-pub(super) struct DenseKernels {
-    small: CudaFunction,
-    medium: CudaFunction,
-    large: CudaFunction,
-}
-
-impl DenseKernels {
-    fn load(load: impl Fn(&str) -> Result<CudaFunction, TensorError>) -> Result<Self, TensorError> {
-        Ok(Self {
-            small: load("q81_dense_32x32")?,
-            medium: load("q81_dense_32x64")?,
-            large: load("q81_dense_64x128")?,
-        })
-    }
-
-    pub(super) fn select(&self, m: u32, k: u32, n: u32) -> Option<(&CudaFunction, LaunchConfig)> {
-        // Every stage reads 128 codes. Leave shorter K tails to q81_matrix.
-        if !k.is_multiple_of(128) || !n.is_multiple_of(64) {
-            return None;
-        }
-        let (kernel, rows, cols) = if m <= 128 {
-            (&self.small, 32, 32)
-        } else if m <= 512 || !n.is_multiple_of(128) {
-            (&self.medium, 32, 64)
-        } else {
-            (&self.large, 64, 128)
-        };
-        Some((
-            kernel,
-            LaunchConfig {
-                grid_dim: (n / cols, 1, m.div_ceil(rows)),
-                block_dim: (32, 8, 1),
-                shared_mem_bytes: 0,
-            },
-        ))
     }
 }
 
@@ -692,9 +652,8 @@ fn q81_codes_scales_sums_and_integer_products() {
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
     let pack = module.load_function("quantize_q81").unwrap();
-    let matrix = module.load_function("q81_matrix").unwrap();
     let vector = module.load_function("q81_vector").unwrap();
-    let dense = DenseKernels::load(|name| module.load_function(name).map_err(error)).unwrap();
+    let dense = device.q81_gemm();
     for (m, k, n) in [
         (35usize, 64usize, 64usize),
         (35, 256, 64),
@@ -766,50 +725,17 @@ fn q81_codes_scales_sums_and_integer_products() {
         let weights = stream.clone_htod(&bank).unwrap();
         let mut out = stream.alloc_zeros::<f32>(m * n).unwrap();
         let (rows, cols) = (m as u32, n as u32);
-        let mut call = stream.launch_builder(&matrix);
+        let (kernel, cfg) = dense.select(rows, width, cols).unwrap();
+        let mut call = stream.launch_builder(kernel);
         call.arg(&packed)
             .arg(&weights)
-            .arg(&0u64)
             .arg(&mut out)
             .arg(&rows)
-            .arg(&1u32)
             .arg(&width)
             .arg(&cols);
-        // SAFETY: dense 32x32 tiles cover all rows with a partial final tile.
-        unsafe {
-            call.launch(LaunchConfig {
-                grid_dim: (cols / 32, 1, rows.div_ceil(32)),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .unwrap();
+        // SAFETY: full activation and weight blocks, and M × N output.
+        unsafe { call.launch(cfg) }.unwrap();
         let result = stream.clone_dtoh(&out).unwrap();
-        if let Some((kernel, cfg)) = dense.select(rows, width, cols) {
-            let mut tiled = stream.alloc_zeros::<f32>(m * n).unwrap();
-            // SAFETY: the selected tile divides N, K contains full 128-code
-            // stages, and the kernel masks stores past the last valid row.
-            unsafe {
-                stream
-                    .launch_builder(kernel)
-                    .arg(&packed)
-                    .arg(&weights)
-                    .arg(&mut tiled)
-                    .arg(&rows)
-                    .arg(&width)
-                    .arg(&cols)
-                    .launch(cfg)
-            }
-            .unwrap();
-            let got = stream.clone_dtoh(&tiled).unwrap();
-            assert_eq!(
-                got.iter().zip(&result).position(|(a, b)| a != b),
-                None,
-                "first dense mismatch for M={m}, K={k}, N={n}"
-            );
-        } else {
-            assert_eq!(k, 64);
-        }
         for (i, &v) in result.iter().enumerate() {
             let expected: f32 = (0..k)
                 .map(|j| {

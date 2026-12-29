@@ -23,48 +23,7 @@ __device__ __forceinline__ float rms_factor(const float *x, unsigned width, floa
     return 1.f / sqrtf(sums[0] * (1.f / width) + epsilon);
 }
 
-// Pack two values in the operand layout of mma.m16n8k8 on SM 75+.
-__device__ __forceinline__ unsigned half_pair(float a, float b) {
-    unsigned result;
-    asm("{ .reg .f16 lo, hi;\n"
-        "cvt.rn.f16.f32 lo, %1; cvt.rn.f16.f32 hi, %2;\n"
-        "mov.b32 %0, {lo, hi}; }" : "=r"(result) : "f"(a), "f"(b));
-    return result;
-}
-
-// Q8_1 scratch: each row holds K signed bytes followed by K/32 pairs
-// of binary16 (scale, sum). Symmetric Q8_0 weights only need the scale.
-__device__ __forceinline__ float activation_scale(const signed char *x, unsigned k, unsigned i) {
-    const unsigned short h = reinterpret_cast<const unsigned short *>(x+k)[2*(i/32)];
-    float s;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(s) : "h"(h));
-    return s;
-}
-
-__device__ __forceinline__ void pack_warp(float v, signed char *row, unsigned j, unsigned k) {
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int d = 16; d; d >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff,amax,d));
-    }
-    const float scale = amax / 127.f;
-    const int code = scale > 0.f ? (int)roundf(v/scale) : 0;
-    row[j] = code;
-    int sum = code;
-    #pragma unroll
-    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff,sum,d);
-    if (!(j%32)) reinterpret_cast<unsigned *>(row+k)[j/32] = half_pair(scale,scale*sum);
-}
-
-extern "C" __global__ void quantize_q81(const float *input, signed char *out,
-                                        unsigned count, unsigned k) {
-    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= count) return; // complete warps only
-    const float v = input[i];
-    const unsigned j = i%k;
-    signed char *row = out + (size_t)(i/k)*(k/32*36);
-    pack_warp(v,row,j,k);
-}
+#include "../../tensor-engine-cuda/kernels/q81_pack.cuh"
 
 // The F32 output also feeds the router. Reuse the normalized values in
 // registers for the packed projections without a second kernel launch.

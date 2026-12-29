@@ -672,3 +672,91 @@ fn nan_in_a_group_gives_nan_for_the_row() {
         .unwrap();
     assert!(out.iter().all(|v| v.is_nan()), "{out:?}");
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn q81_dense_tiles_tails_and_reuse() {
+    let device = Device::new().unwrap();
+    assert!(device.q81_gemm().select(1, 33, 32).is_none());
+    assert!(device.q81_gemm().select(65535 * 32 + 1, 32, 1).is_none());
+    for (m, k, n) in [
+        (3, 32, 1),
+        (33, 96, 53),
+        (37, 128, 32),
+        (129, 128, 64),
+        (513, 128, 128),
+    ] {
+        let blocks = q8_weights(k, n, 55);
+        let matrix = device
+            .upload_q81(&TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Q8_0, [k, n]),
+                data: BufferView::from_slice(&blocks),
+                rows: 1,
+                is_constant: true,
+            })
+            .unwrap();
+        // Exact half scales. The quarter values exercise ties away from
+        // zero, which differ from the standard Q8_0 matmul contract.
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| {
+                if i / k == 1 {
+                    0.
+                } else if i % 32 == 0 {
+                    63.5
+                } else {
+                    (i % 31) as f32 * 0.25 - 3.75
+                }
+            })
+            .collect();
+        let mut expected = vec![0f32; m * n];
+        for (row, input) in x.chunks_exact(k).enumerate() {
+            for col in 0..n {
+                let mut sum = 0f32;
+                for (b, chunk) in input.as_chunks::<32>().0.iter().enumerate() {
+                    let block = &blocks[col * (k / 32) + b];
+                    let dot: i32 = chunk
+                        .iter()
+                        .zip(block.values)
+                        .map(|(v, w)| (v * 2.).round() as i32 * i32::from(w))
+                        .sum();
+                    sum = (dot as f32).mul_add(block.scale() * 0.5, sum);
+                }
+                expected[row * n + col] = sum;
+            }
+        }
+        for constant in [false, true] {
+            let rows = if constant { 2 } else { m };
+            let shape = |width| {
+                if constant {
+                    vec![m, width]
+                } else {
+                    vec![width]
+                }
+            };
+            let mut out = vec![f32::NAN; if constant { 2 * m * n } else { m * n }];
+            device
+                .matmul(
+                    &TensorBatch {
+                        descriptor: TensorDescriptor::new(DType::Float32, shape(k)),
+                        data: BufferView::from_slice(&x),
+                        rows,
+                        is_constant: constant,
+                    },
+                    &matrix,
+                    &mut TensorBatchOutput {
+                        descriptor: TensorDescriptor::new(DType::Float32, shape(n)),
+                        data: MutableBufferView::from_slice(&mut out),
+                        rows,
+                    },
+                )
+                .unwrap();
+            for batch in out.chunks_exact(m * n) {
+                assert_eq!(
+                    batch.iter().zip(&expected).position(|(a, b)| a != b),
+                    None,
+                    "M={m}, K={k}, N={n}, constant={constant}"
+                );
+            }
+        }
+    }
+}

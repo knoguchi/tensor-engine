@@ -11,6 +11,8 @@
 //! `Float32` times `Float32`, `Int8` or `Q8_0`, and `Float64` times `Float64`.
 //! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
+//! [Device::upload_q81] opts into binary16 activation scales and a
+//! different rounding rule for dense Q8_0 weights.
 //!
 //! The CUDA driver is loaded when `Device::new` runs. Building the crate
 //! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
@@ -22,6 +24,8 @@
 mod expression;
 mod graph;
 mod product;
+mod q81;
+pub use q81::Q81Gemm;
 mod strided;
 pub use expression::{Cones, Expressions};
 pub use graph::GraphBuffer;
@@ -71,6 +75,7 @@ pub struct Device {
     kernel_i8: CudaFunction,
     kernel_i8_mma: CudaFunction,
     kernel_q8: CudaFunction,
+    q81: Q81Gemm,
     strided: strided::Functions,
     expression: expression::Functions,
     /// Set to 1 by a kernel that finds an index out of range.
@@ -242,6 +247,7 @@ enum Buffer {
     I8(CudaSlice<i8>),
     /// The raw bytes of the blocks, see `matmul_q8`.
     Q8(CudaSlice<u8>),
+    Q81(CudaSlice<u8>),
 }
 
 impl Drop for DeviceMatrix {
@@ -250,7 +256,7 @@ impl Drop for DeviceMatrix {
             Buffer::F32(values) => values.stream(),
             Buffer::F64(values) => values.stream(),
             Buffer::I8(values) => values.stream(),
-            Buffer::Q8(values) => values.stream(),
+            Buffer::Q8(values) | Buffer::Q81(values) => values.stream(),
         });
     }
 }
@@ -388,6 +394,7 @@ impl Device {
             kernel_i8: function("matmul_i8")?,
             kernel_i8_mma: function("matmul_i8_mma")?,
             kernel_q8: function("matmul_q8")?,
+            q81: Q81Gemm::load(function)?,
         })
     }
 
@@ -525,6 +532,9 @@ impl Device {
                 let computed =
                     self.run_quantized(launch, lhs_values, weights, dims, out_elements)?;
                 write_output(output, &computed)
+            }
+            Buffer::Q81(weights) => {
+                self.run_q81(lhs.data.as_slice::<f32>()?, weights, dims, output)
             }
             Buffer::Q8(weights) => {
                 let lhs_values = lhs.data.as_slice::<f32>()?;

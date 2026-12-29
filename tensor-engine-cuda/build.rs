@@ -20,7 +20,9 @@ fn find_nvcc() -> PathBuf {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=kernels/matmul.cu");
+    for file in ["matmul.cu", "dense_mmq.cuh", "q81_pack.cuh"] {
+        println!("cargo:rerun-if-changed=kernels/{file}");
+    }
     println!("cargo:rerun-if-env-changed=NVCC");
 
     let nvcc = find_nvcc();
