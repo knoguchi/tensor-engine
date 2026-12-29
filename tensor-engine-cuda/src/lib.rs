@@ -23,6 +23,8 @@
 
 mod expression;
 mod graph;
+mod graph_pipeline;
+pub use graph_pipeline::{GraphBatch, GraphPipeline};
 mod grouped;
 mod grouped_graph;
 pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};

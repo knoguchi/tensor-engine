@@ -1,6 +1,8 @@
 use super::{BLOCK, Device, driver_error, error};
 use crate::strided::Call;
-use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys,
+};
 use std::sync::Arc;
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
@@ -100,7 +102,7 @@ impl Device {
     }
 }
 
-fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
+pub(super) fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
     let kernel = Kernel::select(op)?;
     // matmul_f32 uses a two-dimensional grid. CUDA grid Y is limited to 65535.
     if matches!(kernel, Kernel::MatMul { rows, .. } if rows.div_ceil(BLOCK) > 65535) {
@@ -224,57 +226,7 @@ impl tensor_engine_runtime::Device for Device {
         // the next stream consumer. A failed launch discards the allocation.
         let mut out = unsafe { self.stream.alloc::<f32>(count as usize) }
             .map_err(|e| driver_error("allocate graph output", &e))?;
-        match kernel {
-            Kernel::MatMul {
-                rows,
-                n,
-                m,
-                lhs_period,
-            } => {
-                self.graph_kernel = Some(self.product(
-                    &inputs[0].words,
-                    &inputs[1].words,
-                    &mut out,
-                    super::product::Shape {
-                        rows,
-                        k: n,
-                        n: m,
-                        period: lhs_period,
-                    },
-                )?);
-            }
-            Kernel::Elementwise {
-                op,
-                width,
-                lhs,
-                rhs,
-            } => {
-                let code = op as u32;
-                let cfg = LaunchConfig {
-                    grid_dim: (count.div_ceil(256), 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                let b = inputs.get(1).copied().unwrap_or(inputs[0]);
-                let mut launch = self.stream.launch_builder(&self.elementwise);
-                launch
-                    .arg(&inputs[0].words)
-                    .arg(&b.words)
-                    .arg(&mut out)
-                    .arg(&count)
-                    .arg(&code)
-                    .arg(&width)
-                    .arg(&lhs.width)
-                    .arg(&lhs.stride)
-                    .arg(&rhs.width)
-                    .arg(&rhs.stride);
-                // SAFETY: bind checked the sizes and nonzero widths. Each
-                // in-range thread writes one element of a fresh allocation.
-                unsafe { launch.launch(cfg) }
-                    .map_err(|e| driver_error("launch graph operation", &e))?;
-            }
-            Kernel::Scalar(_) => unreachable!(),
-        }
+        self.dense_into(kernel, inputs, count, &mut out)?;
         Ok(GraphBuffer::from_values(out))
     }
 }
@@ -290,7 +242,7 @@ struct Selected {
 
 impl Selected {
     // A single logical batch contains a vector per token or per choice.
-    fn select(op: &DeviceOp<'_>) -> Option<Self> {
+    pub(super) fn select(op: &DeviceOp<'_>) -> Option<Self> {
         use tensor_engine_core::DType::{Float32, UInt32};
         let [x, bank, ids] = op.operands else {
             return None;
@@ -385,5 +337,128 @@ impl Device {
         // checks every UInt32 index before addressing the matrix bank.
         unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch selected product", &e))?;
         Ok(GraphBuffer::from_values(out))
+    }
+}
+
+impl Device {
+    pub(crate) fn kernel_stream(&self) -> &Arc<CudaStream> {
+        self.recording.as_ref().unwrap_or(&self.stream)
+    }
+
+    pub(super) fn replay(&self, graph: &CudaGraph) -> Result<(), TensorError> {
+        let stream = &self.stream;
+        stream
+            .context()
+            .bind_to_thread()
+            .map_err(|e| driver_error("bind CUDA graph", &e))?;
+        // SAFETY: the captured executable and launch stream share a primary
+        // context. The caller holds all buffers and the device exclusively
+        // through submission. Other streams wait for the producer before reading its output.
+        unsafe { cudarc::driver::result::graph::launch(graph.cu_graph_exec(), stream.cu_stream()) }
+            .map_err(|e| driver_error("launch CUDA graph", &e))?;
+        Ok(())
+    }
+    pub(super) fn capture(
+        &mut self,
+        dense: bool,
+        record: impl FnOnce(&mut Self) -> Result<(), TensorError>,
+    ) -> Result<CudaGraph, TensorError> {
+        // Capture on an isolated stream so legacy default streams also work.
+        // No work executes there. Replays use the original compute stream.
+        let context = CudaContext::new(self.stream.context().ordinal())
+            .map_err(|e| driver_error("open capture context", &e))?;
+        if context.cu_ctx() != self.stream.context().cu_ctx() {
+            return Err(error(ErrorCode::InvalidBuffer, "capture context mismatch"));
+        }
+        // SAFETY: this private wrapper only records work, never runs it.
+        unsafe { context.disable_event_tracking() };
+        let stream = context
+            .new_stream()
+            .map_err(|e| driver_error("create capture stream", &e))?;
+        let mut blas = if dense {
+            super::product::open_blas(&stream)
+        } else {
+            None
+        };
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|e| driver_error("begin CUDA capture", &e))?;
+        self.recording = Some(stream.clone());
+        if dense {
+            std::mem::swap(&mut self.blas, &mut blas);
+        }
+        let recorded = record(self);
+        if dense {
+            std::mem::swap(&mut self.blas, &mut blas);
+        }
+        // Recording queues no live work. Always end capture on submission errors.
+        self.recording = None;
+
+        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        recorded?;
+        let graph = graph
+            .map_err(|e| driver_error("instantiate CUDA graph", &e))?
+            .ok_or_else(|| error(ErrorCode::Internal, "empty CUDA graph"))?;
+        Ok(graph)
+    }
+    pub(super) fn dense_into(
+        &mut self,
+        kernel: Kernel,
+        inputs: &[&GraphBuffer],
+        count: u32,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), TensorError> {
+        match kernel {
+            Kernel::MatMul {
+                rows,
+                n,
+                m,
+                lhs_period,
+            } => {
+                self.graph_kernel = Some(self.product(
+                    &inputs[0].words,
+                    &inputs[1].words,
+                    out,
+                    super::product::Shape {
+                        rows,
+                        k: n,
+                        n: m,
+                        period: lhs_period,
+                    },
+                )?);
+            }
+            Kernel::Elementwise {
+                op,
+                width,
+                lhs,
+                rhs,
+            } => {
+                let code = op as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (count.div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let b = inputs.get(1).copied().unwrap_or(inputs[0]);
+                let mut launch = self.kernel_stream().launch_builder(&self.elementwise);
+                launch
+                    .arg(&inputs[0].words)
+                    .arg(&b.words)
+                    .arg(out)
+                    .arg(&count)
+                    .arg(&code)
+                    .arg(&width)
+                    .arg(&lhs.width)
+                    .arg(&lhs.stride)
+                    .arg(&rhs.width)
+                    .arg(&rhs.stride);
+                // SAFETY: bind checked the sizes and nonzero widths. Each
+                // in-range thread writes one element of a fresh allocation.
+                unsafe { launch.launch(cfg) }
+                    .map_err(|e| driver_error("launch graph operation", &e))?;
+            }
+            Kernel::Scalar(_) => unreachable!(),
+        }
+        Ok(())
     }
 }

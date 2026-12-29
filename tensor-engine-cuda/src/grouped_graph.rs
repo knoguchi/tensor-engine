@@ -1,7 +1,7 @@
 //! Capture a fixed grouped pipeline on its device stream.
 use super::grouped::ScratchSize;
 use super::*;
-use cudarc::driver::{CudaGraph, sys};
+use cudarc::driver::CudaGraph;
 use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
 use tensor_engine_core::BufferView;
 use tensor_engine_runtime::Device as Runtime;
@@ -19,10 +19,6 @@ pub struct GroupedGraph<'a> {
 }
 
 impl Device {
-    pub(crate) fn grouped_stream(&self) -> &Arc<CudaStream> {
-        self.recording.as_ref().unwrap_or(&self.stream)
-    }
-
     /// Warm up and capture a summed chain. Each stage names a bank and the
     /// index of its ID buffer. Repeated indices share routing work.
     /// Replay runs on the original device stream, including the default stream.
@@ -69,16 +65,7 @@ impl Device {
     }
 
     fn launch_grouped(&mut self, graph: &CudaGraph) -> Result<(), TensorError> {
-        let stream = &self.stream;
-        stream
-            .context()
-            .bind_to_thread()
-            .map_err(|e| driver_error("bind grouped graph", &e))?;
-        // SAFETY: the captured executable and launch stream share a primary
-        // context. The caller holds all buffers and the device exclusively
-        // through submission. All later uses and frees follow on this stream.
-        unsafe { cudarc::driver::result::graph::launch(graph.cu_graph_exec(), stream.cu_stream()) }
-            .map_err(|e| driver_error("launch grouped graph", &e))?;
+        self.replay(graph)?;
         self.check_status = true;
         Ok(())
     }
@@ -91,36 +78,13 @@ impl Device {
         bound: &[(&Q81Bank, &GraphBuffer)],
         workspace: &mut GroupedWorkspace,
     ) -> Result<CudaGraph, TensorError> {
-        // Capture on an isolated stream so legacy default streams also work.
-        // No work executes there. All launches, reads and frees stay ordered
-        // on the original stream, without capturing cudarc's cross-stream waits.
-        let context = CudaContext::new(self.stream.context().ordinal())
-            .map_err(|e| driver_error("open capture context", &e))?;
-        if context.cu_ctx() != self.stream.context().cu_ctx() {
-            return Err(error(
-                ErrorCode::InvalidBuffer,
-                "grouped capture context mismatch",
-            ));
-        }
-        // SAFETY: this private wrapper only records work, never runs it.
-        unsafe { context.disable_event_tracking() };
-        let stream = context
-            .new_stream()
-            .map_err(|e| driver_error("create capture stream", &e))?;
-        stream
-            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-            .map_err(|e| driver_error("begin grouped capture", &e))?;
-        self.recording = Some(stream.clone());
-        let recorded = self.enqueue_grouped_q81_chain_sum_borrowed(x, bound, workspace);
-        // Recording queues no live work. Always end capture on submission errors.
-        self.recording = None;
+        let result = self.capture(false, |device| {
+            device
+                .enqueue_grouped_q81_chain_sum_borrowed(x, bound, workspace)
+                .map(|_| ())
+        });
         self.check_status = false;
-        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-        recorded?;
-        let graph = graph
-            .map_err(|e| driver_error("instantiate grouped graph", &e))?
-            .ok_or_else(|| error(ErrorCode::Internal, "empty grouped graph"))?;
-        Ok(graph)
+        result
     }
 }
 
