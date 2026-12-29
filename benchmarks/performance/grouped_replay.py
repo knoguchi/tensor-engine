@@ -10,7 +10,7 @@ from grouped_chain import DEPTHS, measurements
 from grouped_pipeline import MIB
 
 
-def extract(path, output):
+def extract(path, output, *, setup_status=False):
     with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
         copies = db.execute("""
             SELECT correlationId, bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY
@@ -44,6 +44,8 @@ def extract(path, output):
     records = []
     for rows in ROWS:
         for depth in DEPTHS:
+            if setup_status and next(calls)[1] != 4:
+                raise ValueError("expected setup status")
             for iteration in range(6):
                 end, size = next(calls)
                 status, word = next(calls)

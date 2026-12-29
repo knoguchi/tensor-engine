@@ -231,6 +231,41 @@ Run the [chain example](examples/grouped_chain.rs) with `--sum` for borrowed
 outputs, `--transient-sum` for per-call scratch or `--check-sum` to compare
 against CPU sums.
 
+### Capture a repeated sum
+
+Use `capture_grouped_q81_chain_sum` when the shapes, bank addresses and
+routing slots stay fixed. Each stage pairs a bank with an index into
+the mutable ID buffer slice. The following two stages share slot zero.
+
+```rust
+let mut workspace = tensor_engine_cuda::GroupedWorkspace::default();
+let mut slots = [ids];
+let mut graph = device.capture_grouped_q81_chain_sum(
+    &mut x, &mut slots, &[(&up, 0), (&down, 0)], &mut workspace,
+)?;
+for values in batches {
+    graph.set_input(values)?;
+    let output = graph.launch()?;
+    output.read(&mut result_bytes)?;
+    graph.finish()?;
+    // The CPU result is valid after finish checks the IDs.
+}
+```
+
+Setup runs a complete chain to size the workspace and check IDs, then
+captures the same operations on a private stream. Launches run on the
+original device stream. Use a single stream for these buffers. Capture
+rejects contexts with active cudarc multi-stream synchronization.
+The returned graph borrows the device, input, ID slots, workspace and
+banks. Drop it before changing the pipeline or resizing buffers.
+
+Use `set_device_input` for same-stream F32 buffers or `set_ids` to
+update a slot from a UInt32 slice. Unchanged inputs stay resident.
+Launch returns a borrowed GPU result. Queue downstream reads before
+the next launch and discard results if `finish` reports an invalid ID.
+The [chain example](examples/grouped_chain.rs) accepts `--graph` and
+`--check-graph` for replay timing and CPU verification.
+
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
 pipeline loads above 4096 assignments.

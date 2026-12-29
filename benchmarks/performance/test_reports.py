@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_graph import results as graph_results
 from grouped_replay import results as replay_results
 from grouped_workspace import profile, results as workspace_results
 from grouped_auto import results as auto_results
@@ -75,6 +76,15 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_graph(self):
+        history = Path(__file__).parent / "history"
+        data = list(graph_results(history / "grouped-pr67", history / "grouped-pr66"))
+        self.assertEqual(len(data), 15)
+        for _, _, old, new, setup, first, p, q, u, v in data:
+            self.assertGreater(min(old, new, setup, first), 0)
+            self.assertEqual((p, u), (q, v))
+        self.assertEqual(data[-2][:4], (4096, 4, 2.792177, 2.747584))
 
     def test_grouped_replay(self):
         history = Path(__file__).parent / "history"

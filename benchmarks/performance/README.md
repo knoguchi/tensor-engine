@@ -687,6 +687,69 @@ python3 -B benchmarks/performance/grouped_auto.py "$d" --trace "$d/sum.sqlite"
 python3 -B benchmarks/performance/grouped_replay.py "$d" --traces sum65.sqlite "$d/sum.sqlite"
 ```
 
+## Grouped GEMM with CUDA Graphs
+
+PR #67 captures the complete summed chain, including input quantization,
+ID checks, route preparation, intermediate packing, GEMMs and reduction.
+The final host copy and status check remain outside the graph. Each
+replay submits one CUDA graph launch. The benchmark keeps input and
+IDs resident as in #66.
+
+On black, 14 of 15 replay medians fell. The largest reduction was 6.29%
+at 128 rows and four stages. At 128 rows and two stages the median rose
+0.21%. Small differences can reflect run-to-run variation. At 4096 rows
+and four stages the saving was about 45 µs per call. Charging all 2.143 ms
+of setup against that saving gives roughly 49 calls to recover setup.
+This estimate assumes a warm #66 baseline and ignores timing variation.
+
+| Rows | Stages | #66 ms | #67 ms | Change | Setup ms | First ms | Peak MiB | Held MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.103 | 0.103 | +0.21% | 0.160 | 0.117 | 39.67 → 39.67 | 5.42 → 5.42 |
+| 128 | 4 | 0.162 | 0.152 | -6.29% | 0.145 | 0.155 | 39.67 → 39.67 | 5.42 → 5.42 |
+| 128 | 8 | 0.270 | 0.258 | -4.29% | 0.258 | 0.261 | 39.67 → 39.67 | 5.42 → 5.42 |
+| 512 | 2 | 0.339 | 0.332 | -2.03% | 0.253 | 0.328 | 56.57 → 56.57 | 21.56 → 21.56 |
+| 512 | 4 | 0.503 | 0.490 | -2.78% | 0.373 | 0.493 | 56.57 → 56.57 | 21.56 → 21.56 |
+| 512 | 8 | 0.833 | 0.817 | -1.90% | 0.710 | 0.819 | 56.57 → 56.57 | 21.56 → 21.56 |
+| 1024 | 2 | 0.481 | 0.472 | -2.04% | 0.833 | 0.480 | 79.10 → 79.10 | 43.07 → 43.07 |
+| 1024 | 4 | 0.723 | 0.706 | -2.45% | 0.526 | 0.716 | 79.10 → 79.10 | 43.07 → 43.07 |
+| 1024 | 8 | 1.210 | 1.185 | -2.08% | 1.014 | 1.191 | 79.10 → 79.10 | 43.07 → 43.07 |
+| 2048 | 2 | 0.899 | 0.869 | -3.36% | 1.091 | 0.881 | 124.21 → 124.21 | 86.14 → 86.14 |
+| 2048 | 4 | 1.409 | 1.377 | -2.25% | 1.062 | 1.385 | 124.21 → 124.21 | 86.14 → 86.14 |
+| 2048 | 8 | 2.429 | 2.391 | -1.56% | 2.073 | 2.390 | 124.21 → 124.21 | 86.14 → 86.14 |
+| 4096 | 2 | 1.711 | 1.671 | -2.31% | 1.098 | 1.681 | 214.41 → 214.41 | 172.29 → 172.29 |
+| 4096 | 4 | 2.792 | 2.748 | -1.60% | 2.143 | 2.750 | 214.41 → 214.41 | 172.29 → 172.29 |
+| 4096 | 8 | 4.919 | 4.908 | -0.22% | 4.318 | 4.925 | 214.41 → 214.41 | 172.29 → 172.29 |
+
+The last two columns show #66 → #67. Peak counts live CUDA pool bytes
+during replay. Held counts workspace storage between calls. Neither
+includes graph metadata or other CUDA driver overhead. Both metrics
+were unchanged. The [Nsight Systems launch records](history/grouped-pr67/launches.csv)
+cover 15 graphs, each launched six times with the same kernel nodes.
+No measured replay allocated GPU buffers.
+
+Setup includes one direct run, a four-byte ID check, capture and
+instantiation. The workspace persists across depths for each row count.
+First measures the initial graph launch with download and status check.
+Both columns are single observations. The [replay timings](history/grouped-pr67/chain.csv)
+are five subsequent calls per case without profiling. The comparison
+uses saved #66 medians and memory samples. Rebuild the table with
+`python3 -B benchmarks/performance/grouped_graph.py benchmarks/performance/history/grouped-pr67`.
+
+To collect a new run on Linux with CUDA and Nsight Systems, use the
+following commands. Node tracing verifies every kernel against its
+graph launch. The replay transfer table excludes the setup status copy.
+
+```sh
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+d=$(mktemp -d)
+"$p" --check-graph > "$d/verify.log"
+"$p" --graph > "$d/chain.csv" 2> "$d/setup.csv"
+nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+  --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/graph" "$p" --graph
+python3 -B benchmarks/performance/grouped_graph.py "$d" --trace "$d/graph.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
