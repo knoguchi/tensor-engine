@@ -169,3 +169,25 @@ fn pipeline_reuses_dead_storage_without_overwriting_aliases() {
     pipe.run_into(&[], &mut out).unwrap();
     assert!(out.is_empty());
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn pipeline_materializes_slice_and_downloads_its_reshape() {
+    let mut gpu = Device::new().unwrap();
+    let mut b = GraphBuilder::new();
+    let x = b.input(ty(), Cardinality::PerRow);
+    let slice = b.slice(x, 0, 1, 2).unwrap();
+    let view = b.reshape(slice, [Dim::Fixed(1), Dim::Fixed(2)]).unwrap();
+    let g = b.finish([view]).unwrap();
+    let graph = g
+        .resolve(&[TensorDescriptor::new(DType::Float32, [4])])
+        .unwrap();
+    let mut pipe = GraphPipeline::new(&mut gpu, &graph, &[], &[1], 24).unwrap();
+    let result = pipe
+        .run(&[GraphBatch {
+            rows: 1,
+            inputs: &[&[0., 3., 4., 5.]],
+        }])
+        .unwrap();
+    assert_eq!(result, vec![vec![vec![3., 4.]]]);
+}
