@@ -207,8 +207,18 @@ rounding can vary between launches. For reproducible sums, use
 and reduce it in selection order as in PR #62.
 You can pass the sum to another graph operation or download just the
 sum. Check `finish` for deferred ID errors before accepting results.
-Run the [chain example](examples/grouped_chain.rs) with `--sum` to
-measure this path or `--check-sum` to compare against CPU sums.
+For repeated sums on the same stream, create a
+`tensor_engine_cuda::GroupedWorkspace::default()` outside the loop and call
+`device.enqueue_grouped_q81_chain_sum_with_workspace(&x, &stages, &mut workspace)?`.
+The workspace keeps one intermediate F32 product and one packed Q8_1
+buffer. Both grow as needed. Each call reads the current IDs and returns
+an independent output. Check `finish` as usual. Use `workspace.bytes()` to
+track retained storage and drop the workspace to release it. The original
+method still releases scratch after each call.
+
+Run the [chain example](examples/grouped_chain.rs) with `--sum` for reuse,
+`--transient-sum` for per-call scratch or `--check-sum` to compare against
+CPU sums.
 
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices

@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_workspace import profile, results as workspace_results
 from grouped_auto import results as auto_results
 from grouped_fusion import results as fusion_results
 from grouped_chain import compare_sum, summary as chain_summary
@@ -73,6 +74,17 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_workspace(self):
+        history = Path(__file__).parent / "history"
+        directory = history / "grouped-pr65"
+        data = list(workspace_results(directory, history))
+        self.assertEqual(len(data), 15)
+        self.assertEqual(data[-2], (4096, 4, 4.469066, 5.071696, 2.816905))
+        traces = list(profile(directory / "phases.csv"))
+        self.assertEqual(traces[1][-2:], (None, None))
+        self.assertEqual(traces[2][-3:], (9, 256, 96))
+        self.assertEqual(traces[3][-3:], (3, 224, 224))
 
     def test_automatic_grouped_dispatch(self):
         history = Path(__file__).parent / "history"

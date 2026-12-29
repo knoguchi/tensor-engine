@@ -543,6 +543,86 @@ nsys profile --sample=none --cpuctxsw=none --trace=cuda --export=sqlite \
 python3 -B benchmarks/performance/grouped_auto.py "$d" --trace "$d/auto.sqlite"
 ```
 
+## Grouped GEMM workspace reuse
+
+PR #65 adds an optional stream-local workspace for repeated summed chains.
+On black, 4096 rows and four stages took 2.817 ms, down 44.46% from #64
+and 36.97% from #63. The workspace holds 128 MiB of intermediate F32
+products and 36 MiB of packed activations at this size. Drop it when
+memory is needed elsewhere. CUDA pool settings stay unchanged.
+
+### Where the time went
+
+The saved #64 trace shows a 0.433 ms shorter GPU interval than #63.
+The CPU spent an extra 1.105 ms in the stream synchronization following
+the 8 MiB result copy. That explains the direction and approximate size
+of the 13.48% regression. The driver spent this time after the GPU
+finished copying. The final four-byte ID check follows this synchronization.
+
+| Run | GPU ms | Copy ms | Sync ms | Tail ms | Allocations | Pool MiB before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 63 | 2.570 | 0.603 | 1.160 | 1.235 | 12 | 224 → 128 |
+| 64 | 2.137 | 0.631 | 2.265 | 2.347 | 9 | unavailable |
+| transient | 2.192 | 0.626 | 2.405 | 2.486 | 9 | 256 → 96 |
+| workspace | 2.127 | 0.617 | 0.001 | 0.075 | 3 | 224 → 224 |
+
+Nsight Systems medians cover five calls at 4096 rows and four stages.
+GPU spans the first quantizer through the final sum. Copy measures the
+GPU transfer. Tail runs from copy completion to the return of
+`cuStreamSynchronize` and includes Sync. Medians are independent.
+
+The #64 trace omitted pool events. To isolate pool trimming, both #65
+runs used the same executable and memory tracing. With transient scratch,
+the pool released 160 MiB during synchronization. With reuse, the pool
+kept its size and the 2.405 ms wait fell to about 1 µs. Both runs used
+the same kernel sequence and pageable host output. The 160 MiB figure
+applies to the control run only. The saved #63 trace shows a 96 MiB trim.
+
+### Pipeline time
+
+The [saved samples](history/grouped-pr65/chain.csv) use one warmup and five timed
+calls per shape without profiling. Each time includes the final host
+copy and ID check. The workspace is allocated during warmup and reused
+across depths at each row count. The comparison uses saved #63 and #64
+medians. Transfer volumes are identical. The only increase over #64 was
+128 rows and two stages, up 2.45% (about 3 µs).
+
+| Rows | Stages | #63 ms | #64 ms | #65 ms | vs #63 | vs #64 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 0.118 | 0.108 | 0.111 | -6.11% | +2.45% |
+| 128 | 4 | 0.196 | 0.164 | 0.160 | -18.68% | -2.53% |
+| 128 | 8 | 0.356 | 0.284 | 0.274 | -22.95% | -3.58% |
+| 512 | 2 | 0.867 | 0.817 | 0.352 | -59.37% | -56.90% |
+| 512 | 4 | 1.108 | 0.987 | 0.520 | -53.11% | -47.35% |
+| 512 | 8 | 1.576 | 1.329 | 0.846 | -46.30% | -36.32% |
+| 1024 | 2 | 0.951 | 0.868 | 0.494 | -48.08% | -43.12% |
+| 1024 | 4 | 1.309 | 1.121 | 0.737 | -43.68% | -34.19% |
+| 1024 | 8 | 2.011 | 1.603 | 1.220 | -39.32% | -23.84% |
+| 2048 | 2 | 2.391 | 2.272 | 0.916 | -61.68% | -59.68% |
+| 2048 | 4 | 2.496 | 2.200 | 1.419 | -43.15% | -35.51% |
+| 2048 | 8 | 3.841 | 2.669 | 2.439 | -36.51% | -8.62% |
+| 4096 | 2 | 4.334 | 3.990 | 1.765 | -59.28% | -55.77% |
+| 4096 | 4 | 4.469 | 5.072 | 2.817 | -36.97% | -44.46% |
+| 4096 | 8 | 7.168 | 6.639 | 4.994 | -30.32% | -24.77% |
+
+Run on black with the same release build as above. The two historical
+SQLite exports come from the #63 and #64 profile archives. To read the
+saved comparison directly, run `python3 -B benchmarks/performance/grouped_workspace.py benchmarks/performance/history/grouped-pr65`.
+
+```sh
+d=$(mktemp -d)
+p=target/release/examples/grouped_chain
+"$p" --check-sum > "$d/verify.log"
+"$p" --sum > "$d/chain.csv"
+for mode in transient-sum sum; do
+  nsys profile --cuda-memory-usage=true --sample=none --cpuctxsw=none \
+    --trace=cuda --export=sqlite -o "$d/$mode" "$p" --"$mode"
+done
+python3 -B benchmarks/performance/grouped_auto.py "$d" --trace "$d/sum.sqlite"
+python3 -B benchmarks/performance/grouped_workspace.py "$d" --traces \
+  mem63.sqlite auto64.sqlite "$d/transient-sum.sqlite" "$d/sum.sqlite"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
