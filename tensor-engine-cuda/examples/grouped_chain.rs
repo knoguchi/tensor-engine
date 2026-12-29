@@ -79,7 +79,8 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         Some("--refresh-five") => Some(5),
         _ => None,
     };
-    if check_cache || refresh.is_some() || mode.as_deref() == Some("--cache") {
+    let reuse_warmup = check_cache || mode.as_deref() == Some("--reuse-cache");
+    if reuse_warmup || refresh.is_some() || mode.as_deref() == Some("--cache") {
         let budget = std::env::args()
             .nth(2)
             .map(|s| s.parse::<usize>().expect("cache budget in bytes"));
@@ -174,7 +175,12 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                                 .expect("prepared shape")
                         }
                     };
-                    let result = graph.launch()?.values();
+                    let result = if reuse_warmup {
+                        graph.launch_or_reuse()?
+                    } else {
+                        graph.launch()?
+                    }
+                    .values();
                     let output = result.stream().clone_dtoh(result).unwrap();
                     graph.finish()?;
                     let elapsed = start.elapsed().as_nanos();

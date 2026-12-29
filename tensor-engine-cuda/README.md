@@ -302,8 +302,16 @@ graph resident, set capacity to at least the number of distinct shapes.
   a resident shape. On a hit the next launch checks the new IDs.
 - Call `cache.get(x.len(), &[ids.len()])` to borrow the matching
   `GroupedGraph` without copying data. It returns `None` on a miss.
-  A hit reuses the last values unless you update them. Call `launch`
-  and `finish` as above. Release the borrow before switching shapes.
+  A hit reuses the last values unless you update them. Call
+  `launch_or_reuse()?` to consume the checked warmup result on the first
+  borrow after capture. Subsequent calls replay the graph. Always call
+  `finish()?` before accepting the result. Release the borrow before
+  switching shapes.
+- The warmup result lives in the existing output buffer. Dropping the
+  first borrow, uploading fresh values with `prepare`, changing inputs
+  or IDs, or calling `launch` discards the reuse opportunity. Use
+  `launch` to force a replay. Direct captures also support
+  `launch_or_reuse`. See the [warmup comparison](../benchmarks/performance/README.md#grouped-graph-warmup-reuse).
 - Both operations update recency. Each successful `get` adds one use
   to a rolling window of 32 lookups across all shapes in this cache.
   Eviction preserves this history. Uploads and failed lookups add no uses.

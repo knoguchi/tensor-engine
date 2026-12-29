@@ -15,7 +15,7 @@ BUDGETS = (181 * MIB, 190 * MIB, 204497919, 204497920, 256 * MIB)
 SHARED = 34 * MIB + 4  # two immutable banks and the sticky status word
 
 
-def extract(path, out, *, sequence=None):
+def extract(path, out, *, sequence=None, reuse=False):
     with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
         calls = db.execute("""
             SELECT r.correlationId, s.value FROM CUPTI_ACTIVITY_KIND_RUNTIME r
@@ -29,23 +29,48 @@ def extract(path, out, *, sequence=None):
             FROM CUDA_GPU_MEMORY_USAGE_EVENTS WHERE localMemoryPoolAddress IS NOT NULL
             ORDER BY correlationId
         """).fetchall()
-        kernels = dict(db.execute("""
-            SELECT correlationId, count(*) FROM CUPTI_ACTIVITY_KIND_KERNEL
-            WHERE graphNodeId IS NOT NULL GROUP BY correlationId
-        """))
-    live = peak = reserved = count = 0
+        # A miss may return the warmup without launching a graph. The
+        # final F32 download still marks every visit, excluding status reads.
+        outputs = db.execute("""
+            SELECT correlationId, bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY
+            WHERE copyKind=2 AND bytes>4 ORDER BY correlationId
+        """).fetchall()
+        kernels = db.execute("""
+            SELECT correlationId, graphNodeId IS NOT NULL FROM CUPTI_ACTIVITY_KIND_KERNEL
+            ORDER BY correlationId
+        """).fetchall()
+    live = peak = reserved = 0
     events = iter(usage)
     event = next(events)
-    cases = iter(visits() if sequence is None else sequence)
     records = []
-    for launch, name in calls:
-        if name != "cuGraphLaunch":
-            count += 1
-            continue
-        rows, depth, iteration = next(cases)
-        if kernels.pop(launch) != 2 * depth + 2 + int(rows < 1024):
-            raise ValueError("unexpected graph node count")
-        while event and event[0] < launch:
+    # Two bank conversions precede the first pipeline.
+    if len(kernels) < 2 or any(graph for _, graph in kernels[:2]):
+        raise ValueError("missing bank setup")
+    k = 2
+    c = 0
+    cases = visits() if sequence is None else sequence
+    for (end, size), (rows, depth, iteration) in zip(outputs, cases, strict=True):
+        if size != rows * 512 * 4:
+            raise ValueError("unexpected output size")
+        count = launches = direct = nodes = 0
+        while c < len(calls) and calls[c][0] < end:
+            if calls[c][1] == "cuGraphLaunch":
+                launches += 1
+            else:
+                count += 1
+            c += 1
+        while k < len(kernels) and kernels[k][0] < end:
+            if kernels[k][1]:
+                nodes += 1
+            else:
+                direct += 1
+            k += 1
+        expected = 2 * depth + 2 + int(rows < 1024)
+        if direct != expected * bool(count) or nodes != expected * launches:
+            raise ValueError("unexpected warmup or graph node count")
+        if launches != int(not (reuse and count)):
+            raise ValueError("unexpected replay count")
+        while event and event[0] < end:
             _, op, size, used, capacity = event
             if op == 0:
                 live += size
@@ -57,8 +82,7 @@ def extract(path, out, *, sequence=None):
                 live -= size
             event = next(events, None)
         records.append((rows, depth, iteration, count, live, peak, reserved))
-        count = 0
-    if next(cases, None) or kernels or count or any(e[1] == 0 for e in usage if e[0] > launch):
+    if c != len(calls) or k != len(kernels) or any(e[1] == 0 for e in usage if e[0] > end):
         raise ValueError("incomplete trace or extra work")
     with out.open("x", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")

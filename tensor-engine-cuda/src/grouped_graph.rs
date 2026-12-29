@@ -14,6 +14,7 @@ pub struct GroupedGraph<'a> {
     x: &'a mut GraphBuffer,
     ids: &'a mut [GraphBuffer],
     output: &'a GraphBuffer,
+    warmup_ready: bool,
     _banks: PhantomData<&'a Q81Bank>,
 }
 
@@ -61,6 +62,7 @@ impl Device {
             device: self,
             x,
             ids,
+            warmup_ready: true,
             output: workspace.output.as_ref().expect("captured output"),
             _banks: PhantomData,
         })
@@ -116,6 +118,7 @@ impl GroupedGraph<'_> {
                 "grouped input length mismatch",
             ));
         }
+        self.warmup_ready = false;
         self.device
             .stream
             .memcpy_htod(values, self.x.values_mut())
@@ -137,6 +140,7 @@ impl GroupedGraph<'_> {
         // SAFETY: checked equal byte counts, and u32 and f32 have identical alignment.
         let mut words = unsafe { ids.values_mut().transmute_mut::<u32>(values.len()) }
             .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid grouped ID buffer"))?;
+        self.warmup_ready = false;
         self.device
             .stream
             .memcpy_htod(values, &mut words)
@@ -151,14 +155,28 @@ impl GroupedGraph<'_> {
                 "grouped device input mismatch",
             ));
         }
+        self.warmup_ready = false;
         self.device
             .stream
             .memcpy_dtod(input.values(), self.x.values_mut())
             .map_err(|e| driver_error("copy grouped input", &e))
     }
 
+    /// Consume the checked warmup output once, or replay if it is unavailable.
+    /// Only the first cache borrow after a miss can reuse that output. Input
+    /// or ID updates and explicit launches invalidate it. Call [Self::finish]
+    /// before accepting the result, as with [Self::launch].
+    pub fn launch_or_reuse(&mut self) -> Result<&GraphBuffer, TensorError> {
+        if std::mem::take(&mut self.warmup_ready) {
+            Ok(self.output)
+        } else {
+            self.launch()
+        }
+    }
+
     /// Queue a replay. Call [Self::finish] before accepting the result.
     pub fn launch(&mut self) -> Result<&GraphBuffer, TensorError> {
+        self.warmup_ready = false;
         let stream = &self.device.stream;
         stream
             .context()
@@ -211,6 +229,7 @@ struct Entry {
     x: GraphBuffer,
     ids: Vec<GraphBuffer>,
     output: GraphBuffer,
+    warmup_ready: bool,
     shape: Rc<Shape>,
     warmup_macs: u128,
 }
@@ -233,6 +252,7 @@ impl Entry {
             x: &mut self.x,
             ids: &mut self.ids,
             output: &self.output,
+            warmup_ready: std::mem::take(&mut self.warmup_ready),
             _banks: PhantomData,
         }
     }
@@ -472,6 +492,7 @@ impl<'a> GroupedGraphCache<'a> {
             .map(|(bank, slot)| bank.warmup_macs(shape.1[*slot]))
             .sum();
         entries.push_back(Entry {
+            warmup_ready: true,
             shape,
             warmup_macs,
             graph,

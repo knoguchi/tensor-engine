@@ -1164,6 +1164,73 @@ the final reporting command with
 The report checks the shape sequence, graph node counts, warm misses
 and live allocation sizes against the traces.
 
+## Grouped graph warmup reuse
+
+At 181 MiB the uniform eight-stage cycle fell from 18.972 to 10.905 ms
+(42.5% less time). At 190 MiB it fell 27.0%. With frequent 512-row
+visits the corresponding savings were 38.1% and 20.7%. At full residency
+the warm cycles have no misses. The uniform eight-stage cycle at 256 MiB
+rose 0.54%. Small differences may reflect variation between single runs.
+
+The [#73 sweep](history/grouped-pr73/metadata.json) uses the same black GPU
+and sequences as the [saved #72 sweep](history/grouped-pr72/metadata.json).
+Preparation still uploads inputs, computes and checks the warmup and
+records the graph on a miss. The first consumer reads the existing output
+instead of replaying the chain. Peak storage, hits and graph instantiations
+matched #72 in all ten cases. Across 1,125 visits, Nsight Systems confirmed
+one direct chain on each of 150 cold and 276 warm misses, and one replay
+on each of 699 hits. The trace reader uses output downloads as visit
+boundaries and checks kernel counts separately for both paths.
+
+Cold prep sums first-cycle preparation across all three depths. Each
+depth shows median preparation and median total time in milliseconds per
+warm cycle over five cycles, timed without tracing. Total includes
+preparation, lookup, any replay, download and error checks. Input
+generation is excluded. Uniform cycles contain five visits and skew
+cycles contain eight. Cache measures budgeted storage. Live includes
+shared weights and status. Reserved measures CUDA pool capacity.
+
+| Sequence | Bytes | PR | Cold prep | 2 prep | 2 total | 4 prep | 4 total | 8 prep | 8 total | Cache MiB | Live MiB | Reserved MiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 189792256 | #72 | 27.150 | 3.272 | 6.848 | 5.345 | 10.947 | 9.334 | 18.972 | 180.92 | 214.92 | 320 |
+| uniform | 189792256 | #73 | 26.967 | 3.186 | 4.898 | 5.271 | 6.839 | 9.240 | 10.905 | 180.92 | 214.92 | 320 |
+| uniform | 199229440 | #72 | 27.633 | 1.630 | 5.188 | 2.557 | 8.115 | 4.426 | 14.065 | 188.98 | 222.98 | 320 |
+| uniform | 199229440 | #73 | 27.106 | 1.567 | 4.080 | 2.499 | 6.157 | 4.352 | 10.273 | 188.98 | 222.98 | 320 |
+| uniform | 204497919 | #72 | 28.306 | 0.435 | 3.904 | 0.668 | 6.177 | 1.131 | 10.710 | 194.52 | 228.52 | 320 |
+| uniform | 204497919 | #73 | 27.998 | 0.433 | 3.695 | 0.659 | 5.718 | 1.122 | 9.807 | 194.52 | 228.52 | 320 |
+| uniform | 204497920 | #72 | 19.179 | 0.000 | 3.542 | 0.000 | 5.532 | 0.000 | 9.614 | 195.02 | 229.02 | 256 |
+| uniform | 204497920 | #73 | 18.682 | 0.000 | 3.484 | 0.000 | 5.509 | 0.000 | 9.620 | 195.02 | 229.02 | 256 |
+| uniform | 268435456 | #72 | 19.382 | 0.000 | 3.491 | 0.000 | 5.533 | 0.000 | 9.621 | 195.02 | 229.02 | 256 |
+| uniform | 268435456 | #73 | 19.299 | 0.000 | 3.498 | 0.000 | 5.551 | 0.000 | 9.673 | 195.02 | 229.02 | 256 |
+| skew | 189792256 | #72 | 27.547 | 3.337 | 7.993 | 5.341 | 12.448 | 9.453 | 21.616 | 180.92 | 214.92 | 320 |
+| skew | 189792256 | #73 | 26.512 | 3.181 | 5.717 | 5.197 | 8.255 | 9.222 | 13.387 | 180.92 | 214.92 | 320 |
+| skew | 199229440 | #72 | 27.721 | 1.638 | 6.138 | 2.563 | 9.560 | 4.293 | 16.003 | 188.98 | 222.98 | 320 |
+| skew | 199229440 | #73 | 27.072 | 1.587 | 5.241 | 2.536 | 7.731 | 4.376 | 12.683 | 188.98 | 222.98 | 320 |
+| skew | 204497919 | #72 | 30.364 | 0.633 | 5.268 | 0.915 | 7.918 | 1.496 | 13.195 | 194.52 | 228.52 | 320 |
+| skew | 204497919 | #73 | 28.903 | 0.578 | 4.684 | 0.884 | 7.236 | 1.439 | 11.970 | 194.52 | 228.52 | 320 |
+| skew | 204497920 | #72 | 19.136 | 0.000 | 4.505 | 0.000 | 7.011 | 0.000 | 12.033 | 195.02 | 229.02 | 256 |
+| skew | 204497920 | #73 | 18.840 | 0.000 | 4.453 | 0.000 | 7.002 | 0.000 | 12.031 | 195.02 | 229.02 | 256 |
+| skew | 268435456 | #72 | 19.004 | 0.000 | 4.511 | 0.000 | 7.000 | 0.000 | 12.014 | 195.02 | 229.02 | 256 |
+| skew | 268435456 | #73 | 18.614 | 0.000 | 4.466 | 0.000 | 7.018 | 0.000 | 12.055 | 195.02 | 229.02 | 256 |
+
+At 181 MiB, median uniform eight-stage visit times including preparation
+show where the savings came from.
+
+| Rows | #72 ms | #73 ms |
+| ---: | ---: | ---: |
+| 128 | 0.293 | 0.289 |
+| 512 | 1.636 | 0.942 |
+| 1024 | 2.387 | 1.390 |
+| 2048 | 4.800 | 2.741 |
+| 4096 | 9.857 | 5.551 |
+
+Run `python3 -B benchmarks/performance/grouped_warmup.py` for the saved
+comparison. For fresh samples follow the [eviction sweep](#grouped-graph-eviction),
+using `--reuse-cache` in place of `--cache` in both timing and profiling
+commands. Keep `--check-cache` for validation against the host sum of
+individual GPU outputs. Finish with
+`python3 -B benchmarks/performance/grouped_warmup.py "$root" --traces "$root"`.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
