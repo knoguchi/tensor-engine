@@ -57,6 +57,48 @@ even when the full matrix exceeds VRAM. This measures explicit application
 tiling. The runtime's [budget sweep](../cuda-budget/README.md) separately
 tests eviction, reloading and fallback within a graph.
 
+## Focused Int8 comparison
+
+Use `int8` to run the six direct Int8 cases from the release suite.
+The separate `int8-pipeline` profile uses the same inputs with a graph
+that adds a bias and squares the product. Both profiles check the output
+against the CPU and use the four row splits. The release set is unchanged.
+
+```bash
+python3 benchmarks/performance/run.py int8 /tmp/int8.json.gz
+python3 benchmarks/performance/run.py int8-pipeline /tmp/int8-pipeline.json.gz
+d=benchmarks/performance/history/cuda-int8-mma
+python3 benchmarks/performance/compare.py "$d/before.json.gz" "$d/after.json.gz"
+python3 benchmarks/performance/compare.py "$d/pipeline-before.json.gz" "$d/pipeline-after.json.gz"
+```
+
+### Tensor Core results on black
+
+The [direct baseline](history/cuda-int8-mma/before.json.gz) at `e45bbc6`
+and [pipeline baseline](history/cuda-int8-mma/pipeline-before.json.gz) at
+`7250bd1` use the original CUDA kernels. The new [direct](history/cuda-int8-mma/after.json.gz)
+and [pipeline](history/cuda-int8-mma/pipeline-after.json.gz) runs use
+`fb25839` on the same RTX 4070 Ti SUPER. The two baseline commits add benchmark support only.
+The table gives GPU-only median milliseconds over 31 runs after five
+warmups, including uploads, quantization and the output download.
+
+| M × K × N | Direct before | After | Change | Pipeline before | After | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 × 128 × 128 | 0.0227 | 0.0227 | 0.0% | 0.0437 | 0.0428 | −2.1% |
+| 96 × 1024 × 1024 | 0.3279 | 0.2131 | −35.0% | 0.3345 | 0.2304 | −31.1% |
+| 768 × 1024 × 1024 | 1.6387 | 0.8134 | −50.4% | 1.5722 | 0.7816 | −50.3% |
+| 96 × 4096 × 1024 | 0.9686 | 0.5221 | −46.1% | 0.9886 | 0.5605 | −43.3% |
+| 96 × 1024 × 4096 | 1.0506 | 0.6056 | −42.4% | 1.0675 | 0.6125 | −42.6% |
+| 96 × 2048 × 2048 | 0.9595 | 0.5170 | −46.1% | 0.9744 | 0.5307 | −45.5% |
+
+The three-row case uses the fallback. Transfers were identical before
+and after for every split. Maximum absolute error was zero for the
+integer-valued fixture. Mixed runs varied in both directions. For
+96 × 4096 × 1024 with 64 CPU rows, direct latency increased 24.2%.
+Even the unchanged CPU-only direct path for 768 × 1024 × 1024 varied
+from 5.52 to 14.26 ms between runs. These runs do not establish a
+consistent benefit for mixed placement.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

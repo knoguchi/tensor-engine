@@ -87,6 +87,22 @@ A graph profile reports the implementation in `OpProfile::kernel`.
 The logical device budget excludes CUDA context and library overhead.
 Selected matrix banks, quantized weights and F64 keep separate paths.
 
+## Dense Int8 products
+
+For a Float32 left operand and a shared row-major Int8 weight matrix,
+both `Device::matmul` and graph execution can use INT8 Tensor Cores.
+The graph profiler labels the product `Int8_MMA`. The kernel needs
+at least eight output rows, K and N divisible by 32, and at most
+65,535 blocks of 16 rows. Other shapes keep their existing kernels.
+Selected banks and Q8_0 use separate paths.
+
+A warp produces 16 rows by 32 columns. Each lane transposes a 4 × 4
+weight fragment in registers, so uploading weights needs no repacking
+or extra device storage. Two signed 16-element products accumulate
+into Int32 before applying the original Float32 scale for each group
+of 32. The final tile masks stores for missing rows. Repeated constant
+inputs use the original row period.
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
