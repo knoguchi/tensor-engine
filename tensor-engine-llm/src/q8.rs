@@ -440,6 +440,8 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         (70, 512, 192),
         (70, 1024, 128),
         (8194, 64, 64),
+        // Three chunks, a partial final chunk and a full Down pipeline.
+        (16386, 192, 64),
     ] {
         let experts = 3usize;
         let chunks = pairs.div_ceil(8192) as u32;
