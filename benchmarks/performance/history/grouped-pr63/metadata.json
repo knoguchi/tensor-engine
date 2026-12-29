@@ -1,0 +1,12 @@
+{
+  "revision": "0b3d7e02f1c992def52e059ea7342ad65918b3e3",
+  "baseline": "e372736",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr63-0b3d7e0/fusion.tar.gz",
+  "sha256": "5bddc31245e3b5d624e13dc9a0bbd952c62839f148b01bab265e808b6efafb8a"
+}

@@ -192,12 +192,15 @@ intermediates with a host round trip after each product.
 
 Use `device.enqueue_grouped_q81_chain_sum(&x, &stages)?` when you need
 one F32 row per original input. The returned graph buffer has shape
-`[input_rows, final_width]`. A CUDA reduction adds each input row's
-final selections in order, including repeats. For example, two
+`[input_rows, final_width]`. The final GEMM adds each selection,
+including repeats, directly to a zeroed row using F32 atomics. For example, two
 selections followed by three selections per route contribute six
 vectors to each sum. One selection needs no reduction kernel.
 
-The full output stays on the device until the reduction is queued.
+The fused path avoids the expanded final tensor. Addition order and
+rounding can vary between launches. For reproducible sums, use
+`enqueue_grouped_q81_chain_sum_ordered` to keep the expanded tensor
+and reduce it in selection order as in PR #62.
 You can pass the sum to another graph operation or download just the
 sum. Check `finish` for deferred ID errors before accepting results.
 Run the [chain example](examples/grouped_chain.rs) with `--sum` to

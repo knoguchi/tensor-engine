@@ -405,9 +405,17 @@ tile implementation with a fused SwiGLU output stage in this crate.
 
 With Q8_1 activations, each block of eight warps computes a 64-row
 by 128-column tile. One routing pass groups up to 8192 assignments at
-a time into 64-row descriptors. Both projections scatter results back
+a time into 64-row descriptors. By default both projections scatter results back
 to the original token and expert slots, so the order of assignments
 within a tile does not affect the reduction order.
+
+For Q8_1 prefill, `cuda_session_q81_fused_down` opts into weighted
+atomic accumulation inside Down. Set `GRANITE_FUSED_DOWN=1` in the
+Granite CUDA example to select this mode. It uses one accumulator per
+token, retaining enough space for the last single-token layer.
+Residual addition follows on the same stream. The single-token
+decode kernels are unchanged. Parallel addition can change predictions
+between runs. Use `cuda_session_q81` for the ordered path.
 
 Each block stages 64 activation rows and 128 weight rows. A stage
 contains 64 signed codes and two FP16 scales per row. Each warp

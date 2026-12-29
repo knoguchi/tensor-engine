@@ -1,0 +1,4 @@
+pr,kernel,dram_read_bytes,dram_write_bytes,l2_sectors
+62,q81_grouped,55728896,46953728,20080047
+62,reduce_sum,67117696,2481152,2362336
+63,q81_grouped_sum,64117760,1792128,21941535

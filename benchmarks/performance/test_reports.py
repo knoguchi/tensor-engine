@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_fusion import results as fusion_results
 from grouped_chain import compare_sum, summary as chain_summary
 from grouped_pipeline import compare_inputs, summary as pipeline_summary
 from run import cases, read_samples
@@ -63,6 +64,14 @@ class Reports(unittest.TestCase):
             self.assertEqual((h, h2), (0, 0))
             self.assertEqual(d2, rows * 512 * 4 + 4)
             self.assertEqual(d - 4, 8 * (d2 - 4))
+
+    def test_fused_peaks(self):
+        history = Path(__file__).parent / "history"
+        data = list(fusion_results(history / "grouped-pr63", history / "grouped-pr62"))
+        self.assertEqual(len(data), 15)
+        for rows, _, _, old, _, new in data:
+            self.assertGreater(new, 34)
+            self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
 
     def test_matrix(self):
         self.assertEqual(len(list(cases("release"))), 25)
