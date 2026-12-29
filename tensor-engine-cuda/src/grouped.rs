@@ -54,6 +54,7 @@ impl GroupLayout {
 /// Kernels for callers that manage packed buffers and capture their own graphs.
 #[derive(Clone)]
 pub struct GroupedQ81 {
+    checked_ids: CudaFunction,
     routes: CudaFunction,
     sync: CudaFunction,
     pipelined: Option<CudaFunction>,
@@ -74,6 +75,7 @@ impl GroupedQ81 {
             None
         };
         Ok(Self {
+            checked_ids: module.load_function("q81_checked_ids")?,
             routes: module.load_function("q81_routes")?,
             sync: module.load_function("q81_grouped")?,
             pipelined,
@@ -173,6 +175,69 @@ impl Device {
         bank: &Q81Bank,
         ids: &[u32],
     ) -> Result<GraphBuffer, TensorError> {
+        let count = to_u32(x.len())?;
+        let pairs = to_u32(ids.len())?;
+        let layout = self.grouped_layout(bank, count, pairs)?;
+        if ids.iter().any(|&id| id >= bank.groups) {
+            return Err(error(
+                ErrorCode::IndexOutOfRange,
+                "group ID outside weight bank",
+            ));
+        }
+        let data = self.pack_q81(x, count, bank.k)?;
+        let mut routes = self.route_buffer(layout)?;
+        self.stream
+            .memcpy_htod(ids, &mut routes.slice_mut(..ids.len()))
+            .map_err(|e| driver_error("upload group IDs", &e))?;
+        self.run_grouped(bank, layout, count, data, routes)
+    }
+
+    /// Queue a grouped product with contiguous F32 activations and UInt32
+    /// IDs in graph buffers from this device. The layout and selection order
+    /// match [Device::grouped_matmul_q81_device]. Both buffers remain reusable.
+    ///
+    /// IDs are checked on the GPU. Call [tensor_engine_runtime::Device::finish]
+    /// before accepting results and discard them on error. Out-of-range IDs
+    /// report [ErrorCode::IndexOutOfRange] at that boundary.
+    pub fn enqueue_grouped_q81(
+        &mut self,
+        x: &GraphBuffer,
+        bank: &Q81Bank,
+        ids: &GraphBuffer,
+    ) -> Result<GraphBuffer, TensorError> {
+        for input in [x, ids] {
+            if !input.is_on(self) || !input.byte_len().is_multiple_of(4) {
+                return Err(error(
+                    ErrorCode::InvalidBuffer,
+                    "expected whole words on the grouped product stream",
+                ));
+            }
+        }
+        let count = to_u32(x.byte_len() / 4)?;
+        let pairs = to_u32(ids.byte_len() / 4)?;
+        let layout = self.grouped_layout(bank, count, pairs)?;
+        let data = self.pack_q81_device(x.values(), count, bank.k)?;
+        let mut routes = self.route_buffer(layout)?;
+        let mut copy = self.stream.launch_builder(&self.grouped.checked_ids);
+        copy.arg(ids.values())
+            .arg(&mut routes)
+            .arg(&mut self.status)
+            .arg(&pairs)
+            .arg(&bank.groups);
+        // SAFETY: each ID occupies one complete 32-bit word. The kernel writes
+        // the first pairs words of routes and one sticky graph status word.
+        unsafe { copy.launch(LaunchConfig::for_num_elems(pairs)) }
+            .map_err(|e| driver_error("validate grouped IDs", &e))?;
+        self.check_status = true;
+        self.run_grouped(bank, layout, count, data, routes)
+    }
+
+    fn grouped_layout(
+        &self,
+        bank: &Q81Bank,
+        count: u32,
+        pairs: u32,
+    ) -> Result<GroupLayout, TensorError> {
         let Buffer::Q81(w) = &bank.matrix.buffer else {
             unreachable!()
         };
@@ -182,8 +247,6 @@ impl Device {
                 "grouped weights belong to another stream",
             ));
         }
-        let count = to_u32(x.len())?;
-        let pairs = to_u32(ids.len())?;
         let rows = count / bank.k;
         if rows == 0 || !count.is_multiple_of(bank.k) || pairs == 0 || !pairs.is_multiple_of(rows) {
             return Err(error(
@@ -191,23 +254,30 @@ impl Device {
                 "invalid grouped input or route count",
             ));
         }
-        if ids.iter().any(|&id| id >= bank.groups) {
-            return Err(error(
-                ErrorCode::IndexOutOfRange,
-                "group ID outside weight bank",
-            ));
-        }
-        let layout = GroupLayout::new(pairs, bank.groups).ok_or_else(overflow)?;
-        let len = pairs.checked_mul(bank.n).ok_or_else(overflow)?;
-        let repeats = pairs / rows;
-        let data = self.pack_q81(x, count, bank.k)?;
-        let mut routes = self
-            .stream
-            .alloc_zeros::<u32>(layout.words())
-            .map_err(|e| driver_error("allocate routes", &e))?;
+        pairs.checked_mul(bank.n).ok_or_else(overflow)?;
+        GroupLayout::new(pairs, bank.groups).ok_or_else(overflow)
+    }
+
+    fn route_buffer(&self, layout: GroupLayout) -> Result<CudaSlice<u32>, TensorError> {
         self.stream
-            .memcpy_htod(ids, &mut routes.slice_mut(..ids.len()))
-            .map_err(|e| driver_error("upload group IDs", &e))?;
+            .alloc_zeros::<u32>(layout.words())
+            .map_err(|e| driver_error("allocate routes", &e))
+    }
+
+    fn run_grouped(
+        &self,
+        bank: &Q81Bank,
+        layout: GroupLayout,
+        count: u32,
+        data: CudaSlice<u8>,
+        mut routes: CudaSlice<u32>,
+    ) -> Result<GraphBuffer, TensorError> {
+        let Buffer::Q81(w) = &bank.matrix.buffer else {
+            unreachable!()
+        };
+        let pairs = layout.routes;
+        let repeats = pairs / (count / bank.k);
+        let len = pairs * bank.n;
         let mut prepare = self.stream.launch_builder(self.grouped.routes());
         prepare.arg(&mut routes).arg(&pairs);
         // SAFETY: checked IDs and storage for every chunk, including empty groups.

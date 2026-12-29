@@ -870,3 +870,61 @@ fn grouped_q81_device_feeds_graph_reduction() {
         assert_eq!(v, expected);
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_q81_graph_inputs_and_deferred_errors() {
+    use tensor_engine_runtime::Device as Runtime;
+    let mut gpu = Device::new().unwrap();
+    let mut other = Device::new().unwrap();
+    let blocks = q8_weights(64, 3 * 64, 29);
+    let bank = gpu
+        .upload_grouped_q81(&TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Q8_0, [3, 64, 64]),
+            data: BufferView::from_slice(&blocks),
+            rows: 1,
+            is_constant: true,
+        })
+        .unwrap();
+    let x = values(64 * 4097, 9);
+    let ids: Vec<u32> = (0..8194).map(|i| (i / 5) % 3).collect();
+    let expected = gpu.grouped_matmul_q81(&x, &bank, &ids).unwrap();
+    let a = Runtime::upload(&mut gpu, BufferView::from_slice(&x)).unwrap();
+    let b = Runtime::upload(&mut gpu, BufferView::from_slice(&ids)).unwrap();
+    let foreign = Runtime::upload(&mut other, BufferView::from_slice(&ids)).unwrap();
+    let short = Runtime::upload(&mut gpu, BufferView::from_bytes(&[0; 3])).unwrap();
+    let empty = Runtime::upload(&mut gpu, BufferView::from_bytes(&[])).unwrap();
+    for (left, right) in [
+        (&a, &foreign),
+        (&foreign, &b),
+        (&short, &b),
+        (&a, &short),
+        (&a, &empty),
+        (&empty, &b),
+        (&b, &a),
+    ] {
+        assert!(gpu.enqueue_grouped_q81(left, &bank, right).is_err());
+    }
+
+    let mut bad = ids.clone();
+    bad[8193] = u32::MAX;
+    let bad = Runtime::upload(&mut gpu, BufferView::from_slice(&bad)).unwrap();
+    gpu.enqueue_grouped_q81(&a, &bank, &bad).unwrap();
+    gpu.enqueue_grouped_q81(&a, &bank, &b).unwrap();
+    assert_eq!(gpu.finish().unwrap_err().code(), ErrorCode::IndexOutOfRange);
+
+    let first = gpu.enqueue_grouped_q81(&a, &bank, &b).unwrap();
+    let second = gpu.enqueue_grouped_q81(&first, &bank, &b).unwrap();
+    drop(a);
+    drop(b);
+    gpu.finish().unwrap();
+    assert_eq!(
+        gpu.graph_stream().clone_dtoh(first.values()).unwrap(),
+        expected
+    );
+    let next = gpu.grouped_matmul_q81(&expected, &bank, &ids).unwrap();
+    assert_eq!(
+        gpu.graph_stream().clone_dtoh(second.values()).unwrap(),
+        next
+    );
+}
