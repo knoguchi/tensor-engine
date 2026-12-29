@@ -13,6 +13,7 @@ pub use device::{
 };
 pub use packed::PackedInputs;
 use plan::Plan;
+pub use plan::StoragePlan;
 use scratch::{Pool, Scratch};
 use std::cell::RefCell;
 

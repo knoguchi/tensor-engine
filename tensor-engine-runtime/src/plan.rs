@@ -2,6 +2,49 @@ use super::internal;
 use tensor_engine_core::{TensorBatch, TensorError};
 use tensor_engine_ir::{Cardinality, Extent, Node, ResolvedGraph, ValueId};
 
+/// Logical storage for a backend that records the original graph in order.
+/// Reshapes alias their source. Slices and gathers are materialized, with
+/// no runtime-specific operand offsets, selected products or fusion.
+/// Physical allocation and stream ordering remain the backend's responsibility.
+pub struct StoragePlan {
+    storage: Vec<ValueId>,
+    byte_len: Vec<usize>,
+    last_use: Vec<usize>,
+}
+
+impl StoragePlan {
+    /// Plan from declared input cardinalities without allocating input data.
+    pub fn new(graph: &ResolvedGraph<'_>, rows: usize) -> Result<Self, TensorError> {
+        let plan = Plan::build(graph, rows, Execution::Recorded)?;
+        Ok(Self {
+            storage: plan.storage,
+            byte_len: plan.byte_len,
+            last_use: plan.last_use,
+        })
+    }
+
+    /// Storage owner before assigning any physical buffer slots.
+    pub fn owner(&self, id: ValueId) -> ValueId {
+        self.storage[id.index()]
+    }
+
+    /// Size in bytes of this value at the planned row count.
+    pub fn byte_len(&self, id: ValueId) -> usize {
+        self.byte_len[id.index()]
+    }
+
+    /// Last reader of the owner, including all aliases. Zero means no
+    /// readers and usize::MAX keeps the value alive through output export.
+    pub fn last_use(&self, id: ValueId) -> usize {
+        self.last_use[self.owner(id).index()]
+    }
+}
+
+enum Execution<'a> {
+    Runtime(&'a [TensorBatch<'a>]),
+    Recorded,
+}
+
 /// How the operators of a graph map to calls of the backend.
 pub(super) struct Plan<'g> {
     graph: &'g ResolvedGraph<'g>,
@@ -27,6 +70,14 @@ impl<'g> Plan<'g> {
         rows: usize,
         inputs: &[TensorBatch<'_>],
     ) -> Result<Self, TensorError> {
+        Self::build(graph, rows, Execution::Runtime(inputs))
+    }
+
+    fn build(
+        graph: &'g ResolvedGraph<'g>,
+        rows: usize,
+        execution: Execution<'_>,
+    ) -> Result<Self, TensorError> {
         let ir = graph.graph();
         let mut plan = Plan {
             graph,
@@ -42,19 +93,20 @@ impl<'g> Plan<'g> {
             let one_row = rows == 1 || ir.cardinality(id) == Cardinality::Shared;
             // Check before planning dependent slice offsets or writing any output.
             // Reducing an empty axis can give a nonempty, oversized result.
-            let bytes = if let Node::Input { index } = *node {
-                let input = &inputs[index];
-                input
-                    .descriptor
-                    .byte_size(if input.is_constant { 1 } else { rows })?
-            } else if ir.is_required(id) {
-                graph
-                    .descriptor(id)
-                    .ok_or_else(|| internal(id, "has no type"))?
-                    .byte_size(if one_row { 1 } else { rows })?
-            } else {
-                0
-            };
+            let bytes =
+                if let (Execution::Runtime(inputs), Node::Input { index }) = (&execution, node) {
+                    let input = &inputs[*index];
+                    input
+                        .descriptor
+                        .byte_size(if input.is_constant { 1 } else { rows })?
+                } else if ir.is_required(id) || matches!(node, Node::Input { .. }) {
+                    graph
+                        .descriptor(id)
+                        .ok_or_else(|| internal(id, "has no type"))?
+                        .byte_size(if one_row { 1 } else { rows })?
+                } else {
+                    0
+                };
             plan.byte_len.push(bytes);
             let part = match *graph.node(id) {
                 Node::Reshape { input, .. } => Some((input, plan.start[input.index()])),
@@ -63,7 +115,7 @@ impl<'g> Plan<'g> {
                     axis,
                     start: Extent::Fixed(start),
                     ..
-                } if one_row => plan
+                } if one_row && matches!(execution, Execution::Runtime(_)) => plan
                     .start_of_slice(input, axis, start)
                     .map(|start| (input, Some(start))),
                 _ => None,
@@ -78,28 +130,8 @@ impl<'g> Plan<'g> {
             plan.start.push(start);
         }
 
-        // `matmul` can use selected matrices in place. Do that if it makes
-        // the copy that `gather` would produce unnecessary.
-        let mut selects = vec![false; plan.skip.len()];
-        for (id, node) in ir.nodes() {
-            if let Node::Gather { input, axis: 0, .. } = *node {
-                selects[id.index()] = plan.rank(input) == 3;
-            }
-        }
-        for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
-            let selected = match *node {
-                Node::MatMul { lhs, rhs } if lhs != rhs && plan.rank(lhs) >= 2 => Some(rhs),
-                _ => None,
-            };
-            for operand in node.operands().filter(|&operand| Some(operand) != selected) {
-                selects[operand.index()] = false;
-            }
-            if ir.outputs().contains(&id) {
-                selects[id.index()] = false;
-            }
-        }
-        for (skip, selects) in plan.skip.iter_mut().zip(selects) {
-            *skip |= selects;
+        if matches!(execution, Execution::Runtime(_)) {
+            plan.select_products();
         }
 
         plan.last_use = vec![0; plan.skip.len()];
@@ -127,6 +159,33 @@ impl<'g> Plan<'g> {
             plan.last_use[storage] = usize::MAX;
         }
         Ok(plan)
+    }
+
+    fn select_products(&mut self) {
+        let ir = self.graph.graph();
+        // `matmul` can use selected matrices in place. Do that if it makes
+        // the copy that `gather` would produce unnecessary.
+        let mut selects = vec![false; self.skip.len()];
+        for (id, node) in ir.nodes() {
+            if let Node::Gather { input, axis: 0, .. } = *node {
+                selects[id.index()] = self.rank(input) == 3;
+            }
+        }
+        for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
+            let selected = match *node {
+                Node::MatMul { lhs, rhs } if lhs != rhs && self.rank(lhs) >= 2 => Some(rhs),
+                _ => None,
+            };
+            for operand in node.operands().filter(|&operand| Some(operand) != selected) {
+                selects[operand.index()] = false;
+            }
+            if ir.outputs().contains(&id) {
+                selects[id.index()] = false;
+            }
+        }
+        for (skip, selects) in self.skip.iter_mut().zip(selects) {
+            *skip |= selects;
+        }
     }
 
     /// Where a slice of `input` starts in the storage of `input`, in bytes, if

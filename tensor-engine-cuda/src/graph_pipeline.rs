@@ -4,7 +4,7 @@ use crate::strided::Call;
 use cudarc::driver::{CudaGraph, PinnedHostSlice};
 use tensor_engine_core::BufferView;
 use tensor_engine_ir::{Cardinality, Node, ResolvedGraph};
-use tensor_engine_runtime::{Device as Runtime, DeviceOp, Operand, dense::Kernel};
+use tensor_engine_runtime::{Device as Runtime, DeviceOp, Operand, StoragePlan, dense::Kernel};
 
 /// Per-row inputs in IR input order, omitting shared inputs.
 pub struct GraphBatch<'a> {
@@ -50,7 +50,7 @@ fn record(
     device: &mut Device,
     graph: &ResolvedGraph<'_>,
     rows: usize,
-    owners: &[usize],
+    buffers: &[usize],
     common: &mut Buffers,
     io: &mut Buffers,
 ) -> Result<(), TensorError> {
@@ -64,7 +64,7 @@ fn record(
         ) {
             continue;
         }
-        let dst = owners[id.index()];
+        let dst = buffers[id.index()];
         let per_slot = io[dst].is_some();
         let mut out = if per_slot {
             io[dst].take()
@@ -83,7 +83,7 @@ fn record(
         let inputs: Vec<_> = node
             .operands()
             .map(|v| {
-                let n = owners[v.index()];
+                let n = buffers[v.index()];
                 io[n].as_ref().or(common[n].as_ref()).unwrap()
             })
             .collect();
@@ -138,7 +138,8 @@ impl<'a> GraphPipeline<'a> {
         let max = *sizes.last().unwrap();
         let ir = graph.graph();
         let n = ir.nodes().count();
-        let mut owners: Vec<_> = (0..n).collect();
+        let plan = StoragePlan::new(graph, max)?;
+        let mut buffers: Vec<_> = (0..n).collect();
         let mut widths = vec![0; n];
         let mut bound = vec![None; n];
         let mut constants = shared.iter();
@@ -168,13 +169,13 @@ impl<'a> GraphPipeline<'a> {
                 return Err(invalid("expected nonempty Float32 graph values"));
             }
             widths[id.index()] = desc.byte_size(1)? / 4;
-            match node {
-                Node::Reshape { input, .. } => owners[id.index()] = owners[input.index()],
-                Node::MatMul { .. } => dense = true,
-                _ => {}
-            }
+            dense |= matches!(node, Node::MatMul { .. });
         }
-        let outs: Vec<_> = ir.outputs().iter().map(|&v| owners[v.index()]).collect();
+        let outs: Vec<_> = ir
+            .outputs()
+            .iter()
+            .map(|&v| plan.owner(v).index())
+            .collect();
         if ir
             .outputs()
             .iter()
@@ -185,15 +186,9 @@ impl<'a> GraphPipeline<'a> {
         if outs.iter().any(|v| ins.contains(v)) {
             return Err(invalid("output must come from a computed value"));
         }
-        // Count reads of the underlying storage through reshape aliases.
-        // Only non-output temporaries can be recycled. The last consumer
-        // must precede the writer, including for repeated operands.
-        let mut last = vec![0; n];
-        for (id, _) in ir.nodes().filter(|(v, _)| ir.is_required(*v)) {
-            for operand in graph.node(id).operands() {
-                last[owners[operand.index()]] = id.index();
-            }
-        }
+        // Assign physical slots in graph order. A single compute stream
+        // orders all intermediate reads before later writers. Transfers
+        // use separate I/O buffers and never borrow these slots.
         let mut free_after: Vec<(usize, usize, usize)> = Vec::new();
         let mut common_bytes = 0usize;
         let mut io_width = 0usize;
@@ -201,25 +196,26 @@ impl<'a> GraphPipeline<'a> {
         let mut local = vec![false; n];
         for (id, _) in ir.nodes() {
             let i = id.index();
-            if owners[i] != i || widths[i] == 0 {
+            let owner = plan.owner(id);
+            if owner != id {
+                buffers[i] = buffers[owner.index()];
                 continue;
             }
-            let shared = ir.cardinality(id) == Cardinality::Shared;
-            let bytes = graph
-                .descriptor(id)
-                .unwrap()
-                .byte_size(if shared { 1 } else { max })?;
+            let bytes = plan.byte_len(id);
+            if bytes == 0 {
+                continue;
+            }
             local[i] = ins.contains(&i) || outs.contains(&i);
             if !local[i] && !matches!(ir.node(id), Node::Input { .. } | Node::Scalar { .. }) {
                 if let Some((slot, _, until)) = free_after
                     .iter_mut()
                     .find(|(_, size, until)| *size == bytes && *until < i)
                 {
-                    *until = last[i];
-                    owners[i] = *slot;
+                    *until = plan.last_use(id);
+                    buffers[i] = *slot;
                     continue;
                 }
-                free_after.push((i, bytes, last[i]));
+                free_after.push((i, bytes, plan.last_use(id)));
             }
             allocations[i] = bytes;
             if local[i] {
@@ -227,9 +223,6 @@ impl<'a> GraphPipeline<'a> {
             } else {
                 common_bytes = common_bytes.checked_add(bytes).ok_or_else(overflow)?;
             }
-        }
-        for i in 0..n {
-            owners[i] = owners[owners[i]];
         }
         let mut bytes = common_bytes
             .checked_add(io_width.checked_mul(max).ok_or_else(overflow)?)
@@ -278,7 +271,7 @@ impl<'a> GraphPipeline<'a> {
             let mut graphs = HashMap::new();
             for &r in sizes.iter().filter(|&&r| r <= capacity) {
                 let graph = device.capture(dense, |dev| {
-                    record(dev, graph, r, &owners, &mut common, &mut io)
+                    record(dev, graph, r, &buffers, &mut common, &mut io)
                 })?;
                 graphs.insert(r, graph);
             }
