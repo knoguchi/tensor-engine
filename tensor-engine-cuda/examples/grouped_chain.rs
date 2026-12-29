@@ -7,6 +7,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), tensor_engine_core::TensorError> {
+    use cudarc::driver::DeviceSlice;
     use std::time::Instant;
     use tensor_engine_core::{BufferView, DType, Q8Block, TensorBatch, TensorDescriptor};
     use tensor_engine_cuda::Device;
@@ -72,7 +73,11 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         }
         max_error
     };
-    let check_cache = mode.as_deref() == Some("--check-cache");
+    let shared = matches!(
+        mode.as_deref(),
+        Some("--shared-cache" | "--check-shared" | "--shared-refresh")
+    );
+    let check_cache = matches!(mode.as_deref(), Some("--check-cache" | "--check-shared"));
     // Upload identical host inputs on every visit in both capacity controls.
     let refresh = match mode.as_deref() {
         Some("--refresh-one") => Some(1),
@@ -80,13 +85,18 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         _ => None,
     };
     let reuse_warmup = check_cache || mode.as_deref() == Some("--reuse-cache");
-    if reuse_warmup || refresh.is_some() || mode.as_deref() == Some("--cache") {
+    if shared || reuse_warmup || refresh.is_some() || mode.as_deref() == Some("--cache") {
         let budget = std::env::args()
             .nth(2)
             .map(|s| s.parse::<usize>().expect("cache budget in bytes"));
         if !check_cache {
             println!("rows,stages,iteration,prepare_ns,elapsed_ns,cache_bytes");
-            eprintln!("stages,reserve_ns,scratch_bytes");
+            let column = if shared {
+                "planned_bytes"
+            } else {
+                "scratch_bytes"
+            };
+            eprintln!("stages,reserve_ns,{column}");
         }
         for depth in [2, 4, 8] {
             let plan: Vec<_> = [(&up, 0), (&down, 0)]
@@ -116,29 +126,48 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 .zip(&lengths)
                 .map(|(rows, ids)| (rows * k, ids.as_slice()))
                 .collect();
+            let refresh_shared = mode.as_deref() == Some("--shared-refresh");
+            let resident = shared.then(|| inputs(4096));
             let start = Instant::now();
+            enum Cache<'a> {
+                Private(tensor_engine_cuda::GroupedGraphCache<'a>),
+                Shared(tensor_engine_cuda::SharedGroupedGraphCache<'a>),
+            }
             let capacity = refresh.unwrap_or(5);
-            let mut cache = if let Some(bytes) = budget {
-                tensor_engine_cuda::GroupedGraphCache::with_budget(
+            let (mut cache, bytes) = if let Some((x, ids)) = &resident {
+                let mut cache = tensor_engine_cuda::SharedGroupedGraphCache::new(
                     &mut device,
                     &plan,
-                    capacity,
                     &shapes,
-                    bytes,
-                )?
+                    budget.expect("shared cache budget"),
+                )?;
+                if !refresh_shared {
+                    cache.upload(x, &[ids])?;
+                }
+                let bytes = cache.bytes();
+                (Cache::Shared(cache), bytes)
             } else {
-                tensor_engine_cuda::GroupedGraphCache::with_shapes(
-                    &mut device,
-                    &plan,
-                    capacity,
-                    &shapes,
-                )?
+                let cache = if let Some(bytes) = budget {
+                    tensor_engine_cuda::GroupedGraphCache::with_budget(
+                        &mut device,
+                        &plan,
+                        capacity,
+                        &shapes,
+                        bytes,
+                    )?
+                } else {
+                    tensor_engine_cuda::GroupedGraphCache::with_shapes(
+                        &mut device,
+                        &plan,
+                        capacity,
+                        &shapes,
+                    )?
+                };
+                let bytes = cache.bytes();
+                (Cache::Private(cache), bytes)
             };
-            // Include reservation in the first preparation sample. CUDA
-            // allocations are stream ordered, so the first upload also
-            // accounts for outstanding work. Do not time input generation.
             let mut reserve_ns = start.elapsed().as_nanos();
-            eprintln!("{depth},{reserve_ns},{}", cache.bytes());
+            eprintln!("{depth},{reserve_ns},{bytes}");
             // The same cold cycle seeds both workloads. Then revisit
             // the 512-row shape four times per cycle in the skewed run.
             let skew = std::env::args().nth(3).as_deref() == Some("--skew");
@@ -149,43 +178,67 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                     &counts
                 };
                 for &rows in visits {
-                    let mut prepare = 0;
-                    if iteration == 0 || refresh.is_some() {
-                        let (x, ids) = inputs(rows);
-                        let start = Instant::now();
-                        let hit = cache.prepare(&x, &[&ids])?;
-                        if budget.is_none() {
-                            assert_eq!(hit, iteration != 0 && refresh == Some(5));
+                    let (prepare, elapsed, output, held) = match &mut cache {
+                        Cache::Shared(cache) => {
+                            let (x, ids) = resident.as_ref().unwrap();
+                            let start = Instant::now();
+                            if refresh_shared {
+                                cache.upload(&x[..rows * k], &[&ids[..rows * selections]])?;
+                            }
+                            let (hit, result) = cache.run(rows * k, &[rows * selections])?;
+                            assert_eq!(hit, iteration != 0);
+                            let output = result.stream().clone_dtoh(&result).unwrap();
+                            cache.finish()?;
+                            let elapsed = start.elapsed().as_nanos();
+                            (
+                                std::mem::take(&mut reserve_ns),
+                                elapsed,
+                                output,
+                                cache.bytes(),
+                            )
                         }
-                        prepare = start.elapsed().as_nanos() + std::mem::take(&mut reserve_ns);
-                    }
-                    let mut start = Instant::now();
-                    let mut graph = match cache.get(rows * k, &[rows * selections]) {
-                        Some(graph) => graph,
-                        None => {
-                            let lookup = start.elapsed().as_nanos();
-                            assert!(budget.is_some() && prepare == 0);
-                            let (x, ids) = inputs(rows);
-                            start = Instant::now();
-                            assert!(!cache.prepare(&x, &[&ids])?);
-                            prepare = lookup + start.elapsed().as_nanos();
-                            start = Instant::now();
-                            cache
-                                .get(rows * k, &[rows * selections])
-                                .expect("prepared shape")
+                        Cache::Private(cache) => {
+                            let mut prepare = 0;
+                            if iteration == 0 || refresh.is_some() {
+                                let (x, ids) = inputs(rows);
+                                let start = Instant::now();
+                                let hit = cache.prepare(&x, &[&ids])?;
+                                if budget.is_none() {
+                                    assert_eq!(hit, iteration != 0 && refresh == Some(5));
+                                }
+                                prepare =
+                                    start.elapsed().as_nanos() + std::mem::take(&mut reserve_ns);
+                            }
+                            let mut start = Instant::now();
+                            let mut graph = match cache.get(rows * k, &[rows * selections]) {
+                                Some(graph) => graph,
+                                None => {
+                                    let lookup = start.elapsed().as_nanos();
+                                    assert!(budget.is_some() && prepare == 0);
+                                    let (x, ids) = inputs(rows);
+                                    start = Instant::now();
+                                    assert!(!cache.prepare(&x, &[&ids])?);
+                                    prepare = lookup + start.elapsed().as_nanos();
+                                    start = Instant::now();
+                                    cache
+                                        .get(rows * k, &[rows * selections])
+                                        .expect("prepared shape")
+                                }
+                            };
+                            let result = if reuse_warmup {
+                                graph.launch_or_reuse()?
+                            } else {
+                                graph.launch()?
+                            }
+                            .values();
+                            let output = result.stream().clone_dtoh(result).unwrap();
+                            graph.finish()?;
+                            let elapsed = start.elapsed().as_nanos();
+                            drop(graph);
+                            (prepare, elapsed, output, cache.bytes())
                         }
                     };
-                    let result = if reuse_warmup {
-                        graph.launch_or_reuse()?
-                    } else {
-                        graph.launch()?
-                    }
-                    .values();
-                    let output = result.stream().clone_dtoh(result).unwrap();
-                    graph.finish()?;
-                    let elapsed = start.elapsed().as_nanos();
-                    drop(graph);
-                    assert!(budget.is_none_or(|limit| cache.bytes() <= limit));
+                    assert!(budget.is_none_or(|limit| held <= limit));
                     assert_eq!(output.len(), rows * k);
                     assert!(
                         output.iter().all(|v| v.is_finite()) && output.iter().any(|&v| v != 0.)
@@ -197,10 +250,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         );
                         continue;
                     }
-                    println!(
-                        "{rows},{depth},{iteration},{prepare},{elapsed},{}",
-                        cache.bytes()
-                    );
+                    println!("{rows},{depth},{iteration},{prepare},{elapsed},{held}");
                 }
             }
         }

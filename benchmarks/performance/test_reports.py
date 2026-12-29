@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_shared_io import MINIMUM, compare as shared_io_report
 from grouped_warmup import compare as warmup_report
 from grouped_eviction import compare as eviction_report
 from grouped_budget import BUDGETS, report as budget_report
@@ -82,6 +83,17 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_shared_io(self):
+        root = Path(__file__).parent / "history" / "grouped-pr74"
+        cases = list(shared_io_report(root))
+        self.assertEqual(len(cases), 12)
+        for _, budget, total, old, new, refresh in cases:
+            self.assertEqual(old is None, budget == MINIMUM)
+            self.assertEqual(new[1:4], (15, 0, total))
+            self.assertEqual(new[-1], MINIMUM)
+            self.assertEqual(new[7] * 2**20, MINIMUM)
+            self.assertTrue(all(t > 0 for t in refresh))
 
     def test_grouped_warmup(self):
         root = Path(__file__).parent / "history" / "grouped-pr73"

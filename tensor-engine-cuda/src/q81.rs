@@ -111,7 +111,7 @@ impl Device {
         k: u32,
         spare: Option<CudaSlice<u8>>,
     ) -> Result<CudaSlice<u8>, TensorError> {
-        debug_assert_eq!(x.len(), count as usize);
+        debug_assert!(x.len() >= count as usize);
         let len = count as usize / 32 * 36;
         let mut packed = match spare.filter(|x| x.len() >= len) {
             Some(buffer) => buffer,

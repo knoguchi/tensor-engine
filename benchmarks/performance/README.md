@@ -1231,6 +1231,100 @@ commands. Keep `--check-cache` for validation against the host sum of
 individual GPU outputs. Finish with
 `python3 -B benchmarks/performance/grouped_warmup.py "$root" --traces "$root"`.
 
+## Shared grouped graph I/O
+
+The [#74 sweep](history/grouped-pr74/metadata.json) on black reduced
+the five-shape residency threshold from 204,497,920 to 189,174,784
+bytes (14.61 MiB or 7.49%). Shared scratch still costs 164.29 MiB.
+One 8 MiB input, 128 KiB of IDs and one 8 MiB sum replace 30.74 MiB
+of private I/O. A [one-byte shortfall](history/grouped-pr74/below.log)
+rejects this fixed plan before allocation. The [#73 baseline](history/grouped-pr73/metadata.json)
+has no sample at the new minimum.
+
+At 181 MiB the uniform two-, four- and eight-stage cycles fell by
+28.1%, 18.4% and 11.6%. At 190 MiB the savings were 13.2%, 10.3%
+and 6.5%. At the old threshold all graphs already fit and those
+cycles increased by 1.2%, 1.2% and 0.5%. Each configuration has one
+timing run. Small differences can include run variation.
+
+The [shared cache](../../tensor-engine-cuda/README.md#share-grouped-graph-input-and-output-buffers)
+reads prefixes of a single upload. This works here because the generator
+starts with the same values and IDs at every size. For independent data,
+the refresh control uploads the active input and IDs on every visit
+using the same fixture values. At 190 MiB the uniform eight-stage time
+increased from 9.603 to 10.602 ms with uploads, above #73's 10.273 ms.
+Use the private cache when independent inputs must stay on the GPU.
+
+Hits count warm graph lookups across all depths. Graph counts include
+cold and warm instantiations in separate Nsight runs. Times are median
+milliseconds per warm cycle over five cycles, including final download
+and synchronization. Uniform visits 128, 512, 1024, 2048 and 4096 rows
+once. Skew visits 512 rows four times per cycle as in #73. The refresh
+column includes transfers. Other #74 timings reuse resident prefixes.
+Cache, live allocations including weights and status, and CUDA pool
+reservation are peak values for resident runs. Driver metadata is excluded.
+
+| Sequence | Budget B | PR | Hits | Graphs cold / warm | 2 ms | 4 ms | 8 ms | 8 refresh ms | Cache MiB | Live MiB | Pool MiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 189174784 | #74 | 75/75 | 15 / 0 | 3.523 | 5.600 | 9.661 | 10.700 | 180.41 | 214.41 | 224 |
+| uniform | 189792256 | #73 | 15/75 | 36 / 60 | 4.898 | 6.839 | 10.905 | — | 180.92 | 214.92 | 320 |
+| uniform | 189792256 | #74 | 75/75 | 15 / 0 | 3.523 | 5.581 | 9.640 | 10.659 | 180.41 | 214.41 | 224 |
+| uniform | 199229440 | #73 | 30/75 | 39 / 45 | 4.080 | 6.157 | 10.273 | — | 188.98 | 222.98 | 320 |
+| uniform | 199229440 | #74 | 75/75 | 15 / 0 | 3.542 | 5.526 | 9.603 | 10.602 | 180.41 | 214.41 | 224 |
+| uniform | 204497919 | #73 | 45/75 | 42 / 30 | 3.695 | 5.718 | 9.807 | — | 194.52 | 228.52 | 320 |
+| uniform | 204497919 | #74 | 75/75 | 15 / 0 | 3.491 | 5.535 | 9.611 | 10.783 | 180.41 | 214.41 | 224 |
+| uniform | 204497920 | #73 | 75/75 | 15 / 0 | 3.484 | 5.509 | 9.620 | — | 195.02 | 229.02 | 256 |
+| uniform | 204497920 | #74 | 75/75 | 15 / 0 | 3.524 | 5.577 | 9.673 | 10.420 | 180.41 | 214.41 | 224 |
+| uniform | 268435456 | #73 | 75/75 | 15 / 0 | 3.498 | 5.551 | 9.673 | — | 195.02 | 229.02 | 256 |
+| uniform | 268435456 | #74 | 75/75 | 15 / 0 | 3.513 | 5.520 | 9.650 | 10.345 | 180.41 | 214.41 | 224 |
+| skew | 189174784 | #74 | 120/120 | 15 / 0 | 4.472 | 7.001 | 12.045 | 12.941 | 180.41 | 214.41 | 224 |
+| skew | 189792256 | #73 | 57/120 | 36 / 63 | 5.717 | 8.255 | 13.387 | — | 180.92 | 214.92 | 320 |
+| skew | 189792256 | #74 | 120/120 | 15 / 0 | 4.476 | 6.991 | 12.035 | 13.395 | 180.41 | 214.41 | 224 |
+| skew | 199229440 | #73 | 72/120 | 39 / 48 | 5.241 | 7.731 | 12.683 | — | 188.98 | 222.98 | 320 |
+| skew | 199229440 | #74 | 120/120 | 15 / 0 | 4.557 | 7.048 | 12.140 | 12.981 | 180.41 | 214.41 | 224 |
+| skew | 204497919 | #73 | 90/120 | 42 / 30 | 4.684 | 7.236 | 11.970 | — | 194.52 | 228.52 | 320 |
+| skew | 204497919 | #74 | 120/120 | 15 / 0 | 4.461 | 7.039 | 11.997 | 13.351 | 180.41 | 214.41 | 224 |
+| skew | 204497920 | #73 | 120/120 | 15 / 0 | 4.453 | 7.002 | 12.031 | — | 195.02 | 229.02 | 256 |
+| skew | 204497920 | #74 | 120/120 | 15 / 0 | 4.443 | 7.054 | 12.055 | 12.963 | 180.41 | 214.41 | 224 |
+| skew | 268435456 | #73 | 120/120 | 15 / 0 | 4.466 | 7.018 | 12.055 | — | 195.02 | 229.02 | 256 |
+| skew | 268435456 | #74 | 120/120 | 15 / 0 | 4.443 | 6.964 | 11.976 | 13.008 | 180.41 | 214.41 | 224 |
+
+Median uniform eight-stage visit time at 181 MiB, including any misses,
+was as follows.
+
+| Rows | #73 ms | #74 ms |
+| ---: | ---: | ---: |
+| 128 | 0.289 | 0.295 |
+| 512 | 0.942 | 0.819 |
+| 1024 | 1.390 | 1.202 |
+| 2048 | 2.741 | 2.403 |
+| 4096 | 5.551 | 4.923 |
+
+Run `python3 -B benchmarks/performance/grouped_shared_io.py` to read the
+saved comparison. Each directory also includes per-visit refresh times
+for all depths. For fresh samples use Bash on Linux with CUDA and Nsight
+Systems.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+root=$(mktemp -d)
+for mode in uniform skew; do
+  args=()
+  if [ "$mode" = skew ]; then args=(--skew); fi
+  for n in 189174784 189792256 199229440 204497919 204497920 268435456; do
+    d="$root/$mode/$n"
+    mkdir -p "$d"
+    "$p" --check-shared "$n" "${args[@]}" > "$d/verify.log" 2>&1
+    "$p" --shared-cache "$n" "${args[@]}" > "$d/cache.csv" 2> "$d/reserve.csv"
+    "$p" --shared-refresh "$n" "${args[@]}" > "$d/refresh.csv" 2> "$d/refresh-reserve.csv"
+    nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+      --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --shared-cache "$n" "${args[@]}"
+  done
+done
+python3 -B benchmarks/performance/grouped_shared_io.py "$root" --traces "$root"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

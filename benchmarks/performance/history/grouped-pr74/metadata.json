@@ -1,0 +1,44 @@
+{
+  "revision": "85aa03fd9f2c307291d603b917193b6f087bf368",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr74/shared-io.tar.gz",
+  "sha256": "e7ca3531e89e64a27a1e2a52fc0e32aeb2057c13c07e221147a43b9fffba3043",
+  "baseline": [
+    "grouped-pr73"
+  ],
+  "setup": "Plan five shapes together. Charge reservation and optional resident upload to first visit. One cold and five timed cycles. Profile resident prefixes separately.",
+  "budget_bytes": [
+    189174784,
+    189792256,
+    199229440,
+    204497919,
+    204497920,
+    268435456
+  ],
+  "uniform": [
+    128,
+    512,
+    1024,
+    2048,
+    4096
+  ],
+  "skew": [
+    128,
+    512,
+    1024,
+    512,
+    2048,
+    512,
+    4096,
+    512
+  ],
+  "mode": [
+    "--shared-cache",
+    "--shared-refresh"
+  ]
+}

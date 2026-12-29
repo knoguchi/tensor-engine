@@ -74,6 +74,13 @@ impl GraphBuffer {
         &mut self.words
     }
 
+    // Only private cache allocations use shorter logical lengths. Never
+    // expose them as GraphBuffers, since values() sees the full allocation.
+    pub(super) fn set_active_words(&mut self, words: usize) {
+        assert!(words <= self.words.len());
+        self.bytes = words * 4;
+    }
+
     /// Without the padding of the last word.
     pub(crate) fn byte_len(&self) -> usize {
         self.bytes

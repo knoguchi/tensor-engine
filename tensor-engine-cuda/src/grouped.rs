@@ -417,8 +417,9 @@ impl Device {
                 _ => false,
             };
         let output_count = previous.1 / selections * previous.0;
-        // GraphBuffer exposes its entire allocation. Only scratch may be oversized.
-        output = output.filter(|x| x.values().len() == output_count as usize);
+        // Only the shared I/O cache sets a shorter logical output length.
+        // Ordinary borrowed outputs still require an exact allocation.
+        output = output.filter(|x| x.byte_len() == output_count as usize * 4);
         let spare = workspace.as_mut().and_then(|w| w.packed.take());
         let mut data = self.pack_q81_device(x.values(), count, first.k, spare)?;
         let spare = workspace.as_mut().and_then(|w| w.routes.take());
@@ -744,7 +745,7 @@ impl Device {
         } else {
             // A fused sum accumulates into the destination with atomic adds.
             self.grouped_stream()
-                .memset_zeros(out.values_mut())
+                .memset_zeros(&mut out.values_mut().slice_mut(..len))
                 .map_err(|e| driver_error("clear grouped sums", &e))?;
             &self.grouped.products(pairs).sum
         };
