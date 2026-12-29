@@ -15,6 +15,7 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(group(name, 16, 16, None), "attention")
         for name in ("router_partial", "router_select"):
             self.assertEqual(group(name, 32, 1, None), "router")
+        self.assertEqual(group("q81_grouped", 8, 160, None), "expert")
         self.assertEqual(group("q81_expert_pair", 32, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 8, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 16, 1, None), "dense")

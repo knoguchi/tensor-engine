@@ -25,7 +25,7 @@ def group(name, x, y, following, long_prefill=False):
         return "expert" if x in expert_grids else "dense"
     if name == "mul_mat_vec_q":
         return "expert" if y == 8 else "dense"
-    if name in ("q81_expert_glu", "q81_expert_down",
+    if name in ("q81_expert_glu", "q81_expert_down", "q81_grouped",
                 "q81_expert_pair", "q81_gate_up", "q81_selected", "swiglu_q81", "mm_ids_helper", "q81_routes"):
         return "expert"
     if name in ("q81_vector", "q81_qkv", "mul_mat_q_stream_k_fixup"):

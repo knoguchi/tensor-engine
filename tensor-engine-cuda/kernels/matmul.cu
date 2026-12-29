@@ -693,3 +693,4 @@ extern "C" __global__ void expression_long_sum(Expression e)
 #include <cuda_fp16.h>
 #include "q81_pack.cuh"
 #include "dense_mmq.cuh"
+#include "grouped.cu"

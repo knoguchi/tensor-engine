@@ -23,6 +23,8 @@
 
 mod expression;
 mod graph;
+mod grouped;
+pub use grouped::{GroupLayout, GroupedQ81, Q81Bank};
 mod product;
 mod q81;
 pub use q81::Q81Gemm;
@@ -76,6 +78,7 @@ pub struct Device {
     kernel_i8_mma: CudaFunction,
     kernel_q8: CudaFunction,
     q81: Q81Gemm,
+    grouped: GroupedQ81,
     strided: strided::Functions,
     expression: expression::Functions,
     /// Set to 1 by a kernel that finds an index out of range.
@@ -395,6 +398,8 @@ impl Device {
             kernel_i8_mma: function("matmul_i8_mma")?,
             kernel_q8: function("matmul_q8")?,
             q81: Q81Gemm::load(function)?,
+            grouped: GroupedQ81::load(&context, &module)
+                .map_err(|e| driver_error("load grouped GEMM", &e))?,
         })
     }
 

@@ -17,7 +17,7 @@ def steps(path):
             sample["outside"] = sample["wall"] - sample["busy"]
             sample[row["group"]] += int(row["kernel_ns"])
             if row["group"] == "expert" and row["kernel"] in (
-                    "q81_expert_pair", "q81_matrix", "q81_expert_glu", "q81_expert_down", "mul_mat_q"):
+                    "q81_expert_pair", "q81_matrix", "q81_expert_glu", "q81_expert_down", "q81_grouped", "mul_mat_q"):
                 sample["gemm"] += int(row["kernel_ns"])
             sample["calls"] += int(row["calls"])
     return dict(result)

@@ -3,6 +3,7 @@ use super::*;
 use crate::weights::Model;
 use std::io::Read;
 use tensor_engine_core::ErrorCode;
+use tensor_engine_cuda::{GroupLayout, GroupedQ81};
 
 const EXPERT_SM80: &str = include_str!(concat!(env!("OUT_DIR"), "/expert_sm80.ptx"));
 
@@ -19,27 +20,10 @@ pub(super) struct ActivationKernels {
     pub pack: CudaFunction,
     pub rms: CudaFunction,
     pub dense: tensor_engine_cuda::Q81Gemm,
-    pub experts: ExpertProducts,
-    pub pipelined: Option<ExpertProducts>,
-    pub qkv: CudaFunction,
-    pub routes: CudaFunction,
-}
-
-pub(super) struct ExpertProducts {
+    pub grouped: GroupedQ81,
     pub glu: CudaFunction,
-    pub down: CudaFunction,
-}
-
-impl ActivationKernels {
-    pub(super) fn expert_products(&self, routes: u32) -> &ExpertProducts {
-        // Small batches cannot amortize the initial async copy and barrier.
-        if routes > 4096
-            && let Some(products) = &self.pipelined
-        {
-            return products;
-        }
-        &self.experts
-    }
+    pub pipelined_glu: Option<CudaFunction>,
+    pub qkv: CudaFunction,
 }
 
 pub(super) struct Q8Ops {
@@ -172,16 +156,13 @@ impl GraniteQ8 {
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
             quantize: if q81 {
-                // Keep dense, decode and routing on the existing PTX.
-                let pipelined = if stream.context().compute_capability().map_err(error)?.0 >= 8 {
+                let pipelined_glu = if stream.context().compute_capability().map_err(error)?.0 >= 8
+                {
                     let experts = stream
                         .context()
                         .load_module(cudarc::nvrtc::Ptx::from_src(EXPERT_SM80))
                         .map_err(error)?;
-                    Some(ExpertProducts {
-                        glu: experts.load_function("q81_expert_glu").map_err(error)?,
-                        down: experts.load_function("q81_expert_down").map_err(error)?,
-                    })
+                    Some(experts.load_function("q81_expert_glu").map_err(error)?)
                 } else {
                     None
                 };
@@ -189,13 +170,10 @@ impl GraniteQ8 {
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
                     dense: device.q81_gemm().clone(),
-                    experts: ExpertProducts {
-                        glu: kernel("q81_expert_glu")?,
-                        down: kernel("q81_expert_down")?,
-                    },
-                    pipelined,
+                    grouped: device.grouped_q81().clone(),
+                    glu: kernel("q81_expert_glu")?,
+                    pipelined_glu,
                     qkv: kernel("q81_qkv")?,
-                    routes: kernel("q81_routes")?,
                 })
             } else {
                 None
@@ -224,21 +202,6 @@ impl GraniteQ8 {
             bytes: self.bytes,
         })
     }
-}
-
-// 64 routed rows and 128 columns per block. Gate and up each
-// contribute 64 columns. Down masks the last warp column if needed.
-pub(super) fn expert_tiles(cols: u32, experts: u32, chunks: u32) -> LaunchConfig {
-    LaunchConfig {
-        grid_dim: (cols.div_ceil(128), 128 + experts, chunks),
-        block_dim: (32, 8, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
-// Match Q81Tile in expert_mmq.cuh, including the extra seam per expert.
-fn route_words(pairs: usize, experts: usize) -> usize {
-    pairs + pairs.div_ceil(8192) * (128 + experts) * 66
 }
 
 impl Q8Session<'_> {
@@ -285,10 +248,12 @@ impl Q8Session<'_> {
             return Err(exhausted());
         }
         let id_words = if t > 1 && self.ops.quantize.is_some() {
-            route_words(
-                t * used,
-                self.ops.dims.iter().map(|d| d.0 as usize).max().unwrap(),
+            GroupLayout::new(
+                (t * used) as u32,
+                self.ops.dims.iter().map(|d| d.0).max().unwrap(),
             )
+            .ok_or_else(exhausted)?
+            .words()
         } else {
             t * used
         };
@@ -404,26 +369,19 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         (16386, 192, 64),
     ] {
         let experts = 3usize;
-        let chunks = pairs.div_ceil(8192) as u32;
+        let layout = GroupLayout::new(pairs as u32, experts as u32).unwrap();
         let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
         let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
         // Poison tail slots to catch stale descriptors after a partial chunk.
-        words.resize(route_words(pairs, experts), u32::MAX);
+        words.resize(layout.words(), u32::MAX);
         let mut routes = stream.clone_htod(&words).unwrap();
-        let prepare = module.load_function("q81_routes").unwrap();
+        let prepare = device.grouped_q81().routes();
         let len = pairs as u32;
-        let mut prepare_call = stream.launch_builder(&prepare);
+        let mut prepare_call = stream.launch_builder(prepare);
         prepare_call.arg(&mut routes).arg(&len);
         // SAFETY: one block per expert per 8192-route chunk, including
         // descriptor storage for inactive experts and a partial last chunk.
-        unsafe {
-            prepare_call.launch(LaunchConfig {
-                grid_dim: (1, experts as u32, chunks),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .unwrap();
+        unsafe { prepare_call.launch(layout.prepare()) }.unwrap();
         let size = experts * n * k;
         let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
         for i in 0..size / 32 {
@@ -431,13 +389,11 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         }
         let bank = stream.clone_htod(&packed).unwrap();
         for &(integer, ref experts_module) in &products {
-            let product = experts_module
-                .load_function(if integer {
-                    "q81_expert_down"
-                } else {
-                    "q8_matrix"
-                })
-                .unwrap();
+            let product = if integer {
+                device.grouped_q81().product(len).clone()
+            } else {
+                experts_module.load_function("q8_matrix").unwrap()
+            };
             for divisor in [1usize, 2] {
                 let data: Vec<_> = (0..pairs / divisor * k)
                     .map(|i| {
@@ -485,7 +441,7 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
                 // Both divisors divide pairs and all IDs are within the packed bank.
                 unsafe {
                     call.launch(if integer {
-                        expert_tiles(n as u32, experts as u32, chunks)
+                        layout.tiles(n as u32)
                     } else {
                         LaunchConfig {
                             grid_dim: (
@@ -518,8 +474,7 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
                         call.arg(arg);
                     }
                     // SAFETY: every tile packs 64 columns of complete Q8_1 blocks.
-                    unsafe { call.launch(expert_tiles(2 * n as u32, experts as u32, chunks)) }
-                        .unwrap();
+                    unsafe { call.launch(layout.tiles(2 * n as u32)) }.unwrap();
                     let opposite: Vec<_> = stream
                         .clone_dtoh(&out)
                         .unwrap()

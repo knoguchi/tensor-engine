@@ -94,6 +94,24 @@ impl Device {
         Ok(result)
     }
 
+    pub(super) fn pack_q81(
+        &self,
+        values: &[f32],
+        count: u32,
+        k: u32,
+    ) -> Result<CudaSlice<u8>, TensorError> {
+        let x = self.upload_values(values)?;
+        // SAFETY: one warp initializes all 36 bytes per group before GEMM.
+        let mut packed = unsafe { self.stream.alloc::<u8>(count as usize / 32 * 36) }
+            .map_err(|e| driver_error("allocate Q8_1 rows", &e))?;
+        let mut pack = self.stream.launch_builder(&self.q81.pack);
+        pack.arg(&x).arg(&mut packed).arg(&count).arg(&k);
+        // SAFETY: K is a multiple of 32 and the count covers whole warps.
+        unsafe { pack.launch(LaunchConfig::for_num_elems(count)) }
+            .map_err(|e| driver_error("quantize Q8_1", &e))?;
+        Ok(packed)
+    }
+
     pub(super) fn run_q81(
         &self,
         values: &[f32],
@@ -111,18 +129,10 @@ impl Device {
         let (m, k, n) = (dims.stored_rows, dims.n, dims.m);
         let (kernel, grid) = self.q81.select(m, k, n).ok_or_else(overflow)?;
         let count = m.checked_mul(k).ok_or_else(overflow)?;
-        let x = self.upload_values(values)?;
-        // SAFETY: one warp initializes all 36 bytes per group before GEMM.
-        let mut packed = unsafe { self.stream.alloc::<u8>(count as usize / 32 * 36) }
-            .map_err(|e| driver_error("allocate Q8_1 rows", &e))?;
+        let packed = self.pack_q81(values, count, k)?;
         // SAFETY: the selected product writes all M × N values.
         let mut out = unsafe { self.stream.alloc::<f32>(m as usize * n as usize) }
             .map_err(|e| driver_error("allocate Q8_1 output", &e))?;
-        let mut pack = self.stream.launch_builder(&self.q81.pack);
-        pack.arg(&x).arg(&mut packed).arg(&count).arg(&k);
-        // SAFETY: K is a multiple of 32 and the count covers whole warps.
-        unsafe { pack.launch(LaunchConfig::for_num_elems(count)) }
-            .map_err(|e| driver_error("quantize Q8_1", &e))?;
         let mut product = self.stream.launch_builder(kernel);
         product
             .arg(&packed)

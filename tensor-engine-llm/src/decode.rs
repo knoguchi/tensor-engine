@@ -546,14 +546,19 @@ impl<D: Backend> Decoder<'_, D> {
                 let ops = q8.expect("multi-row Q8");
                 let routes = rows * used;
                 if let Some(q) = quantized {
-                    let chunks = routes.div_ceil(8192);
-                    let products = q.expert_products(routes);
-                    launch!(q.routes, tile(1, experts, chunks), &mut *ids, &routes);
+                    let layout = tensor_engine_cuda::GroupLayout::new(routes, experts)
+                        .expect("validated Q8 route table");
+                    let glu = if q.grouped.uses_pipeline(routes) {
+                        q.pipelined_glu.as_ref().expect("SM80 fused module")
+                    } else {
+                        &q.glu
+                    };
+                    launch!(*q.grouped.routes(), layout.prepare(), &mut *ids, &routes);
                     // The normalized input still occupies packed[0]. Write
                     // Q8_1 GLU blocks into hidden until Down consumes them.
                     launch!(
-                        products.glu,
-                        q8::expert_tiles(h * 2, experts, chunks),
+                        *glu,
+                        layout.tiles(h * 2),
                         ffn,
                         w("ffn_gate_exps"),
                         w("ffn_up_exps"),
@@ -565,8 +570,8 @@ impl<D: Backend> Decoder<'_, D> {
                         &h
                     );
                     launch!(
-                        products.down,
-                        q8::expert_tiles(e, experts, chunks),
+                        *q.grouped.product(routes),
+                        layout.tiles(e),
                         &*hidden,
                         w("ffn_down_exps"),
                         &*ids,
