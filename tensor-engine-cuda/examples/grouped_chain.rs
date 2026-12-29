@@ -80,6 +80,9 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         _ => None,
     };
     if check_cache || refresh.is_some() || mode.as_deref() == Some("--cache") {
+        let budget = std::env::args()
+            .nth(2)
+            .map(|s| s.parse::<usize>().expect("cache budget in bytes"));
         if !check_cache {
             println!("rows,stages,iteration,prepare_ns,elapsed_ns,cache_bytes");
             eprintln!("stages,reserve_ns,scratch_bytes");
@@ -113,12 +116,23 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 .map(|(rows, ids)| (rows * k, ids.as_slice()))
                 .collect();
             let start = Instant::now();
-            let mut cache = tensor_engine_cuda::GroupedGraphCache::with_shapes(
-                &mut device,
-                &plan,
-                refresh.unwrap_or(5),
-                &shapes,
-            )?;
+            let capacity = refresh.unwrap_or(5);
+            let mut cache = if let Some(bytes) = budget {
+                tensor_engine_cuda::GroupedGraphCache::with_budget(
+                    &mut device,
+                    &plan,
+                    capacity,
+                    &shapes,
+                    bytes,
+                )?
+            } else {
+                tensor_engine_cuda::GroupedGraphCache::with_shapes(
+                    &mut device,
+                    &plan,
+                    capacity,
+                    &shapes,
+                )?
+            };
             // Include reservation in the first preparation sample. CUDA
             // allocations are stream ordered, so the first upload also
             // accounts for outstanding work. Do not time input generation.
@@ -126,26 +140,38 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             eprintln!("{depth},{reserve_ns},{}", cache.bytes());
             for iteration in 0..=if check_cache { 1 } else { 5 } {
                 for rows in counts {
-                    let prepare = if iteration == 0 || refresh.is_some() {
+                    let mut prepare = 0;
+                    if iteration == 0 || refresh.is_some() {
                         let (x, ids) = inputs(rows);
                         let start = Instant::now();
-                        assert_eq!(
-                            cache.prepare(&x, &[&ids])?,
-                            iteration != 0 && refresh == Some(5)
-                        );
-                        start.elapsed().as_nanos() + std::mem::take(&mut reserve_ns)
-                    } else {
-                        0
+                        let hit = cache.prepare(&x, &[&ids])?;
+                        if budget.is_none() {
+                            assert_eq!(hit, iteration != 0 && refresh == Some(5));
+                        }
+                        prepare = start.elapsed().as_nanos() + std::mem::take(&mut reserve_ns);
+                    }
+                    let mut start = Instant::now();
+                    let mut graph = match cache.get(rows * k, &[rows * selections]) {
+                        Some(graph) => graph,
+                        None => {
+                            let lookup = start.elapsed().as_nanos();
+                            assert!(budget.is_some() && prepare == 0);
+                            let (x, ids) = inputs(rows);
+                            start = Instant::now();
+                            assert!(!cache.prepare(&x, &[&ids])?);
+                            prepare = lookup + start.elapsed().as_nanos();
+                            start = Instant::now();
+                            cache
+                                .get(rows * k, &[rows * selections])
+                                .expect("prepared shape")
+                        }
                     };
-                    let start = Instant::now();
-                    let mut graph = cache
-                        .get(rows * k, &[rows * selections])
-                        .expect("resident shape");
                     let result = graph.launch()?.values();
                     let output = result.stream().clone_dtoh(result).unwrap();
                     graph.finish()?;
                     let elapsed = start.elapsed().as_nanos();
                     drop(graph);
+                    assert!(budget.is_none_or(|limit| cache.bytes() <= limit));
                     assert_eq!(output.len(), rows * k);
                     assert!(
                         output.iter().all(|v| v.is_finite()) && output.iter().any(|&v| v != 0.)

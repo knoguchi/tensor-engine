@@ -1,4 +1,5 @@
 //! Capture a fixed grouped pipeline on its device stream.
+use super::grouped::ScratchSize;
 use super::*;
 use cudarc::driver::{CudaGraph, sys};
 use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
@@ -190,6 +191,12 @@ struct Entry {
 }
 
 impl Entry {
+    fn bytes(&self) -> usize {
+        self.x.byte_len()
+            + self.ids.iter().map(GraphBuffer::byte_len).sum::<usize>()
+            + self.output.byte_len()
+    }
+
     fn matches(&self, elements: usize, lengths: impl Iterator<Item = usize>) -> bool {
         self.x.values().len() == elements && self.ids.iter().map(|id| id.values().len()).eq(lengths)
     }
@@ -215,6 +222,7 @@ pub struct GroupedGraphCache<'a> {
     device: &'a mut Device,
     stages: Vec<(&'a Q81Bank, usize)>,
     capacity: usize,
+    budget: Option<usize>,
 }
 
 impl<'a> GroupedGraphCache<'a> {
@@ -236,6 +244,7 @@ impl<'a> GroupedGraphCache<'a> {
             device,
             stages: stages.to_vec(),
             capacity,
+            budget: None,
         })
     }
 
@@ -251,12 +260,95 @@ impl<'a> GroupedGraphCache<'a> {
         shapes: &[(usize, &[usize])],
     ) -> Result<Self, TensorError> {
         let mut cache = Self::new(device, stages, capacity)?;
-        cache.scratch = cache.device.grouped_scratch(stages, shapes)?;
+        let mut size = ScratchSize::default();
+        for &(elements, lengths) in shapes {
+            size.include(cache.device.grouped_size(stages, elements, lengths)?.0);
+        }
+        cache.scratch = cache.device.grouped_scratch(size)?;
         Ok(cache)
     }
 
+    /// Limit live device storage counted by [Self::bytes]. Reserve scratch
+    /// when it fits alongside the largest distinct planned entries up to
+    /// capacity. Otherwise grow on demand. Under byte pressure evict the
+    /// smallest entry covering the deficit, breaking ties by recency.
+    /// If none suffices, remove the largest first.
+    /// Weights, the device status word and CUDA allocator overhead are separate.
+    pub fn with_budget(
+        device: &'a mut Device,
+        stages: &[(&'a Q81Bank, usize)],
+        capacity: usize,
+        shapes: &[(usize, &[usize])],
+        budget: usize,
+    ) -> Result<Self, TensorError> {
+        let mut cache = Self::new(device, stages, capacity)?;
+        cache.budget = Some(budget);
+        let mut size = ScratchSize::default();
+        let mut distinct = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for &(elements, lengths) in shapes {
+            if distinct.insert((elements, lengths)) {
+                let (scratch, bytes) = cache.device.grouped_size(stages, elements, lengths)?;
+                size.include(scratch);
+                entries.push(bytes);
+            }
+        }
+        entries.sort_unstable_by(|a, b| b.cmp(a));
+        let required = entries
+            .into_iter()
+            .take(capacity)
+            .try_fold(size.bytes(), usize::checked_add);
+        if required.is_some_and(|n| n <= budget) {
+            cache.scratch = cache.device.grouped_scratch(size)?;
+        }
+        Ok(cache)
+    }
+
+    // Reject an oversized shape before any eviction.
+    fn make_room(
+        &mut self,
+        elements: usize,
+        ids: &[&[u32]],
+        budget: usize,
+    ) -> Result<(), TensorError> {
+        let lengths: Vec<_> = ids.iter().map(|id| id.len()).collect();
+        let (size, bytes) = self.device.grouped_size(&self.stages, elements, &lengths)?;
+        let Some(available) = budget.checked_sub(bytes).filter(|&n| n >= size.bytes()) else {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "grouped shape exceeds cache budget",
+            ));
+        };
+        let mut combined = self.scratch.scratch_size();
+        combined.include(size);
+        // Prior high-water marks may leave too little room even after all
+        // entries are evicted. Drop their graphs before dropping scratch.
+        if combined.bytes() > available {
+            self.entries.clear();
+            self.scratch = GroupedWorkspace::default();
+        } else {
+            let limit = available - combined.bytes();
+            let mut retained = self.bytes() - self.scratch.bytes();
+            while retained > limit {
+                // Avoid cycling the full LRU when the working set is only
+                // slightly too large. Prefer preserving large costly graphs.
+                let deficit = retained - limit;
+                let (i, bytes) = self
+                    .entries
+                    .iter()
+                    .map(Entry::bytes)
+                    .enumerate()
+                    .min_by_key(|&(_, bytes)| (bytes < deficit, bytes.abs_diff(deficit)))
+                    .expect("nonzero retained storage");
+                self.entries.remove(i);
+                retained -= bytes;
+            }
+        }
+        Ok(())
+    }
+
     /// Upload the current values. Returns true when the shape was already
-    /// captured. On a miss the oldest entry is evicted before allocating
+    /// captured. On a miss entries are evicted as needed before allocating
     /// replacement storage. Growing shared scratch re-records existing
     /// graphs. A recording failure invalidates the cache. Prepare the
     /// largest shape first when known to avoid intermediate growth.
@@ -282,6 +374,9 @@ impl<'a> GroupedGraphCache<'a> {
                 ErrorCode::IndexOutOfRange,
                 "missing grouped ID buffer",
             ));
+        }
+        if let Some(budget) = self.budget {
+            self.make_room(x.len(), ids, budget)?;
         }
         if self.entries.len() == self.capacity {
             self.entries.pop_front();
@@ -346,15 +441,6 @@ impl<'a> GroupedGraphCache<'a> {
     /// Device bytes retained by all entries, excluding shared banks, the
     /// device status word, pool reservations and driver graph metadata.
     pub fn bytes(&self) -> usize {
-        self.scratch.bytes()
-            + self
-                .entries
-                .iter()
-                .map(|e| {
-                    e.x.byte_len()
-                        + e.ids.iter().map(GraphBuffer::byte_len).sum::<usize>()
-                        + e.output.byte_len()
-                })
-                .sum::<usize>()
+        self.scratch.bytes() + self.entries.iter().map(Entry::bytes).sum::<usize>()
     }
 }
