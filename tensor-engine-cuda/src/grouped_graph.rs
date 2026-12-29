@@ -181,6 +181,29 @@ impl GroupedGraph<'_> {
     }
 }
 
+// Keep only shape metadata after eviction. A bounded window lets a
+// previously hot shape lose priority when the workload changes.
+const WINDOW: usize = 32;
+type Shape = (usize, Vec<usize>);
+
+#[derive(Default)]
+struct History(VecDeque<Rc<Shape>>);
+
+impl History {
+    fn record(&mut self, shape: &Rc<Shape>) {
+        if self.0.len() == WINDOW {
+            self.0.pop_front();
+        }
+        self.0.push_back(shape.clone());
+    }
+
+    fn score(&self, shape: &Shape, warmup_macs: u128) -> u128 {
+        let uses = self.0.iter().filter(|s| s.as_ref() == shape).count();
+        // One prior use gives newly prepared shapes a nonzero score.
+        warmup_macs.saturating_mul(1 + uses as u128)
+    }
+}
+
 // The graph must stay paired with the allocations used during capture.
 // Moving this struct never moves the underlying device addresses.
 struct Entry {
@@ -188,6 +211,8 @@ struct Entry {
     x: GraphBuffer,
     ids: Vec<GraphBuffer>,
     output: GraphBuffer,
+    shape: Rc<Shape>,
+    warmup_macs: u128,
 }
 
 impl Entry {
@@ -213,11 +238,12 @@ impl Entry {
     }
 }
 
-/// A bounded LRU of summed graphs for one device and fixed bank/slot sequence.
+/// A bounded cache of summed graphs for one device and fixed bank/slot sequence.
 /// Entries own independent inputs, ID slots and outputs. All launches are
 /// serialized on the device stream and share scratch until the cache drops.
 pub struct GroupedGraphCache<'a> {
     entries: VecDeque<Entry>,
+    history: History,
     scratch: GroupedWorkspace,
     device: &'a mut Device,
     stages: Vec<(&'a Q81Bank, usize)>,
@@ -240,6 +266,7 @@ impl<'a> GroupedGraphCache<'a> {
         }
         Ok(Self {
             entries: VecDeque::new(),
+            history: History::default(),
             scratch: GroupedWorkspace::default(),
             device,
             stages: stages.to_vec(),
@@ -270,9 +297,9 @@ impl<'a> GroupedGraphCache<'a> {
 
     /// Limit live device storage counted by [Self::bytes]. Reserve scratch
     /// when it fits alongside the largest distinct planned entries up to
-    /// capacity. Otherwise grow on demand. Under byte pressure evict the
-    /// smallest entry covering the deficit, breaking ties by recency.
-    /// If none suffices, remove the largest first.
+    /// capacity. Otherwise grow on demand. Retain entries by estimated
+    /// warmup MACs times one plus recent successful lookups. Prefer newer
+    /// entries on ties and skip candidates that no longer fit.
     /// Weights, the device status word and CUDA allocator overhead are separate.
     pub fn with_budget(
         device: &'a mut Device,
@@ -304,6 +331,42 @@ impl<'a> GroupedGraphCache<'a> {
         Ok(cache)
     }
 
+    // The incoming entry always gets a slot. Greedily retain the highest
+    // expected rebuild work that fits, preserving recency order for ties.
+    // This runs only on a miss that needs space, never on a replay.
+    fn retain_entries(&mut self, mut available: usize) {
+        if self.entries.len() < self.capacity && self.bytes() - self.scratch.bytes() <= available {
+            return;
+        }
+        let mut ranked: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                (
+                    self.history.score(&entry.shape, entry.warmup_macs),
+                    i,
+                    entry.bytes(),
+                )
+            })
+            .collect();
+        ranked.sort_unstable();
+        let mut keep = vec![false; ranked.len()];
+        let mut slots = self.capacity - 1;
+        for (_, i, bytes) in ranked.into_iter().rev() {
+            if slots == 0 {
+                break;
+            }
+            if bytes <= available {
+                available -= bytes;
+                slots -= 1;
+                keep[i] = true;
+            }
+        }
+        let mut keep = keep.into_iter();
+        self.entries.retain(|_| keep.next().unwrap());
+    }
+
     // Reject an oversized shape before any eviction.
     fn make_room(
         &mut self,
@@ -327,22 +390,7 @@ impl<'a> GroupedGraphCache<'a> {
             self.entries.clear();
             self.scratch = GroupedWorkspace::default();
         } else {
-            let limit = available - combined.bytes();
-            let mut retained = self.bytes() - self.scratch.bytes();
-            while retained > limit {
-                // Avoid cycling the full LRU when the working set is only
-                // slightly too large. Prefer preserving large costly graphs.
-                let deficit = retained - limit;
-                let (i, bytes) = self
-                    .entries
-                    .iter()
-                    .map(Entry::bytes)
-                    .enumerate()
-                    .min_by_key(|&(_, bytes)| (bytes < deficit, bytes.abs_diff(deficit)))
-                    .expect("nonzero retained storage");
-                self.entries.remove(i);
-                retained -= bytes;
-            }
+            self.retain_entries(available - combined.bytes());
         }
         Ok(())
     }
@@ -377,9 +425,8 @@ impl<'a> GroupedGraphCache<'a> {
         }
         if let Some(budget) = self.budget {
             self.make_room(x.len(), ids, budget)?;
-        }
-        if self.entries.len() == self.capacity {
-            self.entries.pop_front();
+        } else if self.entries.len() == self.capacity {
+            self.retain_entries(usize::MAX);
         }
         let mut x = Runtime::upload(self.device, BufferView::from_slice(x))?;
         let mut ids = ids
@@ -415,7 +462,18 @@ impl<'a> GroupedGraphCache<'a> {
                 entries.push_back(entry);
             }
         }
+        let shape = Rc::new((
+            x.values().len(),
+            ids.iter().map(|id| id.values().len()).collect::<Vec<_>>(),
+        ));
+        let warmup_macs = self
+            .stages
+            .iter()
+            .map(|(bank, slot)| bank.warmup_macs(shape.1[*slot]))
+            .sum();
         entries.push_back(Entry {
+            shape,
+            warmup_macs,
             graph,
             x,
             ids,
@@ -427,13 +485,15 @@ impl<'a> GroupedGraphCache<'a> {
     }
 
     /// Borrow a resident shape without transfers. Lengths count elements,
-    /// not bytes. This promotes the entry and retains its last input values.
+    /// not bytes. Each successful lookup counts once in the last 32 uses,
+    /// even after eviction. Uploads and failed lookups do not add uses.
     pub fn get(&mut self, elements: usize, id_lengths: &[usize]) -> Option<GroupedGraph<'_>> {
         let i = self
             .entries
             .iter()
             .position(|e| e.matches(elements, id_lengths.iter().copied()))?;
         let entry = self.entries.remove(i)?;
+        self.history.record(&entry.shape);
         self.entries.push_back(entry);
         Some(self.entries.back_mut()?.borrow(self.device))
     }
@@ -443,4 +503,22 @@ impl<'a> GroupedGraphCache<'a> {
     pub fn bytes(&self) -> usize {
         self.scratch.bytes() + self.entries.iter().map(Entry::bytes).sum::<usize>()
     }
+}
+
+#[test]
+fn grouped_frequency_expires_and_survives_recapture() {
+    let hot = Rc::new((64, vec![1, 2]));
+    let costly = Rc::new((64, vec![2, 2]));
+    let mut history = History::default();
+    assert!(history.score(&costly, 3) > history.score(&hot, 1));
+    for _ in 0..4 {
+        history.record(&hot);
+    }
+    let rebuilt = Rc::new((*hot).clone());
+    assert!(history.score(&rebuilt, 1) > history.score(&costly, 3));
+    for _ in 0..WINDOW {
+        history.record(&costly);
+    }
+    assert_eq!(history.score(&rebuilt, 1), 1);
+    assert_eq!(history.score(&costly, 3), 3 * (WINDOW as u128 + 1));
 }

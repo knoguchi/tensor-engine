@@ -154,6 +154,14 @@ pub struct Q81Bank {
     n: u32,
 }
 
+impl Q81Bank {
+    /// The direct warmup for graph capture multiplies each selected row
+    /// by one K × N matrix, including in the fused final stage.
+    pub(super) fn warmup_macs(&self, pairs: usize) -> u128 {
+        pairs as u128 * self.k as u128 * self.n as u128
+    }
+}
+
 /// Reusable intermediate products and packed activations for grouped chains.
 /// Scratch grows as needed. Borrowed outputs use an exact-size buffer.
 /// Use one workspace per graph stream. Every call recomputes values and routes.

@@ -1433,8 +1433,7 @@ fn grouped_cache_budget_boundary_eviction_and_rejection() {
     let cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 1, shapes, limit - small).unwrap();
     assert_eq!(cache.bytes(), scratch);
     drop(cache);
-    // The small shape is more recent. Under byte pressure it alone
-    // covers the deficit, so the older, larger graph stays resident.
+    // At equal frequency, keep the older graph with more warmup work.
     let mut cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 3, shapes, limit).unwrap();
     cache.prepare(&y, &[&[0, 1, 1, 0]]).unwrap();
     cache.prepare(&x, &[&[0, 1]]).unwrap();
@@ -1442,6 +1441,19 @@ fn grouped_cache_budget_boundary_eviction_and_rejection() {
     assert!(cache.get(128, &[4]).is_some());
     assert!(cache.get(64, &[2]).is_none());
     assert!(cache.get(64, &[1]).is_some());
+    drop(cache);
+    // Frequent use outweighs both rebuild cost and recency.
+    let mut cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 3, shapes, limit).unwrap();
+    cache.prepare(&x, &[&[0, 1]]).unwrap();
+    for _ in 0..4 {
+        assert!(cache.get(64, &[2]).is_some());
+    }
+    cache.prepare(&y, &[&[0, 1, 1, 0]]).unwrap();
+    cache.prepare(&x, &[&[0]]).unwrap();
+    assert!(cache.get(128, &[4]).is_none());
+    assert!(cache.get(64, &[2]).is_some());
+    assert!(cache.get(64, &[1]).is_some());
+    assert!(cache.bytes() <= limit);
     drop(cache);
     let mut cache = GroupedGraphCache::with_budget(&mut gpu, &plan, 2, shapes, 0).unwrap();
     assert_eq!(

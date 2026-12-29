@@ -138,8 +138,16 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             // accounts for outstanding work. Do not time input generation.
             let mut reserve_ns = start.elapsed().as_nanos();
             eprintln!("{depth},{reserve_ns},{}", cache.bytes());
+            // The same cold cycle seeds both workloads. Then revisit
+            // the 512-row shape four times per cycle in the skewed run.
+            let skew = std::env::args().nth(3).as_deref() == Some("--skew");
             for iteration in 0..=if check_cache { 1 } else { 5 } {
-                for rows in counts {
+                let visits: &[usize] = if skew && iteration > 0 {
+                    &[128, 512, 1024, 512, 2048, 512, 4096, 512]
+                } else {
+                    &counts
+                };
+                for &rows in visits {
                     let mut prepare = 0;
                     if iteration == 0 || refresh.is_some() {
                         let (x, ids) = inputs(rows);
