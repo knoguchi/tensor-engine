@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_warmup import compare as warmup_report
 from grouped_eviction import compare as eviction_report
 from grouped_budget import BUDGETS, report as budget_report
 from grouped_reserve import prepare_ms, results as reserve_results
@@ -81,6 +82,20 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_warmup(self):
+        root = Path(__file__).parent / "history" / "grouped-pr73"
+        cases = list(warmup_report(root))
+        self.assertEqual(len(cases), 10)
+        misses = 0
+        for _, _, (old, _), (new, prep) in cases:
+            self.assertEqual(old[1:4], new[1:4])  # graph counts and hits
+            self.assertEqual(old[7:], new[7:])  # peaks and scratch
+            for t, total in zip(prep, new[4:7], strict=True):
+                self.assertEqual(t > 0, new[2] > 0)
+                self.assertLess(t, total)
+            misses += new[2]
+        self.assertEqual(misses, 276)
 
     def test_grouped_eviction(self):
         root = Path(__file__).parent / "history" / "grouped-pr72"
