@@ -1916,3 +1916,123 @@ python3 benchmarks/granite/nsight/report.py "$history/granite-pr29" \
 For a new capture use the PR 27 procedure at the PR 29 revision with
 `--reuse-llama "$history/granite-pr28.json.gz"` and
 `BASELINE="$history/granite-pr28"`.
+
+## PR 30 shared memory in expert GEMM
+
+At 4096 tokens, prefill reached **54,796 tok/s**, up 5.48% over PR 29
+and 21.98% ahead of llama.cpp CUDA with Flash Attention. The largest
+gain over PR 29 was 8.41% at 1024 tokens. All 645 fixed-input top-1
+predictions matched PR 29.
+
+Black measured [Tensor Engine at da5c43b](../performance/history/granite-pr30.json.gz)
+on the RTX 4070 Ti SUPER with Granite Q8_0, Q8_1 activations, F32 KV
+and a 6144 MiB budget. Rates are medians of five passes after one warmup
+with 128 fixed decode inputs per pass. Both llama.cpp controls come
+from the [PR 29 sweep](../performance/history/granite-pr29.json.gz).
+The last column compares PR 30 with FA on.
+
+### Prefill throughput in tokens per second
+
+| Prompt | PR 29 | PR 30 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 25,843.90 | 26,076.25 | +0.90% | 18,490.71 | 18,792.73 | +38.76% |
+| 512 | 51,113.79 | 51,338.75 | +0.44% | 37,736.87 | 46,509.82 | +10.38% |
+| 1024 | 58,467.88 | 63,384.58 | +8.41% | 30,896.55 | 56,950.15 | +11.30% |
+| 2048 | 55,393.97 | 58,496.33 | +5.60% | 24,369.32 | 54,400.72 | +7.53% |
+| 4096 | 51,947.42 | 54,796.29 | +5.48% | 13,969.28 | 44,922.89 | +21.98% |
+
+### Decode throughput in tokens per second
+
+| Prompt | PR 29 | PR 30 | Change | llama.cpp FA off | llama.cpp FA on | vs FA on |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 745.14 | 747.26 | +0.28% | 615.64 | 596.42 | +25.29% |
+| 512 | 679.50 | 680.26 | +0.11% | 556.15 | 529.25 | +28.53% |
+| 1024 | 618.65 | 619.24 | +0.10% | 518.09 | 477.64 | +29.65% |
+| 2048 | 529.10 | 529.71 | +0.11% | 454.99 | 402.26 | +31.68% |
+| 4096 | 410.18 | 410.89 | +0.17% | 363.97 | 303.51 | +35.38% |
+
+The first two prompts use synchronous staging. Decode uses separate
+kernels. The small changes there cannot be attributed to the new
+matrix loads. At 128 tokens decode was 0.28% faster, just outside the
+±0.25% band. All other decode results were within that band.
+
+### What caused MIO throttle?
+
+PR 29 issued many scalar shared loads from three concurrent blocks
+per SM. To separate the effect of concurrency from the access pattern,
+a [microbenchmark](../performance/history/granite-pr30/ablation.csv)
+used 32,768 synthetic routes across 32 experts with the same 8 × 160 × 4
+grid. The second run reserved 8 KiB of unused dynamic shared memory
+per block to limit PR 29 to two blocks per SM. The third separated
+scales and permuted code addresses while keeping scalar code reads
+and the old packing step. The final version added matrix loads, paired
+scale reads, permuted packing and fewer barriers. Each pair below
+lists Gate/Up first and Down second. Compute sampled one launch per
+configuration with cache flushing and unlocked clocks.
+
+| Variant | Shared load instructions (millions) | LDSM (millions) | MIO cycles per issue | Duration (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| PR 29 | 32.73 / 16.10 | 0 / 0 | 3.15 / 5.33 | 782 / 468 |
+| PR 29 limited to two blocks | 32.73 / 16.10 | 0 / 0 | 2.04 / 1.91 | 866 / 471 |
+| New layout with scalar reads | 28.44 / 13.96 | 0 / 0 | 1.02 / 1.14 | 762 / 409 |
+| PR 30 | 6.97 / 3.22 | 5.37 / 2.68 | 0.95 / 0.65 | 717 / 396 |
+
+Lower concurrency alone reduced the stall metric but failed to save
+time. The load wavefront count barely changed from PR 29 to PR 30
+(16.31 to 16.13 million for Down). Ordinary Down load bank conflicts
+fell from 200,347 to zero. These results point to shared instruction
+issue pressure under concurrency as the main source of MIO stalls.
+The layout reduced stalls even before introducing grouped loads.
+The final experiment combines several changes, so it cannot isolate
+the time saved by removing a single barrier.
+
+### Nsight comparison with PR 29
+
+The [Systems timeline](../performance/history/granite-pr30/timeline.csv.gz)
+covers one 4096-token prefill with 412 launches, including 23 launches
+of each grouped product. Its wall time includes profiling overhead.
+
+| Component | PR 29 ms | PR 30 ms | Saved ms |
+| --- | ---: | ---: | ---: |
+| Gate, up, SwiGLU and packing | 17.881 | 16.631 | 1.251 |
+| Down | 11.148 | 9.323 | 1.825 |
+| Grouped products | 29.029 | 25.954 | 3.075 |
+| Expert total | 29.303 | 26.231 | 3.072 |
+| Prefill wall time | 78.579 | 76.059 | 2.520 |
+
+[Compute counters](../performance/history/granite-pr30/counters.csv.gz)
+cover the first launch per configuration with cache flushing.
+Stalls are warp cycles per issued instruction.
+
+| Operation | Registers/thread | Blocks/SM limit | Occupancy % | Tensor activity % | Long scoreboard | Barrier | MIO throttle |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PR 29 Gate/Up | 79 | 3 | 47.44 | 25.46 | 0.25 | 1.64 | 2.99 |
+| PR 30 Gate/Up | 100 | 2 | 31.09 | 27.28 | 0.35 | 0.80 | 0.90 |
+| PR 29 Down | 80 | 3 | 48.37 | 20.55 | 3.21 | 2.76 | 5.39 |
+| PR 30 Down | 112 | 2 | 32.37 | 25.07 | 4.00 | 2.13 | 0.63 |
+
+Both products use 26 KiB per block and show zero spills. Without
+cache flushing, MIO throttle fell from 3.07 to 0.91 and 5.43 to 0.64.
+Ordinary shared loads and stores recorded zero bank conflicts in both
+cache modes. Asynchronous copies still recorded 12.39 million and
+2.59 million conflicts with cache flushing. Down now spends the most
+stall cycles on long scoreboard waits. Its L2 hit rate fell from
+92.81% to 88.18%.
+
+### Inspect and reproduce
+
+The [metadata](../performance/history/granite-pr30/metadata.json)
+records the checksum and path on black for the raw profiles, sweep,
+microbenchmark sources and counters. To compare the portable exports,
+run the following commands.
+
+```bash
+history=benchmarks/performance/history
+python3 benchmarks/granite/prompt_sweep.py --show "$history/granite-pr30.json.gz"
+python3 benchmarks/granite/nsight/report.py "$history/granite-pr30" \
+    --baseline "$history/granite-pr29" --counters all
+```
+
+For a new capture follow the PR 27 procedure at `da5c43b` with
+`--reuse-llama "$history/granite-pr29.json.gz"` and
+`BASELINE="$history/granite-pr29"`.
