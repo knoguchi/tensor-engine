@@ -17,6 +17,7 @@ pub struct GraniteQ8 {
 }
 
 pub(super) struct ActivationKernels {
+    pub fused_down: bool,
     pub pack: CudaFunction,
     pub rms: CudaFunction,
     pub dense: tensor_engine_cuda::Q81Gemm,
@@ -130,6 +131,23 @@ impl GraniteQ8 {
         self.session(device, budget, true)
     }
 
+    /// Q8_1 with atomic weighted prefill sums. Saves Down scratch, but
+    /// floating-point addition order and token predictions may vary.
+    pub fn cuda_session_q81_fused_down(
+        &self,
+        device: &Device,
+        budget: usize,
+    ) -> Result<Q8Session<'_>, TensorError> {
+        let mut session = self.cuda_session_q81(device, budget)?;
+        session
+            .ops
+            .quantize
+            .as_mut()
+            .expect("Q8_1 session")
+            .fused_down = true;
+        Ok(session)
+    }
+
     fn session(
         &self,
         device: &Device,
@@ -167,6 +185,7 @@ impl GraniteQ8 {
                     None
                 };
                 Some(ActivationKernels {
+                    fused_down: false,
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
                     dense: device.q81_gemm().clone(),
@@ -279,7 +298,7 @@ impl Q8Session<'_> {
             hidden,
             // Fused Down needs one accumulator per token. The last
             // single-token layer still needs separate expert rows.
-            if self.ops.quantize.is_some() {
+            if self.ops.quantize.as_ref().is_some_and(|q| q.fused_down) {
                 t.max(used) * e
             } else {
                 t * used * e
