@@ -1,6 +1,7 @@
 #![doc = include_str!("../docs/memory-management.md")]
 
 mod buffer;
+mod cost;
 pub mod dense;
 mod device;
 mod packed;
@@ -9,6 +10,7 @@ mod plan;
 mod scratch;
 
 pub use buffer::{Allocation, BufferPlan};
+pub use cost::{CostModel, Operation};
 pub use device::{
     Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
     execute_on,

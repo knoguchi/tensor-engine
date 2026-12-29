@@ -1904,6 +1904,90 @@ nsys profile --trace=cuda --sample=none --cpuctxsw=none --export=sqlite \
 python3 -B benchmarks/performance/costs.py "$d" --sqlite "$d/ops.sqlite" --output "$d/costs.json"
 ```
 
+## Cost-based device placement
+
+[PR #82](https://github.com/knoguchi/tensor-engine/pull/82) uses the
+[saved #81 costs](history/costs-pr81/costs.json) on black. The converter
+takes p50 CPU and resident device time per operation and shape. It groups
+blocking transfer medians by direction and byte count and takes their
+median. This includes the fences already in those measurements. No
+additional kernel or synchronization times are added.
+
+The matrix contains all 114 calibration shapes, plus three cases at each
+of six row counts with width 512. The extra cases use a preloaded MatMul
+weight, a preloaded MatMul followed by squaring and Softmax, and Add
+followed by Softmax. Uncached MatMul supplies no content key. For preloaded
+cases, the first warmup uses ordinary placement to seed the weight cache
+when the budget permits it. The policy sees the actual retained weights.
+A cold call that stays on CPU cannot populate the GPU cache on its own.
+
+The benchmark compares the same resolved graphs and inputs on logical CPU 2.
+CPU uses a zero budget. Unrestricted GPU uses the largest budget and asserts
+every operation ran on CUDA. Legacy and cost each run at 16 and 128 MiB.
+The second sweep reuses the budget-independent CPU and GPU controls. Each
+measured mode has three warmups and eleven retained wall times including
+planning, computation, transfers and final synchronization. A forwarding
+device counts actual upload and download bytes without enabling per-node
+synchronization. Every output is checked against CPU. The maximum observed
+absolute error was at most 1.20e-7.
+
+Each table row sums one median time and one pair of transfer counts per
+case. Large cases dominate this equal-count comparison. It is a calibration
+workload on one machine and does not predict ClickHouse throughput.
+
+| Mode | Budget MiB | Sum ms | H2D MiB | D2H MiB | Total MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 0 | 279.269 | 0 | 0 | 0 |
+| GPU | Unrestricted | 81.106 | 543.65 | 315.35 | 859.00 |
+| Legacy | 16 | 217.183 | 182.65 | 99.33 | 281.99 |
+| Cost | 16 | 210.962 | 135.61 | 84.63 | 220.24 |
+| Legacy | 128 | 81.266 | 543.65 | 315.35 | 859.00 |
+| Cost | 128 | 58.841 | 304.61 | 204.64 | 509.25 |
+
+At 16 MiB the policy beat legacy time in 97 of 132 cases, saving 2.9%
+of summed time and 21.9% of bytes. Large products that cannot fit still
+run on CPU. At 128 MiB it won 100 cases, saving 27.6% and 40.7% respectively.
+Planning adds overhead even when both policies choose the same placement.
+
+Selected medians in microseconds at 16 MiB, width 512. Transfer totals
+include both directions in KiB. All MatMul weights in this table are square.
+
+| Operation | Rows | CPU | GPU | Legacy | Cost | Legacy KiB | Cost KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MatMul uncached | 8 | 64.46 | 111.33 | 111.12 | 65.25 | 1056 | 0 |
+| MatMul preloaded | 8 | 52.16 | 26.15 | 26.08 | 26.64 | 32 | 32 |
+| MatMul → square → Softmax | 8 | 60.93 | 30.77 | 30.02 | 31.94 | 32 | 32 |
+| Add → Softmax | 64 | 83.02 | 52.72 | 52.38 | 42.92 | 384 | 256 |
+| Add | 1024 | 83.16 | 548.82 | 555.16 | 90.48 | 6144 | 0 |
+| Mul | 1024 | 81.88 | 549.50 | 547.27 | 84.36 | 6144 | 0 |
+| Exp | 1024 | 752.68 | 424.19 | 424.63 | 426.47 | 4096 | 4096 |
+| Sum | 1024 | 190.94 | 215.57 | 211.70 | 192.09 | 2052 | 0 |
+| Softmax | 1024 | 1270.19 | 428.10 | 428.70 | 428.02 | 4096 | 4096 |
+
+At eight rows the preloaded product, square and Softmax all stay on CUDA.
+The intermediate tensors incur no host copies. At 64 rows, Add runs on CPU
+and only its result is uploaded for Softmax. At 128 MiB the 4096-row
+MatMul chain took 1524.43 µs versus 1488.19 µs with legacy placement.
+This example shows a regression despite unchanged transfer counts.
+
+Run `python3 -B benchmarks/performance/placement_report.py` to export the
+[saved trials](history/placement-pr82/metadata.json) as per-case medians
+and transfer counts. Reproduce the two sweeps in a fresh directory on black
+with the following commands from the repository root.
+
+```sh
+set -eu
+d=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example placement
+python3 -B benchmarks/performance/placement.py > "$d/table"
+for budget in 16 128; do
+  taskset -c 2 target/release/examples/placement "$budget" < "$d/table" > "$d/$budget.csv"
+done
+gzip -c "$d/16.csv" > "$d/samples.csv.gz"
+gzip -c "$d/128.csv" > "$d/ample.csv.gz"
+python3 -B benchmarks/performance/placement_report.py "$d"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

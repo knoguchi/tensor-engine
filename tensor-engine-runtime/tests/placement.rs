@@ -804,3 +804,131 @@ fn replacements_respect_other_readers_budget_and_host_inputs() {
         }
     }
 }
+
+#[test]
+fn cost_model_accounts_for_fan_out_views_and_output_transfer() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut b = GraphBuilder::new();
+    let x = input(&mut b, Cardinality::PerRow);
+    let a = b.binary(Add, x, x).unwrap();
+    let view = b.reshape(a, [Dim::Fixed(1)]).unwrap();
+    let left = b.binary(Add, view, view).unwrap();
+    let right = b.binary(Add, a, a).unwrap();
+    let sum = b.binary(Add, left, right).unwrap();
+    let g = b.finish([sum]).unwrap();
+    let args = [batch(&[1.], 1, false)];
+    let graph = g.resolve(&[args[0].descriptor.clone()]).unwrap();
+    // One operation would lose (10+1+10 > 7). Four sharing an upload
+    // and download win (10+4+10 < 28).
+    let mut model = CostModel::default();
+    model.operation(Operation::Add, (1, 1, 1), 7, 1);
+    model.upload(4, 10);
+    model.download(4, 10);
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    session.set_cost_model(Some(model.into()));
+    let mut data = [0f32];
+    let mut execute = |session: &mut DeviceSession<'_, Mock>, budget| {
+        let out = TensorBatchOutput {
+            descriptor: args[0].descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut data),
+        };
+        session
+            .execute(&graph, &args, &[], &mut [out], budget)
+            .unwrap();
+        assert_eq!(data, [8.]);
+    };
+    execute(&mut session, 12);
+    assert_eq!(
+        session.device().events,
+        [
+            Upload(vec![1.]),
+            Ran(a),
+            Ran(left),
+            Ran(right),
+            Ran(sum),
+            Download(vec![8.])
+        ]
+    );
+    execute(&mut session, 7);
+    assert_eq!(session.device().queued, 4);
+    session.set_host_inputs([0]);
+    execute(&mut session, 12);
+    assert_eq!(session.device().queued, 7);
+    session.set_host_inputs([]);
+    session.set_cost_model(Some(CostModel::default().into()));
+    execute(&mut session, 12);
+    assert_eq!(session.device().queued, 11);
+}
+
+#[test]
+fn costs_prefer_host_for_an_isolated_operation() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut b = GraphBuilder::new();
+    let x = input(&mut b, Cardinality::PerRow);
+    let y = b.binary(Add, x, x).unwrap();
+    let g = b.finish([y]).unwrap();
+    let args = [batch(&[2.], 1, false)];
+    let graph = g.resolve(&[args[0].descriptor.clone()]).unwrap();
+    let mut model = CostModel::default();
+    model.operation(Operation::Add, (1, 1, 1), 7, 1);
+    model.upload(4, 4);
+    model.download(4, 4);
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    session.set_cost_model(Some(model.into()));
+    let mut data = [0f32];
+    let out = TensorBatchOutput {
+        descriptor: args[0].descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    };
+    session.execute(&graph, &args, &[], &mut [out], 64).unwrap();
+    assert_eq!(data, [4.]);
+    assert!(session.device().events.is_empty());
+}
+
+#[test]
+fn cost_model_charges_a_shared_upload_only_once_for_two_branches() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut b = GraphBuilder::new();
+    let x = input(&mut b, Cardinality::PerRow);
+    let a = b.binary(Add, x, x).unwrap();
+    let c = b.binary(Add, x, x).unwrap();
+    let g = b.finish([a, c]).unwrap();
+    let args = [batch(&[3.], 1, false)];
+    let graph = g.resolve(&[args[0].descriptor.clone()]).unwrap();
+    // Each isolated branch costs 9 on GPU vs 7 on CPU. Sharing the
+    // upload lowers the two-branch GPU cost to 12 instead of 18.
+    let mut costs = CostModel::default();
+    costs.operation(Operation::Add, (1, 1, 1), 7, 1);
+    costs.upload(4, 6);
+    costs.download(4, 2);
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    session.set_cost_model(Some(costs.into()));
+    let mut data = [0f32; 2];
+    let mut outputs = data
+        .iter_mut()
+        .map(|v| TensorBatchOutput {
+            descriptor: args[0].descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(std::slice::from_mut(v)),
+        })
+        .collect::<Vec<_>>();
+    session
+        .execute(&graph, &args, &[], &mut outputs, 12)
+        .unwrap();
+    assert_eq!(data, [6., 6.]);
+    assert_eq!(
+        session.device().events,
+        [
+            Upload(vec![3.]),
+            Ran(a),
+            Ran(c),
+            Download(vec![6.]),
+            Download(vec![6.])
+        ]
+    );
+}

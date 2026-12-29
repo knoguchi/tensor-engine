@@ -154,6 +154,37 @@ failure ends the call. The runtime never retries a failed kernel on the CPU.
 The caller receives host outputs, and all per-call device buffers are
 released on return.
 
+### Cost-based placement
+
+Attach a machine-specific `Arc<CostModel>` with
+`DeviceSession::set_cost_model(Some(model))`. Pass `None` to return to
+capacity-based placement, the default. Fill the model once with
+`operation` for each measured row count and pair of input and output
+widths. Supply CPU and resident device wall times in nanoseconds. Use
+`upload` and `download` for blocking costs by byte count. The placement
+example in tensor-engine-cuda reads a table converted from the #81 JSON.
+
+The runtime computes a minimum cut before executing the graph. Each
+operation can run on CPU or device. Its cost includes the operation time
+on that side. If any reader needs the result on the other side, the plan
+charges a transfer once for the entire storage owner. Repeated operands,
+reshape aliases and branches can reuse that copy. Host outputs count as
+host readers. A valid cached weight is already available on both sides.
+The plan is rebuilt on each call after validating cache keys.
+
+An unsupported device call or one that cannot fit its distinct inputs,
+workspace and output is constrained to CPU. The existing placement policy
+still enforces the budget and evicts buffers as needed. The estimate
+assumes copies survive until their last reader. It excludes extra transfers
+caused by eviction, overlap between operations, and future calls.
+
+The calibrated subset covers dense Float32 row vectors with Add, Mul,
+Exp, last-axis Sum, Softmax and a shared matrix right operand for MatMul.
+Missing operation shapes or required transfer sizes cause the entire call
+to use the existing policy. Resident-output calls, forced host inputs,
+selected products, slice views and fused replacements also keep their
+existing placement behavior.
+
 ## Keep weights across calls
 
 Use one `DeviceSession` per device to reuse immutable shared inputs.

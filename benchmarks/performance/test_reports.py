@@ -1,6 +1,7 @@
 import io
 import json
 import costs
+import placement_report
 from pathlib import Path
 import unittest
 from contextlib import redirect_stdout
@@ -43,6 +44,17 @@ class Reports(unittest.TestCase):
                          "cpu": "A", "dirty": False, "repeats": 3},
             "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
         }
+
+    def test_cost_placement(self):
+        cases = {(budget, *key): data for budget, key, data in placement_report.compare()}
+        self.assertEqual(len(cases), 264)
+        for budget in (16, 128):
+            def decision(op, rows):
+                return cases[budget, op, rows, 512, 512]["cost"][1:]
+            self.assertEqual(decision("matmul", 8), (0, 0, 0))
+            self.assertEqual(decision("matmul_warm", 8), (16384, 16384, 1))
+            self.assertEqual(decision("matmul_chain", 8), (16384, 16384, 3))
+            self.assertEqual(decision("add_softmax", 64), (131072, 131072, 1))
 
     def test_operator_costs(self):
         result = costs.export(costs.ROOT)
