@@ -87,10 +87,10 @@ def extract(path, output, *, shared=False):
         writer.writerows(records)
 
 
-def load(path):
+def load(path, *, sequence=None):
     with path.open() as f:
         data = [tuple(map(int, row)) for row in list(csv.reader(f))[1:]]
-    if [r[:3] for r in data] != list(visits()):
+    if [r[:3] for r in data] != list(visits() if sequence is None else sequence):
         raise ValueError("incorrect shape sequence")
     return data
 

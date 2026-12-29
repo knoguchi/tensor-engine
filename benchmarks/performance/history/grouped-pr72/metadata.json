@@ -1,0 +1,39 @@
+{
+  "revision": "e1989c672983003b5f239f049684785c57df4f2f",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr72/eviction.tar.gz",
+  "sha256": "07afc94007f59d988d09a3d1b3f6215918e1fd9ba513eaee22f8346be9991c76",
+  "baseline": [
+    "grouped-pr71"
+  ],
+  "setup": "capacity five, one ascending cold cycle including reservation, five timed cycles including miss preparation",
+  "budget_bytes": [
+    189792256,
+    199229440,
+    204497919,
+    204497920,
+    268435456
+  ],
+  "uniform": [
+    128,
+    512,
+    1024,
+    2048,
+    4096
+  ],
+  "skew": [
+    128,
+    512,
+    1024,
+    512,
+    2048,
+    512,
+    4096,
+    512
+  ]
+}

@@ -304,13 +304,23 @@ graph resident, set capacity to at least the number of distinct shapes.
   `GroupedGraph` without copying data. It returns `None` on a miss.
   A hit reuses the last values unless you update them. Call `launch`
   and `finish` as above. Release the borrow before switching shapes.
-- Both operations promote a hit to most recently used. A full cache
-  evicts the least recently used entry when only the count limit binds.
+- Both operations update recency. Each successful `get` adds one use
+  to a rolling window of 32 lookups across all shapes in this cache.
+  Eviction preserves this history. Uploads and failed lookups add no uses.
+
+When a new shape needs a slot or bytes, the cache admits it first and
+keeps other graphs in descending order of estimated rebuild work times
+one plus recent uses. It prefers more recent shapes on ties and skips
+graphs that no longer fit. The estimate counts multiply-accumulates in
+the mandatory warmup across all stages (ID count × K × N per stage).
+It omits fixed capture costs and transfer time. This can favor an
+expensive graph over several small ones and reduce the hit rate.
+See the [eviction measurements](../benchmarks/performance/README.md#grouped-graph-eviction).
 
 Each shape keeps its input, ID slots and exact-size output. All shapes
 share one intermediate F32 product, packed Q8_1 buffer and route table.
 The device stream serializes access. Scratch grows to the largest
-requirement of each buffer and survives LRU eviction. A larger shape
+requirement of each buffer and survives eviction. A larger shape
 can move device addresses, so the cache records existing graphs again
 before they can run. This also applies to inputs that exceed a reservation. A failed capture or rebind clears the
 affected cache to avoid replaying stale addresses.
@@ -332,9 +342,7 @@ scratch. Otherwise allocation starts on demand. An empty plan of shapes
 also starts on demand. The byte budget applies to unplanned inputs too.
 
 On a miss, `prepare` first checks whether the shape fits alone. If it
-does not, it returns `ResourceExhausted` without eviction. Under byte
-pressure the cache evicts the smallest entry that covers the shortage,
-preferring the oldest on ties. If none covers it, the largest goes first.
+does not, it returns `ResourceExhausted` without eviction.
 When existing scratch alone prevents an otherwise feasible shape from
 fitting, the cache drops all graphs and resets scratch. Callers using
 `get` should be ready to upload evicted inputs again. See the

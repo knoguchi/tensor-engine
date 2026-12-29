@@ -1109,6 +1109,61 @@ done
 python3 -B benchmarks/performance/grouped_budget.py "$root" --traces "$root"
 ```
 
+## Grouped graph eviction
+
+At 190 MiB, #72 cut median cycle time by 13.2%, 16.3% and 16.7%
+for 2, 4 and 8 stages despite fewer hits. The [saved #71 run](history/grouped-pr71/metadata.json)
+kept 128, 512 and 1024 rows. The [new policy](../../tensor-engine-cuda/README.md#set-a-grouped-cache-byte-budget)
+kept 128 and 4096 rows. Every warm 4096-row visit hit, bringing the
+eight-stage median for that shape from 9.813 to 4.921 ms. Rebuilding
+512 and 1024 rows raised their medians from 0.820 and 1.176 ms to
+1.645 and 2.386 ms. Peak live bytes increased by 2.02 MiB.
+
+At 181 MiB both policies hit only at 128 rows. The eight-stage cycle
+was 3.6% slower. At the other three budgets uniform hits and graph
+counts also matched #71. Each budget has one timing run, so small
+changes with identical eviction behavior may reflect run variation.
+
+The [#72 measurements](history/grouped-pr72/metadata.json) use the same black GPU,
+timers and memory accounting as [#71](#grouped-graph-cache-budgets).
+Uniform visits 128, 512, 1024, 2048 and 4096 rows once per cycle.
+Skew uses the same cold cycle, then visits 128, 512, 1024, 512, 2048,
+512, 4096 and 512 rows. At one byte below full residency, 512 rows hit
+57 of 60 times while 1024 rows hit 3 of 15 times. No saved #71 skew
+run exists. Compare cycle times only within the same sequence.
+
+Hits count warm lookups. Graphs count Nsight instantiations across
+all depths. Init sums first-cycle preparation. Stage times are median
+warm cycles including misses, recorded separately from tracing.
+Cache, live allocations and reserved pool capacity are peak values.
+
+| Case | Bytes | Hits | Graphs cold / warm | Init ms | 2 stages ms | 4 stages ms | 8 stages ms | Cache MiB | Live MiB | Reserved MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| #71 | 189792256 | 15/75 | 36 / 60 | 26.714 | 6.829 | 10.876 | 18.315 | 180.92 | 214.92 | 320 |
+| uniform | 189792256 | 15/75 | 36 / 60 | 27.150 | 6.848 | 10.947 | 18.972 | 180.92 | 214.92 | 320 |
+| skew | 189792256 | 57/120 | 36 / 63 | 27.547 | 7.993 | 12.448 | 21.616 | 180.92 | 214.92 | 320 |
+| #71 | 199229440 | 45/75 | 42 / 30 | 26.733 | 5.974 | 9.693 | 16.884 | 186.96 | 220.96 | 320 |
+| uniform | 199229440 | 30/75 | 39 / 45 | 27.633 | 5.188 | 8.115 | 14.065 | 188.98 | 222.98 | 320 |
+| skew | 199229440 | 72/120 | 39 / 48 | 27.721 | 6.138 | 9.560 | 16.003 | 188.98 | 222.98 | 320 |
+| #71 | 204497919 | 45/75 | 42 / 30 | 30.628 | 4.099 | 6.476 | 11.110 | 194.52 | 228.52 | 320 |
+| uniform | 204497919 | 45/75 | 42 / 30 | 28.306 | 3.904 | 6.177 | 10.710 | 194.52 | 228.52 | 320 |
+| skew | 204497919 | 90/120 | 42 / 30 | 30.364 | 5.268 | 7.918 | 13.195 | 194.52 | 228.52 | 320 |
+| #71 | 204497920 | 75/75 | 15 / 0 | 19.765 | 3.606 | 5.688 | 9.757 | 195.02 | 229.02 | 256 |
+| uniform | 204497920 | 75/75 | 15 / 0 | 19.179 | 3.542 | 5.532 | 9.614 | 195.02 | 229.02 | 256 |
+| skew | 204497920 | 120/120 | 15 / 0 | 19.136 | 4.505 | 7.011 | 12.033 | 195.02 | 229.02 | 256 |
+| #71 | 268435456 | 75/75 | 15 / 0 | 19.945 | 3.825 | 5.836 | 9.829 | 195.02 | 229.02 | 256 |
+| uniform | 268435456 | 75/75 | 15 / 0 | 19.382 | 3.491 | 5.533 | 9.621 | 195.02 | 229.02 | 256 |
+| skew | 268435456 | 120/120 | 15 / 0 | 19.004 | 4.511 | 7.000 | 12.014 | 195.02 | 229.02 | 256 |
+
+Run `python3 -B benchmarks/performance/grouped_eviction.py` to compare
+saved results. To collect new data, repeat the preceding budget loop
+with `d="$root/uniform/$n"`, then with `d="$root/skew/$n"` and
+`--skew` after the budget in all three example invocations. Replace
+the final reporting command with
+`python3 -B benchmarks/performance/grouped_eviction.py "$root" --traces "$root"`.
+The report checks the shape sequence, graph node counts, warm misses
+and live allocation sizes against the traces.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
