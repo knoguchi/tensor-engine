@@ -399,14 +399,33 @@ a time into 64-row descriptors. Both projections scatter results back
 to the original token and expert slots, so the order of assignments
 within a tile does not affect the reduction order.
 
-Each block stages 64 activation rows and 128 weight rows in 13,056 bytes
-of shared memory. A stage contains 64 signed codes and two FP16 scales
-per row. Each warp accumulates 16 rows by 64 columns with signed INT8
+Each block stages 64 activation rows and 128 weight rows. A stage
+contains 64 signed codes and two FP16 scales per row. Each warp
+accumulates 16 rows by 64 columns with signed INT8
 Tensor Core products and F32 rescaling. For gate and up, the first 32
 columns of each warp hold gate and the other 32 hold up. The warp
 computes SwiGLU and reuses shared memory to pack the result into Q8_1
 blocks. Down reads those blocks directly. No separate gate or up matrix
 is written to global memory. Down also supports a final 64-column tail.
+
+The build produces a separate compute_80 PTX module for the two
+expert products. Ampere and newer devices use the pipelined kernels
+above 4096 routed assignments (tokens × selected experts). Smaller
+batches and SM75 use synchronous copies and a single 13,056-byte tile.
+This crossover was measured on an RTX 4070 Ti SUPER.
+The asynchronous path uses two padded 15 KiB tiles per block. Each
+thread resolves its input and weight pointers once. It issues 16-byte
+copies of aligned codes and smaller copies for scales and Q8_1 rows
+with only 8-byte alignment. Gate/up permits L1 caching of token
+rows shared by multiple experts. Down bypasses L1 on 16-byte copies
+because each route has a separate activation row.
+
+The first stage is loaded before the loop. Each iteration waits for
+the current copy group and synchronizes the block before reusing the
+previous tile. The next stage loads with `cp.async` during the current
+INT8 matrix products. No copy is issued past the last stage. A final
+barrier protects the reuse of shared memory for packing. Both paths
+rescale after every 32 codes and accumulate in F32.
 
 The packed session returns a prediction for the last row. Once every
 prompt row has updated the last layer's KV cache, the last FFN only needs
