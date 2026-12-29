@@ -1427,6 +1427,128 @@ done
 python3 -B benchmarks/performance/grouped_overlap.py "$root" --traces "$root"
 ```
 
+## Grouped download overlap
+
+At 256 MiB, [#76](history/grouped-pr76/metadata.json) reduced the
+uniform eight-stage cycle from 9.358 to 8.553 ms (8.6%) and the skew
+cycle from 12.276 to 10.435 ms (15.0%) against
+[saved #75](history/grouped-pr75/metadata.json). Both use fresh values
+and IDs on every visit. The [pipeline](../../tensor-engine-cuda/README.md#overlap-grouped-uploads-and-computation)
+alternates input and sum allocations. While a graph computes, separate
+streams can upload the next batch and download the preceding result.
+
+For these two orders, 190 MiB already fits a second pair for 2048
+rows. The primary slot handles 4096. At that budget the uniform
+eight-stage cycle was 8.578 ms. The original #75 timing of 10.894 ms
+was unusually slow. Its three saved repeats ranged from 9.333 to
+9.624 ms, giving a more conservative reduction of 8.1–10.9%.
+At 206,083,072 bytes both slots fit 4096 rows. This costs another
+8 MiB of GPU storage and another 8 MiB of pinned host storage relative
+to #75 at 256 MiB. The larger slot did little for these input orders.
+Small timing differences can reflect variation between single runs.
+
+### Timings and memory on black
+
+Uniform visits 128, 512, 1024, 2048 and 4096 rows. Skew visits 128,
+512, 1024, 512, 2048, 512, 4096 and 512. Each stage column gives
+median wall milliseconds per cycle over five warm cycles. Timing
+includes staging, transfers, computation, copying sums into host vectors
+and status checks. It excludes generation and construction. All plans
+had zero warm graph instantiations. The two added limits have no #75
+measurements.
+
+Nsight Systems ran separately. H2D and D2H give the fraction of their
+respective warm transfer durations overlapping GPU kernels, pooled
+across depths. All three gives the fraction of **output copy time**
+overlapping both kernels and uploads. The calculation merges kernel
+intervals first and excludes weight uploads and status reads. Cache
+counts planned device arrays. Live adds weights and status. Pool is
+peak CUDA pool capacity. Pinned counts host staging only.
+
+| Order | Budget B | PR | 2 ms | 4 ms | 8 ms | H2D | D2H | All three | Cache MiB | Live MiB | Pool MiB | Pinned MiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 189174784 | #75 | 4.780 | 6.817 | 10.902 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| uniform | 189174784 | #76 | 4.709 | 6.714 | 10.723 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| uniform | 189441024 | #76 | 4.554 | 6.529 | 10.493 | 4.4% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| uniform | 189792256 | #75 | 4.633 | 6.571 | 10.645 | 4.0% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| uniform | 189792256 | #76 | 4.548 | 6.471 | 10.402 | 4.5% | 0.5% | 0.0% | 180.92 | 214.92 | 224 | 16.125 |
+| uniform | 192937984 | #75 | 4.555 | 6.608 | 10.607 | 12.6% | 0.0% | 0.0% | 182.44 | 216.44 | 224 | 8.125 |
+| uniform | 192937984 | #76 | 4.364 | 6.133 | 10.087 | 13.2% | 4.4% | 0.0% | 182.43 | 216.43 | 224 | 16.125 |
+| uniform | 197694464 | #75 | 3.885 | 5.400 | 9.341 | 51.2% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 197694464 | #76 | 3.839 | 4.726 | 8.748 | 61.7% | 29.0% | 7.2% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 199229440 | #75 | 4.535 | 7.643 | 10.894 | 33.3% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 199229440 | #76 | 3.834 | 4.637 | 8.578 | 63.0% | 28.8% | 7.3% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 204497919 | #75 | 4.076 | 5.494 | 9.403 | 37.9% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497919 | #76 | 3.789 | 4.640 | 8.564 | 62.7% | 28.6% | 7.2% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 204497920 | #75 | 3.960 | 5.573 | 9.624 | 59.8% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497920 | #76 | 3.792 | 4.628 | 8.553 | 63.1% | 29.0% | 7.3% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 206083072 | #76 | 3.806 | 4.622 | 8.571 | 62.8% | 29.0% | 7.3% | 196.54 | 230.54 | 256 | 16.125 |
+| uniform | 268435456 | #75 | 3.936 | 5.441 | 9.358 | 60.0% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 268435456 | #76 | 3.794 | 4.631 | 8.553 | 61.5% | 29.5% | 7.4% | 196.54 | 230.54 | 256 | 16.125 |
+| skew | 189174784 | #75 | 6.139 | 8.535 | 13.461 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| skew | 189174784 | #76 | 6.029 | 8.503 | 13.379 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| skew | 189441024 | #76 | 5.840 | 8.347 | 13.119 | 3.7% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| skew | 189792256 | #75 | 5.968 | 8.402 | 13.270 | 3.5% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| skew | 189792256 | #76 | 5.896 | 8.212 | 13.072 | 3.9% | 0.6% | 0.0% | 180.92 | 214.92 | 224 | 16.125 |
+| skew | 192937984 | #75 | 5.763 | 7.856 | 12.424 | 36.4% | 0.0% | 0.0% | 182.44 | 216.44 | 224 | 8.125 |
+| skew | 192937984 | #76 | 4.616 | 6.215 | 10.457 | 64.7% | 66.3% | 30.7% | 182.43 | 216.43 | 224 | 16.125 |
+| skew | 197694464 | #75 | 5.396 | 7.505 | 12.011 | 40.7% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 197694464 | #76 | 4.567 | 6.137 | 10.424 | 64.9% | 66.5% | 30.9% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 199229440 | #75 | 5.444 | 7.779 | 12.138 | 37.1% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 199229440 | #76 | 4.626 | 6.217 | 10.420 | 64.8% | 67.2% | 31.1% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 204497919 | #75 | 5.492 | 7.655 | 12.295 | 35.9% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497919 | #76 | 4.571 | 6.179 | 10.477 | 66.9% | 68.8% | 31.3% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 204497920 | #75 | 5.414 | 7.603 | 11.943 | 35.4% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497920 | #76 | 4.604 | 6.195 | 10.436 | 66.0% | 68.4% | 31.3% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 206083072 | #76 | 4.593 | 6.188 | 10.403 | 64.6% | 66.9% | 30.5% | 196.54 | 230.54 | 256 | 16.125 |
+| skew | 268435456 | #75 | 5.386 | 7.569 | 12.276 | 39.2% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 268435456 | #76 | 4.633 | 6.192 | 10.435 | 64.9% | 66.4% | 31.0% | 196.54 | 230.54 | 256 | 16.125 |
+
+### Why the input order matters
+
+At 256 MiB the final 4096-row uniform result has no following graph
+to hide its download. In the skew cycle a 512-row graph follows it.
+The last two batches have no further upload to overlap with the
+penultimate download. Values below are mean microseconds per warm
+output copy across all depths. The final column in each group counts
+the time when upload, compute and download were simultaneous.
+
+| Rows | Uniform D2H | With kernels | All three | Skew D2H | With kernels | All three |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 16.99 | 8.84 | 0.00 | 16.93 | 8.19 | 0.00 |
+| 512 | 77.05 | 48.51 | 26.52 | 74.99 | 26.38 | 20.09 |
+| 1024 | 157.20 | 99.65 | 54.91 | 156.82 | 155.93 | 108.53 |
+| 2048 | 281.55 | 167.66 | 0.00 | 319.33 | 270.58 | 216.46 |
+| 4096 | 567.78 | 0.00 | 0.00 | 516.19 | 328.73 | 0.00 |
+
+Run `python3 -B benchmarks/performance/grouped_download.py` for the
+saved comparison. Each folder contains timings, input and output
+interval summaries and graph and pool counts. The `downloads75.csv`
+files use the original #75 traces. To regenerate them from SQLite
+exports, pass `--baseline-traces` with the #75 export root. For fresh
+#76 samples use Bash on Linux with CUDA and Nsight Systems.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+root=$(mktemp -d)
+for mode in uniform skew; do
+  args=()
+  if [ "$mode" = skew ]; then args=(--skew); fi
+  for n in 189174784 189441024 189792256 192937984 197694464 199229440 204497919 204497920 206083072 268435456; do
+    d="$root/$mode/$n"
+    mkdir -p "$d"
+    "$p" --pipeline "$n" "${args[@]}" > "$d/times.csv"
+    nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+      --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --pipeline "$n" "${args[@]}"
+    if [ "$n" -le 197694464 ] || [ "$n" -eq 206083072 ]; then
+      "$p" --check-pipeline "$n" "${args[@]}" > "$d/check.csv" 2> "$d/verify.log"
+    fi
+  done
+done
+python3 -B benchmarks/performance/grouped_download.py "$root" --traces "$root"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,
