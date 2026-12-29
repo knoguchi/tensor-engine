@@ -4,10 +4,26 @@ use tensor_engine_ir::{Graph, ValueId};
 
 use super::Plan;
 
+/// Per-call logical device accounting. Excludes allocator pools, driver
+/// overhead and buffers outside the runtime budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceResources {
+    /// High water mark including retained inputs, outputs and operation workspace.
+    pub peak_bytes: usize,
+    /// Number of copies discarded to make room, including clean copies.
+    pub evictions: usize,
+    /// Bytes downloaded to preserve a victim without a host copy.
+    pub spill_bytes: usize,
+    /// Bytes uploaded again after eviction in this call.
+    pub reload_bytes: usize,
+}
+
 pub(super) struct Placement<'a, B> {
     sizes: &'a [usize],
     budget: usize,
     used: usize,
+    pub stats: DeviceResources,
+    evicted: Vec<bool>,
     resident: BTreeMap<usize, (ValueId, B)>,
     // Reader positions in reverse order. Outputs live through final export.
     readers: Vec<Vec<usize>>,
@@ -30,6 +46,8 @@ impl<'a, B> Placement<'a, B> {
             sizes: &plan.byte_len,
             budget,
             used: 0,
+            stats: DeviceResources::default(),
+            evicted: Vec::new(),
             resident: BTreeMap::new(),
             readers,
         }
@@ -48,7 +66,25 @@ impl<'a, B> Placement<'a, B> {
         let previous = self.resident.insert(id.index(), (id, buffer));
         debug_assert!(previous.is_none());
         self.used += self.sizes[id.index()];
-        debug_assert!(self.used <= self.budget);
+        self.account_workspace(0);
+        if !self.evicted.is_empty() && std::mem::take(&mut self.evicted[id.index()]) {
+            self.stats.reload_bytes += self.sizes[id.index()];
+        }
+    }
+
+    pub fn account_workspace(&mut self, workspace: usize) {
+        debug_assert!(workspace <= self.budget - self.used);
+        self.stats.peak_bytes = self.stats.peak_bytes.max(self.used + workspace);
+    }
+
+    pub fn evict(&mut self, id: ValueId, downloaded: usize) {
+        self.remove(id);
+        if self.evicted.is_empty() {
+            self.evicted.resize(self.sizes.len(), false);
+        }
+        self.evicted[id.index()] = true;
+        self.stats.evictions += 1;
+        self.stats.spill_bytes += downloaded;
     }
 
     pub fn remove(&mut self, id: ValueId) -> Option<B> {
