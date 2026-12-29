@@ -78,7 +78,7 @@ impl Device {
         bound: &[(&Q81Bank, &GraphBuffer)],
         workspace: &mut GroupedWorkspace,
     ) -> Result<CudaGraph, TensorError> {
-        let result = self.capture(false, |device| {
+        let result = self.recorder(false)?.capture(|device| {
             device
                 .enqueue_grouped_q81_chain_sum_borrowed(x, bound, workspace)
                 .map(|_| ())

@@ -236,14 +236,15 @@ impl<'a> GraphPipeline<'a> {
                 }
             }
         }
+        let mut recorder = device.recorder(dense)?;
         for (slot, capacity) in slots.iter_mut().zip(capacities) {
             for &r in sizes.iter().filter(|&&r| r <= capacity) {
-                let graph = device.capture(dense, |dev| {
-                    record(dev, graph, r, &plan, &mut common, &mut slot.io)
-                })?;
+                let graph = recorder
+                    .capture(|dev| record(dev, graph, r, &plan, &mut common, &mut slot.io))?;
                 slot.graphs.insert(r, graph);
             }
         }
+        drop(recorder);
         device.finish()?;
         let ctx = CudaContext::new(device.stream.context().ordinal())
             .map_err(|e| driver_error("transfer context", &e))?;

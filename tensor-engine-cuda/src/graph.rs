@@ -358,11 +358,8 @@ impl Device {
             .map_err(|e| driver_error("launch CUDA graph", &e))?;
         Ok(())
     }
-    pub(super) fn capture(
-        &mut self,
-        dense: bool,
-        record: impl FnOnce(&mut Self) -> Result<(), TensorError>,
-    ) -> Result<CudaGraph, TensorError> {
+
+    pub(super) fn recorder(&mut self, dense: bool) -> Result<Recorder<'_>, TensorError> {
         // Capture on an isolated stream so legacy default streams also work.
         // No work executes there. Replays use the original compute stream.
         let context = CudaContext::new(self.stream.context().ordinal())
@@ -375,24 +372,42 @@ impl Device {
         let stream = context
             .new_stream()
             .map_err(|e| driver_error("create capture stream", &e))?;
-        let mut blas = if dense {
+        let blas = if dense {
             super::product::open_blas(&stream)
         } else {
             None
         };
+        Ok(Recorder {
+            device: self,
+            stream,
+            blas,
+        })
+    }
+}
+
+/// Reuse one isolated stream and cuBLAS handle for a series of captures.
+/// Bind the device exclusively so no other work can use this recorder.
+pub(super) struct Recorder<'a> {
+    device: &'a mut Device,
+    stream: Arc<CudaStream>,
+    blas: Option<cudarc::cublas::CudaBlas>,
+}
+
+impl Recorder<'_> {
+    pub(super) fn capture(
+        &mut self,
+        record: impl FnOnce(&mut Device) -> Result<(), TensorError>,
+    ) -> Result<CudaGraph, TensorError> {
+        let stream = &self.stream;
         stream
             .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
             .map_err(|e| driver_error("begin CUDA capture", &e))?;
-        self.recording = Some(stream.clone());
-        if dense {
-            std::mem::swap(&mut self.blas, &mut blas);
-        }
-        let recorded = record(self);
-        if dense {
-            std::mem::swap(&mut self.blas, &mut blas);
-        }
+        self.device.recording = Some(stream.clone());
+        std::mem::swap(&mut self.device.blas, &mut self.blas);
+        let recorded = record(self.device);
+        std::mem::swap(&mut self.device.blas, &mut self.blas);
         // Recording queues no live work. Always end capture on submission errors.
-        self.recording = None;
+        self.device.recording = None;
 
         let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
         recorded?;
@@ -401,6 +416,9 @@ impl Device {
             .ok_or_else(|| error(ErrorCode::Internal, "empty CUDA graph"))?;
         Ok(graph)
     }
+}
+
+impl Device {
     pub(super) fn dense_into(
         &mut self,
         kernel: Kernel,
