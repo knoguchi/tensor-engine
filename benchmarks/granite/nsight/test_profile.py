@@ -6,7 +6,7 @@ import unittest
 from extract import group
 from report import steps
 
-PROFILE = Path(__file__).resolve().parents[2] / "performance/history/granite-pr19"
+PROFILE = Path(__file__).resolve().parents[2] / "performance/history/granite-pr38"
 
 
 class ProfileTest(unittest.TestCase):
@@ -15,6 +15,7 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(group(name, 16, 16, None), "attention")
         for name in ("router_partial", "router_select"):
             self.assertEqual(group(name, 32, 1, None), "router")
+        self.assertEqual(group("q81_grouped", 8, 160, None), "expert")
         self.assertEqual(group("q81_expert_pair", 32, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 8, 64, None), "expert")
         self.assertEqual(group("q81_matrix", 16, 1, None), "dense")
@@ -48,7 +49,7 @@ class ProfileTest(unittest.TestCase):
                     self.assertTrue(all(int(r["gpu__time_duration.sum"]) > 0 for r in selected))
 
     def test_split_profile(self):
-        profile = PROFILE.parent / "granite-pr20"
+        profile = PROFILE.parent / "granite-pr44"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", i) for i in range(129)})
         with gzip.open(profile / "timeline.csv.gz", "rt") as f:
@@ -66,7 +67,7 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(attention["causal_attention"], 24)
 
     def test_router_profile(self):
-        profile = PROFILE.parent / "granite-pr21"
+        profile = PROFILE.parent / "granite-pr45"
         data = steps(profile)
         with gzip.open(profile / "timeline.csv.gz", "rt") as f:
             rows = [r for r in csv.DictReader(f) if r["group"] == "router"]
@@ -78,7 +79,7 @@ class ProfileTest(unittest.TestCase):
                               if int(r["step"]) == step}, dict.fromkeys(expected, 24))
 
     def test_prefill_experts(self):
-        profile = PROFILE.parent / "granite-pr22"
+        profile = PROFILE.parent / "granite-pr46"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", i) for i in range(129)})
         with gzip.open(profile / "timeline.csv.gz", "rt") as f:
@@ -92,7 +93,7 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(data["engine", step]["calls"], 365)
 
     def test_prefill_attention(self):
-        profile = PROFILE.parent / "granite-pr23"
+        profile = PROFILE.parent / "granite-pr47"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", i) for i in range(129)})
         with gzip.open(profile / "timeline.csv.gz", "rt") as f:
@@ -109,7 +110,7 @@ class ProfileTest(unittest.TestCase):
                              128 * 24)
 
     def test_long_prefill(self):
-        profile = PROFILE.parent / "granite-pr25"
+        profile = PROFILE.parent / "granite-pr49"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", 0), ("llama", 0)})
         with gzip.open(profile / "timeline.csv.gz", "rt") as f:
@@ -142,7 +143,7 @@ class ProfileTest(unittest.TestCase):
                 self.assertTrue(all(int(r["gpu__time_duration.sum"]) > 0 for r in selected))
 
     def test_flash_prefill(self):
-        profile = PROFILE.parent / "granite-pr26"
+        profile = PROFILE.parent / "granite-pr50"
         self.assertEqual(group("flash_prefill", 1024, 1, None, True), "attention")
         data = steps(profile)
         self.assertEqual(set(data), {("engine", 0)})
@@ -160,7 +161,7 @@ class ProfileTest(unittest.TestCase):
         self.assertGreater(min(active.values()), 0)
 
     def test_multiwarp_experts(self):
-        profile = PROFILE.parent / "granite-pr27"
+        profile = PROFILE.parent / "granite-pr51"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", 0)})
         self.assertEqual(data["engine", 0]["calls"], 412)
@@ -183,7 +184,7 @@ class ProfileTest(unittest.TestCase):
         self.assertGreater(min(active.values()), 0)
 
     def test_multiwarp_dense(self):
-        profile = PROFILE.parent / "granite-pr28"
+        profile = PROFILE.parent / "granite-pr52"
         data = steps(profile)
         self.assertEqual(set(data), {("engine", 0)})
         self.assertEqual(data["engine", 0]["calls"], 412)
@@ -205,7 +206,7 @@ class ProfileTest(unittest.TestCase):
             self.assertGreater(float(r["sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active"]), 0)
 
     def test_pipelined_experts(self):
-        for revision, glu, down in ((29, 30720, 30720), (30, 26624, 26624), (31, 26624, 39936)):
+        for revision, glu, down in ((53, 30720, 30720), (54, 26624, 26624), (55, 26624, 39936)):
             with self.subTest(revision=revision):
                 self.check_pipelined_experts(revision, glu, down)
 
@@ -226,16 +227,16 @@ class ProfileTest(unittest.TestCase):
         for r in rows:
             size = down if r["Kernel Name"] == "q81_expert_down" else glu
             self.assertEqual(int(r["launch__shared_mem_per_block_static"]), size)
-            if revision >= 31:
+            if revision >= 55:
                 reads = int(r["lts__t_sectors_srcunit_tex_op_read.sum"])
                 misses = int(r["lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum"])
                 self.assertGreater(reads, misses)
                 self.assertGreater(misses, 0)
-            if revision >= 30:
+            if revision >= 54:
                 self.assertGreater(int(r["sm__inst_executed_op_ldsm.sum"]), 0)
                 self.assertEqual(int(r["l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum"]), 0)
                 conflicts = int(r["l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum"])
-                if revision == 31 and r["Kernel Name"] == "q81_expert_down":
+                if revision == 55 and r["Kernel Name"] == "q81_expert_down":
                     # The third stage trades some shared load conflicts for fewer DRAM reads.
                     waves = int(r["l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum"])
                     self.assertLess(conflicts * 100, waves)
@@ -251,7 +252,7 @@ class ProfileTest(unittest.TestCase):
                 return {r["cache"]: r for r in csv.DictReader(f)
                         if r["Kernel Name"] == "q81_expert_down"}
 
-        old, new = down(30), down(31)
+        old, new = down(54), down(55)
         for cache in ("all", "none"):
             for metric in ("dram__bytes_read.sum", "lts__t_sectors_lookup_miss.sum"):
                 self.assertLess(int(new[cache][metric]), int(old[cache][metric]))

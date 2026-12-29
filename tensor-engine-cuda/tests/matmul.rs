@@ -477,7 +477,7 @@ fn q8_weights(n: usize, m: usize, seed: u32) -> Vec<Q8Block> {
     let mut blocks = Vec::with_capacity(m * blocks_per_column);
     for j in 0..m {
         for b in 0..blocks_per_column {
-            let scale = f32::from((b as u8 + j as u8) % 31 + 1) / 16.0;
+            let scale = f32::from(((b + j) % 31 + 1) as u8) / 16.0;
             let mut block = Q8Block {
                 scale: f16_bits(scale).to_le_bytes(),
                 values: [0; 32],
@@ -756,6 +756,56 @@ fn q81_dense_tiles_tails_and_reuse() {
                     None,
                     "M={m}, K={k}, N={n}, constant={constant}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_q81_preserves_order_and_rejects_invalid_routes() {
+    use tensor_engine_cuda::GroupLayout;
+    let gpu = Device::new().unwrap();
+    let (groups, k, n) = (4, 64, 192);
+    let blocks = q8_weights(k, groups * n, 31);
+    let weights = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Q8_0, [groups, k, n]),
+        data: BufferView::from_slice(&blocks),
+        rows: 1,
+        is_constant: true,
+    };
+    let bank = gpu.upload_grouped_q81(&weights).unwrap();
+    assert!(GroupLayout::new(0, 1).is_none());
+    assert!(GroupLayout::new(1, 65535).is_none());
+    assert!(GroupLayout::new(u32::MAX, 1).is_none());
+    assert_eq!(
+        GroupLayout::new(8193, 4).unwrap().words(),
+        8193 + 2 * 132 * 66
+    );
+    assert!(gpu.grouped_matmul_q81(&[1.; 64], &bank, &[4]).is_err());
+    assert!(
+        gpu.grouped_matmul_q81(&[1.; 128], &bank, &[0, 1, 2])
+            .is_err()
+    );
+    assert!(gpu.grouped_matmul_q81(&[1.; 63], &bank, &[0]).is_err());
+    // Repeated IDs, unused groups, a partially populated third chunk and
+    // a 64-column tail. A single nonzero per row isolates the selected column.
+    for (rows, repeats) in [(1, 1), (65, 2), (4096, 1), (4097, 1), (8193, 2)] {
+        let mut x = vec![0.; rows * k];
+        for i in 0..rows {
+            x[i * k + i % k] = 127.;
+        }
+        let ids: Vec<_> = (0..rows * repeats)
+            .map(|i| if i % 7 == 1 { 2 } else { 0 })
+            .collect();
+        let out = gpu.grouped_matmul_q81(&x, &bank, &ids).unwrap();
+        assert_eq!(out.len(), ids.len() * n);
+        for (i, &id) in ids.iter().enumerate() {
+            let j = (i / repeats) % k;
+            for col in 0..n {
+                let block = &blocks[(id as usize * n + col) * (k / 32) + j / 32];
+                let expected = 127. * block.scale() * f32::from(block.values[j % 32]);
+                assert_eq!(out[i * n + col], expected, "route {i}, column {col}");
             }
         }
     }

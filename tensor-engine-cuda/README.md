@@ -131,6 +131,23 @@ and launch configuration from `Device::q81_gemm().select(m, k, n)`.
 See `Q81Gemm::select` for the buffer layout and argument order.
 This path requires no host transfer or additional device workspace.
 
+## Grouped Q8 products
+
+Use `device.upload_grouped_q81(&weights)?` to keep a constant Q8_0
+bank of shape `[groups, K, N]` on the device. Store each matrix by
+column in blocks of 32 values. K and N must be multiples of 64.
+
+Call `device.grouped_matmul_q81(&x, &bank, &ids)?` on the same device
+with contiguous F32 rows of length K. Each row selects the same positive
+number of matrices. For two rows, IDs `[2, 0, 1, 1]` select matrices
+2 and 0 for the first row and matrix 1 twice for the second. The call
+quantizes rows to Q8_1, groups work by matrix and returns four F32 rows
+of length N in selection order. Repeated IDs retain separate outputs.
+
+Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
+results on device. SM75 uses synchronous loads. SM80 and newer devices
+pipeline loads above 4096 assignments.
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime

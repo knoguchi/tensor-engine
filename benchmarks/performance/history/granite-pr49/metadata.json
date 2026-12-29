@@ -15,7 +15,7 @@
   "engine_q81": true,
   "llama_flash_attention": true,
   "llama_offloaded_layers": 25,
-  "baseline": "../granite-pr24.json.gz",
+  "baseline": "../granite-pr48.json.gz",
   "tokens_sha256_ascii_space_separated": "d2e85af08e297beae89aaf33dbef849b3eb6b29124e2e0396ae59fe1c5ec1716",
   "top1_matches_baseline": {
     "engine": 129,
