@@ -73,7 +73,13 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         max_error
     };
     let check_cache = mode.as_deref() == Some("--check-cache");
-    if check_cache || mode.as_deref() == Some("--cache") {
+    // Upload identical host inputs on every visit in both capacity controls.
+    let refresh = match mode.as_deref() {
+        Some("--refresh-one") => Some(1),
+        Some("--refresh-five") => Some(5),
+        _ => None,
+    };
+    if check_cache || refresh.is_some() || mode.as_deref() == Some("--cache") {
         if !check_cache {
             println!("rows,stages,iteration,prepare_ns,elapsed_ns,cache_bytes");
         }
@@ -98,13 +104,20 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                     );
                 }
             }
-            let mut cache = tensor_engine_cuda::GroupedGraphCache::new(&mut device, &plan, 5)?;
+            let mut cache = tensor_engine_cuda::GroupedGraphCache::new(
+                &mut device,
+                &plan,
+                refresh.unwrap_or(5),
+            )?;
             for iteration in 0..=if check_cache { 1 } else { 5 } {
                 for rows in [128, 512, 1024, 2048, 4096] {
-                    let prepare = if iteration == 0 {
+                    let prepare = if iteration == 0 || refresh.is_some() {
                         let (x, ids) = inputs(rows);
                         let start = Instant::now();
-                        assert!(!cache.prepare(&x, &[&ids])?);
+                        assert_eq!(
+                            cache.prepare(&x, &[&ids])?,
+                            iteration != 0 && refresh == Some(5)
+                        );
                         start.elapsed().as_nanos()
                     } else {
                         0
