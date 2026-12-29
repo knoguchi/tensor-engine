@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from compare import compare, load, summarize
 from grouped import summary
+from grouped_reserve import prepare_ms, results as reserve_results
 from grouped_shared import compare as shared_comparison
 from grouped_cache import cycles, results as cache_results
 from grouped_graph import results as graph_results
@@ -78,6 +79,16 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_grouped_reservation(self):
+        history = Path(__file__).parent / "history"
+        directory = history / "grouped-pr70"
+        data = list(reserve_results(directory, history / "grouped-pr69"))
+        self.assertEqual(len(data), 15)
+        self.assertEqual(prepare_ms(directory, 4), 5.552434)
+        self.assertEqual(list(cycles(directory))[1], (4, 5.514688, 10.643941, 6.599829))
+        self.assertEqual((directory / "pool.csv").read_text().splitlines()[-1],
+                         "70,240149508,268435456,90,15,0")
 
     def test_shared_grouped_scratch(self):
         history = Path(__file__).parent / "history"
