@@ -368,16 +368,27 @@ scratch buffer independently. The byte budget must cover all these
 maxima. The constructor returns `ResourceExhausted` before allocating if
 the plan is too large. Graphs are recorded on first use and stay resident.
 
-```rust
-let shapes: &[(usize, &[usize])] = &[(128 * 512, &[128 * 8]), (4096 * 512, &[4096 * 8])];
-let mut cache = SharedGroupedGraphCache::new(&mut device, &plan, shapes, budget)?;
-cache.upload(&x, &[&ids])?;
-for rows in [128, 4096, 128] {
-    let (hit, output) = cache.run(rows * 512, &[rows * 8])?;
-    // Read the active sum prefix on the graph stream.
-    let sums = device_stream.clone_dtoh(&output)?;
-    cache.finish()?;
-    consume(hit, sums);
+```rust,no_run
+use tensor_engine_cuda::{Device, Q81Bank, SharedGroupedGraphCache};
+
+fn run_prefixes(
+    device: &mut Device,
+    plan: &[(&Q81Bank, usize)],
+    budget: usize,
+    x: &[f32],
+    ids: &[u32],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let shapes: &[(usize, &[usize])] = &[(128 * 512, &[128 * 8]), (4096 * 512, &[4096 * 8])];
+    let device_stream = device.graph_stream().clone();
+    let mut cache = SharedGroupedGraphCache::new(device, plan, shapes, budget)?;
+    cache.upload(x, &[ids])?;
+    for rows in [128, 4096, 128] {
+        let (hit, output) = cache.run(rows * 512, &[rows * 8])?;
+        let sums = device_stream.clone_dtoh(&output).map_err(|e| format!("download failed {e:?}"))?;
+        cache.finish()?;
+        println!("{rows} rows, hit={hit}, {} sums", sums.len());
+    }
+    Ok(())
 }
 ```
 
