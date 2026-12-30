@@ -2,7 +2,7 @@
 #![cfg(target_os = "macos")]
 
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
+    BufferView, DType, ErrorCode, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
     TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::Graph;
@@ -15,6 +15,7 @@ enum Data {
     F32(Vec<f32>),
     I8(Vec<i8>),
     U32(Vec<u32>),
+    Q8(Vec<Q8Block>),
 }
 
 struct Input {
@@ -51,6 +52,22 @@ impl Input {
         }
     }
 
+    fn q8(shape: &[usize]) -> Self {
+        let blocks = shape.iter().product::<usize>() / 32;
+        let data = (0..blocks)
+            .map(|i| Q8Block {
+                // Half-precision numbers from 0.5 up to 1.
+                scale: (0x3800 + (i * 37 % 1024) as u16).to_le_bytes(),
+                values: std::array::from_fn(|j| ((i * 31 + j * 17) % 255) as u8 as i8),
+            })
+            .collect();
+        Self {
+            shape: shape.to_vec(),
+            data: Data::Q8(data),
+            shared: true,
+        }
+    }
+
     fn u32(shape: &[usize], rows: usize, limit: u32) -> Self {
         let data = (0..Self::stored(shape, rows, false) as u32)
             .map(|i| (i * 7919 + 13) % limit)
@@ -67,6 +84,7 @@ impl Input {
             Data::F32(data) => (DType::Float32, BufferView::from_slice(data)),
             Data::I8(data) => (DType::Int8, BufferView::from_slice(data)),
             Data::U32(data) => (DType::UInt32, BufferView::from_slice(data)),
+            Data::Q8(data) => (DType::Q8_0, BufferView::from_slice(data)),
         };
         TensorBatch {
             descriptor: TensorDescriptor::new(dtype, self.shape.as_slice()),
@@ -213,6 +231,79 @@ fn every_operator_matches_the_cpu() {
             (output (transpose (dequantize (gather x i 1)) 1 0)))";
         let inputs = [Input::i8(&[7, 11]), Input::u32(&[5], rows, 11)];
         check(device, embedding, rows, &inputs);
+    }
+}
+
+#[test]
+fn products_with_8_bit_weights_match_the_cpu() {
+    let mut device = Device::new().unwrap();
+    let device = &mut device;
+    let product = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";
+    let q8_product = product.replace("Int8", "Q8_0");
+    let converted = product.replace("x w", "x (dequantize w)");
+    for rows in [1, 3, 40] {
+        for (k, m) in [(1, 1), (32, 33), (65, 40), (1024, 100), (300, 31)] {
+            for shape in [&[3, k][..], &[k]] {
+                let inputs = [Input::f32(shape, rows, false), Input::i8(&[k, m])];
+                check(device, product, rows, &inputs);
+                check(device, &converted, rows, &inputs);
+                // One left operand for all rows.
+                let inputs = [Input::f32(shape, rows, true), Input::i8(&[k, m])];
+                check(device, &product.replace("per_row", "shared"), 1, &inputs);
+            }
+        }
+        for (k, m) in [(32, 33), (320, 40), (64, 129)] {
+            let inputs = [Input::f32(&[3, k], rows, false), Input::q8(&[k, m])];
+            check(device, &q8_product, rows, &inputs);
+        }
+    }
+
+    // A matrix for each row.
+    let selected = "(graph (per_row x Float32) (shared w Int8) (per_row i UInt32)
+        (output (matmul x (gather w i 0))))";
+    for (choices, k, m) in [(1, 32, 64), (3, 65, 33), (3, 1024, 512)] {
+        let inputs = [
+            Input::f32(&[2, choices, 1, k], 1, false),
+            Input::i8(&[4, k, m]),
+            Input::u32(&[2, 3], 1, 4),
+        ];
+        check(device, selected, 1, &inputs);
+    }
+    let inputs = [
+        Input::f32(&[2, 3, 1, 64], 1, false),
+        Input::q8(&[4, 64, 33]),
+        Input::u32(&[2, 3], 1, 4),
+    ];
+    let q8_selected = selected.replace("Int8", "Q8_0");
+    check(device, &q8_selected, 1, &inputs);
+
+    let inputs = [
+        Input::f32(&[2, 3, 1, 64], 1, false),
+        Input::q8(&[4, 64, 33]),
+        Input::u32(&[2, 3], 1, 1000),
+    ];
+    let error = run(Some(device), &q8_selected, 1, &inputs).err().unwrap();
+    assert_eq!(error.code(), ErrorCode::IndexOutOfRange);
+}
+
+/// Values half between two 8-bit numbers.
+#[test]
+fn ties_round_as_on_the_cpu() {
+    let mut device = Device::new().unwrap();
+    let graph = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";
+    for largest in 1..500 {
+        let largest = largest as f32 / 7.;
+        let mut values: Vec<f32> = (0..32)
+            .map(|i| (i as f32 * 4. + 0.5) * (largest / 127.))
+            .collect();
+        values[31] = largest;
+        let x = Input {
+            shape: vec![1, 32],
+            data: Data::F32(values),
+            shared: false,
+        };
+        // Different weights, so that one different number shows.
+        check(&mut device, graph, 1, &[x, Input::i8(&[32, 4])]);
     }
 }
 

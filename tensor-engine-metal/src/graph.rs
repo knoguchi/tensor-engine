@@ -14,6 +14,10 @@ impl tensor_engine_runtime::Device for Device {
         Some(call.workspace())
     }
 
+    fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        self.workspace(op)
+    }
+
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
         self.graph_buffer_with(data.as_slice::<i8>()?)
     }

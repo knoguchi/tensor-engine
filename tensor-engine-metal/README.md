@@ -65,7 +65,8 @@ support `Float64` matrix products.
 `Float32` products use `MPSMatrixMultiplication` of Metal Performance
 Shaders, whose kernels Apple tunes for each GPU. Many small matrices, and a
 constant left operand that repeats for many rows, use a kernel of this crate.
-Products with `Int8` and `Q8_0` weights have their own kernels too.
+Products with `Int8` and `Q8_0` weights have their own kernels too. For more
+than a few rows, these use the matrix instructions of Apple GPUs (M1 and later).
 
 ## Graph execution
 

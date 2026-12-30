@@ -1,4 +1,5 @@
-//! Launches the kernels that `strided::Call` selects, except products.
+//! Launches the kernels that `strided::Call` selects, except
+//! products of `Float32` matrices.
 use super::{Device, Encoder, GraphBuffer, Pipeline, SharedBuffer};
 use objc2_metal::MTLComputePipelineState;
 use tensor_engine_core::TensorError;
@@ -59,7 +60,7 @@ impl Operators {
                 .all(|pipeline| pipeline.maxTotalThreadsPerThreadgroup() >= THREADS)
         };
         match call {
-            Call::Map(..) | Call::Gather { .. } => true,
+            Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
             Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
             Call::Softmax { .. } => fits(&[
                 &self.softmax_simds,
@@ -73,7 +74,7 @@ impl Operators {
                 &self.top_parts,
                 &self.top_join,
             ]),
-            Call::MatMul { .. } | Call::Bytes(_) => false,
+            Call::MatMul { .. } => false,
         }
     }
 }
@@ -294,7 +295,8 @@ impl Device {
                     );
                 }
             }
-            Call::MatMul { .. } | Call::Bytes(_) => unreachable!("not an operator"),
+            Call::Bytes(call) => self.bytes(encoder, &call, inputs, out)?,
+            Call::MatMul { .. } => unreachable!("not an operator"),
         }
         Ok(())
     }
