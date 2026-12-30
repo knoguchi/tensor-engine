@@ -721,6 +721,24 @@ impl Fusion<Device> for Expressions<'_> {
         self.select_rows(graph, id, rows, self.mode)
     }
 
+    fn select_region(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        // The projection belongs to this root, regardless of output order.
+        let mode = if fused {
+            EpilogueMode::Fused
+        } else if self.cones.projections.contains_key(&id) {
+            EpilogueMode::Separate
+        } else {
+            return None;
+        };
+        self.select_rows(graph, id, rows, mode)
+    }
+
     fn select_priced(
         &self,
         graph: &ResolvedGraph<'_>,

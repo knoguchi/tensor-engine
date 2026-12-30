@@ -144,6 +144,17 @@ pub trait Fusion<D: Device> {
         }
     }
 
+    /// Select one calibrated replacement independently of the graph outputs.
+    fn select_region(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        self.select_priced(graph, id, rows, fused)
+    }
+
     fn compute(
         &self,
         device: &mut D,
@@ -519,7 +530,21 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
 
         let ir = graph.graph();
-        if budget > 0
+        let regions = self
+            .costs
+            .as_ref()
+            .filter(|_| {
+                budget > 0
+                    && resident.is_none()
+                    && self.host_inputs.is_empty()
+                    && self.fusion.is_some()
+                    && ir.inputs().iter().zip(inputs).all(|(&v, input)| {
+                        input.is_constant == (ir.cardinality(v) == Cardinality::Shared)
+                    })
+            })
+            .and_then(|m| m.regions(graph, rows));
+        if regions.is_none()
+            && budget > 0
             && resident.is_none()
             && self.host_inputs.is_empty()
             && self.fusion.is_some()
@@ -562,7 +587,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             && let Some(fusion) = &self.fusion
         {
             plan.fuse(budget, |id| {
-                let selected = if let Some(choice) = self.choice {
+                let selected = if let Some(&fused) = regions.and_then(|r| r.get(&id.index())) {
+                    fusion.select_region(graph, id, rows, fused)
+                } else if let Some(choice) = self.choice {
                     fusion.select_priced(graph, id, rows, choice == FusionChoice::Fused)
                 } else if rows == 1 {
                     fusion.select(graph, id)
@@ -570,9 +597,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     fusion.select_batch(graph, id, rows)
                 };
                 selected.filter(|spec| {
-                    spec.inputs
-                        .iter()
-                        .all(|v| v.index() < id.index() && !host_only(v))
+                    !regions.is_some_and(|r| crosses_region(ir, id, &spec.inputs, r))
+                        && spec
+                            .inputs
+                            .iter()
+                            .all(|v| v.index() < id.index() && !host_only(v))
                 })
             });
         }
@@ -984,4 +1013,29 @@ impl State<'_, '_> {
         }
         Ok(0)
     }
+}
+
+// A downstream replacement must not swallow a separately calibrated root.
+// Stop at the actual replacement inputs. Repeated paths in a DAG are common.
+fn crosses_region(
+    ir: &tensor_engine_ir::Graph,
+    id: ValueId,
+    inputs: &[ValueId],
+    roots: &std::collections::BTreeMap<usize, bool>,
+) -> bool {
+    if roots.range(..id.index()).next().is_none() {
+        return false;
+    }
+    let mut stack: Vec<_> = ir.node(id).operands().collect();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(v) = stack.pop() {
+        if inputs.contains(&v) || !seen.insert(v.index()) {
+            continue;
+        }
+        if roots.contains_key(&v.index()) {
+            return true;
+        }
+        stack.extend(ir.node(v).operands());
+    }
+    false
 }
