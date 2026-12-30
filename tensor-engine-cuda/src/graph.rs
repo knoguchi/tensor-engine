@@ -14,8 +14,10 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 // Without the I/O allocations keeping the CUDA pool warm, synchronization
 // can release all of its backing pages on every call.
 pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
-// Above this bound retain blocking uploads and avoid a separate pre-read fence.
-const SHORT_COPY: usize = 16 * 1024;
+// Staging larger inputs can cost more than the upload wait it removes.
+// Pageable downloads benefit from draining producers over a wider range.
+const MAX_QUEUED_INPUT: usize = 16 << 10;
+const MAX_DRAINED_READ: usize = 32 << 10;
 const MAX_SCRATCH: usize = 16 << 20;
 
 #[derive(Default)]
@@ -474,24 +476,27 @@ impl tensor_engine_runtime::Device for Device {
 
     fn enqueue_input(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
         let bytes = data.as_slice::<i8>()?;
-        if bytes.is_empty() || bytes.len() > SHORT_COPY {
+        if bytes.is_empty() || bytes.len() > MAX_QUEUED_INPUT {
             return self.upload(data);
         }
         if matches!(self.graph_upload, Upload::Unused) {
             // SAFETY: initialize the entire allocation before using any prefix.
-            self.graph_upload =
-                match unsafe { self.stream.context().alloc_pinned_with_flags(SHORT_COPY, 0) } {
-                    Ok(mut host) => {
-                        host.as_mut_slice()
-                            .map_err(|e| driver_error("initialize graph input", &e))?
-                            .fill(0);
-                        Upload::Pinned {
-                            host,
-                            pending: false,
-                        }
+            self.graph_upload = match unsafe {
+                self.stream
+                    .context()
+                    .alloc_pinned_with_flags(MAX_QUEUED_INPUT, 0)
+            } {
+                Ok(mut host) => {
+                    host.as_mut_slice()
+                        .map_err(|e| driver_error("initialize graph input", &e))?
+                        .fill(0);
+                    Upload::Pinned {
+                        host,
+                        pending: false,
                     }
-                    Err(_) => Upload::Pageable,
-                };
+                }
+                Err(_) => Upload::Pageable,
+            };
         }
         let Upload::Pinned { host, pending } = &mut self.graph_upload else {
             return self.upload(data);
@@ -535,7 +540,7 @@ impl tensor_engine_runtime::Device for Device {
         }
         // A small pageable read behind queued kernels can spend longer
         // waiting in the copy API than draining the stream first.
-        if data.len() <= SHORT_COPY {
+        if data.len() <= MAX_DRAINED_READ {
             self.finish_graph_step()?;
         }
         self.graph_readback.read(buffer, data)?;

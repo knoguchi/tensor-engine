@@ -847,7 +847,9 @@ fn queued_graph_inputs_reuse_staging_across_sizes() {
 fn graph_readback_reuses_prefixes_and_preserves_output_bounds() {
     use tensor_engine_runtime::Device as Backend;
     let mut device = Device::new().unwrap();
-    for n in [65535, 65536, 1048576, 131073, 1048577, 65537] {
+    for n in [
+        32767, 32768, 32769, 65535, 65536, 1048576, 131073, 1048577, 65537,
+    ] {
         let data: Vec<u8> = (0..n).map(|i| (i ^ n) as u8).collect();
         let input: Vec<i8> = data.iter().map(|&x| x as i8).collect();
         let buffer = Backend::upload(&mut device, BufferView::from_slice(&input)).unwrap();
