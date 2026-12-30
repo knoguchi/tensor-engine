@@ -312,6 +312,29 @@ startup and packing, the split must beat the lower quartile of GPU-only
 latency and the existing CPU estimate. This decision concerns row
 sharing only. Each session still controls its own memory budget.
 
+### Mixed shapes in concurrent sessions
+
+Use `CostModel::matmul_mixed_trials` for recurring mixes where the same
+session count represents different amounts of work. Each entry pairs
+a `MatmulWorkload` (M×K×N, available device bytes, pipeline mode) with
+a CPU row count. Include each session once. Identical jobs must have
+the same split. Supply independent warm batch durations in nanoseconds
+divided by the number of calls per session, with equal counts per client.
+Register an all-GPU batch and the alternatives before sharing the model.
+
+The lowest median batch cost wins, with ties favoring the GPU control.
+At each decision the model matches the sorted collection of active
+tiled calls including duplicates. A complete match supplies the joint
+plan's row count for this caller. The usual startup, packing and
+standalone checks can still reject a split. Calls already executing
+keep their plans. A missing or incomplete match uses count-based costs.
+Only models with mixed samples lock the active list. The lock is
+released before scheduling CPU or device work.
+
+Validate the choices with staggered arrivals and departures before
+deploying the table. The runtime does not enforce simultaneous starts,
+reserve a global budget or infer costs for unseen mixes.
+
 ### Cost-based placement
 
 Attach a machine-specific `Arc<CostModel>` with

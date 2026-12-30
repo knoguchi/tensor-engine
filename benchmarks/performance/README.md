@@ -4898,3 +4898,128 @@ on the CUDA host to repeat the experiment. For offline replay use
 The archive contains the original-table sweep (base and pilot), the
 fresh-table sweep (control and final), three training batches, the
 focused runs, system activity logs and extracted Nsight Systems events.
+
+## Mixed-shape contention
+
+On black (i7-14700KF and RTX 4070 Ti SUPER), compare #132's active
+count with a shared model that also matches the live set of tiled
+products. Half of the sessions run A and half run B. Each has a private
+device handle on the same GPU. N is 1024 throughout. Budget pairs give
+MiB per A and B session, respectively.
+
+| Pair | A (M×K) | B (M×K) | Low | High |
+| --- | --- | --- | --- | --- |
+| 1 | 512×2048 | 2048×2048 | 4, 4 | 11, 20 |
+| 2 | 512×1024 | 512×2048 | 2, 4 | 6, 11 |
+| 3 | 512×1024 | 2048×2048 | 2, 4 | 6, 20 |
+| 4 | 512×2048 | 2048×1024 | 4, 2 | 11, 12 |
+
+### Calibration and evaluation
+
+Reuse the #132 repeat calibration. For each mix measure four joint
+placements in three separate processes. Each shape can use the GPU
+alone or send a suffix to the CPU (128 of 512 rows or 256 of 2048).
+Rank by median batch duration per call per client. Run four alternating
+pairs against the count-based control to validate these decisions as
+clients finish. Keep the 14 of 24 profiles with higher median throughput.
+Unmeasured and rejected mixes fall back to the count model. A smaller
+active set during a run may itself have a matching profile.
+
+The results below come from four more paired processes per mode in
+alternating order. Each session runs two warmups and nine timed calls
+after a barrier. Each final output is checked against the CPU result.
+Training and validation used the #132 branch with the benchmark changes.
+Evaluation includes the intervening develop changes to the graph parser
+and model API in both modes. The final calibration loader also permits
+replacing repeated samples for a split. This sweep registered each split
+once.
+
+Pairs show #132 / mixed. A single value is unchanged at displayed
+precision. Calls/s is median aggregate throughput from first start
+through last completion. Latencies pool timed calls. CPU shares are
+mean row fractions for each shape. DMA combines host uploads and
+downloads per call. GPU peak and panels give maximum per-session
+logical device bytes and retained CPU panel capacity in MiB. These
+exclude driver allocations and transient host buffers. Active measures
+kernel interval coverage across concurrent calls in a separate Nsight
+Systems trace of five calls per client including warmups. It does not
+measure SM occupancy. The replay checks transfer totals against CUDA
+events.
+
+### Findings
+
+Median throughput changes across eight cases per concurrency were
+−0.12%, +0.49% and +0.05% for two, four and eight sessions. The largest
+gain (+4.05%) had identical GPU-only placement. The data do not show
+a general speedup.
+
+- Four sessions in pair 1 at 4 MiB gained 3.70%. Both workloads' p95
+  improved despite a small increase in traffic.
+- Four sessions in pair 2 at low budgets lost 2.15%. The CPU work
+  shifted to A and peak host panels halved. B's p95 rose from 6.57
+  to 6.96 ms.
+- Aggregate latency can hide per-shape regressions. In pair 4 with four
+  sessions at low budgets, combined p95 fell from 11.62 to 11.48 ms
+  while A's p95 rose from 5.52 to 7.40 ms.
+
+| Sessions | Pair | Budget | Calls/s | Change | p50 ms | p95 ms | CPU A % | CPU B % | DMA MiB | GPU peak MiB | Panels MiB | Active % |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | Low | 251.4 / 252.1 | +0.28% | 5.73 / 5.81 | 9.95 / 9.06 | 0.0 / 23.6 | 12.5 | 38.70 / 34.97 | 3.997 | 8.00 | 18.5 / 20.5 |
+| 2 | 1 | High | 566.6 / 557.2 | -1.66% | 3.39 / 2.83 | 4.38 / 4.47 | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 11.6 / 12.7 |
+| 2 | 2 | Low | 829.3 / 820.8 | -1.04% | 2.36 / 2.37 | 2.64 / 3.26 | 0.0 | 0.0 | 15.87 | 3.802 | 0.00 | 32.5 / 34.1 |
+| 2 | 2 | High | 1134.1 / 1180.0 | +4.05% | 1.68 / 1.69 | 2.60 / 2.17 | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 9.8 / 9.7 |
+| 2 | 3 | Low | 270.4 / 269.7 | -0.25% | 5.93 / 4.94 | 8.35 / 8.20 | 0.0 | 12.5 | 34.17 | 3.997 | 8.00 | 25.5 / 32.8 |
+| 2 | 3 | High | 615.7 / 623.6 | +1.29% | 2.78 / 2.55 | 3.77 / 3.65 | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 12.9 / 12.8 |
+| 2 | 4 | Low | 393.8 | +0.01% | 3.45 / 3.34 | 7.76 / 7.68 | 0.0 | 12.5 | 25.77 | 3.802 | 4.00 | 30.9 / 30.4 |
+| 2 | 4 | High | 766.3 / 762.1 | -0.54% | 2.58 / 2.57 | 3.30 / 3.07 | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 9.8 / 12.0 |
+| 4 | 1 | Low | 312.2 / 323.7 | +3.70% | 8.87 / 8.95 | 18.41 / 17.38 | 20.1 / 22.9 | 15.8 / 12.5 | 34.29 / 35.08 | 3.997 | 8.00 | 39.3 / 39.1 |
+| 4 | 1 | High | 587.1 / 579.8 | -1.24% | 6.50 / 6.65 | 8.45 / 8.90 | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 13.4 / 14.5 |
+| 4 | 2 | Low | 901.3 / 881.9 | -2.15% | 4.25 / 4.31 | 5.81 / 6.25 | 0.0 / 22.6 | 17.9 / 0.0 | 13.02 / 13.91 | 3.995 / 3.802 | 8.00 / 4.00 | 38.1 / 35.4 |
+| 4 | 2 | High | 1065.9 / 1065.7 | -0.02% | 3.50 / 3.60 | 5.34 / 5.26 | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 8.7 / 9.8 |
+| 4 | 3 | Low | 338.7 / 341.3 | +0.79% | 7.38 / 8.13 | 17.00 / 17.46 | 0.0 | 15.3 / 9.7 | 33.13 / 34.73 | 3.997 | 8.00 | 39.9 / 40.6 |
+| 4 | 3 | High | 674.9 / 676.1 | +0.18% | 5.41 / 5.26 | 7.14 / 7.42 | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 15.0 / 14.2 |
+| 4 | 4 | Low | 492.2 / 499.2 | +1.41% | 5.60 | 11.62 / 11.48 | 22.6 / 23.3 | 12.5 | 22.20 / 22.09 | 3.993 | 8.00 | 47.8 / 46.1 |
+| 4 | 4 | High | 757.8 / 770.2 | +1.64% | 5.04 / 5.03 | 7.39 / 6.72 | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 12.3 / 11.0 |
+| 8 | 1 | Low | 324.1 / 329.9 | +1.78% | 15.62 / 14.75 | 42.99 / 42.75 | 24.0 / 24.7 | 19.6 / 19.1 | 31.84 / 31.93 | 3.997 | 8.00 | 39.7 / 42.8 |
+| 8 | 1 | High | 557.3 / 560.4 | +0.57% | 13.76 / 13.59 | 19.32 / 18.60 | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 12.7 / 12.8 |
+| 8 | 2 | Low | 903.2 / 898.1 | -0.57% | 8.48 / 8.42 | 11.59 / 11.67 | 0.0 | 24.0 / 23.6 | 12.08 / 12.14 | 3.993 | 8.00 | 33.8 / 37.2 |
+| 8 | 2 | High | 1029.5 / 1045.3 | +1.54% | 7.31 / 7.42 | 10.97 / 11.42 | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 11.4 |
+| 8 | 3 | Low | 352.2 / 354.7 | +0.71% | 15.15 / 13.06 | 34.51 / 32.14 | 0.0 | 18.5 / 21.3 | 31.47 / 30.90 | 3.997 | 8.00 | 38.9 / 43.2 |
+| 8 | 3 | High | 648.8 / 645.7 | -0.47% | 11.75 / 11.67 | 16.66 / 16.41 | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 12.2 / 12.0 |
+| 8 | 4 | Low | 527.0 / 522.3 | -0.89% | 9.29 / 10.10 | 29.88 / 28.58 | 24.5 / 24.3 | 12.5 | 21.89 / 21.92 | 3.993 | 8.00 | 45.1 / 44.8 |
+| 8 | 4 | High | 711.5 / 707.9 | -0.50% | 10.72 / 10.74 | 15.53 / 15.23 | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 10.7 / 11.5 |
+
+#### Tail latency by workload
+
+| Sessions | Pair | Budget | A p95 ms | B p95 ms |
+| ---: | --- | --- | ---: | ---: |
+| 2 | 1 | Low | 4.33 / 4.57 | 10.14 / 10.01 |
+| 2 | 1 | High | 3.56 / 3.51 | 4.44 / 4.89 |
+| 2 | 2 | Low | 2.51 / 3.32 | 3.21 / 2.58 |
+| 2 | 2 | High | 2.63 / 2.17 | 1.99 / 2.62 |
+| 2 | 3 | Low | 4.45 / 2.57 | 8.54 / 8.39 |
+| 2 | 3 | High | 2.37 / 2.22 | 3.92 / 3.71 |
+| 2 | 4 | Low | 2.86 / 2.93 | 7.92 / 7.72 |
+| 2 | 4 | High | 2.81 / 2.87 | 3.39 / 3.08 |
+| 4 | 1 | Low | 11.09 / 7.96 | 19.52 / 18.07 |
+| 4 | 1 | High | 8.19 / 8.65 | 8.76 / 9.13 |
+| 4 | 2 | Low | 5.81 / 5.42 | 6.57 / 6.96 |
+| 4 | 2 | High | 5.34 / 5.26 | 5.38 / 5.30 |
+| 4 | 3 | Low | 5.32 / 5.55 | 17.58 / 18.27 |
+| 4 | 3 | High | 7.14 / 7.42 | 7.31 / 7.52 |
+| 4 | 4 | Low | 5.52 / 7.40 | 13.02 / 12.54 |
+| 4 | 4 | High | 7.39 / 6.29 | 7.39 / 6.85 |
+| 8 | 1 | Low | 14.15 / 13.93 | 44.60 / 45.11 |
+| 8 | 1 | High | 19.02 / 17.91 | 19.32 / 19.15 |
+| 8 | 2 | Low | 12.13 / 11.83 | 11.40 / 11.54 |
+| 8 | 2 | High | 10.65 / 11.07 | 11.50 / 11.45 |
+| 8 | 3 | Low | 12.55 / 12.28 | 35.59 / 33.67 |
+| 8 | 3 | High | 15.87 / 16.41 | 17.56 / 16.15 |
+| 8 | 4 | Low | 11.70 / 11.75 | 30.60 / 31.12 |
+| 8 | 4 | High | 14.32 / 14.68 | 16.16 / 15.57 |
+
+For offline replay run `python3 -B benchmarks/performance/mixed_matmul.py`.
+The archive in `history/mixed-matmul` keeps training and validation
+separate from the `evaluation` timings and extracted CUDA intervals.
+To repeat the complete experiment on a CUDA host from the repository
+root run `bash benchmarks/performance/run_mixed.sh "$(mktemp -d)"`.
