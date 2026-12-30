@@ -29,7 +29,8 @@ enum {
      * are column-major. The number of rows is a multiple of 32.
      */
     TE_Q8_0 = 4,
-    TE_INT8 = 5 /* the right operand of a product with TE_FLOAT32 */
+    TE_INT8 = 5, /* the right operand of a product with TE_FLOAT32 */
+    TE_UINT8 = 6 /* only in graphs; not accepted by te_matmul */
     /*
      * A product with TE_Q8_0 or TE_INT8 rounds the left operand to 8 bits
      * too, 32 elements of a row at a time.

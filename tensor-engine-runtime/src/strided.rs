@@ -9,15 +9,35 @@ use tensor_engine_ir::{BinaryOp, CumulativeOp, Extent, Node, ReduceOp, UnaryOp};
 pub const AXES: usize = 8;
 /// A code of [Strided::op] that copies 32 bits of any type.
 pub const COPY: u32 = 5;
-/// A code of [Strided::op] that converts `Int8` to `Float32`.
-pub const DEQUANTIZE: u32 = 6;
-/// The operation of `Strided` that converts Float32 to UInt32.
-pub const TO_UINT32: u32 = 13;
+/// Like [COPY], for 8 bits.
+pub const COPY_BYTE: u32 = 14;
 /// The largest k of `top_k` for lines of any length. Kernels keep the results
 /// of a line in memory that the threads share.
 pub const MAX_K: usize = 64;
 /// The longest line that kernels sort for a larger k, in the same memory.
 pub const MAX_SORTED: usize = 2048;
+
+/// The code of [Strided::op] that copies elements of a type.
+fn copy_code(dtype: DType) -> Option<u32> {
+    match dtype {
+        DType::Float32 | DType::UInt32 => Some(COPY),
+        DType::Int8 | DType::UInt8 => Some(COPY_BYTE),
+        _ => None,
+    }
+}
+
+/// The code of [Strided::op] that converts elements: 64, and in octal digits
+/// the number of the type of the operand and that of the result.
+pub fn convert_code(from: DType, to: DType) -> Option<u32> {
+    let number = |dtype| match dtype {
+        DType::Float32 => Some(0),
+        DType::UInt32 => Some(1),
+        DType::Int8 => Some(2),
+        DType::UInt8 => Some(3),
+        _ => None,
+    };
+    Some(64 + 8 * number(from)? + number(to)?)
+}
 
 /// The code of an elementwise operation in the kernels.
 pub fn unary_code(op: UnaryOp) -> Option<u8> {
@@ -49,7 +69,7 @@ const GROUP: u32 = 32;
 
 /// Where the elements of both operands and the output are. The layout is that
 /// of `Strided` in the kernels. `op` is a code of [unary_code] or
-/// [binary_code], [COPY], [DEQUANTIZE] or [TO_UINT32].
+/// [binary_code], [COPY], [COPY_BYTE] or a code of [convert_code].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Strided {
@@ -295,7 +315,6 @@ impl Call {
             let size = shape.iter().product();
             [&[size][..], &steps(shape, shape.len())].concat()
         };
-        let words = |dtype| matches!(dtype, DType::Float32 | DType::UInt32);
         let map = |code, a: Vec<usize>, a_start, b: Option<(Vec<usize>, usize)>| {
             let (b, b_start) = b.unwrap_or((vec![0; rank + 1], 0));
             Space {
@@ -387,17 +406,15 @@ impl Call {
             (Node::Unary { op: code, .. }, [a]) if op.output.dtype == DType::Float32 => {
                 map(unary_code(*code)?.into(), batched(a), start(a)?, None)
             }
-            (Node::ToUInt32 { .. }, [a]) if dtype(0) == DType::Float32 => {
-                map(TO_UINT32, batched(a), start(a)?, None)
+            (Node::Convert { .. } | Node::Dequantize { .. }, [a]) => {
+                let code = convert_code(dtype(0), op.output.dtype)?;
+                map(code, batched(a), start(a)?, None)
             }
-            (Node::Dequantize { .. }, [a]) if dtype(0) == DType::Int8 => {
-                map(DEQUANTIZE, batched(a), start(a)?, None)
-            }
-            (Node::Transpose { permutation, .. }, [a]) if words(dtype(0)) => {
+            (Node::Transpose { permutation, .. }, [a]) => {
                 let from = steps(&a.descriptor.shape, rank);
                 let mut a_steps = vec![row_step(a)];
                 a_steps.extend(permutation.iter().map(|&axis| from[axis]));
-                map(COPY, a_steps, start(a)?, None)
+                map(copy_code(dtype(0))?, a_steps, start(a)?, None)
             }
             (
                 Node::Slice {
@@ -406,11 +423,17 @@ impl Call {
                     ..
                 },
                 [a],
-            ) if words(dtype(0)) => {
+            ) => {
                 let (_, _, inner) = split(&a.descriptor.shape, *axis);
-                map(COPY, batched(a), start(a)? + first * inner, None)
+                map(
+                    copy_code(dtype(0))?,
+                    batched(a),
+                    start(a)? + first * inner,
+                    None,
+                )
             }
-            (Node::Concat { axis, .. }, [a, b]) if words(dtype(0)) => {
+            (Node::Concat { axis, .. }, [a, b]) => {
+                let copy = copy_code(dtype(0))?;
                 let (_, _, inner) = split(shape, *axis);
                 let out = out_steps(shape);
                 let part = |operand: &Operand<'_>, position: usize| {
@@ -419,16 +442,15 @@ impl Call {
                         steps: [batched(operand), vec![0; rank + 1], out.clone()],
                         starts: [start(operand)?, 0, position * inner],
                     }
-                    .build(COPY)
+                    .build(copy)
                 };
                 Some(Self::Map(
                     part(a, 0)?,
                     Some(part(b, a.descriptor.shape[*axis])?),
                 ))
             }
-            (Node::Gather { axis, .. }, [input, indices])
-                if (words(dtype(0)) || dtype(0) == DType::Int8) && whole(0) && whole(1) =>
-            {
+            (Node::Gather { axis, .. }, [input, indices]) if whole(0) && whole(1) => {
+                let bytes = copy_code(dtype(0))? == COPY_BYTE;
                 let (outer, len, inner) = split(&input.descriptor.shape, *axis);
                 Some(Self::Gather {
                     outer: outer as u32,
@@ -437,7 +459,7 @@ impl Call {
                     selected: indices.descriptor.shape.iter().product::<usize>() as u32,
                     input_step: row_step(input) as u32,
                     index_step: row_step(indices) as u32,
-                    bytes: dtype(0) == DType::Int8,
+                    bytes,
                 })
             }
             (Node::ReduceSum { axis, .. }, [a]) if Self::is_dense(op, a) => {

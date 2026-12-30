@@ -353,7 +353,7 @@ impl<'a, 'd> State<'a, 'd> {
                 axis,
             } => ops::gather(&get(input)?, &get(indices)?, axis, output),
             Node::Dequantize { input } => ops::dequantize(&get(input)?, output),
-            Node::ToUInt32 { input } => ops::to_uint32(&get(input)?, output),
+            Node::Convert { input, .. } => ops::convert(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
             Node::Contains { set, input } => ops::contains(&get(set)?, &get(input)?, output),

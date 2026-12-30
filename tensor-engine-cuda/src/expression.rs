@@ -31,6 +31,8 @@ const SUM_AXIS: usize = MAX_RANK;
 
 const LOAD: u8 = 5;
 const CONSTANT: u8 = 6;
+/// Converts the bits of a `UInt32`.
+const FROM_UINT32: u8 = 14;
 
 pub(super) struct Functions {
     gemv_bias: CudaFunction,
@@ -71,7 +73,8 @@ struct Leaf {
     start: i64,
     steps: [u32; MAX_RANK],
     reduce_step: u32,
-    is_int8: u32,
+    /// 0 for elements of 32 bits, 1 for `Int8`, and 2 for `UInt8`.
+    kind: u32,
     row_step: u32,
 }
 
@@ -140,7 +143,14 @@ fn is_view(node: &Node) -> bool {
 fn is_elementwise(node: &Node) -> bool {
     matches!(
         node,
-        Node::Scalar { .. } | Node::Unary { .. } | Node::Binary { .. } | Node::Dequantize { .. }
+        Node::Scalar { .. }
+            | Node::Unary { .. }
+            | Node::Binary { .. }
+            | Node::Dequantize { .. }
+            | Node::Convert {
+                dtype: DType::Float32,
+                ..
+            }
     )
 }
 
@@ -270,7 +280,7 @@ struct Builder<'a> {
 struct Unsupported;
 
 struct Steps {
-    leaves: Vec<(ValueId, Position, bool)>,
+    leaves: Vec<(ValueId, Position, u32)>,
     steps: Vec<Step>,
 }
 
@@ -420,9 +430,19 @@ impl<'a> Builder<'a> {
                     ..Default::default()
                 },
                 // Loading converts the elements.
-                Node::Dequantize { input } if self.dtype(input) == Some(DType::Int8) => {
+                Node::Dequantize { input } | Node::Convert { input, .. }
+                    if matches!(
+                        self.dtype(input),
+                        Some(DType::Float32 | DType::Int8 | DType::UInt8)
+                    ) =>
+                {
                     return operand(input, to);
                 }
+                Node::Convert { input, .. } if self.dtype(input) == Some(DType::UInt32) => Step {
+                    op: FROM_UINT32,
+                    a: operand(input, to)?,
+                    ..Default::default()
+                },
                 Node::Unary { op, input } => Step {
                     op: unary_code(op).ok_or(Unsupported)?,
                     a: operand(input, to)?,
@@ -437,9 +457,10 @@ impl<'a> Builder<'a> {
                 _ => return Err(Unsupported),
             }
         } else {
-            let is_int8 = match self.dtype(id) {
-                Some(DType::Float32 | DType::UInt32) => false,
-                Some(DType::Int8) => true,
+            let kind = match self.dtype(id) {
+                Some(DType::Float32 | DType::UInt32) => 0,
+                Some(DType::Int8) => 1,
+                Some(DType::UInt8) => 2,
                 _ => return Err(Unsupported),
             };
             let (owner, first) = self.storage(id);
@@ -455,7 +476,7 @@ impl<'a> Builder<'a> {
                 }
                 size *= dim as u32;
             }
-            let leaf = (owner, place, is_int8);
+            let leaf = (owner, place, kind);
             let index = to.leaves.iter().position(|other| *other == leaf);
             let index = index.unwrap_or(to.leaves.len());
             if index == LEAVES {
@@ -495,7 +516,7 @@ impl<'a> Builder<'a> {
         };
         expression.step[..steps.steps.len()].copy_from_slice(&steps.steps);
         let mut inputs = [0; LEAVES];
-        for (index, (owner, place, is_int8)) in steps.leaves.iter().enumerate() {
+        for (index, (owner, place, kind)) in steps.leaves.iter().enumerate() {
             let known = self.inputs.iter().position(|input| input == owner);
             inputs[index] = known.unwrap_or_else(|| {
                 self.inputs.push(*owner);
@@ -507,7 +528,7 @@ impl<'a> Builder<'a> {
                 leaf.start += region.from[axis] * i64::from(place.steps[axis]);
             }
             leaf.reduce_step = place.steps[SUM_AXIS];
-            leaf.is_int8 = u32::from(*is_int8);
+            leaf.kind = *kind;
         }
 
         // From the last axis on. An axis that continues the one before it in
@@ -649,13 +670,15 @@ impl<'a> Expressions<'a> {
         rows: usize,
         mode: EpilogueMode,
     ) -> Option<Replacement> {
+        // The kernels write 32 bits for each element.
+        if !matches!(graph.descriptor(id)?.dtype, DType::Float32 | DType::UInt32) {
+            return None;
+        }
         if rows > 1 {
             // Each part has at most one block per output element, or `MAX_PARTS`. Keep both
             // the linear thread index and grid.x within CUDA limits.
             let output = graph.descriptor(id)?;
-            if !matches!(output.dtype, DType::Float32 | DType::UInt32)
-                || output.byte_size(rows).ok()? / 4 > i32::MAX as usize
-            {
+            if output.byte_size(rows).ok()? / 4 > i32::MAX as usize {
                 return None;
             }
         }
@@ -798,7 +821,7 @@ impl Fusion<Device> for Expressions<'_> {
                 let operand = &op.operands[index];
                 if op.rows > 1 && !operand.is_constant {
                     let bytes = operand.descriptor.byte_size(1)?;
-                    leaf.row_step = (if leaf.is_int8 != 0 { bytes } else { bytes / 4 }) as u32;
+                    leaf.row_step = (if leaf.kind != 0 { bytes } else { bytes / 4 }) as u32;
                 }
             }
             let kernels = &device.expression;

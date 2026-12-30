@@ -1,7 +1,35 @@
 // Operators of graphs. Compiled without fast math, for NaN and infinity.
 
-// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and
-// 6 converts Int8 to Float32.
+/// The conversions between `Float32`, `UInt32`, `Int8` and `UInt8`, which have
+/// the numbers 0 to 3. The octal digits of `op` are the types of `a` and `out`.
+/// Integers saturate, and NaN becomes 0.
+inline void convert(uint op, device const void *a, ulong x, device void *out, ulong z)
+{
+    const uint from = op >> 3 & 7, to = op & 7;
+    if (from == 0) {
+        const float v = ((device const float *)a)[x];
+        // The conversion is undefined for numbers that the type does not have.
+        switch (to) {
+            case 0: ((device float *)out)[z] = v; break;
+            case 1: ((device uint *)out)[z] = v >= 4294967296.0f ? 0xffffffffu : v > 0.0f ? uint(v) : 0u; break;
+            case 2: ((device char *)out)[z] = v >= 127.0f ? 127 : v <= -128.0f ? -128 : isnan(v) ? 0 : char(int(v)); break;
+            default: ((device uchar *)out)[z] = v >= 255.0f ? 255 : v > 0.0f ? uchar(uint(v)) : 0; break;
+        }
+        return;
+    }
+    const long v = from == 1 ? long(((device const uint *)a)[x])
+        : from == 2 ? long(((device const char *)a)[x])
+        : long(((device const uchar *)a)[x]);
+    switch (to) {
+        case 0: ((device float *)out)[z] = from == 1 ? float(uint(v)) : float(int(v)); break;
+        case 1: ((device uint *)out)[z] = v < 0 ? 0u : uint(v); break;
+        case 2: ((device char *)out)[z] = v > 127 ? 127 : char(v); break;
+        default: ((device uchar *)out)[z] = v < 0 ? 0 : v > 255 ? 255 : uchar(v); break;
+    }
+}
+
+// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and 14
+// copies 8. Codes from 64 convert.
 kernel void strided_map(
     device const float *a [[buffer(0)]],
     device const float *b [[buffer(1)]],
@@ -17,19 +45,16 @@ kernel void strided_map(
         case 3: out[at.z] = sqrt(a[at.x]); break;
         case 4: out[at.z] = 1.0f / a[at.x]; break;
         case 5: ((device uint *)out)[at.z] = ((device const uint *)a)[at.x]; break;
-        case 6: out[at.z] = float(((device const char *)a)[at.x]); break;
         case 7: out[at.z] = fmax(a[at.x], b[at.y]); break;
         case 8: out[at.z] = fmin(a[at.x], b[at.y]); break;
         case 9: out[at.z] = a[at.x] < b[at.y] ? 1.0f : 0.0f; break;
         case 10: out[at.z] = a[at.x] == b[at.y] ? 1.0f : 0.0f; break;
         case 11: out[at.z] = b[at.y] == 0.0f ? -0.0f : a[at.x]; break;
         case 12: out[at.z] = fabs(a[at.x]); break;
-        case 13: {
-            // The conversion is undefined for other numbers.
-            const float x = a[at.x];
-            ((device uint *)out)[at.z] = x >= 4294967296.0f ? 0xffffffffu : x > 0.0f ? uint(x) : 0u;
+        case 14: ((device uchar *)out)[at.z] = ((device const uchar *)a)[at.x]; break;
+        default:
+            if (s.op >= 64) convert(s.op, a, at.x, out, at.z);
             break;
-        }
     }
 }
 

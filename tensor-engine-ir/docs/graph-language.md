@@ -65,7 +65,7 @@ step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value
 ## Operator reference
 
 Axes are zero-based. Floating types are `Float32` and `Float64`. Plain types
-also include `UInt32` and `Int8`. Unless specified, an operation preserves
+also include `UInt32`, `Int8` and `UInt8`. Unless specified, an operation preserves
 the input dtype. Parameters such as axes and lengths are integer literals.
 
 | Expression | Result and constraints |
@@ -89,8 +89,38 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. With `k` equal to the length, a stable sort. |
 | `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
 | `(contains set x)` | For each `UInt32` element of `x`, one if `set` has it and zero otherwise, as `UInt32`. |
-| `(to_uint32 x)` | Floating numbers as `UInt32`, without the fraction. NaNs and negative numbers become zero, and too large numbers the largest `UInt32`. |
-| `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. |
+| `(convert x dtype)` | The elements of a plain tensor as numbers of another plain type. See [element types](#element-types). |
+| `(to_uint32 x)` | The same as `(convert x UInt32)`. |
+| `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
+
+## Element types
+
+| Operators | `Float32` | `Float64` | `UInt32` | `Int8` | `UInt8` | `Q8_0` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `slice`, `reshape`, `transpose`, `concat` | yes | yes | yes | yes | yes |  |
+| `gather` | yes | yes | yes | yes | yes | yes |
+| `convert`, from and to | yes | yes | yes | yes | yes |  |
+| `dequantize` |  |  |  | yes |  | yes |
+| Arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |
+| `matmul`, `Float32` on the left | yes |  |  | yes |  | yes |
+| `matmul`, `Float64` on the left |  | yes |  |  |  |  |
+| `contains`, and the indices of `gather` |  |  | yes |  |  |  |
+
+Operators that move elements accept every plain type. Operators that calculate
+accept floating types, and `convert` makes them available for the others:
+
+```lisp
+(graph (per_row image UInt8)
+    (output (mul (convert image Float32) 0.00392156862745098)))
+```
+
+`convert` to an integer type drops the fraction and then takes the closest number
+that the type has: 300 becomes 255 as `UInt8`, and -1 becomes 0. NaN becomes 0.
+This also holds between integer types. `convert` to a floating type rounds to
+the nearest number, and `Float64` numbers beyond the range of `Float32` become
+infinite.
+
+`Q8_0` stores blocks instead of single elements. Use `dequantize` for it.
 
 ## Shape rules
 

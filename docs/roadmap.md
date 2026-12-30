@@ -62,29 +62,16 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Element types
 
 Goal: a user does not need to know which operator accepts which type.
-Today the accepted types depend on the operator, and no operator converts
-one type to another in general.
+The [graph language](../tensor-engine-ir/docs/graph-language.md#element-types)
+lists the accepted types. A test compares that table with the implementation.
 
-| Operators | Types accepted today |
-| --- | --- |
-| `slice`, `reshape`, `transpose`, `concat` | `Float32`, `Float64`, `UInt32`, `Int8` |
-| `gather` | The same and `Q8_0`, with `UInt32` indices |
-| Arithmetic, comparisons, reductions, cumulative operators, softmax, `top_k` | `Float32`, `Float64` |
-| `matmul` | `Float32` with `Float32`, `Int8` or `Q8_0`, `Float64` with `Float64` |
-| `dequantize` | `Int8`, `Q8_0`, always to `Float32` |
-| `to_uint32` | `Float32`, `Float64` |
-| `contains` | `UInt32` |
-
-`UInt8` does not exist. A `UInt8` image has to be converted before the
-graph, which makes the upload to a GPU four times larger.
-
-Replace this with three rules that hold for every operator:
+Three rules hold for every operator:
 
 1. **Operators that move elements accept every type.** This includes
    `UInt8`. `Q8_0` stays an exception because its elements are in blocks.
 2. **One operator `convert` goes between all types except `Q8_0`.** It
-   takes the target type, replaces `to_uint32` and covers `dequantize` of
-   `Int8`. Define rounding, overflow and NaN once for all backends.
+   takes the target type, and defines rounding, overflow and NaN once for
+   all backends. `to_uint32` and `dequantize` of `Int8` are the same operator.
 3. **Operators that calculate accept `Float32` and `Float64`.** Other types
    go through `convert`, which a frontend such as ClickHouse inserts, so a
    query on `UInt8` works with the same functions as one on `Float32`.
@@ -92,11 +79,11 @@ Replace this with three rules that hold for every operator:
 
 | Step | Status |
 | --- | --- |
-| Add `UInt8` to `DType`, the C header, the graph language and the operators that move elements | Open |
-| Add `convert` on the CPU, CUDA and Metal | Open |
-| Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Open |
+| Add `UInt8` to `DType`, the C header, the graph language and the operators that move elements | Implemented |
+| Add `convert` on the CPU, CUDA and Metal | Implemented |
+| Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators and `reduce_sum` on CUDA |
 | Add `Float64` kernels for graphs on CUDA | Open |
-| Test every operator with every type from one table, and generate the table of supported types from it | Open |
+| Test every operator with every type from one table, and compare it with the documentation | Implemented |
 
 The device must not change what a user can write, only where it runs.
 Graphs with `Float64` run on the CPU today even with a GPU, see
