@@ -255,6 +255,7 @@ impl Tiles {
         budget: usize,
         model: &CostModel,
         pipeline: bool,
+        ready: crate::worker::Readiness,
     ) -> Option<Self> {
         let (m, k, n) = self.shape();
         let base = self.ns? as f64;
@@ -266,8 +267,39 @@ impl Tiles {
         if m < 2 || base == 0. || cpu <= 0. || gpu <= overhead {
             return None;
         }
+        // Pool creation delays both lanes. Packing runs concurrently with
+        // the GPU prefix and only extends the CPU critical path on a miss.
+        let start = if ready.started {
+            0
+        } else {
+            model.worker_start_ns
+        };
+        let packing = |rows| {
+            if ready.packed || rows < tensor_engine_cpu::PackedMatrix::MIN_ROWS {
+                0
+            } else {
+                model.packing.get(&(k, n)).copied().unwrap_or(0)
+            }
+        };
         if let Some(joined) = model.joined.get(&key) {
-            let (&host_rows, &time) = joined.iter().min_by_key(|(_, ns)| *ns)?;
+            let (time, host_rows) = joined
+                .iter()
+                .map(|(&rows, &warm)| {
+                    let pack = packing(rows);
+                    // Without an isolated block sample assume no hidden packing.
+                    let time = if pack == 0 {
+                        warm
+                    } else {
+                        let host = model
+                            .worker_blocks
+                            .get(&(k, n, rows))
+                            .copied()
+                            .unwrap_or(warm);
+                        warm.max(host.saturating_add(pack))
+                    };
+                    (time.saturating_add(start), rows)
+                })
+                .min()?;
             if time >= sample.device_ns.min(sample.cpu_ns) {
                 return None;
             }
@@ -280,13 +312,13 @@ impl Tiles {
         let fixed = model.tile_costs()?.upload(4 * k * n).min(gpu);
         // A worker block includes its launch. Only the device side pays
         // the launch delay separately. Prune splits that cannot hide it.
-        let mut best = gpu.min(cpu);
+        let mut best = gpu.min(cpu) - start as f64;
         let mut winner = None;
         for (&(_, _, host_rows), &worker_ns) in
             model.worker_blocks.range((k, n, 1)..(k, n, m)).rev()
         {
-            let host_time = worker_ns as f64;
-            if host_time >= best || host_time == 0. {
+            let host_time = worker_ns.saturating_add(packing(host_rows)) as f64;
+            if host_time >= best || worker_ns == 0 {
                 continue;
             }
             let rows = m - host_rows;

@@ -252,8 +252,7 @@ in nanoseconds for the target machine.
   pipeline flag and `MatmulSharing` timings for CPU only, device only and
   dispatching an empty task and waiting for it.
 - `matmul_worker` records elapsed time for a candidate CPU block
-  (rows,K,N), including dispatch. Measure preparation and packing for
-  cold or changing inputs. Use warm timings only for repeated keys. The model
+  (rows,K,N), including dispatch. The model
   scales measured full-device time by the ratio of predicted tile costs
   for the prefix and the whole product. It charges at least one weight
   upload and adds worker launch time on the device side. A split must
@@ -263,6 +262,27 @@ in nanoseconds for the target machine.
   each proposed CPU row count. For that exact case the upper quartiles of
   measured candidates replace projections. This accounts for interference
   between CPU computation and transfer staging.
+
+For separate first-call and steady-state estimates, supply warm timings
+above and register two optional setup costs in nanoseconds.
+
+- `matmul_worker_start(ns)` measures synchronous pool construction.
+  This delays both branches until the session has a worker.
+- `matmul_packing((k, n), ns)` measures preparation on the CPU lane.
+  Only blocks at the packing threshold or larger pay this on a miss.
+  An unkeyed weight always misses. A hit requires a live matching entry.
+
+For a validated candidate, the estimate is
+`startup + max(warm_concurrent, warm_cpu_block + packing)` on a packing
+miss. Without a CPU block measurement, add the full packing cost to the
+concurrent time. Hits use the measured concurrent time directly. For
+projected splits, packing extends the CPU branch before comparison
+with the device branch. Do not include setup in the samples as well.
+Omitted setup costs default to zero for existing calibrations.
+
+The planner minimizes the current call. A GPU-only choice leaves the
+worker and cache untouched, so repetition alone cannot turn a skipped
+CPU task into a cache hit. Clearing the session restores cold estimates.
 
 Missing calibration or no winning candidate keeps ordinary execution.
 Whole products that already fit take the original device path. This choice

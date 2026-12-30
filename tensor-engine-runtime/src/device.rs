@@ -1111,6 +1111,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             .zip(self.costs.as_ref().and_then(|m| m.cpu_ns(&op)))
                             .is_some_and(|(ns, cpu)| ns < u128::from(cpu)))
                 {
+                    let w = host.operand(rhs, plan, rows)?;
+                    // Only a whole shared graph input has a stable identity.
+                    let key = match *ir.node(rhs) {
+                        Node::Input { index } => weight_key(rhs).map(|key| (index, key)),
+                        _ => None,
+                    };
                     let tiles = self
                         .costs
                         .as_deref()
@@ -1121,18 +1127,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                                 placement.remaining(),
                                 model,
                                 self.tile_pipeline,
+                                self.worker.readiness(key, &w.descriptor.shape),
                             )
                         })
                         .unwrap_or(tiles);
                     shared_cpu_rows = op.rows - tiles.shape().0;
                     let x = host.operand(lhs, plan, rows)?;
-                    let w = host.operand(rhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
-                    // Only a whole shared graph input has a stable identity.
-                    let key = match *ir.node(rhs) {
-                        Node::Input { index } => weight_key(rhs).map(|key| (index, key)),
-                        _ => None,
-                    };
                     let run = |out: &mut [u8]| {
                         uploaded += tiles.run(
                             device,

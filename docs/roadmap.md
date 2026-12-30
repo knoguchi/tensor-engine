@@ -25,8 +25,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    [splits rows across CPU and GPU](../benchmarks/performance/README.md#sharing-a-tiled-matmul)
    for calibrated shapes and
    [reuses a CPU worker and packed weights](../benchmarks/performance/README.md#reusing-the-cpu-worker-and-packed-weights)
-   within a session. Next, distinguish cold starts from warm hits in the
-   cost model and test concurrent sessions and unseen shapes.
+   within a session. The cost model accounts for
+   [worker startup and panel cache misses](../benchmarks/performance/README.md#planning-for-worker-startup-and-packing).
+   Next, test concurrent sessions and unseen shapes, including workloads
+   that alternate weights or could amortize preparation across requests.
 3. **Share resources.** Once completion and ownership are explicit, share
    immutable weights across models, enforce admission and cancellation
    across requests and extend the allocator to multiple devices. Measure
