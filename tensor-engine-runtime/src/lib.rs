@@ -4,6 +4,7 @@ mod buffer;
 mod cost;
 pub mod dense;
 mod device;
+mod model_cache;
 mod packed;
 mod placement;
 mod plan;
@@ -15,6 +16,7 @@ pub use device::{
     Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
     execute_on, rows_per_batch,
 };
+pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;
 pub use placement::DeviceResources;
 use plan::Plan;

@@ -246,6 +246,31 @@ Operations that read their storage run on the CPU. Later operations that
 read the resulting tensors can still use the device. Passing `[]` restores
 automatic placement.
 
+## Share a budget across models
+
+Use one `ModelCache::new(bytes, policy)` per device for serialized requests.
+Give each model a stable numeric ID. Continue to supply content keys for each
+weight. Call `pool.with_session(device, id, working_set, |session, available|
+session.execute(graph, inputs, keys, outputs, available))`. Estimate the
+working set including this model's weights, activations and workspace.
+The pool evicts whole idle models until the estimate fits or none remain.
+It caps session placement at the remaining budget. An underestimate can
+cause CPU fallback, while an overestimate can evict useful models.
+
+The CUDA graph C API uses the default `EvictionPolicy::Lru`. Rust callers
+can choose `EvictionPolicy::SecondChance`. When the oldest model had at
+least one matching cached weight on its last execution, this policy moves
+it to the back once and clears its protection. A new cold model starts
+unprotected. `DeviceResources::matched_weight_bytes` counts validated
+inputs before placement, even if a later step drops them.
+
+Use `pool.bytes()` for retained logical device bytes between calls and
+`pool.evictions()` for cumulative capacity evictions. Caller-owned resident
+outputs, backend caches and allocation overhead remain outside the pool.
+Lowering the limit with `set_budget` immediately trims idle models.
+Call `release(id)` when a model retires. A failed callback discards the
+active cache. Neither explicit release nor failure counts as eviction.
+
 ## Ordered device execution
 
 A session returns only after the graph finishes. Within a call,

@@ -18,8 +18,11 @@ that baseline to additional graphs and backends.
   CPU execution before comparing speed.
 
 The [weight residency benchmark](../benchmarks/cuda-budget/README.md#weight-residency)
-measures keyed shared inputs across batches. Next, compare eviction policies
-when several active models compete for the same device.
+measures keyed shared inputs across batches. The
+[competing models experiment](../benchmarks/cuda-budget/README.md#competing-models)
+found that second chance helps a stable hot model but can delay adaptation
+when demand shifts. Next, vary model sizes and compare whole-model eviction
+with retaining individual weights based on their reload cost.
 
 ## Test model-specific optimizations
 

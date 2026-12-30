@@ -18,6 +18,9 @@ struct Resident<B> {
 pub struct DeviceResources {
     /// High water mark including retained inputs, outputs and operation workspace.
     pub peak_bytes: usize,
+    /// Cached bytes matching required input slots, keys and descriptors at
+    /// call entry. A later eviction can still force a new upload.
+    pub matched_weight_bytes: usize,
     /// Number of copies discarded to make room, including clean copies.
     pub evictions: usize,
     /// Bytes downloaded to preserve a victim without a host copy.

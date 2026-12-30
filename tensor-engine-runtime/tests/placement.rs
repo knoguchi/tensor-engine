@@ -983,3 +983,70 @@ fn pressure_prices_spills_and_reloads_before_submission() {
         assert_eq!(session.device().queued - before, ops);
     }
 }
+
+#[test]
+fn models_share_one_budget_and_validate_weights() {
+    use tensor_engine_runtime::{EvictionPolicy, ModelCache};
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = g.binary(Add, x, w).unwrap();
+    let graph = g.finish([y]).unwrap();
+    let desc = TensorDescriptor::new(DType::Float32, [1]);
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    for (policy, hits, evictions) in [
+        (EvictionPolicy::Lru, 1, 2),
+        (EvictionPolicy::SecondChance, 2, 1),
+    ] {
+        let mut pool = ModelCache::new(16, policy);
+        let mut device = Mock::default();
+        let call = |pool: &mut ModelCache<Allocation>, device: &mut Mock, id: u64, key: u8| {
+            let weight = [key as f32];
+            let inputs = [batch(&weight, 1, true), batch(&[1.], 1, false)];
+            let mut out = [0.];
+            let matched = pool
+                .with_session(device, id, 12, |session, available| {
+                    assert!(available >= 12);
+                    session.execute(
+                        &resolved,
+                        &inputs,
+                        &[Some([key; 16]), None],
+                        &mut [TensorBatchOutput {
+                            descriptor: desc.clone(),
+                            rows: 1,
+                            data: MutableBufferView::from_slice(&mut out),
+                        }],
+                        usize::MAX,
+                    )?;
+                    Ok(session.resources().matched_weight_bytes)
+                })
+                .unwrap();
+            assert_eq!(out, [weight[0] + 1.]);
+            assert_eq!(pool.bytes(), device.live.get());
+            assert!(device.peak <= 16);
+            matched
+        };
+        let matched: usize = [0, 0, 1, 2, 0]
+            .into_iter()
+            .map(|id| call(&mut pool, &mut device, id, 1))
+            .sum();
+        assert_eq!(matched, hits * 4);
+        assert_eq!(pool.evictions(), evictions);
+        assert_eq!(call(&mut pool, &mut device, 0, 2), 0);
+        assert_eq!(call(&mut pool, &mut device, 0, 2), 4);
+        pool.set_budget(4);
+        assert_eq!(device.live.get(), 4);
+        pool.release(0);
+        assert_eq!(device.live.get(), 0);
+        pool.set_budget(16);
+        call(&mut pool, &mut device, 1, 1);
+        call(&mut pool, &mut device, 2, 1);
+        let error = pool.with_session(&mut device, 1, 12, |_, _| {
+            Err::<(), _>(TensorError::new(ErrorCode::Internal, "fail"))
+        });
+        assert!(error.is_err());
+        assert_eq!(device.live.get(), 4);
+        pool.set_budget(0);
+        assert_eq!(device.live.get(), 0);
+    }
+}
