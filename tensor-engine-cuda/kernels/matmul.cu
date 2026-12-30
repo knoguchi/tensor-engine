@@ -656,6 +656,38 @@ __device__ __forceinline__ float evaluate(const Expression &e, const long long *
     return r[e.steps - 1];
 }
 
+// Two distinct loads and a running result. The host checks the register
+// dependencies before dispatch. Keep the two offsets in registers as well.
+extern "C" __global__ void expression_chain(Expression e)
+{
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    long long x = e.leaf[0].start, y = e.leaf[1].start, out = e.out_start;
+    for (int axis = (int)e.axes - 1; axis >= 0; axis--) {
+        const unsigned pos = i % e.dims[axis];
+        i /= e.dims[axis];
+        x += (long long)pos * e.leaf[0].steps[axis];
+        y += (long long)pos * e.leaf[1].steps[axis];
+        out += (long long)pos * e.out_steps[axis];
+    }
+    const float a = load(e.leaf[0], x + (long long)i * e.leaf[0].row_step);
+    const float b = load(e.leaf[1], y + (long long)i * e.leaf[1].row_step);
+    float v = 0;
+    for (unsigned s = 2; s < e.steps; s++) {
+        const Step op = e.step[s];
+        const float lhs = op.a == 0 ? a : op.a == 1 ? b : v;
+        const float rhs = op.b == 0 ? a : op.b == 1 ? b : v;
+        switch (op.op) {
+            case 0: v = lhs + rhs; break;
+            case 1: v = lhs * rhs; break;
+            case 2: v = expf(lhs); break;
+            case 3: v = sqrtf(lhs); break;
+            case 4: v = 1.0f / lhs; break;
+        }
+    }
+    ((float *)e.out)[out + (long long)i * e.row_step] = v;
+}
+
 extern "C" __global__ void expression_map(Expression e)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -677,6 +709,20 @@ extern "C" __global__ void expression_sum(Expression e)
     float sum = 0.0f;
     for (unsigned int j = 0; j < e.reduce_len; j++) sum += evaluate(e, at, j);
     ((float *)e.out)[out] = sum;
+}
+
+// Eight independent reductions per block for batches of medium-sized sums.
+extern "C" __global__ void expression_warp_sum(Expression e)
+{
+    const unsigned i = blockIdx.x * 8 + threadIdx.x / 32;
+    if (i >= e.count) return;
+    const unsigned lane = threadIdx.x % 32;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, i, at);
+    float sum = 0;
+    for (unsigned j = lane; j < e.reduce_len; j += 32) sum += evaluate(e, at, j);
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (lane == 0) ((float *)e.out)[out] = sum;
 }
 
 /// Adds in a tree, with a block for each result. Faster for long sums.
