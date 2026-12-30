@@ -468,7 +468,8 @@ fn fused_rows_keep_their_own_offsets_and_share_constants() {
     let mut device = Device::new().unwrap();
     for rows in [2, 7, 129] {
         // A constant-only concat part has no leaf address to copy from.
-        let graph = "(graph (per_row x Float32) (output (concat x (reshape 1.0 1) 0)))";
+        let graph =
+            "(graph (per_row x Float32) (output (concat x (reshape (scalar Float32 1) 1) 0)))";
         assert_eq!(
             compare(
                 &mut device,
