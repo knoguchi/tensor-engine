@@ -387,6 +387,50 @@ fn an_invalid_index_fails_once() {
 }
 
 /// Each graph becomes the given number of steps.
+/// Order, ties, and values that defeat the search for few candidates.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn top_k_matches_the_cpu_for_any_values() {
+    let mut device = Device::new().unwrap();
+    let values: [fn(usize) -> f32; 6] = [
+        |_| 1.5,
+        |i| i as f32,
+        |i| -(i as f32),
+        // The largest elements are all in one thread of a block of 256.
+        |i| if i % 256 == 7 { i as f32 } else { -1.0 },
+        |i| [0.0, -0.0, f32::NEG_INFINITY, f32::NAN, -f32::NAN][i * 7 % 5],
+        |i| {
+            if i % 1000 == 3 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        },
+    ];
+    for shape in [
+        &[3, 64][..],
+        &[3, 128],
+        &[3, 129],
+        &[2, 5000],
+        &[300, 300],
+        &[300_001],
+    ] {
+        for value in values {
+            for k in [1, 2, 64] {
+                let input = Input {
+                    shape: shape.to_vec(),
+                    data: Data::F32((0..shape.iter().product()).map(value).collect()),
+                    shared: false,
+                };
+                let graph = format!(
+                    "(graph (per_row x Float32) (output (top_k_indices x {k}) (top_k_values x {k})))"
+                );
+                compare(&mut device, &graph, 1, &[input], false);
+            }
+        }
+    }
+}
+
 /// Threads, warps and blocks add, depending on the number of sums and elements.
 #[test]
 #[ignore = "needs a CUDA GPU"]
