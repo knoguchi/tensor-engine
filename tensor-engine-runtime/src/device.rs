@@ -188,6 +188,7 @@ pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     cache: DeviceCache<D::Buffer>,
+    pub(super) budget_limit: usize,
     profile: Option<Vec<OpProfile>>,
     costs: Option<Arc<super::CostModel>>,
     resources: super::DeviceResources,
@@ -206,6 +207,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             device,
             fusion: None,
             cache,
+            budget_limit: usize::MAX,
             profile: None,
             costs: None,
             resources: Default::default(),
@@ -295,6 +297,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         outputs: &mut [TensorBatchOutput<'_>],
         budget: usize,
     ) -> Result<(), TensorError> {
+        let budget = budget.min(self.budget_limit);
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }
@@ -321,6 +324,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         cache_keys: &[Option<[u8; 16]>],
         budget: usize,
     ) -> Result<Vec<Arc<D::Buffer>>, TensorError> {
+        let budget = budget.min(self.budget_limit);
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }
@@ -351,6 +355,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 "is an output that does not depend on the rows",
             ));
         }
+        let budget = budget.min(self.budget_limit);
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }

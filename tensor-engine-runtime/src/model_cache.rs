@@ -102,6 +102,7 @@ impl<B> ModelCache<B> {
         self.trim(self.budget.saturating_sub(working_set));
         let available = self.budget - self.bytes;
         let mut session = DeviceSession::with_cache(device, cache);
+        session.budget_limit = available;
         let result = run(&mut session, available)?;
         let protected = self.policy == EvictionPolicy::SecondChance
             && session.resources().matched_weight_bytes > 0;
