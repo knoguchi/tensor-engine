@@ -14,6 +14,9 @@ pub fn run(trace: bool) -> Result<(), TensorError> {
     let mut device = Device::new()?;
     let replay = trace
         .then(|| std::fs::read_to_string(std::env::args().nth(2).expect("timings CSV")).unwrap());
+    if !trace {
+        eprintln!("graph,k,n,right_n,rows,root,trial,default,separate,fused");
+    }
     println!("graph,k,n,right_n,rows,policy,trial,left,right,elapsed_ns,peak_bytes,max_error");
     for join in [false, true] {
         for (k, n) in [(64, 64), (128, 512), (512, 128), (127, 255), (512, 512)] {
