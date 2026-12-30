@@ -2,6 +2,7 @@ import io
 import json
 import costs
 import placement_report
+import pressure
 from pathlib import Path
 import unittest
 from contextlib import redirect_stdout
@@ -33,6 +34,19 @@ from run import cases, read_samples
 
 
 class Reports(unittest.TestCase):
+    def test_pressure(self):
+        cases = list(pressure.compare())
+        self.assertEqual(len(cases), 318)
+        self.assertEqual(sum(s == "common" for s, *_ in cases), 264)
+        for rows, budget in ((1024, 6), (4096, 24)):
+            [(old, new)] = [(a, b) for suite, m, key, a, b in cases
+                            if suite == "fork" and m == budget and key == ("fork_mul", rows, 512, 512)]
+            size = rows * 512 * 4
+            self.assertEqual(old[6:], (size, size))
+            self.assertEqual(new[6:], (0, 0))
+            self.assertEqual((old[4], new[4]), (budget * pressure.MIB,) * 2)
+
+
     def setUp(self):
         rows = read_samples(
             "cpu_rows,gpu_rows,elapsed_ns,h2d_bytes,d2h_bytes,max_abs_error\n"

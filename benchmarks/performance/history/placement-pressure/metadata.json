@@ -1,0 +1,16 @@
+{
+  "host": "black",
+  "cpu": "Intel Core i7-14700KF",
+  "cpu_affinity": 2,
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "calibration": "placement.py from #81",
+  "baseline": "a49cb9660ebd2089ba9790e1e08c4fd0bbb32c58",
+  "current": "b0cbe562b88bdb1c789e95d23de03058590056d0",
+  "common": "Timing, transfers and GPU operation counts for the baseline come from placement-pr82. One supplemental trial supplies missing resource counters.",
+  "fork": "New graphs run with both policies on black",
+  "warmups": 3,
+  "samples": 11,
+  "statistic": "median elapsed_ns per graph including planning and host output",
+  "peak_bytes": "Logical in-call GPU storage including workspace"
+}
