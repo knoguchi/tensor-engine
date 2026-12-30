@@ -1,0 +1,61 @@
+graph,shape,rows,fused,output_bytes,kernels
+map,3x17,1,1,204,expression_chain
+map,3x17,1,0,204,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,3x17,8,1,1632,expression_chain
+map,3x17,8,0,1632,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,3x17,64,1,13056,expression_chain
+map,3x17,64,0,13056,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,3x17,512,1,104448,expression_chain
+map,3x17,512,0,104448,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,3x17,4096,1,835584,expression_chain
+map,3x17,4096,0,835584,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+sum,3x17,1,1,12,expression_sum
+sum,3x17,1,0,12,elementwise_f32 elementwise_f32 reduce_sum
+sum,3x17,8,1,96,expression_sum
+sum,3x17,8,0,96,elementwise_f32 elementwise_f32 reduce_sum
+sum,3x17,64,1,768,expression_sum
+sum,3x17,64,0,768,elementwise_f32 elementwise_f32 reduce_sum
+sum,3x17,512,1,6144,expression_sum
+sum,3x17,512,0,6144,elementwise_f32 elementwise_f32 reduce_sum
+sum,3x17,4096,1,49152,expression_sum
+sum,3x17,4096,0,49152,elementwise_f32 elementwise_f32 reduce_sum
+map,1024,1,1,4096,expression_chain
+map,1024,1,0,4096,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,1024,8,1,32768,expression_chain
+map,1024,8,0,32768,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,1024,64,1,262144,expression_chain
+map,1024,64,0,262144,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,1024,512,1,2097152,expression_chain
+map,1024,512,0,2097152,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,1024,4096,1,16777216,expression_chain
+map,1024,4096,0,16777216,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+sum,1024,1,1,4,expression_long_sum
+sum,1024,1,0,4,elementwise_f32 elementwise_f32 reduce_sum
+sum,1024,8,1,32,expression_long_sum
+sum,1024,8,0,32,elementwise_f32 elementwise_f32 reduce_sum
+sum,1024,64,1,256,expression_long_sum
+sum,1024,64,0,256,elementwise_f32 elementwise_f32 reduce_sum
+sum,1024,512,1,2048,expression_long_sum
+sum,1024,512,0,2048,elementwise_f32 elementwise_f32 reduce_sum
+sum,1024,4096,1,16384,expression_long_sum
+sum,1024,4096,0,16384,elementwise_f32 elementwise_f32 reduce_sum
+map,8x128,1,1,4096,expression_chain
+map,8x128,1,0,4096,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,8x128,8,1,32768,expression_chain
+map,8x128,8,0,32768,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,8x128,64,1,262144,expression_chain
+map,8x128,64,0,262144,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,8x128,512,1,2097152,expression_chain
+map,8x128,512,0,2097152,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+map,8x128,4096,1,16777216,expression_chain
+map,8x128,4096,0,16777216,elementwise_f32 elementwise_f32 elementwise_f32 elementwise_f32
+sum,8x128,1,1,32,expression_long_sum
+sum,8x128,1,0,32,elementwise_f32 elementwise_f32 reduce_sum
+sum,8x128,8,1,256,expression_long_sum
+sum,8x128,8,0,256,elementwise_f32 elementwise_f32 reduce_sum
+sum,8x128,64,1,2048,expression_warp_sum
+sum,8x128,64,0,2048,elementwise_f32 elementwise_f32 reduce_sum
+sum,8x128,512,1,16384,expression_warp_sum
+sum,8x128,512,0,16384,elementwise_f32 elementwise_f32 reduce_sum
+sum,8x128,4096,1,131072,expression_warp_sum
+sum,8x128,4096,0,131072,elementwise_f32 elementwise_f32 reduce_sum

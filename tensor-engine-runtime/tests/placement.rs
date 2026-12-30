@@ -601,6 +601,8 @@ fn retained_weights_yield_to_workspace_and_release_on_failure() {
             .unwrap();
         assert_eq!(live.get(), retained);
         assert_eq!(session.cached_bytes(), retained);
+        assert_eq!(session.resources().peak_bytes, budget);
+        assert_eq!(session.resources().spill_bytes, 0);
         peak = peak.max(budget);
         assert_eq!(session.device().peak, peak);
     }
@@ -777,6 +779,23 @@ fn replacements_respect_other_readers_budget_and_host_inputs() {
         let mut session = DeviceSession::new(&mut device);
         session.set_fusion(Triple(x, triple));
         session.set_profiling(true);
+        // Legacy extensions must never see a batch they did not opt into.
+        let mut two = [0f32; 2];
+        session
+            .execute(
+                &resolved,
+                &[batch(&[2., 3.], 2, false)],
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: types[0].clone(),
+                    rows: 2,
+                    data: MutableBufferView::from_slice(&mut two),
+                }],
+                64,
+            )
+            .unwrap();
+        assert!(session.profile().iter().all(|op| op.fused.is_none()));
+        assert_eq!(two, if shared { [10., 15.] } else { [6., 9.] });
         for (budget, pinned) in [(7, false), (8, false), (16, true), (16, false)] {
             session.set_host_inputs(pinned.then_some(0));
             let mut data = [0f32];
@@ -802,5 +821,376 @@ fn replacements_respect_other_readers_budget_and_host_inputs() {
                 shared || !fused
             );
         }
+    }
+}
+
+#[test]
+fn cost_model_accounts_for_fan_out_views_and_output_transfer() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut b = GraphBuilder::new();
+    let x = input(&mut b, Cardinality::PerRow);
+    let a = b.binary(Add, x, x).unwrap();
+    let view = b.reshape(a, [Dim::Fixed(1)]).unwrap();
+    let left = b.binary(Add, view, view).unwrap();
+    let right = b.binary(Add, a, a).unwrap();
+    let sum = b.binary(Add, left, right).unwrap();
+    let g = b.finish([sum]).unwrap();
+    let args = [batch(&[1.], 1, false)];
+    let graph = g.resolve(&[args[0].descriptor.clone()]).unwrap();
+    // One operation would lose (10+1+10 > 7). Four sharing an upload
+    // and download win (10+4+10 < 28).
+    let mut model = CostModel::default();
+    model.operation(Operation::Add, (1, 1, 1), 7, 1);
+    model.upload(4, 10);
+    model.download(4, 10);
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    session.set_cost_model(Some(model.into()));
+    let mut data = [0f32];
+    let mut execute = |session: &mut DeviceSession<'_, Mock>, budget| {
+        let out = TensorBatchOutput {
+            descriptor: args[0].descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut data),
+        };
+        session
+            .execute(&graph, &args, &[], &mut [out], budget)
+            .unwrap();
+        assert_eq!(data, [8.]);
+    };
+    execute(&mut session, 12);
+    assert_eq!(
+        session.device().events,
+        [
+            Upload(vec![1.]),
+            Ran(a),
+            Ran(left),
+            Ran(right),
+            Ran(sum),
+            Download(vec![8.])
+        ]
+    );
+    execute(&mut session, 7);
+    assert_eq!(session.device().queued, 4);
+    session.set_host_inputs([0]);
+    execute(&mut session, 12);
+    assert_eq!(session.device().queued, 7);
+    session.set_host_inputs([]);
+    session.set_cost_model(Some(CostModel::default().into()));
+    execute(&mut session, 12);
+    assert_eq!(session.device().queued, 11);
+}
+
+#[test]
+fn costs_prefer_host_for_an_isolated_operation() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut b = GraphBuilder::new();
+    let x = input(&mut b, Cardinality::PerRow);
+    let y = b.binary(Add, x, x).unwrap();
+    let g = b.finish([y]).unwrap();
+    let args = [batch(&[2.], 1, false)];
+    let graph = g.resolve(&[args[0].descriptor.clone()]).unwrap();
+    let mut model = CostModel::default();
+    model.operation(Operation::Add, (1, 1, 1), 7, 1);
+    model.upload(4, 4);
+    model.download(4, 4);
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    session.set_cost_model(Some(model.into()));
+    let mut data = [0f32];
+    let out = TensorBatchOutput {
+        descriptor: args[0].descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut data),
+    };
+    session.execute(&graph, &args, &[], &mut [out], 64).unwrap();
+    assert_eq!(data, [4.]);
+    assert!(session.device().events.is_empty());
+}
+
+#[test]
+fn cost_model_charges_a_shared_upload_only_once_for_two_branches() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut b = GraphBuilder::new();
+    let x = input(&mut b, Cardinality::PerRow);
+    let a = b.binary(Add, x, x).unwrap();
+    let c = b.binary(Add, x, x).unwrap();
+    let g = b.finish([a, c]).unwrap();
+    let args = [batch(&[3.], 1, false)];
+    let graph = g.resolve(&[args[0].descriptor.clone()]).unwrap();
+    // Each isolated branch costs 9 on GPU vs 7 on CPU. Sharing the
+    // upload lowers the two-branch GPU cost to 12 instead of 18.
+    let mut costs = CostModel::default();
+    costs.operation(Operation::Add, (1, 1, 1), 7, 1);
+    costs.upload(4, 6);
+    costs.download(4, 2);
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    session.set_cost_model(Some(costs.into()));
+    let mut data = [0f32; 2];
+    let mut outputs = data
+        .iter_mut()
+        .map(|v| TensorBatchOutput {
+            descriptor: args[0].descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(std::slice::from_mut(v)),
+        })
+        .collect::<Vec<_>>();
+    session
+        .execute(&graph, &args, &[], &mut outputs, 12)
+        .unwrap();
+    assert_eq!(data, [6., 6.]);
+    assert_eq!(
+        session.device().events,
+        [
+            Upload(vec![3.]),
+            Ran(a),
+            Ran(c),
+            Download(vec![6.]),
+            Download(vec![6.])
+        ]
+    );
+}
+
+#[test]
+fn pressure_prices_spills_and_reloads_before_submission() {
+    use tensor_engine_core::memory;
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let b = g.binary(Add, y, y).unwrap();
+    let c = g.binary(Add, b, b).unwrap();
+    let d = g.binary(Add, a, a).unwrap();
+    let sum = g.binary(Add, c, d).unwrap();
+    let graph = g.finish([sum]).unwrap();
+    let inputs = [batch(&[1.], 1, false), batch(&[3.], 1, false)];
+    let desc = inputs[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    let mut data = [0f32];
+    // An independent two-op chain costs 12 on device vs 16 on CPU.
+    // Keeping both chains on device at 8 bytes adds a 10 ns round trip.
+    for (cpu, budget, ops, spill, reload) in [(100, 8, 4, 8, 4), (8, 8, 3, 4, 0), (8, 12, 5, 0, 0)]
+    {
+        let mut costs = CostModel::default();
+        costs.operation(Operation::Add, (1, 1, 1), cpu, 1);
+        costs.upload(4, 5);
+        costs.download(4, 5);
+        session.set_cost_model(Some(costs.into()));
+        let mut outputs = [TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut data),
+        }];
+        let before = session.device().queued;
+        memory::reset_peaks();
+        session
+            .execute(&resolved, &inputs, &[], &mut outputs, budget)
+            .unwrap();
+        assert_eq!(data, [16.]);
+        let stats = session.resources();
+        // The plan simulates placements, which use no memory.
+        assert_eq!(memory::peak(memory::Space::Device), stats.peak_bytes);
+        assert_eq!(stats.peak_bytes, budget);
+        assert_eq!(stats.spill_bytes, spill);
+        assert_eq!(stats.reload_bytes, reload);
+        assert_eq!(session.device().queued - before, ops);
+    }
+}
+
+#[test]
+fn models_share_one_budget_and_validate_weights() {
+    use tensor_engine_runtime::{EvictionPolicy, ModelCache};
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = g.binary(Add, x, w).unwrap();
+    let graph = g.finish([y]).unwrap();
+    let desc = TensorDescriptor::new(DType::Float32, [1]);
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    for (policy, hits, evictions) in [
+        (EvictionPolicy::Lru, 1, 2),
+        (EvictionPolicy::SecondChance, 2, 1),
+        (EvictionPolicy::WeightFrequency, 2, 1),
+    ] {
+        let mut pool = ModelCache::new(16, policy);
+        let mut device = Mock::default();
+        let call = |pool: &mut ModelCache<Allocation>, device: &mut Mock, id: u64, key: u8| {
+            let weight = [key as f32];
+            let inputs = [batch(&weight, 1, true), batch(&[1.], 1, false)];
+            let mut out = [0.];
+            let matched = pool
+                .with_session(device, id, 12, |session, available| {
+                    assert!(available >= 12);
+                    session.execute(
+                        &resolved,
+                        &inputs,
+                        &[Some([key; 16]), None],
+                        &mut [TensorBatchOutput {
+                            descriptor: desc.clone(),
+                            rows: 1,
+                            data: MutableBufferView::from_slice(&mut out),
+                        }],
+                        usize::MAX,
+                    )?;
+                    Ok(session.resources().matched_weight_bytes)
+                })
+                .unwrap();
+            assert_eq!(out, [weight[0] + 1.]);
+            assert_eq!(pool.bytes(), device.live.get());
+            assert!(device.peak <= 16);
+            matched
+        };
+        let matched: usize = [0, 0, 1, 2, 0]
+            .into_iter()
+            .map(|id| call(&mut pool, &mut device, id, 1))
+            .sum();
+        assert_eq!(matched, hits * 4);
+        assert_eq!(pool.evictions(), evictions);
+        assert_eq!(call(&mut pool, &mut device, 0, 2), 0);
+        assert_eq!(call(&mut pool, &mut device, 0, 2), 4);
+        pool.set_budget(4);
+        assert_eq!(device.live.get(), 4);
+        pool.release(0);
+        assert_eq!(device.live.get(), 0);
+        pool.set_budget(16);
+        call(&mut pool, &mut device, 1, 1);
+        call(&mut pool, &mut device, 2, 1);
+        let error = pool.with_session(&mut device, 1, 12, |_, _| {
+            Err::<(), _>(TensorError::new(ErrorCode::Internal, "fail"))
+        });
+        assert!(error.is_err());
+        assert_eq!(device.live.get(), 4);
+        pool.set_budget(0);
+        assert_eq!(device.live.get(), 0);
+    }
+}
+
+#[test]
+fn weight_eviction_prices_only_useful_bytes_and_reloads_missing_slots() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::{CostModel, EvictionPolicy, ModelCache};
+    let mut g = GraphBuilder::new();
+    let a = input(&mut g, Cardinality::Shared);
+    let b = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let ax = g.binary(Add, x, a).unwrap();
+    let by = g.binary(Add, y, b).unwrap();
+    let graph = g.finish([ax, by]).unwrap();
+    let inputs = [
+        batch(&[1.], 1, true),
+        batch(&[2., 3.], 1, true),
+        batch(&[4.], 1, false),
+        batch(&[5., 6.], 1, false),
+    ];
+    let resolved = graph
+        .resolve(&inputs.clone().map(|i| i.descriptor))
+        .unwrap();
+    for (small_ns, large_ns, kept) in [(10, Some(15), 8), (20, Some(15), 4), (20, None, 8)] {
+        let mut device = Mock::default();
+        let mut costs = CostModel::default();
+        costs.upload(4, small_ns);
+        if let Some(ns) = large_ns {
+            costs.upload(8, ns);
+        }
+        let mut pool = ModelCache::new(64, EvictionPolicy::WeightCost);
+        pool.set_reload_costs(Some(Arc::new(costs)));
+        for expected in [0, kept] {
+            let mut left = [0f32];
+            let mut right = [0f32; 2];
+            pool.with_session(&mut device, 7, 64, |s, limit| {
+                assert_eq!(s.cached_bytes(), expected);
+                s.execute(
+                    &resolved,
+                    &inputs,
+                    &[Some([1; 16]), Some([2; 16]), None, None],
+                    &mut [
+                        TensorBatchOutput {
+                            descriptor: inputs[2].descriptor.clone(),
+                            rows: 1,
+                            data: MutableBufferView::from_slice(&mut left),
+                        },
+                        TensorBatchOutput {
+                            descriptor: inputs[3].descriptor.clone(),
+                            rows: 1,
+                            data: MutableBufferView::from_slice(&mut right),
+                        },
+                    ],
+                    limit,
+                )?;
+                assert_eq!(s.resources().matched_weight_bytes, expected);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(left, [5.]);
+            assert_eq!(right, [7., 9.]);
+            assert_eq!(pool.bytes(), 12);
+            pool.set_budget(8);
+            assert_eq!(pool.bytes(), kept);
+            assert_eq!(device.live.get(), kept);
+            assert_eq!(pool.evictions(), 0);
+            pool.set_budget(64);
+        }
+        pool.set_budget(1);
+        assert_eq!(device.live.get(), 0);
+        assert_eq!(pool.evictions(), 1);
+    }
+}
+
+#[test]
+fn frequency_is_per_weight_and_expires_after_four_calls() {
+    use tensor_engine_runtime::{EvictionPolicy, ModelCache};
+    let mut g = GraphBuilder::new();
+    let a = input(&mut g, Cardinality::Shared);
+    let b = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = g.binary(Add, x, a).unwrap();
+    let z = g.binary(Add, y, b).unwrap();
+    let graph = g.finish([z]).unwrap();
+    let desc = TensorDescriptor::new(DType::Float32, [1]);
+    let resolved = graph.resolve(&vec![desc.clone(); 3]).unwrap();
+    for idle in [0, 2, 3, 4] {
+        let mut device = Mock::default();
+        let mut pool = ModelCache::new(32, EvictionPolicy::WeightFrequency);
+        for revision in [1, 2] {
+            let right = [revision as f32];
+            let inputs = [
+                batch(&[10.], 1, true),
+                batch(&right, 1, true),
+                batch(&[1.], 1, false),
+            ];
+            let mut out = [0f32];
+            pool.with_session(&mut device, 1, 32, |s, budget| {
+                s.execute(
+                    &resolved,
+                    &inputs,
+                    &[Some([0; 16]), Some([revision; 16]), None],
+                    &mut [TensorBatchOutput {
+                        descriptor: desc.clone(),
+                        rows: 1,
+                        data: MutableBufferView::from_slice(&mut out),
+                    }],
+                    budget,
+                )
+            })
+            .unwrap();
+            assert_eq!(out, [11. + revision as f32]);
+        }
+        for _ in 0..idle {
+            pool.with_session(&mut device, 2, 0, |_, _| Ok(())).unwrap();
+        }
+        pool.set_budget(4);
+        assert_eq!(device.live.get(), 4);
+        pool.with_session(&mut device, 1, 4, |s, _| {
+            // Slot 0 has two uses until the first expires, then loses the slot tie.
+            assert_eq!(s.cached_input(0).is_some(), idle < 3);
+            assert_eq!(s.cached_input(1).is_some(), idle >= 3);
+            Ok(())
+        })
+        .unwrap();
     }
 }

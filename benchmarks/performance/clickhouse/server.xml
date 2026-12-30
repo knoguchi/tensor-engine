@@ -1,0 +1,22 @@
+<clickhouse>
+  <logger><level>warning</level><console>true</console></logger>
+  <listen_host>127.0.0.1</listen_host>
+  <http_port>18180</http_port>
+  <path>./data/</path>
+  <tmp_path>./data/tmp/</tmp_path>
+  <user_files_path>./data/user_files/</user_files_path>
+  <format_schema_path>./data/format_schemas/</format_schema_path>
+  <enable_tensor_engine_gpu>true</enable_tensor_engine_gpu>
+  <max_concurrent_queries>64</max_concurrent_queries>
+  <max_server_memory_usage>8589934592</max_server_memory_usage>
+  <profiles><default>
+    <max_threads>1</max_threads>
+    <allow_experimental_tensor_type>1</allow_experimental_tensor_type>
+    <use_query_cache>0</use_query_cache>
+    <max_block_size>1024</max_block_size>
+  </default></profiles>
+  <users><default><password></password><networks><ip>127.0.0.1</ip></networks>
+    <profile>default</profile><quota>default</quota>
+  </default></users>
+  <quotas><default><interval><duration>3600</duration></interval></default></quotas>
+</clickhouse>

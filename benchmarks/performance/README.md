@@ -14,7 +14,9 @@ launching work and transferring weights.
 | Specialized kernel | `int8` | Float32 inputs, Int8 weights, block quantization and integer products | Four row splits |
 | Application model | `regression` | Two-layer inference with a squared hidden layer and eight outputs | Four row splits |
 | Oversized matrix | `stream` | Independent column tiles of a wider Float32 product | Four row splits |
+| Calibration | [Operator costs](#operator-costs-for-device-placement) | Individual operations, transfers and synchronization | CPU and CUDA by residency |
 | Runtime placement | `budget` | Two products, two squares and a sum with live intermediates | Automatic, including CPU fallback |
+| Application | [ClickHouse](#concurrent-clickhouse-tensor-queries) | Concurrent tensor_run queries on one GPU | 1 to 32 clients |
 | Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | CPU, budgeted CUDA, full CUDA llama.cpp |
 
 The [fixed-split harness](../../tensor-engine-cuda/examples/performance/cases.rs)
@@ -1323,6 +1325,855 @@ for mode in uniform skew; do
   done
 done
 python3 -B benchmarks/performance/grouped_shared_io.py "$root" --traces "$root"
+```
+
+## Grouped transfer overlap
+
+At 256 MiB the [#75 pipeline](../../tensor-engine-cuda/README.md#overlap-grouped-uploads-and-computation)
+cut uniform 2/4/8-stage cycle times by 12.9%, 15.5% and 9.5% against
+[saved #74 refresh timings](history/grouped-pr74/metadata.json).
+The eight-stage cycle fell from 10.345 to 9.358 ms. Against the #75
+serial control with identical changing data it fell 14.2%. Peak live
+GPU allocations increased by 8.125 MiB to 222.54 MiB. The CUDA pool
+still reserved 224 MiB. Staging also pins 8.125 MiB of host memory.
+
+The [#75 sweep](history/grouped-pr75/metadata.json) used black and the
+same five shape sizes. Every visit rotates the activation values, sets
+the first element from the visit number and offsets the IDs modulo 32.
+The #74 refresh run transferred the same values for each shape. The
+minimum-budget #75 control isolates the effect of enabling prefetch
+with the new workload. The second slot fits 128 rows at 181 MiB,
+1024 at 184 MiB and 4096 at 197,694,464 bytes (188.54 MiB).
+At 181 MiB most transfers still run serially.
+
+Stage columns give **#74 / #75** median wall milliseconds per warm
+cycle. Uniform visits 128, 512, 1024, 2048 and 4096 rows. Skew inserts
+512 rows between every pair of larger visits and after 4096. #75 uses
+one cold cycle in the same order and five timed cycles. The timer
+includes host staging, uploads, computation, all output downloads and
+error checks. It excludes input generation and pipeline construction.
+#75 keeps the complete cycle of host results until return. The pinned
+column excludes ordinary host vectors. Cache, live and pool peaks refer
+to #75. #74 used 180.41, 214.41 and 224 MiB respectively at every
+matching budget. No #74 sample exists for the two added budgets.
+
+| Order | Budget B | 2 ms | 4 ms | 8 ms | H2D overlap | Cache MiB | Live MiB | Pool MiB | Pinned MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 189174784 | 4.579 / 4.780 | 6.659 / 6.817 | 10.700 / 10.902 | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| uniform | 189792256 | 4.553 / 4.633 | 6.575 / 6.571 | 10.659 / 10.645 | 4.0% | 180.67 | 214.67 | 224 | 8.125 |
+| uniform | 192937984 | — / 4.555 | — / 6.608 | — / 10.607 | 12.6% | 182.44 | 216.44 | 224 | 8.125 |
+| uniform | 197694464 | — / 3.885 | — / 5.400 | — / 9.341 | 51.2% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 199229440 | 4.597 / 4.535 | 6.575 / 7.643 | 10.602 / 10.894 | 33.3% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497919 | 4.534 / 4.076 | 6.646 / 5.494 | 10.783 / 9.403 | 37.9% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497920 | 4.504 / 3.960 | 6.429 / 5.573 | 10.420 / 9.624 | 59.8% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 268435456 | 4.517 / 3.936 | 6.437 / 5.441 | 10.345 / 9.358 | 60.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 189174784 | 5.606 / 6.139 | 8.034 / 8.535 | 12.941 / 13.461 | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| skew | 189792256 | 5.852 / 5.968 | 8.344 / 8.402 | 13.395 / 13.270 | 3.5% | 180.67 | 214.67 | 224 | 8.125 |
+| skew | 192937984 | — / 5.763 | — / 7.856 | — / 12.424 | 36.4% | 182.44 | 216.44 | 224 | 8.125 |
+| skew | 197694464 | — / 5.396 | — / 7.505 | — / 12.011 | 40.7% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 199229440 | 5.642 / 5.444 | 8.081 / 7.779 | 12.981 / 12.138 | 37.1% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497919 | 5.749 / 5.492 | 8.278 / 7.655 | 13.351 / 12.295 | 35.9% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497920 | 5.642 / 5.414 | 8.115 / 7.603 | 12.963 / 11.943 | 35.4% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 268435456 | 5.652 / 5.386 | 8.066 / 7.569 | 13.008 / 12.276 | 39.2% | 188.54 | 222.54 | 224 | 8.125 |
+
+The first 190 MiB uniform run regressed at four and eight stages. It
+is retained above. Three additional #75 runs at that budget produced
+eight-stage medians of 9.624, 9.340 and 9.333 ms, and four-stage medians
+of 5.559, 5.414 and 5.408 ms. The cause of the variation remains
+unconfirmed. Files `repeat1.csv` through `repeat3.csv` retain the samples.
+
+### Check the overlap
+
+Nsight Systems ran separately from wall timing. The overlap column is
+the fraction of warm input and ID copy time intersecting the union of
+GPU kernel intervals across all depths. It excludes bank setup, CPU
+staging and downloads. No warm visit instantiated a graph. At 256 MiB
+the average copy and overlapping kernel times per visit were as follows.
+
+| Rows | Uniform copy µs | Overlap µs | Skew copy µs | Overlap µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 16.31 | 0.00 | 16.19 | 0.00 |
+| 512 | 64.88 | 46.63 | 60.17 | 55.59 |
+| 1024 | 130.71 | 94.10 | 129.70 | 89.88 |
+| 2048 | 266.90 | 156.34 | 263.16 | 98.44 |
+| 4096 | 529.12 | 307.33 | 506.98 | 42.55 |
+
+The first upload has no preceding computation. In the skew sequence a
+512-row computation leaves less time to hide the 4096-row upload.
+`copies.csv` stores both intervals as durations per visit. `budget.csv`
+records graph instantiations and device memory from the same trace.
+
+Run `python3 -B benchmarks/performance/grouped_overlap.py` for the
+saved comparison. For a new sweep use Bash on Linux with CUDA and
+Nsight Systems. Check the serial, partial and full allocations against
+host reductions of separate GPU products.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+root=$(mktemp -d)
+for mode in uniform skew; do
+  args=()
+  if [ "$mode" = skew ]; then args=(--skew); fi
+  for n in 189174784 189792256 192937984 197694464 199229440 204497919 204497920 268435456; do
+    d="$root/$mode/$n"
+    mkdir -p "$d"
+    "$p" --pipeline "$n" "${args[@]}" > "$d/times.csv"
+    nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+      --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --pipeline "$n" "${args[@]}"
+    if [ "$n" -le 197694464 ]; then
+      "$p" --check-pipeline "$n" "${args[@]}" > "$d/check.csv" 2> "$d/verify.log"
+    fi
+  done
+done
+python3 -B benchmarks/performance/grouped_overlap.py "$root" --traces "$root"
+```
+
+## Grouped download overlap
+
+At 256 MiB, [#76](history/grouped-pr76/metadata.json) reduced the
+uniform eight-stage cycle from 9.358 to 8.553 ms (8.6%) and the skew
+cycle from 12.276 to 10.435 ms (15.0%) against
+[saved #75](history/grouped-pr75/metadata.json). Both use fresh values
+and IDs on every visit. The [pipeline](../../tensor-engine-cuda/README.md#overlap-grouped-uploads-and-computation)
+alternates input and sum allocations. While a graph computes, separate
+streams can upload the next batch and download the preceding result.
+
+For these two orders, 190 MiB already fits a second pair for 2048
+rows. The primary slot handles 4096. At that budget the uniform
+eight-stage cycle was 8.578 ms. The original #75 timing of 10.894 ms
+was unusually slow. Its three saved repeats ranged from 9.333 to
+9.624 ms, giving a more conservative reduction of 8.1–10.9%.
+At 206,083,072 bytes both slots fit 4096 rows. This costs another
+8 MiB of GPU storage and another 8 MiB of pinned host storage relative
+to #75 at 256 MiB. The larger slot did little for these input orders.
+Small timing differences can reflect variation between single runs.
+
+### Timings and memory on black
+
+Uniform visits 128, 512, 1024, 2048 and 4096 rows. Skew visits 128,
+512, 1024, 512, 2048, 512, 4096 and 512. Each stage column gives
+median wall milliseconds per cycle over five warm cycles. Timing
+includes staging, transfers, computation, copying sums into host vectors
+and status checks. It excludes generation and construction. All plans
+had zero warm graph instantiations. The two added limits have no #75
+measurements.
+
+Nsight Systems ran separately. H2D and D2H give the fraction of their
+respective warm transfer durations overlapping GPU kernels, pooled
+across depths. All three gives the fraction of **output copy time**
+overlapping both kernels and uploads. The calculation merges kernel
+intervals first and excludes weight uploads and status reads. Cache
+counts planned device arrays. Live adds weights and status. Pool is
+peak CUDA pool capacity. Pinned counts host staging only.
+
+| Order | Budget B | PR | 2 ms | 4 ms | 8 ms | H2D | D2H | All three | Cache MiB | Live MiB | Pool MiB | Pinned MiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 189174784 | #75 | 4.780 | 6.817 | 10.902 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| uniform | 189174784 | #76 | 4.709 | 6.714 | 10.723 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| uniform | 189441024 | #76 | 4.554 | 6.529 | 10.493 | 4.4% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| uniform | 189792256 | #75 | 4.633 | 6.571 | 10.645 | 4.0% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| uniform | 189792256 | #76 | 4.548 | 6.471 | 10.402 | 4.5% | 0.5% | 0.0% | 180.92 | 214.92 | 224 | 16.125 |
+| uniform | 192937984 | #75 | 4.555 | 6.608 | 10.607 | 12.6% | 0.0% | 0.0% | 182.44 | 216.44 | 224 | 8.125 |
+| uniform | 192937984 | #76 | 4.364 | 6.133 | 10.087 | 13.2% | 4.4% | 0.0% | 182.43 | 216.43 | 224 | 16.125 |
+| uniform | 197694464 | #75 | 3.885 | 5.400 | 9.341 | 51.2% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 197694464 | #76 | 3.839 | 4.726 | 8.748 | 61.7% | 29.0% | 7.2% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 199229440 | #75 | 4.535 | 7.643 | 10.894 | 33.3% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 199229440 | #76 | 3.834 | 4.637 | 8.578 | 63.0% | 28.8% | 7.3% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 204497919 | #75 | 4.076 | 5.494 | 9.403 | 37.9% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497919 | #76 | 3.789 | 4.640 | 8.564 | 62.7% | 28.6% | 7.2% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 204497920 | #75 | 3.960 | 5.573 | 9.624 | 59.8% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 204497920 | #76 | 3.792 | 4.628 | 8.553 | 63.1% | 29.0% | 7.3% | 188.47 | 222.47 | 224 | 16.125 |
+| uniform | 206083072 | #76 | 3.806 | 4.622 | 8.571 | 62.8% | 29.0% | 7.3% | 196.54 | 230.54 | 256 | 16.125 |
+| uniform | 268435456 | #75 | 3.936 | 5.441 | 9.358 | 60.0% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| uniform | 268435456 | #76 | 3.794 | 4.631 | 8.553 | 61.5% | 29.5% | 7.4% | 196.54 | 230.54 | 256 | 16.125 |
+| skew | 189174784 | #75 | 6.139 | 8.535 | 13.461 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| skew | 189174784 | #76 | 6.029 | 8.503 | 13.379 | 0.0% | 0.0% | 0.0% | 180.41 | 214.41 | 224 | 0.000 |
+| skew | 189441024 | #76 | 5.840 | 8.347 | 13.119 | 3.7% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| skew | 189792256 | #75 | 5.968 | 8.402 | 13.270 | 3.5% | 0.0% | 0.0% | 180.67 | 214.67 | 224 | 8.125 |
+| skew | 189792256 | #76 | 5.896 | 8.212 | 13.072 | 3.9% | 0.6% | 0.0% | 180.92 | 214.92 | 224 | 16.125 |
+| skew | 192937984 | #75 | 5.763 | 7.856 | 12.424 | 36.4% | 0.0% | 0.0% | 182.44 | 216.44 | 224 | 8.125 |
+| skew | 192937984 | #76 | 4.616 | 6.215 | 10.457 | 64.7% | 66.3% | 30.7% | 182.43 | 216.43 | 224 | 16.125 |
+| skew | 197694464 | #75 | 5.396 | 7.505 | 12.011 | 40.7% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 197694464 | #76 | 4.567 | 6.137 | 10.424 | 64.9% | 66.5% | 30.9% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 199229440 | #75 | 5.444 | 7.779 | 12.138 | 37.1% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 199229440 | #76 | 4.626 | 6.217 | 10.420 | 64.8% | 67.2% | 31.1% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 204497919 | #75 | 5.492 | 7.655 | 12.295 | 35.9% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497919 | #76 | 4.571 | 6.179 | 10.477 | 66.9% | 68.8% | 31.3% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 204497920 | #75 | 5.414 | 7.603 | 11.943 | 35.4% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 204497920 | #76 | 4.604 | 6.195 | 10.436 | 66.0% | 68.4% | 31.3% | 188.47 | 222.47 | 224 | 16.125 |
+| skew | 206083072 | #76 | 4.593 | 6.188 | 10.403 | 64.6% | 66.9% | 30.5% | 196.54 | 230.54 | 256 | 16.125 |
+| skew | 268435456 | #75 | 5.386 | 7.569 | 12.276 | 39.2% | 0.0% | 0.0% | 188.54 | 222.54 | 224 | 8.125 |
+| skew | 268435456 | #76 | 4.633 | 6.192 | 10.435 | 64.9% | 66.4% | 31.0% | 196.54 | 230.54 | 256 | 16.125 |
+
+### Why the input order matters
+
+At 256 MiB the final 4096-row uniform result has no following graph
+to hide its download. In the skew cycle a 512-row graph follows it.
+The last two batches have no further upload to overlap with the
+penultimate download. Values below are mean microseconds per warm
+output copy across all depths. The final column in each group counts
+the time when upload, compute and download were simultaneous.
+
+| Rows | Uniform D2H | With kernels | All three | Skew D2H | With kernels | All three |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 16.99 | 8.84 | 0.00 | 16.93 | 8.19 | 0.00 |
+| 512 | 77.05 | 48.51 | 26.52 | 74.99 | 26.38 | 20.09 |
+| 1024 | 157.20 | 99.65 | 54.91 | 156.82 | 155.93 | 108.53 |
+| 2048 | 281.55 | 167.66 | 0.00 | 319.33 | 270.58 | 216.46 |
+| 4096 | 567.78 | 0.00 | 0.00 | 516.19 | 328.73 | 0.00 |
+
+Run `python3 -B benchmarks/performance/grouped_download.py` for the
+saved comparison. Each folder contains timings, input and output
+interval summaries and graph and pool counts. The `downloads75.csv`
+files use the original #75 traces. To regenerate them from SQLite
+exports, pass `--baseline-traces` with the #75 export root. For fresh
+#76 samples use Bash on Linux with CUDA and Nsight Systems.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example grouped_chain
+p=target/release/examples/grouped_chain
+root=$(mktemp -d)
+for mode in uniform skew; do
+  args=()
+  if [ "$mode" = skew ]; then args=(--skew); fi
+  for n in 189174784 189441024 189792256 192937984 197694464 199229440 204497919 204497920 206083072 268435456; do
+    d="$root/$mode/$n"
+    mkdir -p "$d"
+    "$p" --pipeline "$n" "${args[@]}" > "$d/times.csv"
+    nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none \
+      --cpuctxsw=none --trace=cuda --export=sqlite -o "$d/cache" "$p" --pipeline "$n" "${args[@]}"
+    if [ "$n" -le 197694464 ] || [ "$n" -eq 206083072 ]; then
+      "$p" --check-pipeline "$n" "${args[@]}" > "$d/check.csv" 2> "$d/verify.log"
+    fi
+  done
+done
+python3 -B benchmarks/performance/grouped_download.py "$root" --traces "$root"
+```
+
+## Replaying a general CUDA tensor graph
+
+[PR #77](https://github.com/knoguchi/tensor-engine/pull/77) compares
+`DeviceSession` with `GraphPipeline` on black. Both execute the same
+Float32 graph `sqrt((XW + b)² + 1)` with 512 features and cached weights
+and bias. Each visit uploads fresh inputs and returns all outputs. Uniform
+order visits 128, 512, 1024, 2048 and 4096 rows. Skew order visits 128, 512,
+1024, 512, 2048, 512, 4096 and 512 rows. Times cover a full sequence,
+including host staging, transfers and the final drain. First use includes
+construction and one sequence, excluding input generation and device creation.
+Warm times are medians of five more sequences in separate unprofiled processes
+for each path. The primary comparison reuses host output vectors on both paths.
+
+| Order | Live MiB (replay) | Session ms | Replay ms | Time change | Upload | Download | Three-way |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 33.00 | 3.876 | 4.561 | +17.7% | 0.0% | 0.0% | 0.0% |
+| uniform | 33.50 | 3.804 | 4.547 | +19.5% | 0.0% | 0.0% | 0.0% |
+| uniform | 35.00 | 3.813 | 4.338 | +13.8% | 3.6% | 6.4% | 1.9% |
+| uniform | 37.00 | 3.817 | 4.351 | +14.0% | 3.6% | 6.5% | 1.9% |
+| uniform | 41.00 | 3.862 | 3.658 | -5.3% | 13.7% | 26.4% | 12.3% |
+| uniform | 49.00 | 3.837 | 3.661 | -4.6% | 13.7% | 26.2% | 12.2% |
+| skew | 33.00 | 4.903 | 5.555 | +13.3% | 0.0% | 0.0% | 0.0% |
+| skew | 33.50 | 4.976 | 5.558 | +11.7% | 0.0% | 0.0% | 0.0% |
+| skew | 35.00 | 4.866 | 4.283 | -12.0% | 19.5% | 20.3% | 18.5% |
+| skew | 37.00 | 4.858 | 4.271 | -12.1% | 19.3% | 20.3% | 18.5% |
+| skew | 41.00 | 4.903 | 4.269 | -12.9% | 19.3% | 20.1% | 18.4% |
+| skew | 49.00 | 5.008 | 4.311 | -13.9% | 19.6% | 20.1% | 18.4% |
+
+Session live memory stayed at 17 MiB. The smallest winning secondary slot
+held 2048 rows for uniform order and only 512 for skew order. In the latter
+case every other input fits that slot. Increasing capacity beyond these
+points bought little. A 128-row slot went unused because the first batch
+always uses the main slot. First use took 39.7–43.5 ms for replay and
+32.0–35.4 ms for the session.
+
+Host allocation matters. In the original run with fresh output vectors at
+49 MiB, uniform order took 3.640 vs 4.357 ms, but skew order took 7.647 vs
+5.401 ms despite 18.8% three-way overlap. Prefer `run_into` for repeated
+sequences. Across both experiments all 936 batch comparisons had zero
+maximum absolute difference.
+
+The budget covers tensor storage. One slot needs 33 MiB plus 2052 bytes for
+this graph, including weights, bias, scalar, two live temporary buffers and
+one input/output pair. Each additional slot row costs 4096 bytes. Nsight
+reports four more live bytes for the device status word. The CUDA pool
+reserves 32 MiB for the session and 64 MiB for replay. These figures exclude
+other driver allocations. Replay also pins 16–24 MiB of host staging memory.
+
+In separate Nsight Systems runs, each transfer percentage is the fraction of
+warm DMA time in that direction overlapping any GPU kernel. Three-way overlap
+uses download time as its denominator and requires simultaneous upload,
+compute and download. The session recorded zero overlap. The report excludes
+weight upload and checks kernel counts, graph launches, sizes and visit order.
+
+Reproduce the [saved measurements](history/graph-pr77/metadata.json) with
+the following commands. Omit `--skew` for uniform order. Use the revisions in
+the metadata for the original allocation and reuse experiments.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example graph_pipeline
+p=target/release/examples/graph_pipeline
+for n in 34605060 35129348 36702212 38799364 42993668 51382276; do
+  for mode in check session pipeline; do
+    "$p" "$mode" "$n" --skew --reuse
+  done
+done
+python3 benchmarks/performance/graph_pipeline.py
+python3 benchmarks/performance/graph_pipeline.py benchmarks/performance/history/graph-pr77/reuse
+```
+
+For a new report, save unprofiled session and pipeline stdout under
+`ORDER/BUDGET/MODE.csv`. Repeat each command under
+`nsys profile --cuda-graph-trace=node --cuda-memory-usage=true --sample=none --cpuctxsw=none --trace=cuda --export=sqlite -o ORDER/BUDGET/MODE`.
+Pass the new timing directory and `--traces DIRECTORY` containing the matching
+SQLite tree to the report script. It creates per-visit trace CSVs once.
+
+## Shared storage planning for CUDA replay
+
+[PR #78](https://github.com/knoguchi/tensor-engine/pull/78) moves ownership,
+size and last-reader analysis into the runtime planner. The CUDA pipeline
+still assigns physical buffers at construction. This comparison uses the
+same graph, visit orders, timing protocol and reusable host output storage
+as the preceding experiment. Only the new pipeline was timed on black.
+Positive changes indicate longer warm execution times. First use includes
+construction and the cold sequence for #78.
+
+| Order | Budget B | #77 ms | #78 ms | Change | First ms | Graphs | Live MiB | Pool MiB | Pinned MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 34605060 | 4.561 | 4.653 | +2.0% | 39.860 | 5 | 33.00 | 64 | 16 |
+| uniform | 35129348 | 4.547 | 4.572 | +0.6% | 41.201 | 6 | 33.50 | 64 | 16.25 |
+| uniform | 36702212 | 4.338 | 4.327 | -0.3% | 40.138 | 7 | 35.00 | 64 | 17 |
+| uniform | 38799364 | 4.351 | 4.354 | +0.1% | 40.291 | 8 | 37.00 | 64 | 18 |
+| uniform | 42993668 | 3.658 | 3.648 | -0.3% | 41.338 | 9 | 41.00 | 64 | 20 |
+| uniform | 51382276 | 3.661 | 3.632 | -0.8% | 41.582 | 10 | 49.00 | 64 | 24 |
+| skew | 34605060 | 5.555 | 5.714 | +2.9% | 41.471 | 5 | 33.00 | 64 | 16 |
+| skew | 35129348 | 5.558 | 5.548 | -0.2% | 45.321 | 6 | 33.50 | 64 | 16.25 |
+| skew | 36702212 | 4.283 | 4.265 | -0.4% | 40.718 | 7 | 35.00 | 64 | 17 |
+| skew | 38799364 | 4.271 | 4.261 | -0.2% | 41.118 | 8 | 37.00 | 64 | 18 |
+| skew | 42993668 | 4.269 | 4.296 | +0.6% | 43.674 | 9 | 41.00 | 64 | 20 |
+| skew | 51382276 | 4.311 | 4.278 | -0.8% | 43.636 | 10 | 49.00 | 64 | 24 |
+
+All 468 batch outputs matched DeviceSession exactly. Peak live bytes, pool
+reservation, pinned memory and graph instantiations matched the saved #77
+results in every cell. Nsight Systems counted 30 launches per uniform run
+and 48 per skew run including the cold sequence.
+
+The smallest budget showed the largest slowdowns. Five additional #78
+processes per order at that budget gave medians of warm medians of 4.568 ms
+(uniform, +0.2%) and 5.593 ms (skew, +0.7%). The original measurements
+remain in the table. The follow-up does not establish a consistent 2–3%
+regression or a speedup.
+
+Run `python3 benchmarks/performance/graph_storage.py` to compare the
+[saved results](history/graph-pr78/metadata.json). For a new run, use
+the preceding replay procedure with `--reuse`, saving `check` stderr as
+`verify.log` alongside each `pipeline.csv`. Pass the new root and
+`--traces DIRECTORY` with the pipeline SQLite files to the script.
+
+## Persistent buffer bindings for CUDA Graphs
+
+[PR #79](https://github.com/knoguchi/tensor-engine/pull/79) uses a runtime
+buffer plan for all recorded sizes and allocates both I/O lanes before
+capture. A recorder shares a stream and cuBLAS handle across the captures.
+The baseline is the saved primary #78 pipeline run with host output reuse.
+The graph, orders, GPU and budgets match the preceding experiment. Init is
+the constructor alone, measured once per process. Warm is the median of
+five sequences after one cold sequence. Positive changes mean longer warm
+execution times.
+
+| Order | Budget B | Init #78 ms | Init #79 ms | Warm #78 ms | Warm #79 ms | Change | Live MiB | Graphs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| uniform | 34605060 | 31.856 | 32.954 | 4.653 | 4.561 | -2.0% | 33.00 | 5 |
+| uniform | 35129348 | 33.076 | 33.143 | 4.572 | 4.542 | -0.7% | 33.50 | 6 |
+| uniform | 36702212 | 32.419 | 34.061 | 4.327 | 4.395 | +1.6% | 35.00 | 7 |
+| uniform | 38799364 | 32.559 | 34.012 | 4.354 | 4.344 | -0.2% | 37.00 | 8 |
+| uniform | 42993668 | 34.420 | 34.520 | 3.648 | 3.681 | +0.9% | 41.00 | 9 |
+| uniform | 51382276 | 34.808 | 35.703 | 3.632 | 3.752 | +3.3% | 49.00 | 10 |
+| skew | 34605060 | 31.882 | 33.193 | 5.714 | 5.571 | -2.5% | 33.00 | 5 |
+| skew | 35129348 | 35.380 | 33.523 | 5.548 | 5.572 | +0.4% | 33.50 | 6 |
+| skew | 36702212 | 32.419 | 33.668 | 4.265 | 4.312 | +1.1% | 35.00 | 7 |
+| skew | 38799364 | 32.883 | 33.891 | 4.261 | 4.305 | +1.0% | 37.00 | 8 |
+| skew | 42993668 | 35.097 | 34.762 | 4.296 | 4.386 | +2.1% | 41.00 | 9 |
+| skew | 51382276 | 35.311 | 36.479 | 4.278 | 4.328 | +1.2% | 49.00 | 10 |
+
+The fixed-width benchmark already reused equal-sized temporaries in #78.
+Both versions used the same peak live device bytes and graph counts in every
+row, a 64 MiB device pool and 16–24 MiB of pinned staging memory. In #79
+all tensor allocations via `cuMemAllocAsync` precede the first capture.
+This check excludes internal library allocations and host buffers.
+Every one of the 468 batch comparisons matched DeviceSession exactly.
+
+A separate CUDA test uses widths four and two. Reusing a dead 48-byte
+temporary for a 24-byte slice leaves room for a second I/O lane at a
+192-byte budget. The test verifies three executables and fresh outputs
+through repeated runs. This example illustrates capacity reuse beyond
+what the uniform-width timing graph exercises.
+
+The median paired change was +3.2% for construction and +1.0% for warm
+execution. At 49 MiB, five extra processes per order gave median constructor
+times of 36.022 and 36.132 ms (uniform and skew), down from 36.987 and
+37.914 ms with a separate recorder per capture. Both remain above the
+saved #78 values. The final warm medians across those processes were 3.671
+and 4.323 ms, about 1% slower than #78. These runs do not establish a
+throughput improvement.
+
+Run `python3 benchmarks/performance/graph_buffers.py` for the final results.
+Pass `benchmarks/performance/history/graph-pr79/reuse` for the initial
+version with separate recorders. The [measurement metadata](history/graph-pr79/metadata.json)
+identifies both revisions and the saved Nsight Systems archives. To collect
+another run use the same procedure as #78 with the new report script.
+
+## ClickHouse Granite inference
+
+The [Granite comparison](clickhouse_llm/README.md) covers the SQL path
+through `llm_generate_q8` and `tensor_run` at six prompt lengths. It records
+prefill and decode rates, query duration, explicit GPU transfers and the
+memory counters from #88. Run `python3 benchmarks/performance/clickhouse_llm/report.py`
+to check the saved results and export CSV.
+
+## Concurrent ClickHouse tensor queries
+
+[PR #80](https://github.com/knoguchi/tensor-engine/pull/80) measures the
+synchronous C API in an isolated GPU-enabled ClickHouse server on black.
+Each local HTTP client keeps one request outstanding and immediately issues
+the next after reading its response. The server uses one query thread per
+request, a 1024-row block, an in-memory input table and a MergeTree weight
+table. The query runs 32 successive Float32 products with a shared 512 × 512
+identity matrix. Each row contains 512 copies of its row number. Every
+response must sum the first output coordinate to 523776. The query cache is
+off. This exercises the ordinary DeviceSession path used by tensor_run.
+The optional recorded GraphPipeline is not used.
+
+Each client warms up with three requests before a barrier. Each concurrency
+level runs for 12 seconds plus the final drain. QPS counts completed queries
+over wall time including the drain. Latencies cover the full local HTTP
+round trip in milliseconds, with nearest-rank percentiles. Client timestamps
+verify the peak number of outstanding requests.
+
+| Clients | Queries | QPS | Mean ms | p50 | p95 | p99 | Wait ms | Wait p95 | Held ms | Wait share | Lock busy | GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5555 | 462.3 | 2.16 | 2.12 | 2.52 | 2.88 | 0.000036 | 0.000045 | 1.38 | 0.0% | 63.6% | 54.5% |
+| 2 | 6998 | 582.4 | 3.43 | 3.39 | 3.71 | 4.52 | 0.589120 | 1.292369 | 1.39 | 17.2% | 80.8% | 68.1% |
+| 4 | 7434 | 618.6 | 6.46 | 6.22 | 9.05 | 10.78 | 2.025671 | 4.193805 | 1.43 | 31.3% | 88.6% | 72.0% |
+| 8 | 8309 | 691.2 | 11.57 | 11.36 | 15.32 | 18.41 | 4.454342 | 8.457747 | 1.40 | 38.5% | 96.5% | 80.2% |
+| 16 | 7910 | 657.2 | 24.32 | 24.36 | 33.12 | 39.38 | 10.543996 | 21.106356 | 1.45 | 43.4% | 95.6% | 76.4% |
+| 32 | 7861 | 651.7 | 49.00 | 49.23 | 60.18 | 70.41 | 22.333043 | 40.913902 | 1.50 | 45.6% | 97.5% | 79.2% |
+
+Wait measures elapsed time around the graph's DEVICE mutex acquisition.
+Held measures execution after acquiring the lock until just before release,
+including transfers and synchronization. Other locks, including model
+release, are outside these counters. The benchmark-only patch appends one
+record after unlocking. That overhead is included in client latency.
+There must be exactly one successful GPU graph call with 1024 rows per
+measured query. The two logs have independent order. Wait share divides
+total wait by total client latency. Lock busy divides summed execution
+time under the lock by the duration of the run. GPU reports device-wide NVML utilization
+sampled every 100 ms, dropping the first second at each level to limit
+carryover. It measures time with kernels active and does not indicate
+Tensor Core occupancy.
+
+Throughput peaked at eight clients, 1.50 times the single-client rate.
+At 32 clients p95 latency was 3.93 times the eight-client value while
+throughput fell 5.7%. The graph critical section occupied 97.5% of elapsed
+time and its mean duration was 1.50 ms. This is evidence of serialization.
+It does not measure how much concurrent streams could improve throughput.
+The graph lock accounts for 45.6% of total latency at 32 clients. The
+remaining time includes execution and uninstrumented work such as query
+setup, weight handling and other lock acquisitions. This is a single run
+per level on one dense workload. Use it as a baseline for future scheduler
+changes, not as a universal concurrency limit.
+
+### Reproduce the ClickHouse baseline
+
+Use an isolated directory on Linux with LLVM 22, CUDA, NVML and a complete
+Ninja build of the GPU fork listed in the [run metadata](history/clickhouse-pr80/metadata.json).
+The helper targets that specific Ninja layout and links a separate executable.
+It renames the old Tensor Engine symbols on a private copy of the combined
+Rust archive and links the instrumented static library. Use matching C headers.
+Only apply the trace patch in a disposable checkout. The benchmark server
+uses loopback port 18180 with a passwordless local user, so run it on a
+trusted host with that port free and stop it immediately after measurement.
+
+```sh
+set -eu
+src=$PWD
+build=$HOME/p/ClickHouse-tensor-engine-gpu/build_gpu
+work=$(mktemp -d)
+cp "$src"/benchmarks/performance/clickhouse/*.* "$work/"
+cd "$work"
+git clone --quiet --no-hardlinks "$src" engine
+git -C engine apply ../trace.patch
+export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
+export LD_LIBRARY_PATH=/usr/local/cuda/lib64
+(cd engine && cargo build --release --locked -p tensor-engine --features cuda)
+python3 relink.py "$build" engine/target/release/libtensor_engine.a
+mkdir data
+touch locks.csv
+export TE_LOCK_TRACE=$PWD/locks.csv CLICKHOUSE_WATCHDOG_ENABLE=0
+./clickhouse server --config-file="$PWD/server.xml" >server.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+curl --retry 30 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18180/ping
+python3 -B measure.py pilot --setup --seconds 2 --levels 1 4
+python3 -B measure.py results --seconds 12
+python3 -B report.py results
+```
+
+Run `python3 -B benchmarks/performance/clickhouse/report.py` from this
+repository to summarize the saved client timestamps, GPU lock timings and
+utilization samples without a GPU.
+
+## Operator costs for device placement
+
+[PR #81](https://github.com/knoguchi/tensor-engine/pull/81) calibrates
+single Float32 operations on black. The [cost table](history/costs-pr81/costs.json)
+stores schema version 1, machine and software metadata, byte counts, CUDA
+symbols and p50/p95 nanoseconds. Match the environment, dtype, layout and
+execution mode before looking up `(op, rows, k, n)`. Each input row has
+width k. MatMul has a shared k × n matrix. Add and Mul read two per-row
+inputs. Sum reduces each row to one value. Softmax normalizes each row.
+
+The sweep uses 1, 8, 64, 256, 1024 and 4096 rows, widths 64, 512 and
+2048, and matrix shapes 64 × 64, 512 × 512, 512 × 2048 and 2048 × 512.
+The 114 cases have three warmups each, 21 unprofiled measurements and 11
+separate Nsight Systems measurements. Both processes ran on logical CPU 2.
+CPU timings use direct single-threaded operations with unpacked weights
+and preallocated output. Small non-product cases (up to 1024 elements)
+average 64 calls per sample. Inputs are deterministic and reused. Each
+GPU result is checked against the CPU with tolerance `1e-4 * (1 + abs(cpu))`.
+The largest observed absolute difference was 1.20e-7 or less.
+
+### Interpreting costs
+
+- `wall_ns.cpu` measures the CPU operation. `wall_ns.total` measures
+  synchronous input uploads, submission, completion and output download.
+  Both exclude setup, checking and final buffer destruction. The GPU path
+  includes allocating input and output device buffers through the backend.
+- `wall_ns.resident` measures submission through completion with inputs
+  already on device and output left there. It includes output allocation.
+  `cached_weight` is a separate host-to-host MatMul measurement using a
+  persistent device matrix. Only the activation and output cross the bus.
+- `x_upload`, `rhs_upload` and `download` are blocking API times for pageable
+  host buffers. Each includes its own synchronization. `submit` times
+  enqueue. `finish` measures the following host wait including unfinished
+  GPU work. `idle_sync` times a second finish on an already drained stream.
+  The median idle fence across case medians was 0.221 µs.
+- `device_ns` records kernel and DMA durations independently of host API
+  times. A serial Nsight trace validates the direction, byte count and
+  order of every transfer and kernel, including warmups. `cached_kernel`
+  refers to the second MatMul run with resident weights.
+
+Use one wall-time path per decision. Adding kernel time to `finish`, or
+adding an idle fence to a blocking transfer, would count work twice.
+For an asynchronous planner, model overlap separately using the device
+durations. The table does not cover pinned memory, CPU packed matrices,
+multiple simultaneous clients, graph replay or cold context initialization.
+
+### Measurements on black
+
+Median microseconds for 1024 rows of width 512. MatMul uses a 512 × 512
+weight. H2D columns and D2H are blocking wall times. Kernel is GPU time.
+Column medians are independent and may not sum to the median total.
+
+| Operation | CPU | H2D X | H2D RHS | Kernel | Finish | D2H | Resident | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Add | 84.19 | 147.86 | 146.05 | 4.32 | 6.36 | 216.09 | 9.15 | 521.91 |
+| Mul | 83.95 | 146.90 | 145.65 | 4.35 | 6.34 | 213.09 | 9.14 | 516.93 |
+| Exp | 773.37 | 147.33 | — | 4.35 | 6.35 | 203.03 | 9.14 | 359.38 |
+| Sum | 189.81 | 144.77 | — | 50.85 | 53.14 | 4.93 | 55.48 | 205.32 |
+| Softmax | 1265.87 | 147.29 | — | 8.13 | 10.37 | 203.08 | 12.90 | 363.52 |
+| MatMul | 3174.20 | 147.69 | 84.79 | 28.48 | 30.68 | 217.27 | 36.61 | 486.81 |
+
+With full host transfers, neither Add nor Mul beat the CPU in any of the
+18 tested shapes per operation. With resident data both beat the CPU in
+9 of 18. For a 512 × 512 matrix at eight rows the CPU took 48.32 µs,
+full transfers took 105.96 µs and weight reuse took 21.43 µs. For the same
+matrix at one row the CPU took 7.99 µs and weight reuse took 14.21 µs.
+
+### Reproduce the calibration
+
+The [raw measurements](history/costs-pr81/samples.csv) and
+[device intervals](history/costs-pr81/trace.csv) suffice for offline export.
+Run `python3 -B benchmarks/performance/costs.py --output costs.json`.
+To record another machine, create a fresh directory and update its metadata
+with the actual environment, revision, sample counts and archive details.
+The example takes the number of retained samples. The extractor expects the
+recorded single-kernel implementation for each call and rejects extra events.
+
+```sh
+set -eu
+cargo build --release --locked -p tensor-engine-cuda --example costs
+p=target/release/examples/costs
+d=$(mktemp -d)
+cp benchmarks/performance/history/costs-pr81/metadata.json "$d/"
+taskset -c 2 "$p" 21 > "$d/samples.csv"
+nsys profile --trace=cuda --sample=none --cpuctxsw=none --export=sqlite \
+  -o "$d/ops" taskset -c 2 "$p" 11 > "$d/profile.log" 2>&1
+# Update the metadata for this run before exporting.
+python3 -B benchmarks/performance/costs.py "$d" --sqlite "$d/ops.sqlite" --output "$d/costs.json"
+```
+
+## Cost-based device placement
+
+[PR #82](https://github.com/knoguchi/tensor-engine/pull/82) uses the
+[saved #81 costs](history/costs-pr81/costs.json) on black. The converter
+takes p50 CPU and resident device time per operation and shape. It groups
+blocking transfer medians by direction and byte count and takes their
+median. This includes the fences already in those measurements. No
+additional kernel or synchronization times are added.
+
+The matrix contains all 114 calibration shapes, plus three cases at each
+of six row counts with width 512. The extra cases use a preloaded MatMul
+weight, a preloaded MatMul followed by squaring and Softmax, and Add
+followed by Softmax. Uncached MatMul supplies no content key. For preloaded
+cases, the first warmup uses ordinary placement to seed the weight cache
+when the budget permits it. The policy sees the actual retained weights.
+A cold call that stays on CPU cannot populate the GPU cache on its own.
+
+The benchmark compares the same resolved graphs and inputs on logical CPU 2.
+CPU uses a zero budget. Unrestricted GPU uses the largest budget and asserts
+every operation ran on CUDA. Legacy and cost each run at 16 and 128 MiB.
+The second sweep reuses the budget-independent CPU and GPU controls. Each
+measured mode has three warmups and eleven retained wall times including
+planning, computation, transfers and final synchronization. A forwarding
+device counts actual upload and download bytes without enabling per-node
+synchronization. Every output is checked against CPU. The maximum observed
+absolute error was at most 1.20e-7.
+
+Each table row sums one median time and one pair of transfer counts per
+case. Large cases dominate this equal-count comparison. It is a calibration
+workload on one machine and does not predict ClickHouse throughput.
+
+| Mode | Budget MiB | Sum ms | H2D MiB | D2H MiB | Total MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 0 | 279.269 | 0 | 0 | 0 |
+| GPU | Unrestricted | 81.106 | 543.65 | 315.35 | 859.00 |
+| Legacy | 16 | 217.183 | 182.65 | 99.33 | 281.99 |
+| Cost | 16 | 210.962 | 135.61 | 84.63 | 220.24 |
+| Legacy | 128 | 81.266 | 543.65 | 315.35 | 859.00 |
+| Cost | 128 | 58.841 | 304.61 | 204.64 | 509.25 |
+
+At 16 MiB the policy beat legacy time in 97 of 132 cases, saving 2.9%
+of summed time and 21.9% of bytes. Large products that cannot fit still
+run on CPU. At 128 MiB it won 100 cases, saving 27.6% and 40.7% respectively.
+Planning adds overhead even when both policies choose the same placement.
+
+Selected medians in microseconds at 16 MiB, width 512. Transfer totals
+include both directions in KiB. All MatMul weights in this table are square.
+
+| Operation | Rows | CPU | GPU | Legacy | Cost | Legacy KiB | Cost KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MatMul uncached | 8 | 64.46 | 111.33 | 111.12 | 65.25 | 1056 | 0 |
+| MatMul preloaded | 8 | 52.16 | 26.15 | 26.08 | 26.64 | 32 | 32 |
+| MatMul → square → Softmax | 8 | 60.93 | 30.77 | 30.02 | 31.94 | 32 | 32 |
+| Add → Softmax | 64 | 83.02 | 52.72 | 52.38 | 42.92 | 384 | 256 |
+| Add | 1024 | 83.16 | 548.82 | 555.16 | 90.48 | 6144 | 0 |
+| Mul | 1024 | 81.88 | 549.50 | 547.27 | 84.36 | 6144 | 0 |
+| Exp | 1024 | 752.68 | 424.19 | 424.63 | 426.47 | 4096 | 4096 |
+| Sum | 1024 | 190.94 | 215.57 | 211.70 | 192.09 | 2052 | 0 |
+| Softmax | 1024 | 1270.19 | 428.10 | 428.70 | 428.02 | 4096 | 4096 |
+
+At eight rows the preloaded product, square and Softmax all stay on CUDA.
+The intermediate tensors incur no host copies. At 64 rows, Add runs on CPU
+and only its result is uploaded for Softmax. At 128 MiB the 4096-row
+MatMul chain took 1524.43 µs versus 1488.19 µs with legacy placement.
+This example shows a regression despite unchanged transfer counts.
+
+Run `python3 -B benchmarks/performance/placement_report.py` to export the
+[saved trials](history/placement-pr82/metadata.json) as per-case medians
+and transfer counts. Reproduce the two sweeps in a fresh directory on black
+with the following commands from the repository root.
+
+```sh
+set -eu
+d=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example placement
+python3 -B benchmarks/performance/placement.py > "$d/table"
+for budget in 16 128; do
+  taskset -c 2 target/release/examples/placement "$budget" < "$d/table" > "$d/$budget.csv"
+done
+gzip -c "$d/16.csv" > "$d/samples.csv.gz"
+gzip -c "$d/128.csv" > "$d/ample.csv.gz"
+python3 -B benchmarks/performance/placement_report.py "$d"
+```
+
+## Placement under GPU memory pressure
+
+Run `python3 -B benchmarks/performance/pressure.py` to export both policies
+from the [black measurements](history/placement-pressure/metadata.json).
+The report uses #82's saved timings and transfer counts for 132 cases at
+each budget. A single instrumented call per case supplied missing peak and
+eviction counters after checking that transfers and GPU op counts matched.
+Times below sum the per-case medians. Traffic sums both directions and
+peak is the maximum logical device storage including workspace.
+
+| Budget MiB | #82 ms | New ms | Traffic MiB (both) | Peak MiB (both) |
+|---:|---:|---:|---:|---:|
+| 16 | 210.962 | 211.754 | 220.24 | 16 |
+| 128 | 58.841 | 58.657 | 509.25 | 64 |
+
+Neither sweep spilled or reloaded a tensor. To force overlapping lifetimes,
+compute A = Softmax(x), B = y × y or Exp(y), C = Softmax(z), then
+Softmax((A + C) + B). Each input has 512 Float32 columns. Both policies
+ran these new cases with three warmups and eleven measured calls including
+planning and host output. The table shows median time and total MiB copied.
+
+| B | Rows | Budget MiB | #82 ms | New ms | #82 MiB | New MiB | Peak MiB (both) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mul | 1024 | 6 | 1.271 | 0.792 | 12 | 8 | 6 |
+| Exp | 1024 | 6 | 1.195 | 1.200 | 12 | 12 | 6 |
+| Mul | 4096 | 8 | 23.583 | 24.570 | 0 | 0 | 0 |
+| Mul | 4096 | 16 | 13.415 | 13.768 | 48 | 48 | 16 |
+| Mul | 4096 | 24 | 4.458 | 3.413 | 48 | 32 | 24 |
+| Exp | 4096 | 24 | 4.426 | 4.470 | 48 | 48 | 24 |
+| Mul | 4096 | 32 | 2.881 | 2.891 | 32 | 32 | 32 |
+
+Only two of 54 cases changed traffic. With room for three tensors, moving
+Mul to CPU saves one spill and one reload of 2 or 8 MiB each. Exp remains
+on GPU because its estimated CPU penalty exceeds the copies. Smaller
+budgets can still be slower. At 8 MiB the 4096-row case runs entirely on CPU.
+
+To reproduce, use separate checkouts of the baseline and current commits
+in the metadata. Run the following from each root with the same absolute
+output directory and set `policy` to `baseline` or `current`.
+
+```sh
+set -eu
+mkdir -p "$out/$policy"
+cargo build --release --locked -p tensor-engine-cuda --example placement
+python3 -B benchmarks/performance/placement.py > "$out/table"
+sweep() {
+  TE_PLACEMENT_SWEEP="$1" taskset -c 2 target/release/examples/placement "$2" < "$out/table" > "$out/tmp.csv"
+  gzip -c "$out/tmp.csv" > "$out/$policy/$3-$2.csv.gz"
+}
+for n in 1 2 4 6 8 16 24 32 128; do sweep fork "$n" fork; done
+mode=common
+if [ "$policy" = baseline ]; then mode=peak; fi
+for n in 16 128; do sweep "$mode" "$n" common; done
+```
+
+Run `python3 -B benchmarks/performance/pressure.py "$out"` from the
+checkout containing this report after collecting both sets.
+
+## Caller-owned CUDA graph buffers
+
+[Saved measurements on black](history/device-io-pr87/metadata.json) cover
+`te_model_execute_on_device` with two Float32 inputs, one output and 512
+columns. Each time is the median of 31 batches of ten calls after ten warmups,
+in µs per call including caller-stream synchronization. Setup, validation
+and host transfers are outside the timer. A separate Nsight Systems capture
+counts explicit device-to-device (D2D) copies for one warm call per case.
+Kernel reads and writes still use device memory.
+
+| Rows | Add before | Add after | Add → Softmax before | Add → Softmax after | D2D bytes before | D2D bytes after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 13.994 | 6.822 | 17.160 | 9.157 | 6,144 | 0 |
+| 128 | 14.456 | 7.138 | 17.941 | 9.856 | 786,432 | 0 |
+| 1024 | 21.018 | 9.719 | 30.237 | 18.233 | 6,291,456 | 0 |
+| 4096 | 51.836 | 18.212 | 99.944 | 46.076 | 25,165,824 | 0 |
+
+Both graphs eliminated three D2D copies per call. The [first implementation](history/device-io-pr87/uncached.csv)
+also eliminated the copies, but took 636.436 µs for Add → Softmax at 4096
+rows. In a separate profile, `cuMemAllocAsync` averaged 564 µs near the end
+of that loop. Retaining one private intermediate matching the output size
+(up to 16 MiB) removed the repeated allocation. Views, duplicate outputs and
+unaligned buffers may still need copies. These timings apply to the two
+benchmarked graphs. They exclude ClickHouse and model inference.
+
+Run `python3 benchmarks/performance/device_io.py` to compare the saved trials.
+To reproduce, build the test executable in each checkout listed in the
+metadata. Use an empty directory for each run. Set `P` to the absolute path
+of the executable printed by Cargo and `report` to the absolute path of
+`device_io.py` from the checkout containing the report.
+
+```sh
+cargo test --release --locked -p tensor-engine --features cuda --test model --no-run
+TE_IO_BENCH=time taskset -c 2 "$P" device_io_sweep --ignored --nocapture >timing.log
+TE_IO_BENCH=trace nsys profile --trace=cuda --sample=none --cpuctxsw=none \
+  --capture-range=cudaProfilerApi --capture-range-end=repeat:8 --export=sqlite \
+  -o trace "$P" device_io_sweep --ignored --nocapture
+python3 "$report" --collect . >samples.csv
+```
+
+## Multi-row expression fusion
+
+PR #94 compares the same CUDA DeviceSession with and without Expressions
+on black (RTX 4070 Ti SUPER, driver 595.112.07, commit `12202ab`).
+The [driver](../../tensor-engine-cuda/examples/budget/fusion.rs) runs
+two Float32 graphs. Both start with `z = x + b` where a shared bias
+broadcasts along the last dimension. Map computes `1 / sqrt(z * z)`.
+Sum reduces `z * z` along the last axis of each logical row. The one-row
+case is a control for pre-existing fusion.
+
+Among 24 multi-row pairs, 20 had lower median latency with fusion. At
+64 rows of width 1024, sum took 39.0 instead of 67.8 µs. At eight rows
+of shape 3×17 the same graph took 21.7 instead of 17.8 µs. Lower launch
+counts alone do not guarantee a speedup. Large map calls still transfer
+an entire input and output. Their logical peak stays at two full tensors
+plus bias because the ordinary path already releases intermediates after
+their last use. For sum, fusion replaces one full tensor at the peak with
+the much smaller reduced result. At 4,096 rows of width 1024 this saves
+15.98 MiB.
+
+The [timings](history/graph-pr94/fusion.csv) cover planning, uploads of
+fresh input, execution, result download and synchronization under a 128 MiB
+budget. Each policy keeps its own warm bias. The driver alternates order,
+discards three warmups and retains 21 calls per case. Graph resolution,
+cone discovery and CPU checks are outside the timer. Every output must
+match CPU within 1e-5 times the larger of one and the absolute reference.
+Peak bytes come from DeviceResources for the active session, including
+the bias and workspace, excluding driver pools and other sessions.
+
+A separate Nsight Systems pass records one cold call per case. The
+[report script](fusion.py) groups CUDA kernel activities by result
+download, checks output sizes and saves the [ordered kernel names](history/graph-pr94/kernels.csv).
+In these graphs bias residency changes copies only. Each pair below
+lists fusion off / on. A negative saving means fusion took longer.
+
+| Graph | Shape | Rows | Median µs | Time saved | Launches | Peak bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| map | 3x17 | 1 | 19.931 / 21.690 | -8.8% | 4 / 1 | 476 / 476 |
+| map | 3x17 | 8 | 20.304 / 21.997 | -8.3% | 4 / 1 | 3332 / 3332 |
+| map | 3x17 | 64 | 31.400 / 25.887 | 17.6% | 4 / 1 | 26180 / 26180 |
+| map | 3x17 | 512 | 42.641 / 36.171 | 15.2% | 4 / 1 | 208964 / 208964 |
+| map | 3x17 | 4096 | 240.084 / 237.860 | 0.9% | 4 / 1 | 1671236 / 1671236 |
+| sum | 3x17 | 1 | 17.603 / 21.554 | -22.4% | 3 / 1 | 476 / 284 |
+| sum | 3x17 | 8 | 17.756 / 21.743 | -22.5% | 3 / 1 | 3332 / 1796 |
+| sum | 3x17 | 64 | 26.744 / 22.463 | 16.0% | 3 / 1 | 26180 / 13892 |
+| sum | 3x17 | 512 | 33.857 / 29.895 | 11.7% | 3 / 1 | 208964 / 110660 |
+| sum | 3x17 | 4096 | 96.198 / 94.118 | 2.2% | 3 / 1 | 1671236 / 884804 |
+| map | 1024 | 1 | 20.496 / 22.361 | -9.1% | 4 / 1 | 12288 / 12288 |
+| map | 1024 | 8 | 28.396 / 23.807 | 16.2% | 4 / 1 | 69632 / 69632 |
+| map | 1024 | 64 | 78.996 / 72.427 | 8.3% | 4 / 1 | 528384 / 528384 |
+| map | 1024 | 512 | 438.645 / 439.245 | -0.1% | 4 / 1 | 4198400 / 4198400 |
+| map | 1024 | 4096 | 3124.911 / 3103.526 | 0.7% | 4 / 1 | 33558528 / 33558528 |
+| sum | 1024 | 1 | 34.188 / 21.855 | 36.1% | 3 / 1 | 12288 / 8196 |
+| sum | 1024 | 8 | 36.148 / 23.831 | 34.1% | 3 / 1 | 69632 / 36896 |
+| sum | 1024 | 64 | 67.764 / 38.997 | 42.5% | 3 / 1 | 528384 / 266496 |
+| sum | 1024 | 512 | 268.609 / 173.963 | 35.2% | 3 / 1 | 4198400 / 2103296 |
+| sum | 1024 | 4096 | 1764.559 / 1617.594 | 8.3% | 3 / 1 | 33558528 / 16797696 |
+| map | 8x128 | 1 | 28.354 / 22.312 | 21.3% | 4 / 1 | 8704 / 8704 |
+| map | 8x128 | 8 | 27.947 / 29.612 | -6.0% | 4 / 1 | 66048 / 66048 |
+| map | 8x128 | 64 | 75.644 / 69.562 | 8.0% | 4 / 1 | 524800 / 524800 |
+| map | 8x128 | 512 | 440.006 / 431.643 | 1.9% | 4 / 1 | 4194816 / 4194816 |
+| map | 8x128 | 4096 | 3250.737 / 3224.139 | 0.8% | 4 / 1 | 33554944 / 33554944 |
+| sum | 8x128 | 1 | 25.316 / 20.956 | 17.2% | 3 / 1 | 8704 / 4640 |
+| sum | 8x128 | 8 | 28.911 / 24.655 | 14.7% | 3 / 1 | 66048 / 33536 |
+| sum | 8x128 | 64 | 51.191 / 39.349 | 23.1% | 3 / 1 | 524800 / 264704 |
+| sum | 8x128 | 512 | 182.060 / 177.201 | 2.7% | 3 / 1 | 4194816 / 2114048 |
+| sum | 8x128 | 4096 | 1624.367 / 1583.209 | 2.5% | 3 / 1 | 33554944 / 16908800 |
+
+Run `python3 benchmarks/performance/fusion.py` to validate the saved
+data. For a fresh run, use a new output directory on a CUDA machine with
+Nsight Systems installed.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+out=$(mktemp -d)
+bin=target/release/examples/budget
+taskset -c 2 "$bin" --fusion > "$out/fusion.csv"
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/kernels" \
+    taskset -c 2 "$bin" --fusion-trace > "$out/trace.log" 2>&1
+python3 benchmarks/performance/fusion.py "$out"
 ```
 
 ## Run a release

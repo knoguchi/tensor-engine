@@ -96,6 +96,9 @@ at least eight output rows, K and N divisible by 32, and at most
 65,535 blocks of 16 rows. Other shapes keep their existing kernels.
 Selected banks and Q8_0 use separate paths.
 
+These products round the left operand to 8 bits. `(matmul x (dequantize w))`
+does not, and reads the Int8 weights directly.
+
 A warp produces 16 rows by 32 columns. Each lane transposes a 4 × 4
 weight fragment in registers, so uploading weights needs no repacking
 or extra device storage. Two signed 16-element products accumulate
@@ -404,6 +407,49 @@ covers only the requested result. Recreate the cache after a capture
 failure. Use `GroupedGraphCache` for unplanned shapes, dynamic eviction
 or independent per-shape values. See the [memory and timing comparison](../benchmarks/performance/README.md#shared-grouped-graph-io).
 
+### Overlap grouped uploads and computation
+
+Use `GroupedPipeline` when a sequence of batches has fresh host data.
+Each `GroupedBatch` supplies F32 values and one slice per ID slot. Unlike
+resident prefix replay, a batch always uploads both values and IDs.
+
+```rust,no_run
+use tensor_engine_cuda::{Device, GroupedBatch, GroupedPipeline, Q81Bank};
+
+fn process(
+    device: &mut Device,
+    plan: &[(&Q81Bank, usize)],
+    budget: usize,
+    batches: &[GroupedBatch<'_>],
+) -> Result<Vec<Vec<f32>>, tensor_engine_core::TensorError> {
+    let shapes: &[(usize, &[usize])] = &[(128 * 512, &[128 * 8]), (4096 * 512, &[4096 * 8])];
+    let mut pipeline = GroupedPipeline::new(device, plan, shapes, budget)?;
+    pipeline.run(batches)
+}
+```
+
+Keep the pipeline alive across calls to reuse its graphs. The constructor
+reserves the shared plan first. It considers shapes in descending input
+and ID size and fits a second set of inputs, ID slots and sums within
+the remaining budget. If no complete second set fits, it tries a second
+input and ID set alone. If neither fits, the pipeline runs serially.
+Each shape and slot has its own graph because its addresses are fixed.
+
+When adjacent batches can use different slots, a nonblocking stream
+prefetches the next input and IDs. Another stream waits for the previous
+graph and downloads its sums into pinned host memory. The compute stream
+runs the current graph with shared scratch. The pipeline waits for each
+input before launch and retires the previous download before its output
+slot is reused. At the end of a run or when the next batch cannot switch
+slots, it downloads directly into the final host vector. A failed batch
+returns an error for the entire call. Recreate the pipeline after a
+capture failure.
+
+`bytes()` counts planned device buffers. `pinned_bytes()` counts separate
+host staging storage for the maximum input, IDs and output when both
+transfer directions are enabled. Allow additional host memory for all
+returned vectors. See the [three-stage measurements](../benchmarks/performance/README.md#grouped-download-overlap).
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
@@ -414,6 +460,33 @@ Unprofiled graph computations share one ordered stream. CUDA synchronizes
 at host transfers, checked selection status reads and session completion.
 Dense graph kernels overwrite their full output, so allocation skips the
 initial zero fill. Profiling still waits after each operation.
+
+### Repeated batches with CUDA Graphs
+
+For a fixed Float32 DAG, call `GraphPipeline::new` with a mutable device,
+the resolved graph, shared input slices in declaration order, allowed positive
+row counts and a device byte budget. Submit an ordered slice of `GraphBatch`
+values, each with a planned row count and per-row input slices in declaration
+order. `run` returns host values indexed by batch, output and element. Keep
+the result and pass it to `run_into` on subsequent calls to reuse host storage.
+See the [runnable benchmark](https://github.com/knoguchi/tensor-engine/blob/develop/tensor-engine-cuda/examples/graph_pipeline.rs).
+
+The plan uploads shared inputs once and records one executable per supported
+row count per slot. It allocates all tensor buffers before the first capture. The runtime
+assigns each temporary to the smallest available buffer that fits after
+its previous value’s last read. The first I/O slot fits the largest
+batch. The second fits the largest planned size affordable with the remaining
+budget. Separate streams can upload the next input and download the previous
+output while the current graph runs. When the next batch cannot alternate,
+the pipeline drains before continuing. A single slot still permits replay.
+
+`bytes()` counts tensor allocations, excluding driver, allocator and graph
+overhead. `pinned_bytes()` counts host staging only. `graph_count()` counts
+executables. Construction fails if even one full slot cannot fit. Use
+`DeviceSession` for mixed placement or unsupported graphs. Replay requires
+nonempty Float32 tensors, per-row inputs and computed per-row outputs.
+It supports dense CUDA kernels, reshape aliases and strided operations
+requiring no extra workspace, including reductions and softmax.
 
 ## License
 

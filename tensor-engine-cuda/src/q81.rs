@@ -119,7 +119,7 @@ impl Device {
             None => unsafe { self.stream.alloc::<u8>(len) }
                 .map_err(|e| driver_error("allocate Q8_1 rows", &e))?,
         };
-        let mut pack = self.grouped_stream().launch_builder(&self.q81.pack);
+        let mut pack = self.kernel_stream().launch_builder(&self.q81.pack);
         pack.arg(x).arg(&mut packed).arg(&count).arg(&k);
         // SAFETY: K is a multiple of 32 and the count covers whole warps.
         unsafe { pack.launch(LaunchConfig::for_num_elems(count)) }

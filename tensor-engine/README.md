@@ -115,6 +115,8 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_input_count`, `te_model_output_count` | return the number of inputs and outputs |
 | `te_model_input_dtype`, `te_model_output_dtype` | return their element types |
 | `te_model_resolve` | returns the types and sizes of the outputs |
+| `te_model_output_shapes` | returns the ranks and the known dimensions of the outputs before all shapes are known |
+| `te_graph_shared_inputs` | returns the types of the shared inputs that a graph declares |
 | `te_model_execute` | computes the outputs |
 | `te_model_run` | computes the outputs, or runs a loop, with tensors that the engine keeps |
 | `te_model_has_loop` | tells whether only `te_model_run` accepts the model |

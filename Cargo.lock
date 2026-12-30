@@ -115,6 +115,7 @@ dependencies = [
 name = "tensor-engine"
 version = "0.3.0"
 dependencies = [
+ "cudarc",
  "tensor-engine-core",
  "tensor-engine-cpu",
  "tensor-engine-cuda",

@@ -1,24 +1,60 @@
 use super::{BLOCK, Device, driver_error, error};
 use crate::strided::Call;
-use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
-use std::sync::Arc;
+use cudarc::driver::{
+    CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
+};
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
+use tensor_engine_ir::ValueId;
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
+
+// Keep at most one same-size intermediate across synchronous calls.
+// Without the I/O allocations keeping the CUDA pool warm, synchronization
+// can release all of its backing pages on every call.
+pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
+const MAX_SCRATCH: usize = 16 << 20;
+
+enum Storage {
+    Owned,
+    Borrowed,
+    Reusable(Scratch),
+}
 
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
-    words: CudaSlice<f32>,
+    words: ManuallyDrop<CudaSlice<f32>>,
+    storage: Storage,
     bytes: usize,
 }
 
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
         crate::prepare_to_free(self.words.stream());
+        // SAFETY: taken exactly once, only in Drop. leak releases cudarc's
+        // stream and events without freeing the caller's allocation.
+        let words = unsafe { ManuallyDrop::take(&mut self.words) };
+        match &self.storage {
+            Storage::Owned => (),
+            Storage::Borrowed => {
+                words.leak();
+            }
+            Storage::Reusable(slot) => {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(words);
+            }
+        }
     }
 }
 
 impl GraphBuffer {
+    /// Whether this result was written to the requested device address.
+    pub fn is_at(&self, address: sys::CUdeviceptr, bytes: usize) -> bool {
+        matches!(self.storage, Storage::Borrowed)
+            && self.bytes == bytes
+            && self.values().device_ptr(self.words.stream()).0 == address
+    }
+
     /// Read an allocation for a custom kernel on the graph stream.
     pub fn values(&self) -> &CudaSlice<f32> {
         &self.words
@@ -28,7 +64,8 @@ impl GraphBuffer {
     pub fn from_values(values: CudaSlice<f32>) -> Self {
         let bytes = values.len() * 4;
         Self {
-            words: values,
+            words: ManuallyDrop::new(values),
+            storage: Storage::Owned,
             bytes,
         }
     }
@@ -39,7 +76,11 @@ impl GraphBuffer {
         // anything reads it. A failed launch discards the allocation.
         let words = unsafe { stream.alloc::<f32>(bytes.div_ceil(4).max(1)) }
             .map_err(|e| driver_error("allocate graph output", &e))?;
-        Ok(Self { words, bytes })
+        Ok(Self {
+            words: ManuallyDrop::new(words),
+            storage: Storage::Owned,
+            bytes,
+        })
     }
 
     /// Whether kernels of `device` can use this buffer.
@@ -88,6 +129,192 @@ impl GraphBuffer {
 }
 
 impl Device {
+    /// Order the graph's reads and writes after the caller's stream.
+    ///
+    /// # Safety
+    /// The stream belongs to this device's primary context.
+    pub unsafe fn wait_for_caller(&self, stream: sys::CUstream) -> Result<(), TensorError> {
+        let context = self.stream.context();
+        context
+            .bind_to_thread()
+            .map_err(|e| driver_error("bind graph context", &e))?;
+        if stream != self.stream.cu_stream() {
+            // SAFETY: the caller owns the stream through this call.
+            let caller = unsafe { context.wrap_borrowed_stream(stream) };
+            self.stream
+                .join(&caller)
+                .map_err(|e| driver_error("wait for caller", &e))?;
+        }
+        Ok(())
+    }
+
+    /// Borrow whole, aligned words. Partial words need padded private storage.
+    ///
+    /// # Safety
+    /// The device region must be accessible from the graph stream until
+    /// the buffer and all work using it are finished. Inputs are initialized,
+    /// outputs are exclusive and must be written before being read.
+    pub unsafe fn borrow_graph_buffer(
+        &self,
+        address: sys::CUdeviceptr,
+        bytes: usize,
+    ) -> Option<GraphBuffer> {
+        if bytes == 0 || !bytes.is_multiple_of(4) || !address.is_multiple_of(4) {
+            return None;
+        }
+        // SAFETY: the region covers exactly this many words. GraphBuffer
+        // relinquishes the pointer on all exits, including unwinding.
+        let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
+        Some(GraphBuffer {
+            words: ManuallyDrop::new(words),
+            storage: Storage::Borrowed,
+            bytes,
+        })
+    }
+
+    /// Route materialized results into caller buffers for one graph only.
+    /// Unused destinations (views or duplicate outputs) must also be
+    /// detached on errors and unwinding.
+    pub fn with_graph_outputs<R>(
+        &mut self,
+        outputs: Vec<(ValueId, GraphBuffer)>,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct Reset<'a>(&'a mut Device);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                // The normal finish path drains even failed submissions.
+                // An unwind can bypass it while kernels still use borrowed I/O.
+                if std::thread::panicking() {
+                    let _ = self.0.stream.synchronize();
+                }
+                self.0.graph_outputs.clear();
+            }
+        }
+        // Charge any retained scratch against a same-sized output whose
+        // private allocation we have eliminated. Drop it on shape changes.
+        {
+            let mut slot = self.graph_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|w| !outputs.iter().any(|(_, b)| b.bytes == w.num_bytes()))
+            {
+                slot.take();
+            }
+        }
+        self.graph_outputs = outputs;
+        let guard = Reset(self);
+        run(guard.0)
+    }
+
+    pub(super) fn graph_output(&mut self, op: &DeviceOp<'_>) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(op.rows)?;
+        if let Some(i) = self
+            .graph_outputs
+            .iter()
+            .position(|(id, b)| *id == op.id && b.bytes == bytes && b.is_on(self))
+        {
+            return Ok(self.graph_outputs.swap_remove(i).1);
+        }
+        if bytes > MAX_SCRATCH || !self.graph_outputs.iter().any(|(_, b)| b.bytes == bytes) {
+            return GraphBuffer::uninit(&self.stream, bytes);
+        }
+        let saved = self
+            .graph_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let mut result = match saved {
+            Some(words) if words.num_bytes() == bytes => GraphBuffer::from_values(words),
+            _ => GraphBuffer::uninit(&self.stream, bytes)?,
+        };
+        result.storage = Storage::Reusable(self.graph_scratch.clone());
+        Ok(result)
+    }
+
+    /// Copies `bytes` bytes of device memory of the caller, after the work
+    /// queued on `stream` so far.
+    ///
+    /// # Safety
+    ///
+    /// `stream` is a valid stream of the primary context of this device. `data`
+    /// belongs to that context, and is valid until the stream of this device
+    /// has finished the copy.
+    pub unsafe fn copy_from(
+        &self,
+        data: sys::CUdeviceptr,
+        bytes: usize,
+        stream: sys::CUstream,
+    ) -> Result<GraphBuffer, TensorError> {
+        let buffer = GraphBuffer::uninit(&self.stream, bytes)?;
+        let context = self.stream.context();
+        // SAFETY: guaranteed by the caller. The wrapper is dropped before the
+        // function returns.
+        let stream = unsafe { context.wrap_borrowed_stream(stream) };
+        self.stream
+            .join(&stream)
+            .map_err(|e| driver_error("wait for the caller", &e))?;
+        if bytes != 0 {
+            let (target, _guard) = DevicePtr::device_ptr(buffer.values(), &self.stream);
+            // SAFETY: the allocation has at least `bytes` bytes, and the rest
+            // is guaranteed by the caller.
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    target,
+                    data,
+                    bytes,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| driver_error("copy an input on the device", &e))?;
+        }
+        Ok(buffer)
+    }
+
+    /// Copies `bytes` bytes, all of a buffer, to device memory of the caller,
+    /// before the work that is queued on `stream` later.
+    ///
+    /// # Safety
+    ///
+    /// As for [Self::copy_from]. `data` has room for `bytes` bytes.
+    pub unsafe fn copy_to(
+        &self,
+        buffer: &GraphBuffer,
+        data: sys::CUdeviceptr,
+        bytes: usize,
+        stream: sys::CUstream,
+    ) -> Result<(), TensorError> {
+        if buffer.bytes != bytes {
+            return Err(error(
+                ErrorCode::Internal,
+                "unexpected size of a graph output",
+            ));
+        }
+        let context = self.stream.context();
+        context
+            .bind_to_thread()
+            .map_err(|e| driver_error("use the device", &e))?;
+        if buffer.bytes != 0 {
+            let (source, _guard) = DevicePtr::device_ptr(buffer.values(), &self.stream);
+            // SAFETY: a producer initialized all of these bytes, and the rest
+            // is guaranteed by the caller.
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    data,
+                    source,
+                    buffer.bytes,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| driver_error("copy an output on the device", &e))?;
+        }
+        // SAFETY: as in `copy_from`.
+        let stream = unsafe { context.wrap_borrowed_stream(stream) };
+        stream
+            .join(&self.stream)
+            .map_err(|e| driver_error("make the caller wait", &e))
+    }
+
     /// Dense F32 GEMV for custom CUDA graphs. Launch one (32, 8) block
     /// per 32 output columns with (x, weights, output, k: u32, n: u32).
     pub fn gemv_kernel(&self) -> &cudarc::driver::CudaFunction {
@@ -100,7 +327,7 @@ impl Device {
     }
 }
 
-fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
+pub(super) fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
     let kernel = Kernel::select(op)?;
     // matmul_f32 uses a two-dimensional grid. CUDA grid Y is limited to 65535.
     if matches!(kernel, Kernel::MatMul { rows, .. } if rows.div_ceil(BLOCK) > 65535) {
@@ -142,6 +369,10 @@ impl tensor_engine_runtime::Device for Device {
         select(op)
             .map(|_| 0)
             .or_else(|| Call::select(op).map(|call| call.workspace()))
+    }
+
+    fn converts_matrices(&self) -> bool {
+        true
     }
 
     fn last_kernel(&self) -> Option<&'static str> {
@@ -219,63 +450,9 @@ impl tensor_engine_runtime::Device for Device {
             return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
         }
         let count = (op.output.byte_size(op.rows)? / 4) as u32;
-        // SAFETY: bind established complete, nonempty output dimensions.
-        // Every branch overwrites all elements (SGEMM uses beta=0) before
-        // the next stream consumer. A failed launch discards the allocation.
-        let mut out = unsafe { self.stream.alloc::<f32>(count as usize) }
-            .map_err(|e| driver_error("allocate graph output", &e))?;
-        match kernel {
-            Kernel::MatMul {
-                rows,
-                n,
-                m,
-                lhs_period,
-            } => {
-                self.graph_kernel = Some(self.product(
-                    &inputs[0].words,
-                    &inputs[1].words,
-                    &mut out,
-                    super::product::Shape {
-                        rows,
-                        k: n,
-                        n: m,
-                        period: lhs_period,
-                    },
-                )?);
-            }
-            Kernel::Elementwise {
-                op,
-                width,
-                lhs,
-                rhs,
-            } => {
-                let code = op as u32;
-                let cfg = LaunchConfig {
-                    grid_dim: (count.div_ceil(256), 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                let b = inputs.get(1).copied().unwrap_or(inputs[0]);
-                let mut launch = self.stream.launch_builder(&self.elementwise);
-                launch
-                    .arg(&inputs[0].words)
-                    .arg(&b.words)
-                    .arg(&mut out)
-                    .arg(&count)
-                    .arg(&code)
-                    .arg(&width)
-                    .arg(&lhs.width)
-                    .arg(&lhs.stride)
-                    .arg(&rhs.width)
-                    .arg(&rhs.stride);
-                // SAFETY: bind checked the sizes and nonzero widths. Each
-                // in-range thread writes one element of a fresh allocation.
-                unsafe { launch.launch(cfg) }
-                    .map_err(|e| driver_error("launch graph operation", &e))?;
-            }
-            Kernel::Scalar(_) => unreachable!(),
-        }
-        Ok(GraphBuffer::from_values(out))
+        let mut out = self.graph_output(op)?;
+        self.dense_into(kernel, inputs, count, out.values_mut())?;
+        Ok(out)
     }
 }
 
@@ -290,7 +467,7 @@ struct Selected {
 
 impl Selected {
     // A single logical batch contains a vector per token or per choice.
-    fn select(op: &DeviceOp<'_>) -> Option<Self> {
+    pub(super) fn select(op: &DeviceOp<'_>) -> Option<Self> {
         use tensor_engine_core::DType::{Float32, UInt32};
         let [x, bank, ids] = op.operands else {
             return None;
@@ -359,10 +536,10 @@ impl Device {
                 ));
             }
         }
-        let mut out = self
-            .stream
-            .alloc_zeros::<f32>(op.output.byte_size(1)? / 4)
-            .map_err(|e| driver_error("allocate selected product", &e))?;
+        let mut out = self.graph_output(op)?;
+        self.stream
+            .memset_zeros(out.values_mut())
+            .map_err(|e| driver_error("zero selected product", &e))?;
         self.check_status = true;
         let cfg = LaunchConfig {
             grid_dim: (dims.n.div_ceil(32), dims.pairs, 1),
@@ -371,10 +548,10 @@ impl Device {
         };
         let mut launch = self.stream.launch_builder(&self.selected_f32);
         launch
-            .arg(&inputs[0].words)
-            .arg(&inputs[1].words)
-            .arg(&inputs[2].words)
-            .arg(&mut out)
+            .arg(inputs[0].values())
+            .arg(inputs[1].values())
+            .arg(inputs[2].values())
+            .arg(out.values_mut())
             .arg(&mut self.status)
             .arg(&dims.matrices)
             .arg(&dims.choices)
@@ -384,6 +561,147 @@ impl Device {
         // SAFETY: shapes and allocation lengths were checked above. The kernel
         // checks every UInt32 index before addressing the matrix bank.
         unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch selected product", &e))?;
-        Ok(GraphBuffer::from_values(out))
+        Ok(out)
+    }
+}
+
+impl Device {
+    pub(crate) fn kernel_stream(&self) -> &Arc<CudaStream> {
+        self.recording.as_ref().unwrap_or(&self.stream)
+    }
+
+    pub(super) fn replay(&self, graph: &CudaGraph) -> Result<(), TensorError> {
+        let stream = &self.stream;
+        stream
+            .context()
+            .bind_to_thread()
+            .map_err(|e| driver_error("bind CUDA graph", &e))?;
+        // SAFETY: the captured executable and launch stream share a primary
+        // context. The caller holds all buffers and the device exclusively
+        // through submission. Other streams wait for the producer before reading its output.
+        unsafe { cudarc::driver::result::graph::launch(graph.cu_graph_exec(), stream.cu_stream()) }
+            .map_err(|e| driver_error("launch CUDA graph", &e))?;
+        Ok(())
+    }
+
+    pub(super) fn recorder(&mut self, dense: bool) -> Result<Recorder<'_>, TensorError> {
+        // Capture on an isolated stream so legacy default streams also work.
+        // No work executes there. Replays use the original compute stream.
+        let context = CudaContext::new(self.stream.context().ordinal())
+            .map_err(|e| driver_error("open capture context", &e))?;
+        if context.cu_ctx() != self.stream.context().cu_ctx() {
+            return Err(error(ErrorCode::InvalidBuffer, "capture context mismatch"));
+        }
+        // SAFETY: this private wrapper only records work, never runs it.
+        unsafe { context.disable_event_tracking() };
+        let stream = context
+            .new_stream()
+            .map_err(|e| driver_error("create capture stream", &e))?;
+        let blas = if dense {
+            super::product::open_blas(&stream)
+        } else {
+            None
+        };
+        Ok(Recorder {
+            device: self,
+            stream,
+            blas,
+        })
+    }
+}
+
+/// Reuse one isolated stream and cuBLAS handle for a series of captures.
+/// Bind the device exclusively so no other work can use this recorder.
+pub(super) struct Recorder<'a> {
+    device: &'a mut Device,
+    stream: Arc<CudaStream>,
+    blas: Option<cudarc::cublas::CudaBlas>,
+}
+
+impl Recorder<'_> {
+    pub(super) fn capture(
+        &mut self,
+        record: impl FnOnce(&mut Device) -> Result<(), TensorError>,
+    ) -> Result<CudaGraph, TensorError> {
+        let stream = &self.stream;
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|e| driver_error("begin CUDA capture", &e))?;
+        self.device.recording = Some(stream.clone());
+        std::mem::swap(&mut self.device.blas, &mut self.blas);
+        let recorded = record(self.device);
+        std::mem::swap(&mut self.device.blas, &mut self.blas);
+        // Recording queues no live work. Always end capture on submission errors.
+        self.device.recording = None;
+
+        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        recorded?;
+        let graph = graph
+            .map_err(|e| driver_error("instantiate CUDA graph", &e))?
+            .ok_or_else(|| error(ErrorCode::Internal, "empty CUDA graph"))?;
+        Ok(graph)
+    }
+}
+
+impl Device {
+    pub(super) fn dense_into(
+        &mut self,
+        kernel: Kernel,
+        inputs: &[&GraphBuffer],
+        count: u32,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), TensorError> {
+        match kernel {
+            Kernel::MatMul {
+                rows,
+                n,
+                m,
+                lhs_period,
+            } => {
+                self.graph_kernel = Some(self.product(
+                    &inputs[0].words,
+                    &inputs[1].words,
+                    out,
+                    super::product::Shape {
+                        rows,
+                        k: n,
+                        n: m,
+                        period: lhs_period,
+                    },
+                )?);
+            }
+            Kernel::Elementwise {
+                op,
+                width,
+                lhs,
+                rhs,
+            } => {
+                let code = op as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (count.div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let b = inputs.get(1).copied().unwrap_or(inputs[0]);
+                let mut launch = self.kernel_stream().launch_builder(&self.elementwise);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(b.values())
+                    .arg(out)
+                    .arg(&count)
+                    .arg(&code)
+                    .arg(&width)
+                    .arg(&lhs.width)
+                    .arg(&lhs.stride)
+                    .arg(&rhs.width)
+                    .arg(&rhs.stride);
+                // SAFETY: bind checked the sizes and nonzero widths. Each
+                // in-range thread writes one element of a fresh allocation.
+                unsafe { launch.launch(cfg) }
+                    .map_err(|e| driver_error("launch graph operation", &e))?;
+            }
+            Kernel::Scalar(_) => unreachable!(),
+        }
+        Ok(())
     }
 }

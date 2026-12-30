@@ -71,6 +71,32 @@ several rows. Freed scratch buffers can be reused during this call.
 The pool limits retained free capacity to 32 MiB. Live intermediates and
 kernel workspaces are additional memory.
 
+### Planning a recorded graph
+
+`StoragePlan::new` runs the same ownership and last-reader analysis for a
+resolved graph and a row count without borrowing input data. It uses the
+declared input cardinalities. A recorder follows the original operations, so
+it materializes slices and gathers and shares storage across reshapes.
+`owner` identifies the logical storage, `byte_len` gives the value size and
+`last_use` accounts for all aliases. Exported owners live through output
+delivery, including exports through a reshape.
+
+### Persistent physical buffers
+
+`BufferPlan::new` uses the logical plan at the maximum batch size to bind
+each materialized tensor to a physical slot. `binding` follows reshapes to
+the slot of the underlying owner. Once the last reader precedes the next
+writer, the smallest free scratch slot with sufficient capacity can hold
+the new value. A smaller value uses only the prefix. Constants, inputs
+and exported storage stay out of this reuse pool.
+
+The backend walks `allocations()` before recording any graph. Allocate
+`Allocation::Common` once for all sizes and multiply each `Allocation::Io`
+width by the capacity of each I/O slot. The CUDA graph pipeline holds these
+addresses until its executables are dropped. It orders scratch accesses
+on one compute stream and fences I/O across streams. A backend with parallel
+compute streams must enforce the same read-before-write dependencies.
+
 ## Keep packed weights on the CPU
 
 A CPU product with 12 rows or more first copies its right matrix into panels.
@@ -128,6 +154,51 @@ failure ends the call. The runtime never retries a failed kernel on the CPU.
 The caller receives host outputs, and all per-call device buffers are
 released on return.
 
+### Cost-based placement
+
+Attach a machine-specific `Arc<CostModel>` with
+`DeviceSession::set_cost_model(Some(model))`. Pass `None` to return to
+capacity-based placement, the default. Fill the model once with
+`operation` for each measured row count and pair of input and output
+widths. Supply CPU and resident device wall times in nanoseconds. Use
+`upload` and `download` for blocking costs by byte count. The placement
+example in tensor-engine-cuda reads a table converted from the #81 JSON.
+
+The runtime computes a minimum cut before executing the graph. Each
+operation can run on CPU or device. Its cost includes the operation time
+on that side. If any reader needs the result on the other side, the plan
+charges a transfer once for the entire storage owner. Repeated operands,
+reshape aliases and branches can reuse that copy. Host outputs count as
+host readers. A valid cached weight is already available on both sides.
+The plan is rebuilt on each call after validating cache keys.
+
+An unsupported device call or one that cannot fit its distinct inputs,
+workspace and output is constrained to CPU. For multi-operation calls that may
+exceed the budget, the planner simulates the cut using the executor's
+eviction policy. It tracks validated cached weights, last readers, host
+copies and device workspace without retaining the buffers themselves.
+A clean eviction costs no download. A live device-only result needs a
+download, and a later device reader can require another upload. The model
+prices each copy by direction and size using the transfer table.
+
+When these costs raise the estimate above the cut, the planner tries
+moving one device operation at a time to CPU (up to the first 32 device
+operations) and compares with all-CPU execution. This bounded search
+can miss combinations. It excludes transfer overlap and reuse in future calls.
+
+After a successful call, `DeviceSession::resources()` reports logical peak
+device bytes, eviction count, bytes downloaded to preserve victims and
+bytes uploaded again after eviction in this call. Peak includes retained
+inputs, outputs and declared workspace. Allocator pools, driver overhead
+and other sessions are outside the budget. Errors clear the counters.
+
+The calibrated subset covers dense Float32 row vectors with Add, Mul,
+Exp, last-axis Sum, Softmax and a shared matrix right operand for MatMul.
+Missing operation shapes or required transfer sizes cause the entire call
+to use the existing policy. Resident-output calls, forced host inputs,
+selected products, slice views and fused replacements also keep their
+existing placement behavior.
+
 ## Keep weights across calls
 
 Use one `DeviceSession` per device to reuse immutable shared inputs.
@@ -175,6 +246,53 @@ Operations that read their storage run on the CPU. Later operations that
 read the resulting tensors can still use the device. Passing `[]` restores
 automatic placement.
 
+## Share a budget across models
+
+Use one `ModelCache::new(bytes, policy)` per device for serialized requests.
+Give each model a stable numeric ID. Continue to supply content keys for each
+weight. Call `pool.with_session(device, id, working_set, |session, available|
+session.execute(graph, inputs, keys, outputs, available))`. Estimate the
+working set including this model's weights, activations and workspace.
+The pool reclaims idle weights until the estimate fits or none remain.
+It caps session placement at the remaining budget. An underestimate can
+cause CPU fallback, while an overestimate can evict useful models.
+
+The CUDA graph C API uses the default `EvictionPolicy::Lru`. Rust callers
+can choose `EvictionPolicy::SecondChance`. When the oldest model had at
+least one matching cached weight on its last execution, this policy moves
+it to the back once and clears its protection. A new cold model starts
+unprotected. `DeviceResources::matched_weight_bytes` counts validated
+inputs before placement, even if a later step drops them.
+
+For unequal model sizes, select `EvictionPolicy::WeightCost`. Populate a
+`CostModel` with `upload(bytes, ns)` from the target host and device, then
+call `pool.set_reload_costs(Some(Arc::new(costs)))`. This table prices
+eviction independently of graph placement. The pool visits idle models in
+LRU order. When the oldest model exceeds the remaining shortfall, it ranks
+its weights once by ascending upload time divided by the smaller of weight
+size and shortfall. Larger weights win ties, then lower input slots.
+If any size lacks a measurement, every candidate uses bytes as its cost.
+The pool drops weights in that order until it frees enough memory. The
+surviving slots keep their model's position and undergo normal key and
+descriptor checks on reuse. This greedy rule can free more than required.
+
+Choose `EvictionPolicy::WeightFrequency` for repeated bursts. Each retained
+weight records one bit per successful `with_session` call over the last
+four calls to the pool. A first upload counts once. Multiple executions in
+the same callback cannot add extra hits. Only matching slots, content keys
+and descriptors carry history forward. Discarding a weight clears its
+history. Trimming visits the least frequent weights across all idle models
+first, then the least recent model, then the byte rule above within that
+group. This policy ignores the calibration table. A previously hot weight
+can displace a newer one until old accesses leave the window.
+
+Use `pool.bytes()` for retained logical device bytes between calls and
+`pool.evictions()` for the number of models fully evicted for capacity. Caller-owned resident
+outputs, backend caches and allocation overhead remain outside the pool.
+Lowering the limit with `set_budget` immediately trims idle models.
+Call `release(id)` when a model retires. A failed callback discards the
+active cache. Neither explicit release nor failure counts as eviction.
+
 ## Ordered device execution
 
 A session returns only after the graph finishes. Within a call,
@@ -193,7 +311,11 @@ execution time of earlier submissions.
 
 `DeviceSession::set_fusion` accepts a graph-specific `Fusion` implementation.
 For a single logical row, `select` can offer an equivalent implementation
-of a materialized output. Its `Replacement` lists earlier storage owners
+of a materialized output. For multiple rows, implement `select_batch`.
+The default declines all batches to preserve existing single-row kernels.
+CUDA `Expressions` uses the full owner stride for varying inputs and a
+zero stride for constants. Each reduction operates within a row.
+A `Replacement` lists earlier storage owners
 in kernel argument order. Check graph identity, shapes and types before
 offering a kernel. It must use no extra device workspace and produce the
 original output descriptor. The default `Fusion::enqueue` waits for queued

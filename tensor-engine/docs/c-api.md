@@ -138,6 +138,23 @@ only during the call. Pass `NULL` when there is none. The product then runs on
 the CPU and nothing is cached. Call `te_forget_constant` with a key to drop the
 copy when its contents are no longer needed.
 
+`te_matmul_on_device` multiplies tensors that are already in the memory of the
+device, and leaves the result there. It queues the product on a stream of the
+caller and does not wait. The right operand is a constant with a cache key.
+
+`te_model_execute_on_device` runs a graph with caller-owned CUDA buffers.
+It waits for prior work on the caller stream and synchronizes the graph
+stream before returning direct results. Keep all buffers valid until the
+caller stream finishes. Outputs must be disjoint from inputs and each other.
+Use `te_model_check_on_device` to check operator support.
+
+The graph reads nonconstant inputs and writes materialized results directly
+when addresses and byte lengths are multiples of four. Constants still come
+from host memory. Views, duplicate exports, partial words and results evicted
+under memory pressure can require copies. For repeated calls the device can
+keep one private intermediate of up to 16 MiB matching an output size.
+Caller memory never enters this cache.
+
 Models use up to 4 GiB of device memory, and constants with a cache key another
 4 GiB.
 
@@ -149,6 +166,19 @@ caller owns. Its stream must outlive the device selection.
 
 Models and products on the device run one at a time. Work on the CPU runs on the
 calling threads at the same time. A new selection waits for the running one.
+
+## Measure memory
+
+`te_last_call_memory` returns the working memory of the last call on this
+thread that computed something, as the most bytes in use at once, for the host
+and for the device. It includes intermediate results, transfers, the workspace
+of the kernels and the states of a loop. It leaves out the caller's memory and
+what stays for the next call.
+
+`te_device_constant_bytes` returns what stays on the device: the shared inputs
+of all models, and the constants with a cache key. Add both for the memory that
+the device needs. The CUDA context itself and unused memory in the pool of the
+driver come on top, so tools like `nvidia-smi` show more.
 
 ## Memory and errors
 

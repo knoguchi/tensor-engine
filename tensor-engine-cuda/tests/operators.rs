@@ -12,6 +12,9 @@ use tensor_engine_runtime::{DeviceSession, execute};
 
 const BUDGET: usize = 1 << 28;
 
+const CONVERTED: &str =
+    "(graph (per_row x Float32) (shared w Int8) (output (matmul x (dequantize w))))";
+
 enum Data {
     F32(Vec<f32>),
     I8(Vec<i8>),
@@ -265,6 +268,13 @@ fn every_operator_matches_the_cpu() {
             check(device, product, rows, &[x(&[3, k]), Input::i8(&[k, m])]);
             check(device, product, rows, &[x(&[k]), Input::i8(&[k, m])]);
         }
+        // The same weights as Float32, which round nothing.
+        for (k, m) in [(1, 1), (32, 33), (65, 40), (1024, 100), (300, 31)] {
+            check(device, CONVERTED, rows, &[x(&[3, k]), Input::i8(&[k, m])]);
+            check(device, CONVERTED, rows, &[x(&[k]), Input::i8(&[k, m])]);
+            let inputs = [x(&[2, 1, 3, k]), Input::i8(&[4, k, m])];
+            check(device, CONVERTED, rows, &inputs);
+        }
         let product = product.replace("Int8", "Q8_0");
         for (k, m) in [(32, 33), (320, 40)] {
             check(device, &product, rows, &[x(&[3, k]), Input::q8(&[k, m])]);
@@ -287,6 +297,29 @@ fn every_operator_matches_the_cpu() {
         Input::u32(&[2, 3], 1, 4),
     ];
     check(device, &selected.replace("Int8", "Q8_0"), 1, &inputs);
+
+    // More rows than a tile, or than a grid has tiles.
+    for (rows, k, m) in [
+        (130, 70, 33),
+        (64, 32, 32),
+        (70000, 4, 2),
+        (5_000_000, 1, 1),
+    ] {
+        let inputs = [Input::f32(&[k], rows, false), Input::i8(&[k, m])];
+        check(device, CONVERTED, rows, &inputs);
+    }
+    let inputs = [Input::f32(&[70000, 1, 4], 1, false), Input::i8(&[4, 2])];
+    check(device, CONVERTED, 1, &inputs);
+
+    let converted = selected.replace("(gather w i 0)", "(dequantize (gather w i 0))");
+    for (choices, k, m) in [(1, 32, 64), (3, 65, 33), (3, 1024, 512)] {
+        let inputs = [
+            Input::f32(&[2, choices, 1, k], 1, false),
+            Input::i8(&[4, k, m]),
+            Input::u32(&[2, 3], 1, 4),
+        ];
+        check(device, &converted, 1, &inputs);
+    }
 
     // The last warp tile has one live row. The final block also has idle warps.
     let product = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";
@@ -458,6 +491,105 @@ fn resident_values_survive_any_budget() {
             for (x, y) in data.iter().zip(results.iter().flatten()) {
                 assert!((x - y).abs() <= 1e-5 * x.abs().max(1.), "{budget}: {x} {y}");
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn fused_rows_keep_their_own_offsets_and_share_constants() {
+    let mut device = Device::new().unwrap();
+    for rows in [2, 7, 129] {
+        // A constant-only concat part has no leaf address to copy from.
+        let graph =
+            "(graph (per_row x Float32) (output (concat x (reshape (scalar Float32 1) 1) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[3], rows, false)],
+                true
+            ),
+            1
+        );
+        for width in [17, 64, 127, 128, 257] {
+            let graph = "(graph (per_row x Float32) (shared b Float32) (output (reduce_sum (mul (add x b) x) 1)))";
+            let inputs = [
+                Input::f32(&[3, width], rows, false),
+                Input::f32(&[width], rows, true),
+            ];
+            assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+        }
+        let graph =
+            "(graph (per_row x Float32) (output (concat (slice (exp x) 0 1 2) (mul x x) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[5, 7], rows, false)],
+                true
+            ),
+            1
+        );
+        let graph = "(graph (per_row x Float32) (per_row b Float32) (output (sqrt (mul (add x b) (add x b)))))";
+        let inputs = [
+            Input::f32(&[2, 1, 2, 1, 2, 1, 2, 7], rows, false),
+            Input::f32(&[7], rows, true),
+        ];
+        assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn batch_fusion_checks_all_rows_against_budget() {
+    let graph: Graph = "(graph (per_row x Float32) (shared b Float32) (output (exp (add x b))))"
+        .parse()
+        .unwrap();
+    let rows = 7;
+    let values = [Input::f32(&[5], rows, false), Input::f32(&[5], rows, true)];
+    let inputs = values.each_ref().map(|x| x.batch(rows));
+    let resolved = graph
+        .resolve(&inputs.each_ref().map(|v| v.descriptor.clone()))
+        .unwrap();
+    let mut device = Device::new().unwrap();
+    let cones = Cones::new(&graph);
+    let mut s = DeviceSession::new(&mut device);
+    s.set_fusion(Expressions::new(&cones));
+    s.set_profiling(true);
+    let budget = 4 * 5 * (rows * 2 + 1);
+    let mut actual = vec![0f32; 5 * rows];
+    let mut reference = actual.clone();
+    let desc = inputs[0].descriptor.clone();
+    execute(
+        &resolved,
+        &inputs,
+        &mut [TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows,
+            data: MutableBufferView::from_slice(&mut reference),
+        }],
+    )
+    .unwrap();
+    for (limit, expected) in [(budget - 1, false), (budget, true)] {
+        s.execute(
+            &resolved,
+            &inputs,
+            &[],
+            &mut [TensorBatchOutput {
+                descriptor: desc.clone(),
+                rows,
+                data: MutableBufferView::from_slice(&mut actual),
+            }],
+            limit,
+        )
+        .unwrap();
+        assert_eq!(s.profile().iter().any(|op| op.fused.is_some()), expected);
+        assert!(s.resources().peak_bytes <= limit);
+        for (a, b) in actual.iter().zip(&reference) {
+            assert!((a - b).abs() < 1e-5);
         }
     }
 }

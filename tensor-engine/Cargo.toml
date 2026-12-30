@@ -29,3 +29,6 @@ tensor-engine-cuda = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tensor-engine-metal.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+cudarc = { version = "0.19", default-features = false, features = ["driver", "dynamic-loading", "cuda-13010"] }

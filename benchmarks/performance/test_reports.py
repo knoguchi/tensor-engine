@@ -1,12 +1,24 @@
 import io
+import json
+import costs
+import placement_report
+import pressure
+import device_io
 from pathlib import Path
 import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
 
+from clickhouse import report as clickhouse_report
+from clickhouse_llm import report as granite_report
 from compare import compare, load, summarize
 from grouped import summary
+from graph_buffers import compare as buffer_report
+from graph_storage import compare as storage_report
+from graph_pipeline import compare as graph_report, LIMITS
 from grouped_shared_io import MINIMUM, compare as shared_io_report
+from grouped_download import PAIRED, UPLOAD_ONLY, compare as download_report, union, intersect
+from grouped_overlap import FULL, compare as overlap_report
 from grouped_warmup import compare as warmup_report
 from grouped_eviction import compare as eviction_report
 from grouped_budget import BUDGETS, report as budget_report
@@ -24,6 +36,42 @@ from run import cases, read_samples
 
 
 class Reports(unittest.TestCase):
+    def test_clickhouse_granite_io(self):
+        comparison = list(granite_report.compare())
+        self.assertEqual(len(comparison), 12)
+        for old, new in zip(comparison[::2], comparison[1::2]):
+            self.assertEqual(old["tokens"], new["tokens"])
+            for key in ("weights", "prefill_gpu", "decode_gpu", "host"):
+                self.assertEqual(old[key], new[key])
+                self.assertGreater(old[key], 0)
+            self.assertEqual(old["device_calls"] + new["device_calls"], 0)
+        old, new = (granite_report.traffic(granite_report.ROOT / v)
+                    for v in granite_report.VARIANTS)
+        self.assertEqual(old, new)
+        self.assertTrue(all(r["d2d"] == 0 and min(r["h2d"], r["d2h"]) > 0
+                            for r in old.values()))
+
+    def test_device_graph_io(self):
+        for name in ("before", "uncached", "after"):
+            data = device_io.read(device_io.HISTORY / f"{name}.csv")
+            for (_, rows), (_, calls, size) in data.items():
+                self.assertEqual(calls, 3 if name == "before" else 0)
+                self.assertEqual(size, calls * rows * 512 * 4)
+
+
+    def test_pressure(self):
+        cases = list(pressure.compare())
+        self.assertEqual(len(cases), 318)
+        self.assertEqual(sum(s == "common" for s, *_ in cases), 264)
+        for rows, budget in ((1024, 6), (4096, 24)):
+            [(old, new)] = [(a, b) for suite, m, key, a, b in cases
+                            if suite == "fork" and m == budget and key == ("fork_mul", rows, 512, 512)]
+            size = rows * 512 * 4
+            self.assertEqual(old[6:], (size, size))
+            self.assertEqual(new[6:], (0, 0))
+            self.assertEqual((old[4], new[4]), (budget * pressure.MIB,) * 2)
+
+
     def setUp(self):
         rows = read_samples(
             "cpu_rows,gpu_rows,elapsed_ns,h2d_bytes,d2h_bytes,max_abs_error\n"
@@ -35,6 +83,76 @@ class Reports(unittest.TestCase):
                          "cpu": "A", "dirty": False, "repeats": 3},
             "samples": [dict(row, kind="direct", rows=3, k=2, width=1, tiles=1) for row in rows],
         }
+
+    def test_cost_placement(self):
+        cases = {(budget, *key): data for budget, key, data in placement_report.compare()}
+        self.assertEqual(len(cases), 264)
+        for budget in (16, 128):
+            def decision(op, rows):
+                return cases[budget, op, rows, 512, 512]["cost"][1:]
+            self.assertEqual(decision("matmul", 8), (0, 0, 0))
+            self.assertEqual(decision("matmul_warm", 8), (16384, 16384, 1))
+            self.assertEqual(decision("matmul_chain", 8), (16384, 16384, 3))
+            self.assertEqual(decision("add_softmax", 64), (131072, 131072, 1))
+
+    def test_operator_costs(self):
+        result = costs.export(costs.ROOT)
+        self.assertEqual(result, json.loads((costs.ROOT / "costs.json").read_text()))
+        self.assertEqual(len(result["costs"]), 114)
+        for record in result["costs"]:
+            self.assertEqual("cached_weight" in record["wall_ns"], record["op"] == "matmul")
+            self.assertEqual("rhs_dma" in record["device_ns"], bool(record["rhs_bytes"]))
+            self.assertLessEqual(record["max_abs_error"], 1e-4)
+            for clock in ("wall_ns", "device_ns"):
+                for times in record[clock].values():
+                    self.assertTrue(0 < times["p50"] <= times["p95"])
+
+    def test_clickhouse_baseline(self):
+        total = 0
+        for level in clickhouse_report.LEVELS:
+            folder = clickhouse_report.HISTORY / str(level)
+            row = clickhouse_report.summary(folder, level)
+            count, qps, avg, p50, p95, p99, wait, _, held, share, busy, gpu = row
+            total += count
+            self.assertTrue(0 < p50 <= p95 <= p99)
+            self.assertTrue(0 < wait + held <= avg)
+            self.assertTrue(0 < share <= 100 and 0 < busy <= 100 and 0 < gpu <= 100)
+            self.assertAlmostEqual(qps * held / 10, busy)
+        self.assertEqual(total, 44067)
+
+    def test_persistent_buffers(self):
+        rows = list(buffer_report())
+        self.assertEqual(len(rows), 12)
+        for order, budget, a, b, old, new in rows:
+            with self.subTest(order=order, budget=budget):
+                self.assertTrue(a > 0 and b > 0)
+                self.assertEqual(old[2], new[2])
+                self.assertEqual(old[6:], new[6:])
+
+    def test_shared_storage(self):
+        rows = list(storage_report())
+        self.assertEqual(len(rows), 12)
+        for order, budget, old, new in rows:
+            with self.subTest(order=order, budget=budget):
+                self.assertEqual(old[2], new[2])
+                self.assertEqual(old[6:], new[6:])
+                self.assertGreater(new[0], 0)
+
+    def test_graph_pipeline(self):
+        root = Path(__file__).parent / "history/graph-pr77"
+        for path in (root, root / "reuse"):
+            rows = list(graph_report(path))
+            self.assertEqual(len(rows), 24)
+            for order, budget, mode, data in rows:
+                warm, first, graphs, up, down, triple, live, pool, pinned = data
+                self.assertTrue(warm > 0 and first > 0 and 0 < live <= pool)
+                if mode == "session":
+                    self.assertEqual((graphs, up, down, triple, pinned), (0, 0, 0, 0, 0))
+                else:
+                    self.assertEqual(graphs, 5 + LIMITS.index(budget))
+                    self.assertGreater(pinned, 0)
+                    if budget == LIMITS[-1]:
+                        self.assertGreater(triple, 0, order)
 
     def test_grouped(self):
         results = summary(Path(__file__).parent / "history/grouped-pr58")
@@ -83,6 +201,36 @@ class Reports(unittest.TestCase):
         for rows, _, _, old, _, new in data:
             self.assertGreater(new, 34)
             self.assertGreaterEqual(old - new, rows * 8 * 512 * 4 / (1 << 20))
+
+    def test_download_intervals(self):
+        kernels = union([(6, 10), (0, 4), (3, 5)])
+        self.assertEqual(kernels, [(0, 5), (6, 10)])
+        both = list(intersect(kernels, [(2, 7), (8, 9)]))
+        self.assertEqual(list(intersect([(3, 6), (7, 10)], both)), [(3, 5), (8, 9)])
+
+    def test_grouped_download(self):
+        cases = list(download_report(Path(__file__).parent / "history" / "grouped-pr76"))
+        self.assertEqual(len(cases), 36)
+        for _, limit, pr, data, (down, triple) in cases:
+            self.assertTrue(0 <= triple <= down <= 1)
+            if pr == 75 or limit <= UPLOAD_ONLY:
+                self.assertEqual(down, 0)
+            if pr == 76 and limit >= PAIRED:
+                self.assertEqual(data[2] * 2**20, PAIRED)
+                self.assertGreater(triple, 0)
+
+    def test_grouped_overlap(self):
+        root = Path(__file__).parent / "history" / "grouped-pr75"
+        cases = list(overlap_report(root))
+        self.assertEqual(len(cases), 16)
+        for _, budget, old, (times, fraction, held, _, _, pinned) in cases:
+            self.assertEqual(old is not None, budget in (MINIMUM, *BUDGETS))
+            self.assertEqual(fraction == 0, budget == MINIMUM)
+            self.assertEqual(pinned == 0, budget == MINIMUM)
+            self.assertTrue(all(t > 0 for t in times))
+            self.assertLessEqual(held * 2**20, budget)
+            if budget >= FULL:
+                self.assertEqual(held * 2**20, FULL)
 
     def test_grouped_shared_io(self):
         root = Path(__file__).parent / "history" / "grouped-pr74"

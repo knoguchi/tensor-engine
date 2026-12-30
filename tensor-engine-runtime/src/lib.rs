@@ -1,18 +1,26 @@
 #![doc = include_str!("../docs/memory-management.md")]
 
+mod buffer;
+mod cost;
 pub mod dense;
 mod device;
+mod model_cache;
 mod packed;
 mod placement;
 mod plan;
 mod scratch;
 
+pub use buffer::{Allocation, BufferPlan};
+pub use cost::{CostModel, Operation};
 pub use device::{
     Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
-    execute_on,
+    execute_on, rows_per_batch,
 };
+pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;
+pub use placement::DeviceResources;
 use plan::Plan;
+pub use plan::StoragePlan;
 use scratch::{Pool, Scratch};
 use std::cell::RefCell;
 
@@ -92,7 +100,7 @@ fn run(
     }
 
     let ir = graph.graph();
-    let plan = Plan::new(graph, rows, inputs)?;
+    let plan = Plan::new(graph, rows, inputs, true)?;
     let mut pool = Pool::default();
     let mut state = State::new(graph, inputs, cache_keys, accelerator, packed, rows);
     for (id, node) in ir.nodes() {
@@ -246,6 +254,9 @@ impl<'a, 'd> State<'a, 'd> {
                 if let Some((matrices, indices)) = plan.selection(rhs_id) {
                     let selection = get(indices)?;
                     return ops::matmul_nd(&get(lhs)?, &get(matrices)?, Some(&selection), output);
+                }
+                if let Some(matrix) = plan.converted(rhs_id) {
+                    return ops::matmul_converted(&get(lhs)?, &get(matrix)?, output);
                 }
                 let (lhs, rhs) = (get(lhs)?, get(rhs_id)?);
                 if lhs.descriptor.rank() <= 2 && rhs.descriptor.rank() == 2 {

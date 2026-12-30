@@ -73,6 +73,88 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         }
         max_error
     };
+    if matches!(mode.as_deref(), Some("--pipeline" | "--check-pipeline")) {
+        use tensor_engine_cuda::{GroupedBatch, GroupedPipeline};
+        let budget = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
+        let verify = mode.as_deref() == Some("--check-pipeline");
+        let counts = [128, 512, 1024, 2048, 4096];
+        let visits: &[usize] = if std::env::args().nth(3).as_deref() == Some("--skew") {
+            &[128, 512, 1024, 512, 2048, 512, 4096, 512]
+        } else {
+            &counts
+        };
+        let lengths = counts.map(|r| [r * selections]);
+        let shapes: Vec<_> = counts
+            .iter()
+            .zip(&lengths)
+            .map(|(&r, id)| (r * k, id.as_slice()))
+            .collect();
+        println!("stages,iteration,elapsed_ns,cache_bytes,pinned_bytes");
+        for depth in [2, 4, 8] {
+            let plan: Vec<_> = [(&up, 0), (&down, 0)]
+                .into_iter()
+                .cycle()
+                .take(depth)
+                .collect();
+            let data: Vec<_> = (0..6)
+                .map(|iteration| {
+                    visits
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &rows)| {
+                            let (mut x, mut ids) = inputs(rows);
+                            let tag = iteration * visits.len() + i;
+                            x.rotate_left(tag % 17);
+                            x[0] = tag as f32 / 8.;
+                            for id in &mut ids {
+                                *id = (*id + tag as u32) % groups as u32;
+                            }
+                            (x, ids)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let mut references = Vec::new();
+            if verify {
+                for (x, ids) in data.iter().flatten() {
+                    let x = Runtime::upload(&mut device, BufferView::from_slice(x))?;
+                    let ids = Runtime::upload(&mut device, BufferView::from_slice(ids))?;
+                    let stages: Vec<_> = plan.iter().map(|&(bank, _)| (bank, &ids)).collect();
+                    let full = device.enqueue_grouped_q81_chain(&x, &stages)?;
+                    device.finish()?;
+                    references.push(device.graph_stream().clone_dtoh(full.values()).unwrap());
+                }
+            }
+            let mut pipeline = GroupedPipeline::new(&mut device, &plan, &shapes, budget)?;
+            assert!(pipeline.bytes() <= budget);
+            for (iteration, values) in data.iter().enumerate() {
+                let slots: Vec<_> = values.iter().map(|(_, ids)| [ids.as_slice()]).collect();
+                let batches: Vec<_> = values
+                    .iter()
+                    .zip(&slots)
+                    .map(|((x, _), ids)| GroupedBatch { x, ids })
+                    .collect();
+                let start = Instant::now();
+                let results = pipeline.run(&batches)?;
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(results.len(), visits.len());
+                for (i, out) in results.iter().enumerate() {
+                    assert_eq!(out.len(), visits[i] * k);
+                    assert!(out.iter().all(|v| v.is_finite()));
+                    if verify {
+                        let error = check(&references[iteration * visits.len() + i], out);
+                        eprintln!("checked {},{depth},{iteration},{i},{error}", visits[i]);
+                    }
+                }
+                println!(
+                    "{depth},{iteration},{elapsed},{},{}",
+                    pipeline.bytes(),
+                    pipeline.pinned_bytes()
+                );
+            }
+        }
+        return Ok(());
+    }
     let shared = matches!(
         mode.as_deref(),
         Some("--shared-cache" | "--check-shared" | "--shared-refresh")
