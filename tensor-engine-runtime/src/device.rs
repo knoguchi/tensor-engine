@@ -221,6 +221,8 @@ pub struct OpProfile {
     pub kernel: Option<&'static str>,
     pub fused: Option<&'static str>,
     pub on_device: bool,
+    /// Rows assigned to the CPU alongside a device MatMul. Zero for unsplit calls.
+    pub shared_cpu_rows: usize,
     pub elapsed: Duration,
     pub uploaded: usize,
     pub downloaded: usize,
@@ -1013,6 +1015,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     .map(|victims| (victims, workspace))
             });
             let mut on_device = victims.is_some();
+            let mut shared_cpu_rows = 0;
             if let Some((victims, workspace)) = victims {
                 for owner in victims {
                     let spill = host.ensure(owner, plan, &mut pool, device, &placement)?;
@@ -1100,6 +1103,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             .zip(self.costs.as_ref().and_then(|m| m.cpu_ns(&op)))
                             .is_some_and(|(ns, cpu)| ns < u128::from(cpu)))
                 {
+                    let tiles = self
+                        .costs
+                        .as_deref()
+                        .and_then(|model| {
+                            tiles.split(
+                                device,
+                                &op,
+                                placement.remaining(),
+                                model,
+                                self.tile_pipeline,
+                            )
+                        })
+                        .unwrap_or(tiles);
+                    shared_cpu_rows = op.rows - tiles.shape().0;
                     let x = host.operand(lhs, plan, rows)?;
                     let w = host.operand(rhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
@@ -1116,7 +1133,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         host.results[id.index()] = Some(result);
                     }
                     placement.account_workspace(tiles.peak);
-                    downloaded += bytes;
+                    downloaded += tiles.shape().0 * tiles.shape().2 * 4;
                     on_device = true;
                 } else {
                     host.compute_host(id, plan, &mut pool, outputs)?;
@@ -1145,6 +1162,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     },
                     fused: fused.map(|f| f.name),
                     on_device,
+                    shared_cpu_rows,
                     elapsed: start.elapsed(),
                     uploaded,
                     downloaded,

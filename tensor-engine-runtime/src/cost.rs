@@ -15,15 +15,73 @@ pub enum Operation {
     MatMul,
 }
 
+type SharingKey = ((usize, usize, usize), usize, bool);
+
 /// Machine-specific median wall costs in nanoseconds. Keep one table per
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
     regions: BTreeMap<usize, Vec<Regions>>,
+    pub(super) worker_blocks: BTreeMap<(usize, usize, usize), u64>,
+    pub(super) joined: BTreeMap<SharingKey, BTreeMap<usize, u64>>,
+    pub(super) sharing: BTreeMap<SharingKey, MatmulSharing>,
     fusions: BTreeMap<usize, Vec<Sample>>,
     ops: BTreeMap<(Operation, usize, usize, usize), (u64, u64)>,
     uploads: BTreeMap<usize, u64>,
     downloads: BTreeMap<usize, u64>,
+}
+
+/// Paired wall times for an entire host-backed Float32 product at one
+/// device budget. Include all copies and packing in the device time.
+#[derive(Clone, Copy, Debug)]
+pub struct MatmulSharing {
+    pub cpu_ns: u64,
+    pub device_ns: u64,
+    /// Cost of starting and joining a scoped worker.
+    pub worker_ns: u64,
+}
+
+impl CostModel {
+    /// Time a partial CPU MatMul inside a scoped worker, including packing
+    /// and thread creation. Use a conservative percentile for noisy hosts.
+    pub fn matmul_worker(&mut self, shape: (usize, usize, usize), wall_ns: u64) {
+        let (m, k, n) = shape;
+        self.worker_blocks.insert((k, n, m), wall_ns);
+    }
+
+    /// Validate a projected split with wall times from concurrent calls.
+    /// Once provided, only validated blocks compete for this exact case.
+    /// Rank by the upper quartile to account for scheduling contention.
+    pub fn matmul_sharing_trials(
+        &mut self,
+        shape: (usize, usize, usize),
+        budget: usize,
+        pipeline: bool,
+        cpu_rows: usize,
+        trials: &[u64],
+    ) {
+        if trials.is_empty() || cpu_rows == 0 || cpu_rows >= shape.0 || trials.contains(&0) {
+            return;
+        }
+        let mut times = trials.to_vec();
+        times.sort_unstable();
+        self.joined
+            .entry((shape, budget, pipeline))
+            .or_default()
+            .insert(cpu_rows, times[times.len() * 3 / 4]);
+    }
+
+    /// Enable automatic row sharing for (M,K,N), available bytes and
+    /// pipeline mode. Other shapes retain ordinary tiled execution.
+    pub fn matmul_sharing(
+        &mut self,
+        shape: (usize, usize, usize),
+        budget: usize,
+        pipeline: bool,
+        sample: MatmulSharing,
+    ) {
+        self.sharing.insert((shape, budget, pipeline), sample);
+    }
 }
 
 /// Estimates for submatrices only. Whole-graph placement still requires

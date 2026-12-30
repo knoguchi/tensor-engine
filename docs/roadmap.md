@@ -21,9 +21,10 @@ storage plan as the source of truth for aliases, consumers and exports.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy
    engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
-   overlaps DMA with compute inside the existing budget. Next, model
-   pipeline startup and extra launches, then let CPU and GPU process
-   disjoint output tiles of the same MatMul.
+   overlaps DMA with compute inside the existing budget. The runtime
+   [splits rows across CPU and GPU](../benchmarks/performance/README.md#sharing-a-tiled-matmul)
+   for calibrated shapes. Next, measure worker reuse and packing costs
+   under contention, then test how estimates transfer to new shapes.
 3. **Share resources.** Once completion and ownership are explicit, share
    immutable weights across models, enforce admission and cancellation
    across requests and extend the allocator to multiple devices. Measure
@@ -34,7 +35,7 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, nine are implemented, six have a prototype
+Of the 19 items in the review, ten are implemented, five have a prototype
 or partial coverage and four remain open. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
@@ -51,7 +52,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Schedule prefetch for arbitrary dependencies |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
 | Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verify beyond physical VRAM |
-| CPU and GPU sharing one MatMul | A | Partial | #20 measures fixed row splits. Choose splits at runtime |
+| CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
 | Scheduling concurrent queries | S | Open | Admission, cancellation and GPU queues |

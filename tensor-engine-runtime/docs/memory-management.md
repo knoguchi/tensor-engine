@@ -224,6 +224,40 @@ outputs download directly to their destination.
 Use the [pipeline comparison](../../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
 to check whether the extra kernel submissions pay off for your shapes.
 
+### Sharing rows with the CPU
+
+For tiled Float32 products, a session can let one scoped CPU worker
+compute the final rows while the calling thread submits the leading
+rows to the device. Both read the same immutable host weights and write
+disjoint rows directly into the destination. The worker joins before
+return, including on a device error. The GPU plan is rebuilt for its
+smaller product. Only device rows incur output downloads. Inspect
+`OpProfile::shared_cpu_rows` to see the selected CPU row count.
+
+Enable tiling and supply a calibrated `CostModel` with MatMul, upload and
+download measurements. In addition, register the following measurements
+in nanoseconds for the target machine.
+
+- `matmul_sharing` takes the full (M,K,N) shape, available GPU bytes,
+  pipeline flag and `MatmulSharing` timings for CPU only, device only and
+  starting and joining an empty worker.
+- `matmul_worker` records elapsed time for a candidate CPU block
+  (rows,K,N), including worker startup and weight packing. The model
+  scales measured full-device time by the ratio of predicted tile costs
+  for the prefix and the whole product. It charges at least one weight
+  upload and adds worker launch time on the device side. A split must
+  finish sooner than both standalone measurements using the slower
+  of the two concurrent branches.
+- Optional `matmul_sharing_trials` records observed concurrent wall times for
+  each proposed CPU row count. For that exact case the upper quartiles of
+  measured candidates replace projections. This accounts for interference
+  between CPU computation and transfer staging.
+
+Missing calibration or no winning candidate keeps ordinary execution.
+Whole products that already fit take the original device path. This choice
+is local to a tiled host-output call and does not automatically reserve
+cores across simultaneous sessions.
+
 ### Cost-based placement
 
 Attach a machine-specific `Arc<CostModel>` with
