@@ -108,6 +108,19 @@ fn main() {
     } else {
         text
     };
+    // Isolate one shape for repeated paired comparisons without a full sweep.
+    let case = std::env::args().find_map(|s| {
+        let values = s.strip_prefix("--case=")?;
+        Some(
+            values
+                .split(',')
+                .map(|v| v.parse::<usize>().unwrap())
+                .collect::<Vec<_>>(),
+        )
+    });
+    if let Some(v) = &case {
+        assert_eq!(v.len(), 4, "expected sessions,M,K,budget_bytes");
+    }
     let trace = std::env::args().any(|s| s == "--trace");
     let count = if trace { 5 } else { 11 };
     let epoch = Instant::now();
@@ -120,6 +133,12 @@ fn main() {
             let n = 1024;
             for m in [512, 2048] {
                 for budget in [2 * k * n, 4 * k * n + 2 * m * (k + n)] {
+                    if case
+                        .as_ref()
+                        .is_some_and(|v| v.as_slice() != [width, m, k, budget])
+                    {
+                        continue;
+                    }
                     let probes: &[usize] = if !train {
                         &[0]
                     } else if m == 512 {

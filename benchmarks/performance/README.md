@@ -4731,8 +4731,8 @@ At eight sessions, 512×2048×1024 and 4 MiB per client, CPU share rose
 from zero to 24% and payload fell from 20.41 to 12.59 MiB per call.
 Throughput rose 18.22%. At two sessions, 2048×2048×1024 and 20 MiB,
 throughput fell 14.45% and p95 rose from 5.79 to 9.40 ms. Even identical
-GPU-only decisions showed large timing differences. Repeat calibration
-and paired evaluation on an idle system before drawing conclusions.
+GPU-only decisions showed large timing differences. See the [follow-up with alternating order](#contention-retest-on-black)
+for the repeat measurements.
 The interrupted follow-up sweep is excluded.
 
 ### Reading the measurements
@@ -4812,3 +4812,89 @@ for mode in base final; do
 done
 python3 -B "$perf/concurrent_matmul.py" "$out"
 ```
+
+### Contention retest on black
+
+The original 14.45% throughput loss was not a stable estimate. Heavy
+background work alone cannot explain the pattern. The original load
+table still produced large individual losses under light load. We lack
+a synchronized load log from the pilot and cannot attribute a specific
+fraction to other work.
+
+The affected case had two sessions, M×K×N of 2048×2048×1024 and 20 MiB
+per session. Before testing, GPU utilization was 0% and CPU idle was 92%.
+Median CPU idle during the focused test was 94% including the benchmark.
+The control and both variants used the same executable. Each of six
+execution orders ran four times. Each process ran two warmups and nine
+timed calls per session. Latency percentiles pool 432 calls per mode.
+
+| Mode | Median calls/s | p50 ms | p95 ms | CPU share | Median paired change | Wins | Losses ≥14.45% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control without contention samples | 393.81 | 4.76 | 6.04 | 0% | — | — | — |
+| Original contention table | 382.38 | 5.05 | 7.22 | 2.97% | −4.94% | 7/24 | 4/24 |
+| Three fresh calibration batches | 397.28 | 4.70 | 6.04 | 0% | +0.15% | 12/24 | 0/24 |
+
+The original table often assigned 64 rows to the CPU. Fresh training
+priced that split at 4.764 ms including batch completion, above the
+GPU control threshold of 4.473 ms. Both the recalibrated planner and
+the control kept all rows on the GPU. The paired median uses individual
+throughput ratios. The pilot's −14.45% used the ratio of medians, which
+was −2.90% with the original table and +0.88% after recalibration here.
+The paired differences varied substantially. Order-statistic intervals
+for the median (97.73% under independent pairs) span −8.48% to +0.09%
+and −2.22% to +2.09% respectively. Neither excludes zero.
+
+#### Repeat sweep
+
+The table compares the control with fresh calibration. Four pairs of
+processes alternated order AB, BA, AB, BA. Each cell uses the same
+definitions as the pilot, with four process runs instead of three.
+A separate four-pair sweep kept the original calibration fixed.
+At 512×2048×1024 and 4 MiB, throughput rose 10.70% with four clients
+and 16.46% with eight. Four-client p95 increased from 6.74 to 8.66 ms.
+Across multi-session cases the worst throughput change was −3.53%.
+The full sweep includes a single-session −8.85% with identical GPU-only
+placement. The measurements do not show a uniform gain.
+
+| Sessions | M×K×N | MiB | Calls/s | Change | p50 ms | p95 ms | CPU % | DMA MiB | GPU peak MiB | Panels MiB | Kernel active % |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512×1024×1024 | 2 | 840.5 / 833.4 | -0.85% | 1.19 / 1.19 | 1.26 / 1.31 | 0.0 | 11.34 | 1.8350 | 0.00 | 4.9 / 5.3 |
+| 1 | 512×1024×1024 | 6 | 1373.9 / 1359.2 | -1.07% | 0.73 / 0.73 | 0.75 / 1.10 | 0.0 | 8.00 | 6.0000 | 0.00 | 7.2 / 8.0 |
+| 1 | 512×2048×1024 | 4 | 498.8 / 500.6 | +0.38% | 1.99 / 1.99 | 2.09 / 2.12 | 0.0 | 20.41 | 3.8018 | 0.00 | 23.0 / 25.7 |
+| 1 | 512×2048×1024 | 11 | 899.2 / 819.6 | -8.85% | 1.11 / 1.12 | 1.14 / 1.71 | 0.0 | 14.00 | 11.0000 | 0.00 | 9.5 / 10.4 |
+| 1 | 2048×1024×1024 | 2 | 265.2 / 242.9 | -8.40% | 3.77 / 3.84 | 3.87 / 8.63 | 12.5 | 31.12 | 1.9976 | 4.00 | 27.5 / 28.5 |
+| 1 | 2048×1024×1024 | 12 | 568.7 / 571.0 | +0.41% | 1.75 / 1.74 | 1.84 / 1.81 | 0.0 | 20.00 | 12.0000 | 0.00 | 10.4 / 11.2 |
+| 1 | 2048×2048×1024 | 4 | 140.7 / 141.4 | +0.48% | 7.12 / 7.07 | 7.49 / 7.31 | 12.5 | 57.00 | 3.9966 | 8.00 | 28.2 / 30.3 |
+| 1 | 2048×2048×1024 | 20 | 353.4 / 352.4 | -0.26% | 2.84 / 2.84 | 3.22 / 2.88 | 0.0 | 32.00 | 20.0000 | 0.00 | 11.1 / 13.3 |
+| 2 | 512×1024×1024 | 2 | 1140.1 / 1199.6 | +5.22% | 1.68 / 1.66 | 2.13 / 1.77 | 0.0 | 11.34 | 1.8350 | 0.00 | 33.5 / 26.0 |
+| 2 | 512×1024×1024 | 6 | 1371.2 / 1422.9 | +3.77% | 1.35 / 1.37 | 1.93 / 1.84 | 0.0 | 8.00 | 6.0000 | 0.00 | 8.6 / 9.5 |
+| 2 | 512×2048×1024 | 4 | 655.2 / 654.7 | -0.09% | 3.03 / 3.03 | 3.26 / 3.30 | 0.0 | 20.41 | 3.8018 | 0.00 | 33.3 / 30.1 |
+| 2 | 512×2048×1024 | 11 | 948.6 / 960.9 | +1.30% | 2.07 / 2.05 | 3.10 / 2.83 | 0.0 | 14.00 | 11.0000 | 0.00 | 10.3 / 9.5 |
+| 2 | 2048×1024×1024 | 2 | 353.7 / 346.9 | -1.92% | 5.59 / 5.69 | 5.92 / 5.90 | 12.5 | 31.12 | 1.9976 | 4.00 | 38.4 / 40.5 |
+| 2 | 2048×1024×1024 | 12 | 652.0 / 651.2 | -0.12% | 3.06 / 3.06 | 3.33 / 3.33 | 0.0 | 20.00 | 12.0000 | 0.00 | 12.0 / 12.9 |
+| 2 | 2048×2048×1024 | 4 | 203.5 / 198.7 | -2.37% | 9.67 / 9.84 | 11.67 / 10.86 | 12.5 | 57.00 | 3.9966 | 8.00 | 40.0 / 34.0 |
+| 2 | 2048×2048×1024 | 20 | 438.6 / 437.1 | -0.35% | 4.43 / 4.48 | 5.91 / 5.94 | 0.0 | 32.00 | 20.0000 | 0.00 | 13.6 / 9.9 |
+| 4 | 512×1024×1024 | 2 | 1206.6 / 1208.8 | +0.18% | 3.29 / 3.27 | 3.59 / 4.15 | 0.0 | 11.34 | 1.8350 | 0.00 | 42.2 / 41.8 |
+| 4 | 512×1024×1024 | 6 | 1348.8 / 1443.0 | +6.98% | 2.58 / 2.64 | 4.15 / 3.45 | 0.0 | 8.00 | 6.0000 | 0.00 | 9.4 / 9.1 |
+| 4 | 512×2048×1024 | 4 | 641.6 / 710.2 | +10.70% | 6.21 / 4.88 | 6.74 / 8.66 | 0.0 / 20.8 | 20.41 / 13.82 | 3.8018 / 3.9927 | 0.00 / 8.00 | 35.6 / 40.1 |
+| 4 | 512×2048×1024 | 11 | 919.3 / 907.6 | -1.27% | 4.26 / 4.24 | 5.91 / 5.87 | 0.0 | 14.00 | 11.0000 | 0.00 | 10.1 / 10.8 |
+| 4 | 2048×1024×1024 | 2 | 386.9 / 387.9 | +0.25% | 10.34 / 10.30 | 10.66 / 10.49 | 12.5 | 31.12 | 1.9976 | 4.00 | 48.2 / 54.0 |
+| 4 | 2048×1024×1024 | 12 | 635.1 / 630.4 | -0.74% | 6.02 / 6.17 | 7.94 / 7.75 | 0.0 | 20.00 | 12.0000 | 0.00 | 12.2 / 11.7 |
+| 4 | 2048×2048×1024 | 4 | 213.3 / 211.9 | -0.65% | 18.44 / 17.84 | 20.09 / 21.16 | 12.5 / 24.0 | 57.00 / 48.46 | 3.9966 | 8.00 | 46.6 / 43.7 |
+| 4 | 2048×2048×1024 | 20 | 442.6 / 440.2 | -0.54% | 8.72 / 8.70 | 11.61 / 11.60 | 0.0 | 32.00 | 20.0000 | 0.00 | 15.5 / 14.6 |
+| 8 | 512×1024×1024 | 2 | 1131.8 / 1132.0 | +0.02% | 6.98 / 6.97 | 7.87 / 7.99 | 0.0 | 11.34 | 1.8350 | 0.00 | 37.2 / 36.6 |
+| 8 | 512×1024×1024 | 6 | 1358.2 / 1354.1 | -0.30% | 5.67 / 5.52 | 8.63 / 8.56 | 0.0 | 8.00 | 6.0000 | 0.00 | 7.6 / 8.7 |
+| 8 | 512×2048×1024 | 4 | 620.4 / 722.6 | +16.46% | 12.78 / 9.95 | 14.53 / 14.04 | 0.0 / 23.8 | 20.41 / 12.88 | 3.8018 / 3.9927 | 0.00 / 8.00 | 30.7 / 36.4 |
+| 8 | 512×2048×1024 | 11 | 817.6 / 801.8 | -1.94% | 9.38 / 9.28 | 13.75 / 13.79 | 0.0 | 14.00 | 11.0000 | 0.00 | 11.2 / 11.5 |
+| 8 | 2048×1024×1024 | 2 | 386.2 / 388.5 | +0.60% | 20.37 / 20.21 | 23.27 / 22.79 | 12.5 | 31.12 | 1.9976 | 4.00 | 47.3 / 48.8 |
+| 8 | 2048×1024×1024 | 12 | 624.3 / 602.2 | -3.53% | 12.43 / 12.77 | 16.64 / 17.57 | 0.0 | 20.00 | 12.0000 | 0.00 | 11.0 / 10.3 |
+| 8 | 2048×2048×1024 | 4 | 201.7 / 204.8 | +1.51% | 39.21 / 38.80 | 44.91 / 41.93 | 12.5 / 1.7 | 57.00 / 61.09 | 3.9966 / 3.9975 | 8.00 | 41.2 / 48.2 |
+| 8 | 2048×2048×1024 | 20 | 414.8 / 405.3 | -2.28% | 19.00 / 19.25 | 25.72 / 26.64 | 0.0 | 32.00 | 20.0000 | 0.00 | 14.2 / 14.4 |
+
+Run `bash benchmarks/performance/repeat_contention.sh "$(mktemp -d)"`
+on the CUDA host to repeat the experiment. For offline replay use
+`python3 -B benchmarks/performance/contention_repeat.py` and
+`python3 -B benchmarks/performance/concurrent_matmul.py benchmarks/performance/history/matmul-contention/repeat`.
+The archive contains the original-table sweep (base and pilot), the
+fresh-table sweep (control and final), three training batches, the
+focused runs, system activity logs and extracted Nsight Systems events.

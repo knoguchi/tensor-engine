@@ -11,7 +11,7 @@ from tile_cost import history
 from tile_pipeline import intervals, trace
 
 
-def read(folder, name):
+def read(folder, name, cases_expected=32):
     path = folder / (name + ".csv")
     cases = defaultdict(list)
     with (path.open() if path.exists() else gzip.open(str(path)+".gz", "rt")) as f:
@@ -21,7 +21,7 @@ def read(folder, name):
             assert 0 < r["peak"] <= r["budget"] and r["start"] < r["end"]
             assert r["d2h"] == 4*(r["m"]-r["cpu"])*r["n"]
             cases[key].append(r)
-    assert len(cases) == 32
+    assert len(cases) == cases_expected
     return cases
 
 
@@ -46,11 +46,11 @@ def coverage(folder, name):
     return busy
 
 
-def results(folder, mode):
+def results(folder, mode, runs=3):
     busy = coverage(folder, mode)
     samples = defaultdict(list)
     rates = defaultdict(list)
-    for i in (1, 2, 3):
+    for i in range(1, runs+1):
         for key, calls in read(folder, mode+str(i)).items():
             calls = [r for r in calls if r["trial"] >= 2]
             assert len(calls) == key[0]*9
@@ -69,7 +69,9 @@ def results(folder, mode):
 
 
 def report(folder):
-    old, new = (results(folder, mode) for mode in ("base", "final"))
+    repeat = (folder / "control1.csv.gz").exists() or (folder / "control1.csv").exists()
+    old = results(folder, "control" if repeat else "base", 4 if repeat else 3)
+    new = results(folder, "final", 4 if repeat else 3)
     print("| Sessions | M×K×N | MiB | Calls/s | Change | p50 ms | p95 ms | CPU % | DMA MiB | GPU peak MiB | Panels MiB | Kernel active % |")
     print("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for key in sorted(old):
