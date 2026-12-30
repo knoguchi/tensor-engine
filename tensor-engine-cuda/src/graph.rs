@@ -14,7 +14,8 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 // Without the I/O allocations keeping the CUDA pool warm, synchronization
 // can release all of its backing pages on every call.
 pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
-const SHORT_COPY: usize = 4096;
+// Above this bound retain blocking uploads and avoid a separate pre-read fence.
+const SHORT_COPY: usize = 16 * 1024;
 const MAX_SCRATCH: usize = 16 << 20;
 
 #[derive(Default)]
