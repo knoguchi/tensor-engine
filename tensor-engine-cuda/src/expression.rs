@@ -59,6 +59,7 @@ struct Leaf {
     steps: [u32; MAX_RANK],
     reduce_step: u32,
     is_int8: u32,
+    row_step: u32,
 }
 
 #[repr(C)]
@@ -81,6 +82,7 @@ struct Expression {
     leaves: u32,
     steps: u32,
     reduce_len: u32,
+    row_step: u32,
     dims: [u32; MAX_RANK],
     out_steps: [u32; MAX_RANK],
     leaf: [Leaf; LEAVES],
@@ -652,6 +654,23 @@ impl Fusion<Device> for Expressions<'_> {
         None
     }
 
+    fn select_batch(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+    ) -> Option<Replacement> {
+        // Each part has at most one block per output element. Keep both
+        // the linear thread index and grid.x within CUDA limits.
+        let output = graph.descriptor(id)?;
+        if !matches!(output.dtype, DType::Float32 | DType::UInt32)
+            || output.byte_size(rows).ok()? / 4 > i32::MAX as usize
+        {
+            return None;
+        }
+        self.select(graph, id)
+    }
+
     fn compute(
         &self,
         device: &mut Device,
@@ -679,9 +698,21 @@ impl Fusion<Device> for Expressions<'_> {
         for part in &program.parts {
             let mut expression = part.expression;
             expression.out = address(&out);
-            for (leaf, &input) in expression.leaf.iter_mut().zip(&part.inputs) {
-                if let Some(input) = inputs.get(input) {
-                    leaf.data = address(input);
+            if op.rows > 1 {
+                // Parts of a concat span only part of each output row.
+                // The stride is the entire storage owner, not the part.
+                expression.row_step = (op.output.byte_size(1)? / 4) as u32;
+                expression.count *= op.rows as u32;
+            }
+            for (leaf, &index) in expression.leaf[..expression.leaves as usize]
+                .iter_mut()
+                .zip(&part.inputs)
+            {
+                leaf.data = address(inputs[index]);
+                let operand = &op.operands[index];
+                if op.rows > 1 && !operand.is_constant {
+                    let bytes = operand.descriptor.byte_size(1)?;
+                    leaf.row_step = (if leaf.is_int8 != 0 { bytes } else { bytes / 4 }) as u32;
                 }
             }
             let is_long = program.sums && expression.reduce_len as usize >= LONG_SUM;

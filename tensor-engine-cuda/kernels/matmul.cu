@@ -589,7 +589,7 @@ struct Leaf {
     unsigned int steps[AXES];
     /// Along the axis that is added up.
     unsigned int reduce_step;
-    unsigned int is_int8;
+    unsigned int is_int8, row_step;
 };
 
 /// Every step writes the register with its own number. Codes 0 to 4 match
@@ -602,7 +602,7 @@ struct Step {
 struct Expression {
     unsigned long long out;
     long long out_start;
-    unsigned int count, axes, leaves, steps, reduce_len;
+    unsigned int count, axes, leaves, steps, reduce_len, row_step;
     unsigned int dims[AXES], out_steps[AXES];
     Leaf leaf[LEAVES];
     Step step[STEPS];
@@ -619,6 +619,13 @@ __device__ __forceinline__ size_t locate_leaves(
         out += (long long)position * e.out_steps[axis];
         for (unsigned int l = 0; l < e.leaves; l++)
             at[l] += (long long)position * e.leaf[l].steps[axis];
+    }
+    // After the within-part coordinates, i is the logical row. Shared
+    // leaves have zero stride. This also works at the maximum tensor rank.
+    if (e.row_step) {
+        out += (long long)i * e.row_step;
+        for (unsigned int l = 0; l < e.leaves; l++)
+            at[l] += (long long)i * e.leaf[l].row_step;
     }
     return out;
 }

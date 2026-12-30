@@ -461,3 +461,37 @@ fn resident_values_survive_any_budget() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn fused_rows_keep_their_own_offsets_and_share_constants() {
+    let mut device = Device::new().unwrap();
+    for rows in [2, 7, 129] {
+        for width in [17, 128] {
+            let graph = "(graph (per_row x Float32) (shared b Float32) (output (reduce_sum (mul (add x b) x) 1)))";
+            let inputs = [
+                Input::f32(&[3, width], rows, false),
+                Input::f32(&[width], rows, true),
+            ];
+            assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+        }
+        let graph =
+            "(graph (per_row x Float32) (output (concat (slice (exp x) 0 1 2) (mul x x) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[5, 7], rows, false)],
+                true
+            ),
+            1
+        );
+        let graph = "(graph (per_row x Float32) (per_row b Float32) (output (sqrt (mul (add x b) (add x b)))))";
+        let inputs = [
+            Input::f32(&[2, 1, 2, 1, 2, 1, 2, 7], rows, false),
+            Input::f32(&[7], rows, true),
+        ];
+        assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+    }
+}
