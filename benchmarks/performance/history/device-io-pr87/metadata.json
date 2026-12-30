@@ -1,0 +1,17 @@
+{
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "cpu_affinity": 2,
+  "before": "f0cc485a083bc0ad76e9ef1897bcdc3971982f25",
+  "uncached": "f83d5670a41b456d32ce9c92dc8582b68ab1e53e",
+  "after": "9d28d3d1f89e659190c35fbb8c9464e47d522b0c",
+  "width": 512,
+  "dtype": "Float32",
+  "warmups": 10,
+  "timing": "31 trials of 10 synchronized calls per case, nanoseconds per call",
+  "traffic": "One warmed call per CUDA profiler range. Sum CUPTI memcpy records with copyKind=8. Kernel count validates the range.",
+  "softmax": "Add followed by last-axis Softmax",
+  "diagnostic": "Separate Nsight Systems trace of the uncached timing loop. Last 5000 CUDA API events included 165 cuMemAllocAsync calls averaging 564434 ns. Last 500 kernels averaged 13980 ns for Add and 27628 ns for Softmax."
+}
