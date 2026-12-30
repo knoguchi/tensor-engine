@@ -199,11 +199,13 @@ mod tests {
                     descriptor: &output,
                     offset: 0,
                     is_constant: false,
+                    is_converted: false,
                 },
                 Operand {
                     descriptor: desc,
                     offset,
                     is_constant: true,
+                    is_converted: false,
                 },
             ];
             let call = DeviceOp {

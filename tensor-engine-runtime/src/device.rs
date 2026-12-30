@@ -17,6 +17,10 @@ pub struct Operand<'a> {
     pub offset: usize,
     /// One stored tensor supplies every logical row.
     pub is_constant: bool,
+    /// The operand is `(dequantize x)`, and this is the `Int8` tensor `x`. The
+    /// product is the one with the `Float32` elements, so it must not round the
+    /// left operand. Only for [Device::converts_matrices].
+    pub is_converted: bool,
 }
 
 /// Everything needed to decide whether to run one materialized operation.
@@ -45,6 +49,12 @@ pub trait Device {
     /// Validate indices and return IndexOutOfRange for invalid selections.
     fn selected_workspace(&self, _op: &DeviceOp<'_>) -> Option<usize> {
         None
+    }
+    /// Whether `workspace` and `compute` accept an `Int8` matrix with
+    /// [Operand::is_converted] as the right operand of MatMul. Otherwise, the
+    /// matrix is converted before the call.
+    fn converts_matrices(&self) -> bool {
+        false
     }
     /// Optional implementation name for the most recent successful compute.
     /// Queried only when profiling a non-fused device operation.
@@ -470,7 +480,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
 
         let ir = graph.graph();
-        let mut plan = Plan::new(graph, rows, inputs)?;
+        let mut plan = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
         if resident.is_some() {
             // The results stay where they are computed.
             plan.direct_output.fill(None);
@@ -621,7 +631,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     }
                 }
                 let buffers: Vec<_> = bindings()
-                    .map(|input| {
+                    .map(|value| {
+                        let input = plan.converted(value).unwrap_or(value);
                         &**placement
                             .get(plan.storage[input.index()])
                             .expect("resident operand")
@@ -764,7 +775,9 @@ fn operands_of<'a>(
 ) -> Vec<Operand<'a>> {
     let ir = graph.graph();
     values
-        .map(|input| {
+        .map(|value| {
+            let converted = plan.converted(value);
+            let input = converted.unwrap_or(value);
             let owner = plan.storage[input.index()];
             let is_constant = match *ir.node(owner) {
                 Node::Input { index } => inputs[index].is_constant,
@@ -774,6 +787,7 @@ fn operands_of<'a>(
                 descriptor: graph.descriptor(input).expect("resolved operand"),
                 offset: plan.start[input.index()].unwrap_or(0),
                 is_constant,
+                is_converted: converted.is_some(),
             }
         })
         .collect()
@@ -809,11 +823,12 @@ pub fn rows_per_batch<D: Device>(
     bytes: usize,
 ) -> Result<Option<usize>, TensorError> {
     let ir = graph.graph();
-    let one = Plan::new(graph, 1, inputs)?;
+    let one = Plan::new(graph, 1, inputs, device.converts_matrices())?;
     let (mut shared, mut per_row) = (0usize, 0usize);
     for (id, node) in ir.nodes() {
         // Slices have a place of their own if there are several rows.
         let size = match ir.is_required(id) {
+            true if one.converted(id).is_some() => 0,
             true => one.byte_len[id.index()],
             false => 0,
         };
@@ -841,7 +856,7 @@ fn supports<D: Device>(
     rows: usize,
 ) -> Result<bool, TensorError> {
     let ir = graph.graph();
-    let plan = Plan::new(graph, rows, inputs)?;
+    let plan = Plan::new(graph, rows, inputs, device.converts_matrices())?;
     for (id, node) in ir.nodes() {
         if !ir.is_required(id) || plan.skip[id.index()] {
             continue;

@@ -96,6 +96,9 @@ at least eight output rows, K and N divisible by 32, and at most
 65,535 blocks of 16 rows. Other shapes keep their existing kernels.
 Selected banks and Q8_0 use separate paths.
 
+These products round the left operand to 8 bits. `(matmul x (dequantize w))`
+does not, and reads the Int8 weights directly.
+
 A warp produces 16 rows by 32 columns. Each lane transposes a 4 × 4
 weight fragment in registers, so uploading weights needs no repacking
 or extra device storage. Two signed 16-element products accumulate

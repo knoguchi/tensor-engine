@@ -11,7 +11,7 @@ use tensor_engine_core::{
     DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
 };
 
-use crate::{Float, Matrix};
+use crate::{Float, Matrix, int8};
 
 /// Calls a function generic over the element type of a floating-point dtype.
 macro_rules! dispatch_float {
@@ -692,6 +692,55 @@ fn top_k<T: Float, R: Element>(
     })
 }
 
+/// `Matrix::multiply`, or another product of the same types.
+type Multiply<T, M> =
+    fn(&[T], &[M], &mut [MaybeUninit<T>], usize, usize) -> Result<(), TensorError>;
+
+fn products<T: Float, M: Matrix<T>>(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    selection: Option<&TensorBatch<'_>>,
+    output: &mut TensorBatchOutput<'_>,
+    multiply: Multiply<T, M>,
+) -> Result<(), TensorError> {
+    let batch_rank = output.descriptor.rank() - 2;
+    let (lhs_batch, lhs_matrix) = lhs.descriptor.shape.split_at(lhs.descriptor.rank() - 2);
+    let (rhs_batch, rhs_matrix) = rhs.descriptor.shape.split_at(rhs.descriptor.rank() - 2);
+    let rhs_batch = selection.map_or(rhs_batch, |indices| &indices.descriptor.shape);
+    let (batch, result) = output.descriptor.shape.split_at(batch_rank);
+    let batch = batch.to_vec();
+    let (result_len, n, m) = (count(result), rhs_matrix[0], rhs_matrix[1]);
+    assert_eq!(
+        (lhs_matrix, result),
+        (&[result[0], n][..], &[result[0], m][..])
+    );
+    if let Some(indices) = selection {
+        assert_eq!(rhs.descriptor.rank(), 3);
+        check_indices(indices, rhs.descriptor.shape[0])?;
+    }
+    let (lhs_len, rhs_len) = (count(lhs_matrix), count(rhs_matrix) / M::LEN);
+    let lhs_strides = broadcast_strides(lhs_batch, batch_rank);
+    let rhs_strides = broadcast_strides(rhs_batch, batch_rank);
+
+    let lhs = Rows::<T>::new(lhs)?;
+    let rhs = Rows::<M>::new(rhs)?;
+    let selection = selection.map(Rows::<u32>::new).transpose()?;
+    for_each_row(output, |row, out| {
+        let (a, b) = (lhs.row(row), rhs.row(row));
+        let selection = selection.as_ref().map(|indices| indices.row(row));
+        let mut results = out.chunks_exact_mut(result_len);
+        let mut outcome = Ok(());
+        for_each_position(&batch, [&lhs_strides, &rhs_strides], |[i, j]| {
+            let j = selection.map_or(j, |indices| indices[j] as usize);
+            if let (Ok(()), Some(out)) = (&outcome, results.next()) {
+                let (a, b) = (&a[i * lhs_len..][..lhs_len], &b[j * rhs_len..][..rhs_len]);
+                outcome = multiply(a, b, out, n, m);
+            }
+        });
+        outcome
+    })
+}
+
 /// Matrix product with broadcast leading dimensions. The operands have rank
 /// 2 or more.
 ///
@@ -704,54 +753,47 @@ pub fn matmul_nd(
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float, M: Matrix<T>>(
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        selection: Option<&TensorBatch<'_>>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<(), TensorError> {
-        let batch_rank = output.descriptor.rank() - 2;
-        let (lhs_batch, lhs_matrix) = lhs.descriptor.shape.split_at(lhs.descriptor.rank() - 2);
-        let (rhs_batch, rhs_matrix) = rhs.descriptor.shape.split_at(rhs.descriptor.rank() - 2);
-        let rhs_batch = selection.map_or(rhs_batch, |indices| &indices.descriptor.shape);
-        let (batch, result) = output.descriptor.shape.split_at(batch_rank);
-        let batch = batch.to_vec();
-        let (result_len, n, m) = (count(result), rhs_matrix[0], rhs_matrix[1]);
-        assert_eq!(
-            (lhs_matrix, result),
-            (&[result[0], n][..], &[result[0], m][..])
-        );
-        if let Some(indices) = selection {
-            assert_eq!(rhs.descriptor.rank(), 3);
-            check_indices(indices, rhs.descriptor.shape[0])?;
-        }
-        let (lhs_len, rhs_len) = (count(lhs_matrix), count(rhs_matrix) / M::LEN);
-        let lhs_strides = broadcast_strides(lhs_batch, batch_rank);
-        let rhs_strides = broadcast_strides(rhs_batch, batch_rank);
-
-        let lhs = Rows::<T>::new(lhs)?;
-        let rhs = Rows::<M>::new(rhs)?;
-        let selection = selection.map(Rows::<u32>::new).transpose()?;
-        for_each_row(output, |row, out| {
-            let (a, b) = (lhs.row(row), rhs.row(row));
-            let selection = selection.as_ref().map(|indices| indices.row(row));
-            let mut results = out.chunks_exact_mut(result_len);
-            let mut outcome = Ok(());
-            for_each_position(&batch, [&lhs_strides, &rhs_strides], |[i, j]| {
-                let j = selection.map_or(j, |indices| indices[j] as usize);
-                if let (Ok(()), Some(out)) = (&outcome, results.next()) {
-                    let (a, b) = (&a[i * lhs_len..][..lhs_len], &b[j * rhs_len..][..rhs_len]);
-                    outcome = M::multiply(a, b, out, n, m);
-                }
-            });
-            outcome
-        })
-    }
     match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
-        (DType::Float32, DType::Float32) => run::<f32, f32>(lhs, rhs, selection, output),
-        (DType::Float32, DType::Int8) => run::<f32, i8>(lhs, rhs, selection, output),
-        (DType::Float32, DType::Q8_0) => run::<f32, Q8Block>(lhs, rhs, selection, output),
-        (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, selection, output),
+        (DType::Float32, DType::Float32) => {
+            products(lhs, rhs, selection, output, <f32 as Matrix<f32>>::multiply)
+        }
+        (DType::Float32, DType::Int8) => {
+            products(lhs, rhs, selection, output, <i8 as Matrix<f32>>::multiply)
+        }
+        (DType::Float32, DType::Q8_0) => products(
+            lhs,
+            rhs,
+            selection,
+            output,
+            <Q8Block as Matrix<f32>>::multiply,
+        ),
+        (DType::Float64, DType::Float64) => {
+            products(lhs, rhs, selection, output, <f64 as Matrix<f64>>::multiply)
+        }
         (_, other) => Err(unsupported(other)),
     }
+}
+
+/// `matmul_nd(lhs, dequantize(rhs))` for an `Int8` tensor, without storing the
+/// `Float32` matrices. Unlike `matmul_nd(lhs, rhs)`, it does not round `lhs`.
+/// `lhs` can also be a vector.
+pub fn matmul_converted(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    let types = (lhs.descriptor.dtype, rhs.descriptor.dtype);
+    if types != (DType::Float32, DType::Int8) {
+        return Err(unsupported(types.1));
+    }
+    if lhs.descriptor.rank() != 1 {
+        return products(lhs, rhs, None, output, int8::multiply_converted);
+    }
+    // A vector is a matrix of one row.
+    let mut lhs = lhs.clone();
+    lhs.descriptor.shape.insert(0, 1);
+    output.descriptor.shape.insert(0, 1);
+    let result = products(&lhs, rhs, None, output, int8::multiply_converted);
+    output.descriptor.shape.remove(0);
+    result
 }

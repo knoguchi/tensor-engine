@@ -12,6 +12,9 @@ use tensor_engine_runtime::{DeviceSession, execute};
 
 const BUDGET: usize = 1 << 28;
 
+const CONVERTED: &str =
+    "(graph (per_row x Float32) (shared w Int8) (output (matmul x (dequantize w))))";
+
 enum Data {
     F32(Vec<f32>),
     I8(Vec<i8>),
@@ -265,6 +268,13 @@ fn every_operator_matches_the_cpu() {
             check(device, product, rows, &[x(&[3, k]), Input::i8(&[k, m])]);
             check(device, product, rows, &[x(&[k]), Input::i8(&[k, m])]);
         }
+        // The same weights as Float32, which round nothing.
+        for (k, m) in [(1, 1), (32, 33), (65, 40), (1024, 100), (300, 31)] {
+            check(device, CONVERTED, rows, &[x(&[3, k]), Input::i8(&[k, m])]);
+            check(device, CONVERTED, rows, &[x(&[k]), Input::i8(&[k, m])]);
+            let inputs = [x(&[2, 1, 3, k]), Input::i8(&[4, k, m])];
+            check(device, CONVERTED, rows, &inputs);
+        }
         let product = product.replace("Int8", "Q8_0");
         for (k, m) in [(32, 33), (320, 40)] {
             check(device, &product, rows, &[x(&[3, k]), Input::q8(&[k, m])]);
@@ -287,6 +297,29 @@ fn every_operator_matches_the_cpu() {
         Input::u32(&[2, 3], 1, 4),
     ];
     check(device, &selected.replace("Int8", "Q8_0"), 1, &inputs);
+
+    // More rows than a tile, or than a grid has tiles.
+    for (rows, k, m) in [
+        (130, 70, 33),
+        (64, 32, 32),
+        (70000, 4, 2),
+        (5_000_000, 1, 1),
+    ] {
+        let inputs = [Input::f32(&[k], rows, false), Input::i8(&[k, m])];
+        check(device, CONVERTED, rows, &inputs);
+    }
+    let inputs = [Input::f32(&[70000, 1, 4], 1, false), Input::i8(&[4, 2])];
+    check(device, CONVERTED, 1, &inputs);
+
+    let converted = selected.replace("(gather w i 0)", "(dequantize (gather w i 0))");
+    for (choices, k, m) in [(1, 32, 64), (3, 65, 33), (3, 1024, 512)] {
+        let inputs = [
+            Input::f32(&[2, choices, 1, k], 1, false),
+            Input::i8(&[4, k, m]),
+            Input::u32(&[2, 3], 1, 4),
+        ];
+        check(device, &converted, 1, &inputs);
+    }
 
     // The last warp tile has one live row. The final block also has idle warps.
     let product = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";

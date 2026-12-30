@@ -102,6 +102,12 @@ dimensions or dimensions of one expand to match the other operand.
 use `Int8` or `Q8_0` weights. The result has the left operand's type.
 For per-column scales use `(mul (matmul x weights) scales)` with plain `Int8`.
 
+A product with `Int8` or `Q8_0` weights also rounds the left operand to 8 bits,
+in groups of 32 elements. `(matmul x (dequantize weights))` does not round it.
+With plain `Int8` weights, the CPU and CUDA backends compute this product from
+the `Int8` elements, without memory for a `Float32` copy of the weights, unless
+something else reads the result of `dequantize`.
+
 A `Q8_0` tensor has at least two axes. Its penultimate dimension is a multiple
 of 32. Gather whole matrices along a leading axis or select columns along
 the last axis with a rank-one index tensor. To operate on individual rows,

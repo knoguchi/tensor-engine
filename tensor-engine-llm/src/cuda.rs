@@ -791,6 +791,7 @@ mod tests {
             descriptor,
             offset: 0,
             is_constant: true,
+            is_converted: false,
         });
         let mut run = |name, inputs: &[&GraphBuffer], dtype| {
             let id = *kernels
@@ -906,6 +907,7 @@ mod tests {
             descriptor,
             offset: 0,
             is_constant: true,
+            is_converted: false,
         });
         let id = model
             .kernels
@@ -1120,6 +1122,7 @@ mod tests {
                 descriptor,
                 offset: 0,
                 is_constant: true,
+                is_converted: false,
             });
             let id = model
                 .kernels
@@ -1192,6 +1195,7 @@ mod tests {
                 descriptor,
                 offset: 0,
                 is_constant: true,
+                is_converted: false,
             });
             let op = DeviceOp {
                 id,

@@ -80,6 +80,7 @@ fn record(
                 descriptor: graph.descriptor(v).unwrap(),
                 offset: 0,
                 is_constant: constant(v),
+                is_converted: false,
             })
             .collect();
         let inputs: Vec<_> = node
