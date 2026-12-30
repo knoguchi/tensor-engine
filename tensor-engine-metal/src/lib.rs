@@ -17,11 +17,13 @@
 #![cfg(target_os = "macos")]
 
 mod graph;
+mod operators;
 mod product;
 mod queue;
 
 pub use queue::GraphBuffer;
 
+use operators::Operators;
 use product::Product;
 use queue::{Pool, Queue};
 use std::cell::RefCell;
@@ -33,9 +35,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLCompileOptions,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCopyAllDevices,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use tensor_engine_core::{
     DType, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
@@ -49,9 +51,6 @@ use tensor_engine_core::{
 /// and otherwise the number of rows it is stored with, since a constant
 /// operand repeats.
 const SOURCE: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
-
 constant uint GROUP = 32;
 
 struct Params {
@@ -230,6 +229,9 @@ pub struct Device {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     product_elements: Pipeline,
+    operators: Operators,
+    /// Not 0 if `gather` has found an index out of range.
+    invalid_index: SharedBuffer,
     quantize: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_i8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -280,26 +282,42 @@ impl Device {
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no Metal command queue"))?;
-        let source = [SOURCE, include_str!("../kernels/product.metal")].concat();
-        let source = NSString::from_str(&source);
-        let library = device
-            .newLibraryWithSource_options_error(&source, None)
-            .map_err(|e| ns_error("compile the kernels", &e))?;
-        let pipeline = |name: &str| {
-            let name = NSString::from_str(name);
+        const STRIDED: &str = include_str!("../kernels/strided.metal");
+        let library = |source: [&str; 3], options: Option<&MTLCompileOptions>| {
+            let source = NSString::from_str(&source.concat());
+            device
+                .newLibraryWithSource_options_error(&source, options)
+                .map_err(|e| ns_error("compile the kernels", &e))
+        };
+        let pipeline = |library: &ProtocolObject<dyn MTLLibrary>, name: &str| {
             let function = library
-                .newFunctionWithName(&name)
-                .ok_or_else(|| error(ErrorCode::Internal, "kernel function not found"))?;
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| error(ErrorCode::Internal, format!("no kernel {name}")))?;
             device
                 .newComputePipelineStateWithFunction_error(&function)
                 .map_err(|e| ns_error("create a pipeline", &e))
         };
+        let exact = MTLCompileOptions::new();
+        // Newer systems replace the option with one that older ones lack.
+        #[allow(deprecated)]
+        exact.setFastMathEnabled(false);
+        let operators = include_str!("../kernels/operators.metal");
+        let operators = library([STRIDED, operators, ""], Some(&exact))?;
+        let operators = Operators::new(|name| pipeline(&operators, name))?;
+        let products = include_str!("../kernels/product.metal");
+        let library = library([STRIDED, SOURCE, products], None)?;
+        let pipeline = |name| pipeline(&library, name);
+        let invalid_index = device
+            .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
             elementwise: pipeline("elementwise_f32")?,
             product_elements: pipeline("product_elements")?,
             quantize: pipeline("quantize")?,
             matmul_i8: pipeline("matmul_i8")?,
             matmul_q8: pipeline("matmul_q8")?,
+            operators,
+            invalid_index,
             device,
             pending: RefCell::new(Queue::new(queue.clone())),
             queue,
@@ -462,9 +480,50 @@ impl Device {
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
-        buffers: &[&ProtocolObject<dyn MTLBuffer>],
+        buffers: &[&SharedBuffer],
         params: &P,
         threads: [usize; 3],
+    ) {
+        Self::bind(encoder, pipeline, buffers, params);
+        let size = |[width, height, depth]: [usize; 3]| MTLSize {
+            width,
+            height,
+            depth,
+        };
+        let [width, height, _] = threads;
+        // Wide groups keep enough threads busy when there is only one row.
+        let most = pipeline.maxTotalThreadsPerThreadgroup();
+        let threads_wide = most.min(width.min(256)).max(1);
+        let threads_high = (most / threads_wide).min(height).max(1);
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(threads),
+            size([threads_wide, threads_high, 1]),
+        );
+    }
+
+    /// Like `step`, with `groups` threadgroups of 256 threads.
+    fn groups<P: Copy>(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        buffers: &[&SharedBuffer],
+        params: &P,
+        groups: usize,
+    ) {
+        Self::bind(encoder, pipeline, buffers, params);
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(256));
+    }
+
+    fn bind<P: Copy>(
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        buffers: &[&SharedBuffer],
+        params: &P,
     ) {
         encoder.setComputePipelineState(pipeline);
         for (index, buffer) in buffers.iter().enumerate() {
@@ -481,20 +540,6 @@ impl Device {
                 buffers.len(),
             );
         }
-        let size = |[width, height, depth]: [usize; 3]| MTLSize {
-            width,
-            height,
-            depth,
-        };
-        let [width, height, _] = threads;
-        // Wide groups keep enough threads busy when there is only one row.
-        let most = pipeline.maxTotalThreadsPerThreadgroup();
-        let threads_wide = most.min(width.min(256)).max(1);
-        let threads_high = (most / threads_wide).min(height).max(1);
-        encoder.dispatchThreads_threadsPerThreadgroup(
-            size(threads),
-            size([threads_wide, threads_high, 1]),
-        );
     }
 
     /// Copies `values` to a new buffer. An empty slice still gets a buffer,
