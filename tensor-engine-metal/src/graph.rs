@@ -1,10 +1,7 @@
-use super::{Device, SharedBuffer, error, product::Product};
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLResource};
+use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
+use objc2_metal::{MTLBuffer, MTLResource};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
-
-/// A Metal allocation owned by the runtime for one graph value.
-pub struct GraphBuffer(SharedBuffer);
 
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
@@ -14,20 +11,21 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
-        self.buffer_with(data.as_slice::<f32>()?).map(GraphBuffer)
+        self.graph_buffer_with(data.as_slice::<f32>()?)
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
-        if buffer.0.length() != data.len() {
+        if buffer.len != data.len() {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "invalid Metal graph download",
             ));
         }
-        // SAFETY: uploads and dispatches finish before returning a buffer.
-        // Its shared, initialized storage is readable for this exact length.
+        self.wait()?;
+        // SAFETY: the GPU has finished all operations, so the shared storage
+        // is initialized for this length, and nothing writes to it.
         let bytes = unsafe {
-            std::slice::from_raw_parts(buffer.0.contents().as_ptr().cast::<u8>(), data.len())
+            std::slice::from_raw_parts(buffer.buffer.contents().as_ptr().cast::<u8>(), data.len())
         };
         data.copy_from_slice(bytes);
         Ok(())
@@ -38,56 +36,138 @@ impl tensor_engine_runtime::Device for Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
-        if inputs.iter().any(|b| b.0.device() != self.device) {
+        let result = self.enqueue(op, inputs);
+        // Also after an error, so that it does not affect the next operation.
+        let waited = self.wait();
+        let result = result?;
+        waited.map(|()| result)
+    }
+
+    fn enqueue(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        if inputs
+            .iter()
+            .any(|input| input.buffer.device() != self.device)
+        {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "buffer belongs to another Metal device",
             ));
         }
-        let product = Product::select(op);
-        let kernel = if product.is_some() {
+        let buffers: Vec<&SharedBuffer> = inputs.iter().map(|input| &input.buffer).collect();
+        if let Some(product) = Product::select(op) {
             check_lengths(op, inputs)?;
-            None
-        } else {
-            Some(Kernel::bind(op, inputs.iter().map(|b| b.0.length()))?)
+            let out = self.graph_buffer(op.output.byte_size(op.rows)?)?;
+            self.queued(|device, queue| {
+                device.product(queue, &product, [buffers[0], buffers[1], &out.buffer])
+            })?;
+            return Ok(out);
+        }
+        match Kernel::bind(op, inputs.iter().map(|input| input.len))? {
+            Kernel::Scalar(value) => self.graph_buffer_with(&[value]),
+            Kernel::Elementwise {
+                op: code,
+                width,
+                lhs,
+                rhs,
+            } => {
+                let bytes = op.output.byte_size(op.rows)?;
+                let out = self.graph_buffer(bytes)?;
+                let params = [
+                    code as u32,
+                    width,
+                    lhs.width,
+                    lhs.stride,
+                    rhs.width,
+                    rhs.stride,
+                ];
+                self.queued(|device, queue| {
+                    device.step(
+                        &*queue.encoder()?,
+                        &device.elementwise,
+                        &[
+                            buffers[0],
+                            buffers.get(1).unwrap_or(&buffers[0]),
+                            &out.buffer,
+                        ],
+                        &params,
+                        [bytes / 4, 1, 1],
+                    );
+                    Ok(())
+                })?;
+                Ok(out)
+            }
+            Kernel::MatMul { .. } => unreachable!("selected above"),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), TensorError> {
+        let result = self.wait();
+        self.pool.trim(&mut self.trimmed);
+        result
+    }
+}
+
+impl Device {
+    /// Waits for the queued operations of graphs.
+    fn wait(&mut self) -> Result<(), TensorError> {
+        if self.pending.borrow().is_idle() {
+            return Ok(());
+        }
+        let result = self.pending.borrow_mut().wait();
+        self.pool.finished();
+        result
+    }
+
+    /// Encodes one operation.
+    fn queued(
+        &self,
+        encode: impl FnOnce(&Self, &mut Queue) -> Result<(), TensorError>,
+    ) -> Result<(), TensorError> {
+        let mut queue = self.pending.borrow_mut();
+        encode(self, &mut queue)?;
+        queue.submit();
+        Ok(())
+    }
+
+    /// For the result of an operation.
+    fn graph_buffer(&self, len: usize) -> Result<GraphBuffer, TensorError> {
+        let buffer = match self.pool.take(len, false) {
+            Some(buffer) => buffer,
+            None => self.empty_buffer(len)?,
         };
-        if let Some(Kernel::Scalar(value)) = kernel {
-            return self.buffer_with(&[value]).map(GraphBuffer);
+        Ok(self.graph_value(buffer, len))
+    }
+
+    fn graph_buffer_with(&self, values: &[f32]) -> Result<GraphBuffer, TensorError> {
+        let len = size_of_val(values);
+        let buffer = match self.pool.take(len, !self.pending.borrow().is_idle()) {
+            Some(buffer) => {
+                // SAFETY: the buffer has at least `len` bytes, and the GPU
+                // has finished the operations that used it.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        values.as_ptr(),
+                        buffer.contents().as_ptr().cast(),
+                        values.len(),
+                    );
+                }
+                buffer
+            }
+            None => self.buffer_with(values)?,
+        };
+        Ok(self.graph_value(buffer, len))
+    }
+
+    fn graph_value(&self, buffer: SharedBuffer, len: usize) -> GraphBuffer {
+        GraphBuffer {
+            buffer,
+            len,
+            pool: self.pool.clone(),
         }
-        let bytes = op.output.byte_size(op.rows)?;
-        let out = self.empty_buffer(bytes)?;
-        let command = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command buffer"))?;
-        if let Some(product) = &product {
-            self.product(&command, product, [&inputs[0].0, &inputs[1].0, &out])?;
-        }
-        if let Some(Kernel::Elementwise {
-            op,
-            width,
-            lhs,
-            rhs,
-        }) = kernel
-        {
-            let encoder = command
-                .computeCommandEncoder()
-                .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
-            let params = [
-                op as u32, width, lhs.width, lhs.stride, rhs.width, rhs.stride,
-            ];
-            let b = inputs.get(1).copied().unwrap_or(inputs[0]);
-            self.step(
-                &encoder,
-                &self.elementwise,
-                &[&inputs[0].0, &b.0, &out],
-                &params,
-                [bytes / 4, 1, 1],
-            );
-            encoder.endEncoding();
-        }
-        Self::complete(&command)?;
-        Ok(GraphBuffer(out))
     }
 }
 
@@ -99,9 +179,9 @@ fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), Tenso
             "wrong device operand count",
         ));
     }
-    for (buffer, operand) in inputs.iter().zip(op.operands) {
+    for (input, operand) in inputs.iter().zip(op.operands) {
         let rows = if operand.is_constant { 1 } else { op.rows };
-        if buffer.0.length() < operand.offset + operand.descriptor.byte_size(rows)? {
+        if input.len < operand.offset + operand.descriptor.byte_size(rows)? {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "device operand is too short",
