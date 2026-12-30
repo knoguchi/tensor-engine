@@ -17,8 +17,11 @@
 #![cfg(target_os = "macos")]
 
 mod graph;
+mod product;
+
 pub use graph::GraphBuffer;
 
+use product::Product;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, size_of_val};
@@ -79,28 +82,6 @@ kernel void elementwise_f32(
         case 3: out[i] = sqrt(x); break;
         case 4: out[i] = 1.0f / x; break;
     }
-}
-
-kernel void matmul_f32(
-    device const float *lhs [[buffer(0)]],
-    device const float *rhs [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant Params &p [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint col = gid.x;
-    uint row = gid.y;
-    if (row >= p.rows || col >= p.m) {
-        return;
-    }
-    uint lhs_row = p.lhs_period == 0 ? row : row % p.lhs_period;
-    device const float *a = lhs + lhs_row * p.n;
-    float sum = 0.0f;
-    #pragma unroll 8
-    for (uint i = 0; i < p.n; i++) {
-        sum = fma(a[i], rhs[i * p.m + col], sum);
-    }
-    out[row * p.m + col] = sum;
 }
 
 /// Rounds one group of up to 32 values of the left operand to 8 bits, as the
@@ -246,13 +227,15 @@ pub struct Device {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    matmul_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    product_elements: Pipeline,
     quantize: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_i8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Buffers reused by every call, grown when a call needs more room.
     scratch: Scratch,
 }
+
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -288,7 +271,8 @@ impl Device {
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no Metal command queue"))?;
-        let source = NSString::from_str(SOURCE);
+        let source = [SOURCE, include_str!("../kernels/product.metal")].concat();
+        let source = NSString::from_str(&source);
         let library = device
             .newLibraryWithSource_options_error(&source, None)
             .map_err(|e| ns_error("compile the kernels", &e))?;
@@ -303,7 +287,7 @@ impl Device {
         };
         Ok(Self {
             elementwise: pipeline("elementwise_f32")?,
-            matmul_f32: pipeline("matmul_f32")?,
+            product_elements: pipeline("product_elements")?,
             quantize: pipeline("quantize")?,
             matmul_i8: pipeline("matmul_i8")?,
             matmul_q8: pipeline("matmul_q8")?,
@@ -411,19 +395,17 @@ impl Device {
             .queue
             .commandBuffer()
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command buffer"))?;
-        let encoder = command
-            .computeCommandEncoder()
-            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
         // `infer_matmul` has checked that the operand types are supported.
         match rhs.descriptor.dtype {
-            DType::Float32 => self.step(
-                &encoder,
-                &self.matmul_f32,
-                &[&lhs_buffer, &rhs.buffer, &out_buffer],
-                &params,
-                (m, rows),
-            ),
+            DType::Float32 => self.product(
+                &command,
+                &Product::new(params.rows, params.n, params.m, params.lhs_period),
+                [&lhs_buffer, &rhs.buffer, &out_buffer],
+            )?,
             dtype => {
+                let encoder = command
+                    .computeCommandEncoder()
+                    .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
                 // The left rows are rounded to 8 bits first, then multiplied.
                 let quantized = self.reusable(&self.scratch.quantized, stored_rows * n)?;
                 let scales = self.reusable(
@@ -440,18 +422,18 @@ impl Device {
                     &self.quantize,
                     &[&lhs_buffer, &quantized, &scales],
                     &params,
-                    (stored_rows * blocks, 1),
+                    [stored_rows * blocks, 1, 1],
                 );
                 self.step(
                     &encoder,
                     kernel,
                     &[&quantized, &scales, &rhs.buffer, &out_buffer],
                     &params,
-                    (m, rows),
+                    [m, rows, 1],
                 );
+                encoder.endEncoding();
             }
         }
-        encoder.endEncoding();
         Self::complete(&command)?;
 
         // SAFETY: the command has completed, so the GPU no longer writes the
@@ -486,14 +468,14 @@ impl Device {
     }
 
     /// Encodes one kernel with its buffers, then the arguments in `params`
-    /// after them. `grid` is the number of threads in each dimension.
+    /// after them. `threads` is their number in each dimension.
     fn step<P: Copy>(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
         buffers: &[&ProtocolObject<dyn MTLBuffer>],
         params: &P,
-        grid: (usize, usize),
+        threads: [usize; 3],
     ) {
         encoder.setComputePipelineState(pipeline);
         for (index, buffer) in buffers.iter().enumerate() {
@@ -501,7 +483,7 @@ impl Device {
             // kernel reads it with the type declared in `SOURCE`.
             unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), 0, index) };
         }
-        // SAFETY: callers supply Params or six u32 fields matching SOURCE. The
+        // SAFETY: callers supply the struct that the kernel declares. The
         // argument is copied when it is set.
         unsafe {
             encoder.setBytes_length_atIndex(
@@ -510,26 +492,19 @@ impl Device {
                 buffers.len(),
             );
         }
-        let (width, height) = grid;
+        let size = |[width, height, depth]: [usize; 3]| MTLSize {
+            width,
+            height,
+            depth,
+        };
+        let [width, height, _] = threads;
         // Wide groups keep enough threads busy when there is only one row.
-        let threads_wide = pipeline
-            .maxTotalThreadsPerThreadgroup()
-            .min(width.min(256))
-            .max(1);
-        let threads_high = (pipeline.maxTotalThreadsPerThreadgroup() / threads_wide)
-            .min(height)
-            .max(1);
+        let most = pipeline.maxTotalThreadsPerThreadgroup();
+        let threads_wide = most.min(width.min(256)).max(1);
+        let threads_high = (most / threads_wide).min(height).max(1);
         encoder.dispatchThreads_threadsPerThreadgroup(
-            MTLSize {
-                width,
-                height,
-                depth: 1,
-            },
-            MTLSize {
-                width: threads_wide,
-                height: threads_high,
-                depth: 1,
-            },
+            size(threads),
+            size([threads_wide, threads_high, 1]),
         );
     }
 

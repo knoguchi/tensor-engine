@@ -36,7 +36,9 @@ products with a constant right matrix, and the elementwise operators
 `add`, `mul`, `exp`, `sqrt` and `reciprocal`. An elementwise input may
 repeat a contiguous suffix of the output shape, such as a bias vector.
 
-CUDA has [kernels for the other operators](#any-operator-on-cuda) too.
+Metal also accepts `Float32` products of two per-row matrices, batches of
+matrices and views with an offset. CUDA has
+[kernels for the other operators](#any-operator-on-cuda) too.
 
 For example, the classifier can keep the product on the GPU for the bias
 addition. On Metal, the CPU needs the scores for softmax, so the runtime copies

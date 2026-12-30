@@ -9,6 +9,7 @@ mod packed;
 mod placement;
 mod plan;
 mod scratch;
+pub mod strided;
 
 pub use buffer::{Allocation, BufferPlan};
 pub use cost::{CostModel, Operation};
