@@ -375,6 +375,34 @@ fn an_invalid_index_fails_once() {
 }
 
 /// Each graph becomes the given number of steps.
+/// Threads, warps and blocks add, depending on the number of sums and elements.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn sums_of_any_length_match_the_cpu() {
+    let mut device = Device::new().unwrap();
+    for (shape, axis) in [
+        (&[3, 31][..], 1),
+        (&[3, 32], 1),
+        (&[3, 257], 1),
+        (&[3, 2048], 1),
+        (&[3, 2049], 1),
+        (&[2, 5000, 3], 1),
+        (&[1100, 257], 1),
+        (&[257, 1100], 0),
+        (&[40, 2049], 0),
+        (&[300_001], 0),
+    ] {
+        for rows in [1, 3] {
+            for value in ["x", "(mul x x)"] {
+                let graph =
+                    format!("(graph (per_row x Float32) (output (reduce_sum {value} {axis})))");
+                let inputs = [Input::f32(shape, rows, false)];
+                check(&mut device, &graph, rows, &inputs);
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn chains_of_operations_are_fused() {

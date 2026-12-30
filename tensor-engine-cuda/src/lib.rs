@@ -97,6 +97,8 @@ pub struct Device {
     status: CudaSlice<u32>,
     /// Whether a kernel that writes `status` was queued since the last check.
     check_status: bool,
+    /// Sums of the parts of long sums, for the next launch on the stream.
+    partial_sums: CudaSlice<f32>,
 }
 
 impl Drop for Device {
@@ -432,7 +434,11 @@ impl Device {
         let status = stream
             .alloc_zeros::<u32>(1)
             .map_err(|e| driver_error("allocate index status", &e))?;
+        let partial_sums = stream
+            .alloc_zeros::<f32>(strided::MAX_PARTS as usize)
+            .map_err(|e| driver_error("allocate partial sums", &e))?;
         Ok(Self {
+            partial_sums,
             strided: strided::Functions::load(&module)?,
             expression: expression::Functions::load(&module)?,
             status,
