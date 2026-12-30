@@ -6,11 +6,14 @@
 //! in one launch instead. It looks through `reshape`, `slice` and `transpose`,
 //! which only change where an element is, and computes the parts of nested
 //! `concat` directly into the result. It works on any graph.
+mod epilogue;
 use super::graph::GraphBuffer;
 use super::{Device, driver_error, error};
 use cudarc::driver::{
     CudaFunction, CudaModule, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
 };
+pub use epilogue::EpilogueMode;
+use epilogue::Projection;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +33,8 @@ const LOAD: u8 = 5;
 const CONSTANT: u8 = 6;
 
 pub(super) struct Functions {
+    gemv_bias: CudaFunction,
+    gemm_bias: CudaFunction,
     map: CudaFunction,
     chain: CudaFunction,
     warp_sum: CudaFunction,
@@ -45,6 +50,8 @@ impl Functions {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            gemv_bias: function("gemv_bias")?,
+            gemm_bias: function("gemm_bias")?,
             map: function("expression_map")?,
             chain: function("expression_chain")?,
             warp_sum: function("expression_warp_sum")?,
@@ -116,6 +123,7 @@ struct Region {
 /// Which operations of a graph can be computed together. Does not depend on
 /// the shapes, so it can be kept with the graph.
 pub struct Cones {
+    projections: HashMap<ValueId, Projection>,
     /// For the last operation of each cone, the others, in order of position.
     absorbed: Vec<Option<Vec<ValueId>>>,
 }
@@ -153,7 +161,7 @@ impl Cones {
                 readers[operand.index()].push(id);
             }
         }
-        let absorbed = graph
+        let absorbed: Vec<_> = graph
             .nodes()
             .map(|(id, node)| {
                 let is_root = is_elementwise(node) && !matches!(node, Node::Scalar { .. })
@@ -167,7 +175,19 @@ impl Cones {
                 (is_root && graph.is_required(id)).then(|| Self::absorb(graph, &readers, id))
             })
             .collect();
-        Self { absorbed }
+        let projections = graph
+            .nodes()
+            .filter_map(|(id, _)| {
+                Some((
+                    id,
+                    Projection::detect(graph, id, absorbed[id.index()].as_deref()?, &readers)?,
+                ))
+            })
+            .collect();
+        Self {
+            absorbed,
+            projections,
+        }
     }
 
     /// Whether every use of `id` is in the cone, directly or through views.
@@ -610,7 +630,8 @@ fn reshape(after: &[usize], before: &[usize], access: &Access) -> Option<Access>
 /// execution.
 pub struct Expressions<'a> {
     cones: &'a Cones,
-    programs: RefCell<HashMap<ValueId, Program>>,
+    programs: RefCell<HashMap<ValueId, Option<Program>>>,
+    mode: EpilogueMode,
 }
 
 impl<'a> Expressions<'a> {
@@ -619,12 +640,26 @@ impl<'a> Expressions<'a> {
         Self {
             cones,
             programs: RefCell::default(),
+            mode: EpilogueMode::Auto,
         }
     }
-}
+    pub fn with_epilogues(mut self, mode: EpilogueMode) -> Self {
+        self.mode = mode;
+        self
+    }
 
-impl Fusion<Device> for Expressions<'_> {
-    fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+    fn select_rows(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+    ) -> Option<Replacement> {
+        if let Some(projection) = self.cones.projections.get(&id)
+            && let Some(spec) = projection.select(graph, id, rows, self.mode)
+        {
+            self.programs.borrow_mut().insert(id, None);
+            return Some(spec);
+        }
         let mut absorbed = self.cones.absorbed.get(id.index())?.as_deref()?;
         // Empty tensors, and any size that does not fit the kernels.
         u32::try_from(graph.descriptor(id)?.byte_size(1).ok()?)
@@ -646,7 +681,7 @@ impl Fusion<Device> for Expressions<'_> {
                         .is_some_and(|bytes| u32::try_from(bytes).is_ok())
                 })
             {
-                self.programs.borrow_mut().insert(id, program);
+                self.programs.borrow_mut().insert(id, Some(program));
                 return Some(Replacement {
                     name: "Expression",
                     inputs,
@@ -656,6 +691,12 @@ impl Fusion<Device> for Expressions<'_> {
             absorbed = &absorbed[absorbed.len().div_ceil(2)..];
         }
         None
+    }
+}
+
+impl Fusion<Device> for Expressions<'_> {
+    fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+        self.select_rows(graph, id, 1)
     }
 
     fn select_batch(
@@ -672,7 +713,7 @@ impl Fusion<Device> for Expressions<'_> {
         {
             return None;
         }
-        self.select(graph, id)
+        self.select_rows(graph, id, rows)
     }
 
     fn compute(
@@ -696,6 +737,9 @@ impl Fusion<Device> for Expressions<'_> {
         let program = programs
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?;
+        let Some(program) = program else {
+            return self.cones.projections[&op.id].launch(device, op, inputs);
+        };
         let out = device.graph_output(op)?;
         let stream = &device.stream;
         let address = |buffer: &GraphBuffer| buffer.values().device_ptr(stream).0;
