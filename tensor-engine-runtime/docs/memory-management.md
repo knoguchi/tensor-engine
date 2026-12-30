@@ -429,12 +429,12 @@ the buffer earlier. Ordinary uploads and downloads complete before returning.
 
 For varying inputs outside profiling, the session can call
 `Device::enqueue_input`. The caller may immediately reuse the source.
-The default calls `upload`. CUDA stages nonempty inputs up to 4 KiB in
+The default calls `upload`. CUDA stages nonempty inputs up to 16 KiB in
 one lazily allocated pinned host buffer per device and queues the copy
 on the compute stream. Reuse and destruction wait for pending copies.
 Larger inputs and failed pin allocations use blocking uploads. The
 host buffer is outside the GPU budget. CUDA drains producers before
-a download of at most 4 KiB and waits for the read before returning.
+a download of at most 16 KiB and waits for the read before returning.
 
 With profiling disabled and a positive budget, the session calls
 `Device::finish` on success and error. A deferred failure invalidates

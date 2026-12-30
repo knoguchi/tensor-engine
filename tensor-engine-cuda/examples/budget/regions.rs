@@ -10,8 +10,16 @@ use tensor_engine_runtime::{CostModel, DeviceCache, DeviceSession, execute};
 
 const BUDGET: usize = 128 << 20;
 
+fn probe_rows() -> Option<usize> {
+    match std::env::args().nth(3).as_deref() {
+        Some("--probe-join") => Some(8),
+        Some("--probe-join-64") => Some(64),
+        _ => None,
+    }
+}
+
 pub fn run(trace: bool, prepared: bool) -> Result<(), TensorError> {
-    let probe = prepared && std::env::args().nth(3).as_deref() == Some("--probe-join");
+    let probe = prepared.then(probe_rows).flatten();
     let mut device = Device::new()?;
     let replay = (trace || prepared).then(|| {
         std::fs::read_to_string(std::env::args().nth(2).expect("timings or calibration CSV"))
@@ -51,7 +59,7 @@ pub fn run(trace: bool, prepared: bool) -> Result<(), TensorError> {
             let resolved = graph.resolve(&types)?;
             let cones = Cones::new(&graph);
             for rows in [1, 8, 64, 512, 4096] {
-                if probe && (!join || k != 64 || n != 64 || rows != 8) {
+                if probe.is_some_and(|r| !join || k != 64 || n != 64 || rows != r) {
                     continue;
                 }
                 let label = format!("{kind},{k},{n},{m},{rows}");
@@ -200,7 +208,7 @@ impl Case<'_> {
             .prepare_regions(self.graph, self.inputs, self.rows, BUDGET)?
             .unwrap();
         let prepare_ns = start.elapsed().as_nanos();
-        let probe = std::env::args().nth(3).as_deref() == Some("--probe-join");
+        let probe = probe_rows().is_some();
         for t in 0..if probe {
             1024
         } else if trace {

@@ -17,7 +17,7 @@ def timings(path):
     return [int(r["elapsed_ns"]) for r in rows]
 
 
-def probe(folder, name):
+def probe(folder, name, launches=6, size=2048):
     wall = timings(folder / (name + ".csv"))
     traced = timings(folder / (name + ".log"))
     with sqlite3.connect((folder / (name + ".sqlite")).as_uri()+"?mode=ro", uri=True) as db:
@@ -26,44 +26,51 @@ def probe(folder, name):
         api = db.execute("""SELECT start,end FROM CUPTI_ACTIVITY_KIND_RUNTIME k
             JOIN StringIds s ON s.id=k.nameId WHERE value LIKE 'cuMemcpyDtoHAsync%'
             ORDER BY start""").fetchall()
-    assert len(api) == 1024 and len(kernels) == 6144 and len(copies) == 2053
+    assert len(api) == 1024 and len(kernels) == launches*1024 and len(copies) == 2053
     with gzip.open(folder / (name + "_profile.csv.gz"), "wt") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow("trial elapsed_ns traced_ns kernel_ns h2d_ns d2h_ns gap_ns dtoh_api_ns".split())
+        w.writerow("trial elapsed_ns traced_ns kernel_ns h2d_ns d2h_ns gap_ns dtoh_api_ns read_gap_ns".split())
         for i in range(24, 1024):
             # Five additional weight uploads during the first call.
             h, d = copies[2*i+5:2*i+7]
-            group = kernels[6*i:6*i+6]
-            assert h[2:] == (1, 2048) and d[2:] == (2, 2048)
+            group = kernels[launches*i:launches*(i+1)]
+            assert h[2:] == (1, size) and d[2:] == (2, size)
             assert h[1] <= group[0][0] < group[-1][1] <= d[0]
             w.writerow([i, wall[i], traced[i], sum(b-a for a, b in group),
-                        h[1]-h[0], d[1]-d[0], group[0][0]-h[1], api[i][1]-api[i][0]])
+                        h[1]-h[0], d[1]-d[0], group[0][0]-h[1], api[i][1]-api[i][0],
+                        d[0]-group[-1][1]])
 
 
-def summary(label, rows):
+def summary(label, rows, cutoff=28):
     print(label, len(rows), {k: median(int(r[k]) for r in rows)
                             for k in rows[0] if k.endswith("_ns")},
-          ">=28us", sum(int(r["elapsed_ns"]) >= 28000 for r in rows), file=sys.stderr)
+          f">={cutoff}us", sum(int(r["elapsed_ns"]) >= cutoff*1000 for r in rows), file=sys.stderr)
 
 
-def report(folder):
+def comparison(folder, previous, version_id):
     base = dict(samples(history / "regions"))
     runs = [[dict(samples(path, "regions"+i)) for i in ("", "2", "3")]
-            for path in (history / "auto-regions", folder)]
-    print("| Graph | K×N / M | Rows | µs #112 / #113 / #114 | Saved vs #112 / #113 | Launches | H2D / D2H bytes | Peak bytes |")
+            for path in (history / previous, folder)]
+    print(f"| Graph | K×N / M | Rows | µs #112 / #{version_id-1} / #{version_id} | "
+          f"Saved vs #112 / #{version_id-1} | Launches | H2D / D2H bytes | Peak bytes |")
     print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-    changes = []
+    changes = {}
     for case, (old, peak, plan, trace, _) in base.items():
         graph, k, n, m, rows, _ = case
         for version in runs:
             assert all(run[case][1:4] == (peak, plan, trace) for run in version), case
         prev, now = [median(run[case][0] for run in version) for version in runs]
         a, b = 1-now/old, 1-now/prev
-        changes.append((a, b))
+        changes[case] = (a, b)
         print(f"| {graph} | {k}×{n} / {m} | {rows} | {old/1000:.3f} / {prev/1000:.3f} / {now/1000:.3f} "
               f"| {a:.2%} / {b:.2%} | {len(trace['kernels'].split())} | {trace['h2d']} / {trace['d2h']} | {peak} |")
-    for version, values in zip((112, 113), zip(*changes)):
+    for version, values in zip((112, version_id-1), zip(*changes.values())):
         print(version, sum(x > 0 for x in values), median(values), min(values), file=sys.stderr)
+    return changes
+
+
+def report(folder):
+    comparison(folder, "auto-regions", 114)
     for name in ("before", "after"):
         summary(name, list(read(folder, name+"_profile")))
     controls = list(read(history / "short-graph", "controls"))

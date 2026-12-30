@@ -3226,3 +3226,133 @@ all three versions.
 | join | 512×512 / 512 | 64 | 81.040 / 81.692 / 79.413 | 2.01% / 2.79% | 8 | 131072 / 131072 | 2496512 |
 | join | 512×512 / 512 | 512 | 303.294 / 308.262 / 306.687 | -1.12% / 0.51% | 8 | 1048576 / 1048576 | 5249024 |
 | join | 512×512 / 512 | 4096 | 1597.901 / 1643.699 / 1646.705 | -3.05% / -0.18% | 8 | 8388608 / 8388608 | 27269120 |
+
+## Sixteen KiB graph transfers
+
+The 64-row 64×64 join took 40.142 µs on black, saving 16.93% against
+#114 (48.326 µs) and 2.82% against #112 (41.308 µs). Both transfers
+are 16 KiB, outside #114's 4 KiB limit. CUDA now queues varying inputs
+and waits for producers before output reads up to 16 KiB per transfer.
+One reusable pinned host buffer grows from 4 to 16 KiB per Device.
+This limit covers the observed case and bounds host memory. The test
+includes sizes immediately below and above the boundary.
+
+### Why the median changed
+
+The [#114 probe](history/medium-graph/before_profile.csv.gz) reproduced
+two clusters. Nsight Systems on black (RTX 4070 Ti SUPER) showed where
+the extra time accumulated. Split the 1,000 traced calls at 52 µs,
+between the two clusters. All timings are medians in µs.
+
+| Traced #114 calls | Count | Wall | Seven kernels summed | Last kernel end to D2H start | D2H API | GPU copy D2H |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Below 52 µs | 854 | 47.648 | 18.208 | 0.928 | 8.377 | 1.280 |
+| At least 52 µs | 146 | 55.636 | 18.176 | 8.848 | 16.458 | 1.280 |
+
+The extra 7.920 µs before the GPU started the read accounts for nearly
+all the difference. That interval overlaps the host copy API. Issuing
+a pageable read with work outstanding exposed this delay. The
+[controls](history/medium-graph/controls.csv.gz) tested each change
+separately in a single build with independent switches.
+
+| Mode | Queue input | Wait before read | Untraced median µs | Calls ≥45 µs out of 1,000 |
+| --- | --- | --- | ---: | ---: |
+| 0 | No | No | 47.384 | 949 |
+| 1 | No | Yes | 42.389 | 5 |
+| 2 | Yes | No | 43.682 | 42 |
+| 3 | Yes | Yes | 38.723 | 25 |
+
+In the [production build](history/medium-graph/after_profile.csv.gz),
+the traced median gap from upload completion to first kernel fell from
+5.280 to 0.640 µs. The median gap before the read rose from 0.960 to
+4.064 µs with the explicit wait. Median kernel time stayed at 18.208 µs.
+In separate untraced probes, 437/1,000 calls took at least 45 µs before
+and 1/1,000 after. Medians were 41.153 and 38.869 µs. The frequency
+of slow calls varies enough to move the median between clusters.
+The historical sweeps cannot reveal why that frequency changed or
+which driver mechanism delayed the read.
+
+### Comparison and replay
+
+Use the [#113 protocol](#automatic-fusion-discovery-and-plan-reuse)
+with three sweeps ([first](history/medium-graph/regions.csv.gz),
+[second](history/medium-graph/regions2.csv.gz),
+[third](history/medium-graph/regions3.csv.gz)) and one
+[warm trace](history/medium-graph/kernels.csv) per shape. Reuse the
+#112 and #114 archives. The newly eligible range (over 4 through
+16 KiB for any single input or output) covers 14 cases. Eleven improved
+over #114 with a median saving across the 14 of 8.74%. Across all
+50 cases, 30 improved over #114 (median 0.11%) and 44 over #112
+(median 7.87%). The worst change against #114 was an 8.45% slowdown
+for the 512-row 128×512 fork, outside the changed range. The worst
+within range was 5.47% for the same fork at 64 rows.
+
+Every case retained its choices, kernel sequence, traffic and logical
+device peak. One warm call per case totaled 272 launches, 50,292,664
+bytes H2D and 61,077,688 bytes D2H. The maximum logical peak was
+27,269,120 bytes. The table uses common resource columns for all versions.
+
+Run `python3 -B benchmarks/performance/medium_graph.py` for offline replay.
+For fresh traces follow the [short graph commands](#replay-and-comparison)
+with #114 plus the new example flag as BEFORE, replacing `--probe-join`
+with `--probe-join-64`. Each probe drops 24 of 1,024 calls.
+The elapsed_ns column comes from a separate run without Nsight.
+For mode0.csv through mode3.csv repeat the untraced probe with the
+two switches in the table. In a temporary benchmark build, force
+`enqueue_input` to call `upload` when bit 1 is clear and skip the
+pre-read `finish_graph_step` when bit 0 is clear. Keep the final read
+fence in every mode. Run `python3 -B benchmarks/performance/medium_graph.py "$out"`
+to extract the profiles and compare the sweeps.
+
+| Graph | K×N / M | Rows | µs #112 / #114 / #115 | Saved vs #112 / #114 | Launches | H2D / D2H bytes | Peak bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fork | 64×64 / 64 | 1 | 23.833 / 21.367 / 21.468 | 9.92% / -0.47% | 3 | 256 / 512 | 34304 |
+| fork | 64×64 / 64 | 8 | 32.362 / 22.164 / 22.248 | 31.25% / -0.38% | 3 | 2048 / 4096 | 39680 |
+| fork | 64×64 / 64 | 64 | 43.543 / 42.049 / 40.081 | 7.95% / 4.68% | 4 | 16384 / 32768 | 82688 |
+| fork | 64×64 / 64 | 512 | 81.281 / 78.341 / 78.729 | 3.14% / -0.50% | 3 | 131072 / 262144 | 426752 |
+| fork | 64×64 / 64 | 4096 | 442.739 / 394.414 / 406.726 | 8.13% / -3.12% | 3 | 1048576 / 2097152 | 3179264 |
+| fork | 128×512 / 64 | 1 | 31.301 / 22.468 / 22.653 | 27.63% / -0.82% | 3 | 512 / 2304 | 300544 |
+| fork | 128×512 / 64 | 8 | 34.639 / 30.283 / 26.043 | 24.82% / 14.00% | 3 | 4096 / 18432 | 320256 |
+| fork | 128×512 / 64 | 64 | 63.074 / 55.735 / 58.782 | 6.80% / -5.47% | 5 | 32768 / 147456 | 592640 |
+| fork | 128×512 / 64 | 512 | 237.306 / 223.420 / 242.295 | -2.10% / -8.45% | 4 | 262144 / 1179648 | 1739520 |
+| fork | 128×512 / 64 | 4096 | 1213.630 / 1135.789 / 1153.390 | 4.96% / -1.55% | 5 | 2097152 / 9437184 | 19172096 |
+| fork | 512×128 / 64 | 1 | 31.665 / 23.892 / 23.800 | 24.84% / 0.39% | 3 | 2048 / 768 | 400128 |
+| fork | 512×128 / 64 | 8 | 33.160 / 29.035 / 25.705 | 22.48% / 11.47% | 3 | 16384 / 6144 | 428800 |
+| fork | 512×128 / 64 | 64 | 72.001 / 63.364 / 63.576 | 11.70% / -0.33% | 5 | 131072 / 49152 | 658176 |
+| fork | 512×128 / 64 | 512 | 201.206 / 189.791 / 192.964 | 4.10% / -1.67% | 5 | 1048576 / 393216 | 2493184 |
+| fork | 512×128 / 64 | 4096 | 1073.456 / 978.517 / 985.170 | 8.22% / -0.68% | 5 | 8388608 / 3145728 | 17173248 |
+| fork | 127×255 / 64 | 1 | 31.579 / 22.916 / 22.913 | 27.44% / 0.01% | 3 | 508 / 1276 | 165620 |
+| fork | 127×255 / 64 | 8 | 33.367 / 28.339 / 24.690 | 26.00% / 12.88% | 3 | 4064 / 10208 | 178108 |
+| fork | 127×255 / 64 | 64 | 56.159 / 53.742 / 53.917 | 3.99% / -0.33% | 5 | 32512 / 81664 | 326908 |
+| fork | 127×255 / 64 | 512 | 158.649 / 152.232 / 142.232 | 10.35% / 6.57% | 5 | 260096 / 653312 | 1468412 |
+| fork | 127×255 / 64 | 4096 | 782.385 / 761.018 / 764.452 | 2.29% / -0.45% | 5 | 2080768 / 5226496 | 10600444 |
+| fork | 512×512 / 64 | 1 | 31.830 / 23.974 / 24.094 | 24.30% / -0.50% | 3 | 2048 / 2304 | 1188352 |
+| fork | 512×512 / 64 | 8 | 35.295 / 33.606 / 29.430 | 16.62% / 12.43% | 3 | 16384 / 18432 | 1218816 |
+| fork | 512×512 / 64 | 64 | 73.249 / 79.271 / 79.222 | -8.15% / 0.06% | 5 | 131072 / 147456 | 1577216 |
+| fork | 512×512 / 64 | 512 | 320.316 / 306.478 / 306.770 | 4.23% / -0.10% | 5 | 1048576 / 1179648 | 4329728 |
+| fork | 512×512 / 64 | 4096 | 1657.437 / 1675.684 / 1688.132 | -1.85% / -0.74% | 5 | 8388608 / 9437184 | 26349824 |
+| join | 64×64 / 64 | 1 | 25.537 / 23.608 / 23.599 | 7.59% / 0.04% | 6 | 256 / 256 | 34304 |
+| join | 64×64 / 64 | 8 | 25.636 / 24.152 / 24.109 | 5.96% / 0.18% | 6 | 2048 / 2048 | 39680 |
+| join | 64×64 / 64 | 64 | 41.308 / 48.326 / 40.142 | 2.82% / 16.93% | 7 | 16384 / 16384 | 82688 |
+| join | 64×64 / 64 | 512 | 65.146 / 66.307 / 63.845 | 2.00% / 3.71% | 6 | 131072 / 131072 | 426752 |
+| join | 64×64 / 64 | 4096 | 278.085 / 271.739 / 269.871 | 2.95% / 0.69% | 6 | 1048576 / 1048576 | 3179264 |
+| join | 128×512 / 512 | 1 | 34.505 / 27.944 / 27.884 | 19.19% / 0.21% | 6 | 512 / 2048 | 535040 |
+| join | 128×512 / 512 | 8 | 37.536 / 32.360 / 31.947 | 14.89% / 1.28% | 6 | 4096 / 16384 | 578048 |
+| join | 128×512 / 512 | 64 | 67.468 / 67.631 / 65.952 | 2.25% / 2.48% | 8 | 32768 / 131072 | 922112 |
+| join | 128×512 / 512 | 512 | 263.980 / 229.098 / 230.839 | 12.55% / -0.76% | 8 | 262144 / 1048576 | 3674624 |
+| join | 128×512 / 512 | 4096 | 1030.754 / 971.257 / 971.250 | 5.77% / 0.00% | 7 | 2097152 / 8388608 | 25694720 |
+| join | 512×128 / 128 | 1 | 34.032 / 26.513 / 26.474 | 22.21% / 0.15% | 6 | 2048 / 512 | 531456 |
+| join | 512×128 / 128 | 8 | 35.692 / 31.794 / 28.181 | 21.04% / 11.36% | 6 | 16384 / 4096 | 560128 |
+| join | 512×128 / 128 | 64 | 69.942 / 70.001 / 64.661 | 7.55% / 7.63% | 8 | 131072 / 32768 | 789504 |
+| join | 512×128 / 128 | 512 | 185.219 / 172.442 / 178.784 | 3.47% / -3.68% | 8 | 1048576 / 262144 | 2624512 |
+| join | 512×128 / 128 | 4096 | 918.271 / 847.701 / 846.689 | 7.80% / 0.12% | 8 | 8388608 / 2097152 | 17304576 |
+| join | 127×255 / 255 | 1 | 34.540 / 26.966 / 26.850 | 22.26% / 0.43% | 6 | 508 / 1020 | 264688 |
+| join | 127×255 / 255 | 8 | 35.925 / 30.691 / 28.815 | 19.79% / 6.11% | 6 | 4064 / 8160 | 286108 |
+| join | 127×255 / 255 | 64 | 54.094 / 53.217 / 51.384 | 5.01% / 3.44% | 8 | 32512 / 65280 | 457468 |
+| join | 127×255 / 255 | 512 | 165.965 / 160.528 / 152.756 | 7.96% / 4.84% | 8 | 260096 / 522240 | 1828348 |
+| join | 127×255 / 255 | 4096 | 608.825 / 633.490 / 628.975 | -3.31% / 0.71% | 7 | 2080768 / 4177920 | 12795388 |
+| join | 512×512 / 512 | 1 | 33.565 / 29.418 / 29.391 | 12.44% / 0.09% | 6 | 2048 / 2048 | 2109440 |
+| join | 512×512 / 512 | 8 | 45.535 / 43.894 / 36.889 | 18.99% / 15.96% | 6 | 16384 / 16384 | 2152448 |
+| join | 512×512 / 512 | 64 | 81.040 / 79.413 / 79.229 | 2.23% / 0.23% | 8 | 131072 / 131072 | 2496512 |
+| join | 512×512 / 512 | 512 | 303.294 / 306.687 / 307.528 | -1.40% / -0.27% | 8 | 1048576 / 1048576 | 5249024 |
+| join | 512×512 / 512 | 4096 | 1597.901 / 1646.705 / 1689.221 | -5.71% / -2.58% | 8 | 8388608 / 8388608 | 27269120 |
