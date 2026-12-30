@@ -4,6 +4,8 @@ mod buffer;
 mod cost;
 pub mod dense;
 mod device;
+mod feedback;
+pub use feedback::MatmulTiming;
 mod model_cache;
 mod packed;
 mod placement;

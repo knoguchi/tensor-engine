@@ -61,6 +61,35 @@ pub(super) enum InFlight<'a> {
     Mixed(&'a Mutex<Vec<SharingKey>>, SharingKey),
 }
 
+/// Reuse the allocation on repeated observations of the same mix.
+#[derive(Default)]
+pub(super) struct LoadSnapshot {
+    count: usize,
+    jobs: Vec<SharingKey>,
+}
+
+impl LoadSnapshot {
+    pub fn changed(&mut self, active: Option<&InFlight<'_>>) -> bool {
+        let count = match active {
+            Some(InFlight::Mixed(jobs, _)) => {
+                let jobs = jobs.lock().unwrap();
+                if self.jobs == *jobs {
+                    return false;
+                }
+                self.jobs.clone_from(&jobs);
+                self.count = jobs.len();
+                return true;
+            }
+            Some(InFlight::Count(count)) => count.load(Ordering::Relaxed),
+            None => 1,
+        };
+        let changed = !self.jobs.is_empty() || self.count != count;
+        self.count = count;
+        self.jobs.clear();
+        changed
+    }
+}
+
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         match self {
@@ -1128,4 +1157,30 @@ fn mixed_trials_match_the_live_multiset_and_revert_on_exit() {
     }
     let _c = model.enter_tiles(c).unwrap();
     assert_eq!(model.contention(&a).unwrap().splits[&128], 70);
+}
+
+#[test]
+fn feedback_notices_departures_and_same_count_replacements() {
+    let a = ((512, 1024, 1024), 2 << 20, true);
+    let b = ((2048, 1024, 1024), 2 << 20, true);
+    let mut model = CostModel::default();
+    model.matmul_mixed_trials(&[(a, 0), (b, 0)], &[100]);
+    let mut snapshot = LoadSnapshot::default();
+    let mine = model.enter_tiles(a);
+    let other = model.enter_tiles(b);
+    assert!(snapshot.changed(mine.as_ref()));
+    assert!(!snapshot.changed(mine.as_ref()));
+    drop(other);
+    let replacement = model.enter_tiles(a);
+    assert!(snapshot.changed(mine.as_ref()));
+    drop(replacement);
+    assert!(snapshot.changed(mine.as_ref()));
+    assert!(!snapshot.changed(mine.as_ref()));
+    let mut counts = CostModel::default();
+    counts.matmul_contention_trials(a.0, a.1, true, 2, 0, &[(0, 1); 2]);
+    let first = counts.enter_tiles(a);
+    assert!(snapshot.changed(first.as_ref()));
+    assert!(!snapshot.changed(first.as_ref()));
+    let _second = counts.enter_tiles(b);
+    assert!(snapshot.changed(first.as_ref()));
 }

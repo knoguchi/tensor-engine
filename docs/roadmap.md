@@ -30,9 +30,11 @@ storage plan as the source of truth for aliases, consumers and exports.
    [Concurrent sessions](../benchmarks/performance/README.md#concurrent-tiled-matmul)
    sharing a model can select measured splits by active tiled calls.
    [Mixed-shape planning](../benchmarks/performance/README.md#mixed-shape-contention)
-   matches measured active workloads including budgets. Next, test
-   staggered arrivals, alternating weights and shared admission limits.
-   Track tail latency as well as throughput.
+   matches measured active workloads including budgets. Optional
+   [wait feedback](../benchmarks/performance/README.md#live-matmul-wait-feedback)
+   adjusts repeated warm splits and discards stale decisions on load
+   changes. Next, test staggered arrivals, alternating weights and
+   shared admission limits. Track per-shape tails and completion gaps.
 3. **Share resources.** Once completion and ownership are explicit, share
    immutable weights across models, enforce admission and cancellation
    across requests and extend the allocator to multiple devices. Measure

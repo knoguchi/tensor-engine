@@ -5023,3 +5023,133 @@ The archive in `history/mixed-matmul` keeps training and validation
 separate from the `evaluation` timings and extracted CUDA intervals.
 To repeat the complete experiment on a CUDA host from the repository
 root run `bash benchmarks/performance/run_mixed.sh "$(mktemp -d)"`.
+
+## Live MatMul wait feedback
+
+This opt-in [session controller](../../tensor-engine-runtime/docs/memory-management.md#scheduling-from-observed-wait-times)
+starts with the #133 policy. It measures dispatch and the completion gap
+between the CPU suffix and the device prefix. The host clock covers
+staging, compute and downloads. It does not isolate GPU queue delay.
+Only repeated shared products with matching packed weights can change
+their split. The controller confirms a change across two calls and
+reverts when it stops beating the reference times. A change of tracked
+load also invalidates that reference.
+
+### Experiment on black
+
+Use the [same pairs and per-session budgets](#mixed-shape-contention)
+as #133. Reuse its training, validation and baseline evaluation files.
+#134 is an independent archived comparison. No baseline was rerun.
+The four new processes each issued two warmups and nine timed calls
+per session. Throughput is the median process rate. Latencies pool
+timed calls, using nearest-rank p95 within each shape. Every session
+checked its final result against the CPU reference.
+
+Of 4,032 timed calls, 1,362 shared rows and 219 changed the CPU split
+from the plan for that call. Median worker dispatch was 36.6 µs and
+median absolute completion gap was 2.134 ms on shared calls. No extra
+CUDA fence was added. Previous archives did not record these two waits.
+
+| Reference | Median throughput change | Range | Median shape p95 change | Lower p95 |
+| --- | ---: | ---: | ---: | ---: |
+| #133 | −0.03% | −5.96% to +5.30% | +0.16% | 23/48 |
+| #134 | +0.35% | −5.86% to +9.92% | −2.08% | 29/48 |
+
+The results do not show a consistent benefit over #133. In pair 4
+at four sessions and low budgets, both shape tails improved and
+throughput increased. At two sessions in the same pair, throughput
+fell 5.96% against #133. The largest relative p95 increase (+44.18%
+against #133) was in pair 2 at two sessions and low budgets. Both
+shapes stayed GPU-only in that case. Historical differences can include
+host scheduling and run-to-run variation.
+
+The archive retains two diagnostic runs. In `pilot`, acting immediately
+caused oscillation between 32 and 64 CPU rows. In `confirmed`, waiting
+for confirmation without checking the live mix let a 512-row assignment
+persist after the other client finished. In the two-session pair 4 low
+case that run achieved 290.0 calls/s versus 370.3 after load invalidation.
+These runs are excluded from the final tables.
+
+### Reading the comparison
+
+Values are **#133 / #134 / live feedback**, with a single value for
+identical rounded results. CPU fractions are mean rows per shape, DMA
+is mean combined upload and download per call, GPU peak is maximum
+logical device storage per session and panels are peak retained host
+panel capacity per session. Active is the fraction of the first-to-last
+GPU activity interval covered by kernels, measured separately with
+Nsight Systems over five calls per client including warmups. It is
+not SM occupancy. The replay checks CUDA transfer totals.
+
+#### Throughput and latency
+
+| Sessions | Pair | Budget | Calls/s | p50 ms | p95 ms | A p95 ms | B p95 ms |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | Low | 252.1 / 241.9 / 252.0 | 5.81 / 5.49 / 5.76 | 9.06 / 11.82 / 9.58 | 4.57 / 4.09 / 4.57 | 10.01 / 11.98 / 9.79 |
+| 2 | 1 | High | 557.2 / 561.8 / 563.8 | 2.83 / 3.25 / 2.94 | 4.47 / 4.41 / 4.39 | 3.51 / 3.70 / 3.62 | 4.89 / 4.55 / 4.43 |
+| 2 | 2 | Low | 820.8 / 807.0 / 795.1 | 2.37 / 2.39 / 2.42 | 3.26 / 2.61 / 3.38 | 3.32 / 2.61 / 3.38 | 2.58 / 2.77 / 3.71 |
+| 2 | 2 | High | 1180.0 / 1163.1 / 1131.6 | 1.69 | 2.17 / 2.19 / 2.44 | 2.17 / 2.12 / 2.55 | 2.62 / 2.38 / 1.83 |
+| 2 | 3 | Low | 269.7 / 273.1 / 268.7 | 4.94 / 4.67 / 4.94 | 8.20 / 7.90 / 8.47 | 2.57 / 2.51 / 2.77 | 8.39 / 8.57 / 8.56 |
+| 2 | 3 | High | 623.6 / 620.7 / 617.4 | 2.55 / 2.54 / 2.77 | 3.65 / 3.73 / 3.77 | 2.22 / 2.25 / 2.42 | 3.71 / 3.86 / 3.96 |
+| 2 | 4 | Low | 393.8 / 393.4 / 370.3 | 3.34 / 3.53 / 3.38 | 7.68 / 7.99 / 7.73 | 2.93 / 3.00 / 2.97 | 7.72 / 8.55 / 7.77 |
+| 2 | 4 | High | 762.1 / 761.7 / 762.1 | 2.57 / 2.54 / 2.60 | 3.07 / 3.28 / 3.14 | 2.87 / 2.88 / 2.83 | 3.08 / 3.36 / 3.27 |
+| 4 | 1 | Low | 323.7 / 319.3 / 326.9 | 8.95 / 7.92 / 9.11 | 17.38 / 19.11 / 17.85 | 7.96 / 6.49 / 7.69 | 18.07 / 20.86 / 18.98 |
+| 4 | 1 | High | 579.8 / 587.1 / 576.3 | 6.65 / 6.53 / 6.50 | 8.90 / 8.72 / 8.61 | 8.65 / 9.79 / 8.25 | 9.13 / 8.66 / 8.67 |
+| 4 | 2 | Low | 881.9 / 876.5 / 902.7 | 4.31 / 4.36 / 4.31 | 6.25 / 5.51 / 5.44 | 5.42 / 5.28 / 5.42 | 6.96 / 7.16 / 5.63 |
+| 4 | 2 | High | 1065.7 / 1020.8 / 1122.1 | 3.60 / 3.47 / 3.38 | 5.26 / 5.55 / 4.62 | 5.26 / 4.43 / 4.33 | 5.30 / 5.90 / 4.71 |
+| 4 | 3 | Low | 341.3 / 344.6 / 343.3 | 8.13 / 7.39 / 6.52 | 17.46 / 17.25 / 16.86 | 5.55 / 5.42 / 5.39 | 18.27 / 18.37 / 17.74 |
+| 4 | 3 | High | 676.1 / 683.2 / 677.6 | 5.26 / 5.25 / 5.18 | 7.42 / 7.12 / 7.54 | 7.42 / 7.03 / 7.04 | 7.52 / 7.36 / 7.73 |
+| 4 | 4 | Low | 499.2 / 498.1 / 507.4 | 5.60 / 5.58 / 5.55 | 11.48 / 10.96 / 10.99 | 7.40 / 7.03 / 6.26 | 12.54 / 11.73 / 11.36 |
+| 4 | 4 | High | 770.2 / 752.6 / 762.3 | 5.03 / 4.93 / 4.94 | 6.72 / 7.22 / 6.94 | 6.29 / 6.29 / 5.92 | 6.85 / 7.60 / 7.41 |
+| 8 | 1 | Low | 329.9 / 339.9 / 325.2 | 14.75 / 15.97 / 15.32 | 42.75 / 40.37 / 41.32 | 13.93 / 14.22 / 15.18 | 45.11 / 43.48 / 43.98 |
+| 8 | 1 | High | 560.4 / 549.9 / 557.9 | 13.59 / 13.92 / 13.46 | 18.60 / 19.34 / 19.48 | 17.91 / 19.17 / 18.65 | 19.15 / 19.92 / 19.95 |
+| 8 | 2 | Low | 898.1 / 906.8 / 905.5 | 8.42 / 8.39 / 8.09 | 11.67 / 11.73 / 11.75 | 11.83 / 12.35 / 11.75 | 11.54 / 11.66 / 11.68 |
+| 8 | 2 | High | 1045.3 / 1006.5 / 1026.9 | 7.42 / 7.31 / 7.24 | 11.42 / 12.31 / 11.01 | 11.07 / 12.17 / 10.60 | 11.45 / 12.31 / 11.10 |
+| 8 | 3 | Low | 354.7 / 350.3 / 351.6 | 13.06 / 15.02 / 13.71 | 32.14 / 34.28 / 32.29 | 12.28 / 12.60 / 12.42 | 33.67 / 36.07 / 35.00 |
+| 8 | 3 | High | 645.7 / 646.6 / 649.3 | 11.67 / 11.45 / 11.53 | 16.41 / 15.83 / 16.45 | 16.41 / 15.17 / 15.63 | 16.15 / 16.56 / 16.84 |
+| 8 | 4 | Low | 522.3 / 519.1 / 531.3 | 10.10 / 10.06 / 10.11 | 28.58 / 28.84 / 25.69 | 11.75 / 11.73 / 12.03 | 31.12 / 30.99 / 26.22 |
+| 8 | 4 | High | 707.9 / 696.0 / 712.6 | 10.74 / 11.04 / 10.78 | 15.23 / 15.96 / 15.44 | 14.68 / 15.78 / 14.72 | 15.57 / 16.94 / 16.37 |
+
+#### Placement and GPU activity
+
+| Sessions | Pair | Budget | CPU A % | CPU B % | DMA MiB | GPU peak MiB | Panels MiB | Active % |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | Low | 23.6 / 0.0 / 14.9 | 12.5 / 9.4 / 11.8 | 34.97 / 39.33 / 35.23 | 3.997 | 8.00 | 20.5 / 19.8 / 20.2 |
+| 2 | 1 | High | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 12.7 / 10.9 / 12.4 |
+| 2 | 2 | Low | 0.0 | 0.0 | 15.87 | 3.802 | 0.00 | 34.1 / 32.3 / 32.6 |
+| 2 | 2 | High | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 9.7 / 8.6 / 9.9 |
+| 2 | 3 | Low | 0.0 | 12.5 / 12.5 / 12.0 | 34.17 / 34.17 / 34.24 | 3.997 | 8.00 | 32.8 / 31.6 / 25.3 |
+| 2 | 3 | High | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 12.8 / 13.0 / 11.5 |
+| 2 | 4 | Low | 0.0 | 12.5 / 12.5 / 13.9 | 25.77 / 25.77 / 25.54 | 3.802 | 4.00 | 30.4 / 28.6 / 31.8 |
+| 2 | 4 | High | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 12.0 / 11.2 / 10.2 |
+| 4 | 1 | Low | 22.9 / 22.9 / 22.0 | 12.5 / 9.0 / 12.7 | 35.08 / 35.77 / 35.13 | 3.997 | 8.00 | 39.1 / 39.3 / 37.6 |
+| 4 | 1 | High | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 14.5 / 12.7 / 13.5 |
+| 4 | 2 | Low | 22.6 / 21.5 / 23.6 | 0.0 | 13.91 / 14.00 / 13.99 | 3.802 | 4.00 | 35.4 / 33.7 / 33.2 |
+| 4 | 2 | High | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 9.8 / 10.5 / 9.1 |
+| 4 | 3 | Low | 0.0 | 9.7 / 9.4 / 9.5 | 34.73 / 34.79 / 34.76 | 3.997 | 8.00 | 40.6 / 40.4 / 39.9 |
+| 4 | 3 | High | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 14.2 / 14.7 / 12.7 |
+| 4 | 4 | Low | 23.3 / 22.9 / 17.9 | 12.5 / 12.5 / 12.8 | 22.09 / 22.14 / 22.10 | 3.993 / 3.993 / 3.995 | 8.00 | 46.1 / 41.6 / 45.1 |
+| 4 | 4 | High | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 11.0 / 12.1 / 10.7 |
+| 8 | 1 | Low | 24.7 / 24.0 / 29.3 | 19.1 / 19.5 / 18.2 | 31.93 / 31.87 / 32.19 | 3.997 | 8.00 | 42.8 / 44.3 / 39.9 |
+| 8 | 1 | High | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 12.8 / 13.2 / 12.3 |
+| 8 | 2 | Low | 0.0 / 0.3 / 0.3 | 23.6 / 22.7 / 23.6 | 12.14 / 12.25 / 12.18 | 3.993 / 3.993 / 3.995 | 8.00 | 37.2 / 36.1 / 36.9 |
+| 8 | 2 | High | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 11.4 / 10.7 / 10.1 |
+| 8 | 3 | Low | 0.0 | 21.3 / 18.7 / 20.1 | 30.90 / 31.38 / 31.32 | 3.997 | 8.00 | 43.2 / 43.0 / 42.5 |
+| 8 | 3 | High | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 12.0 / 12.7 / 12.9 |
+| 8 | 4 | Low | 24.3 / 23.8 / 22.5 | 12.5 / 12.5 / 15.4 | 21.92 / 22.00 / 21.47 | 3.993 / 3.993 / 3.995 | 8.00 | 44.8 / 45.9 / 46.8 |
+| 8 | 4 | High | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 11.5 / 10.8 / 11.4 |
+
+Replay with `python3 -B benchmarks/performance/wait_feedback.py`.
+Run `bash benchmarks/performance/run_wait_feedback.sh "$(mktemp -d)"`
+from the repository root on black to measure only the new policy.
+The archive includes the per-call plan, actual rows, dispatch and both
+wait directions in ns. To reproduce the compact #134 summary from its
+original commit when available locally, run the following.
+
+```sh
+ref=$(mktemp -d)
+git archive 8af39ec68b7f1b7e6be18b296cc519e9ec7f1b73 benchmarks/performance/history/fair-matmul | tar xf - -C "$ref"
+python3 -B benchmarks/performance/wait_feedback.py --summarize-fair \
+    "$ref/benchmarks/performance/history/fair-matmul" > "$ref/summary.csv"
+cmp "$ref/summary.csv" benchmarks/performance/history/wait-feedback/fair-summary.csv
+```
