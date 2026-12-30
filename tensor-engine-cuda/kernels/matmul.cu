@@ -256,8 +256,9 @@ __device__ __forceinline__ float activate_bias(float z, unsigned activation) {
 
 // Split the dot product across eight warps. A warp reads adjacent
 // columns, including when a single token uses the entire vocabulary.
+template <typename T>
 __device__ __forceinline__ void vector_product(
-    const float *x, const float *w, float *out, unsigned int k, unsigned int n,
+    const float *x, const T *w, float *out, unsigned int k, unsigned int n,
     const float *bias = nullptr, unsigned activation = 0)
 {
     const unsigned int col = blockIdx.x * 32 + threadIdx.x;
@@ -270,13 +271,13 @@ __device__ __forceinline__ void vector_product(
             float weights[8];
             #pragma unroll
             for (unsigned j = 0; j < 8; ++j)
-                weights[j] = w[(i + j*8) * n + col];
+                weights[j] = (float)w[(i + j*8) * n + col];
             #pragma unroll
             for (unsigned j = 0; j < 8; ++j)
                 sum = fmaf(x[i + j*8], weights[j], sum);
         }
         for (; i < k; i += 8)
-            sum = fmaf(x[i], w[i * n + col], sum);
+            sum = fmaf(x[i], (float)w[i * n + col], sum);
     }
     __shared__ float sums[8][32];
     sums[threadIdx.y][threadIdx.x] = sum;
@@ -414,8 +415,9 @@ extern "C" __global__ void strided_map(
 }
 
 /// Products of the matrices that `s` visits, `[rows, k] x [k, m]` each.
-extern "C" __global__ void strided_matmul(
-    const float *a, const float *b, float *out, Strided s,
+template <typename T>
+__device__ __forceinline__ void multiply_strided(
+    const float *a, const T *b, float *out, const Strided &s,
     unsigned int rows, unsigned int k, unsigned int m)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -425,8 +427,78 @@ extern "C" __global__ void strided_matmul(
     x += (size_t)(i / m % rows) * k;
     y += i % m;
     float sum = 0.0f;
-    for (unsigned int j = 0; j < k; j++) sum = fmaf(a[x + j], b[y + (size_t)j * m], sum);
+    for (unsigned int j = 0; j < k; j++) sum = fmaf(a[x + j], (float)b[y + (size_t)j * m], sum);
     out[i] = sum;
+}
+
+extern "C" __global__ void strided_matmul(
+    const float *a, const float *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    multiply_strided(a, b, out, s, rows, k, m);
+}
+
+// The products with Int8 matrices convert the elements of `b`, and do not
+// round those of `a`.
+extern "C" __global__ void strided_matmul_8(
+    const float *a, const signed char *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    multiply_strided(a, b, out, s, rows, k, m);
+}
+
+/// For one row. A block computes 32 columns of the matrix `blockIdx.y`.
+extern "C" __global__ void strided_gemv_8(
+    const float *a, const signed char *b, float *out, Strided s,
+    unsigned int k, unsigned int m)
+{
+    size_t x, y, z;
+    locate(s, blockIdx.y, x, y, z);
+    vector_product(a + x, b + y, out + (size_t)blockIdx.y * m, k, m);
+}
+
+#define TILE_ROWS 64
+#define TILE_DEPTH 32
+
+/// For several rows. A block of 8 warps computes 64 rows and 32 columns of the
+/// matrix `blockIdx.z`, so that it converts an element of `b` once for all of
+/// these rows.
+extern "C" __global__ void tiled_matmul_8(
+    const float *a, const signed char *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    __shared__ float left[TILE_ROWS][TILE_DEPTH], right[TILE_DEPTH][32];
+    const unsigned int lane = threadIdx.x, warp = threadIdx.y;
+    const unsigned int top = blockIdx.y * TILE_ROWS, col = blockIdx.x * 32 + lane;
+    const unsigned int height = min(rows - top, (unsigned int)TILE_ROWS);
+    size_t x, y, z;
+    locate(s, blockIdx.z, x, y, z);
+    a += x + (size_t)top * k;
+    b += y;
+    float sums[TILE_ROWS / 8] = {};
+    for (unsigned int first = 0; first < k; first += TILE_DEPTH) {
+        // Elements outside of the operands are zero or belong to no output.
+        for (unsigned int i = warp; i < TILE_DEPTH; i += 8)
+            right[i][lane] = first + i < k && col < m ? (float)b[(size_t)(first + i) * m + col] : 0.0f;
+        for (unsigned int i = warp; i < height; i += 8)
+            left[i][lane] = first + lane < k ? a[(size_t)i * k + first + lane] : 0.0f;
+        __syncthreads();
+        const unsigned int depth = min(k - first, (unsigned int)TILE_DEPTH);
+        if (warp * (TILE_ROWS / 8) < height) {
+            for (unsigned int i = 0; i < depth; i++) {
+                const float weight = right[i][lane];
+                #pragma unroll
+                for (unsigned int j = 0; j < TILE_ROWS / 8; j++)
+                    sums[j] = fmaf(left[warp * (TILE_ROWS / 8) + j][i], weight, sums[j]);
+            }
+        }
+        __syncthreads();
+    }
+    out += ((size_t)blockIdx.z * rows + top) * m + col;
+    for (unsigned int j = 0; j < TILE_ROWS / 8; j++) {
+        const unsigned int row = warp * (TILE_ROWS / 8) + j;
+        if (row < height && col < m) out[(size_t)row * m] = sums[j];
+    }
 }
 
 template <typename T>
@@ -463,7 +535,7 @@ extern "C" __global__ void gather_8(
     gather_positions(x, indices, out, invalid, count, outer, len, inner, selected, x_step, index_step);
 }
 
-/// Adds along one axis in order, like the CPU.
+/// Adds along one axis in order, in one thread for each result.
 extern "C" __global__ void reduce_sum(
     const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
 {
@@ -473,6 +545,51 @@ extern "C" __global__ void reduce_sum(
     float sum = 0.0f;
     for (unsigned int j = 0; j < len; j++) sum += x[(size_t)j * inner];
     out[i] = sum;
+}
+
+/// Adds `value(j)` for the `j` of one of `parts` equal parts of `0..len`, in a
+/// tree, with a whole block of 256 threads. Every thread returns the sum.
+template <typename Value>
+__device__ __forceinline__ float block_sum(
+    unsigned int len, unsigned int parts, unsigned int part, Value value)
+{
+    __shared__ float sums[256];
+    const unsigned int t = threadIdx.x;
+    const unsigned int from = (unsigned long long)len * part / parts;
+    const unsigned int to = (unsigned long long)len * (part + 1) / parts;
+    float sum = 0.0f;
+    for (unsigned int j = t; j < to - from; j += 256) sum += value(from + j);
+    sums[t] = sum;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) sums[t] += sums[t + half];
+        __syncthreads();
+    }
+    return sums[0];
+}
+
+/// `reduce_sum` with a warp for each result.
+extern "C" __global__ void warp_reduce_sum(
+    const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
+{
+    const unsigned int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (i >= count) return;
+    x += (size_t)(i / inner) * len * inner + i % inner;
+    float sum = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) sum += x[(size_t)j * inner];
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (lane == 0) out[i] = sum;
+}
+
+/// `reduce_sum` with `parts` blocks for each result. Each writes its own sum.
+extern "C" __global__ void block_reduce_sum(
+    const float *x, float *out, unsigned int len, unsigned int inner, unsigned int parts)
+{
+    const unsigned int i = blockIdx.x / parts;
+    x += (size_t)(i / inner) * len * inner + i % inner;
+    const float sum = block_sum(len, parts, blockIdx.x % parts,
+        [=](unsigned int j) { return x[(size_t)j * inner]; });
+    if (threadIdx.x == 0) out[blockIdx.x] = sum;
 }
 
 /// One block for each line of `len` elements.
@@ -503,56 +620,200 @@ extern "C" __global__ void softmax(const float *x, float *out, unsigned int len)
     for (unsigned int i = t; i < len; i += 256) out[i] = expf(x[i] - largest) / shared[0];
 }
 
-/// Whether element `i` comes before `j`: larger first, then in order of
-/// position. NaN comes last.
-__device__ __forceinline__ bool comes_before(float x, unsigned int i, float y, unsigned int j)
+/// `softmax` with a warp for each line.
+extern "C" __global__ void warp_softmax(const float *x, float *out, unsigned int lines, unsigned int len)
 {
-    if (x > y) return true;
-    if (x < y) return false;
-    if (isnan(x) != isnan(y)) return isnan(y);
-    return i < j;
+    const unsigned int line = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (line >= lines) return;
+    x += (size_t)line * len;
+    out += (size_t)line * len;
+    float largest = -INFINITY, sum = 0.0f;
+    for (unsigned int i = lane; i < len; i += 32) largest = fmaxf(largest, x[i]);
+    for (int d = 16; d; d >>= 1) largest = fmaxf(largest, __shfl_xor_sync(0xffffffff, largest, d));
+    for (unsigned int i = lane; i < len; i += 32) sum += expf(x[i] - largest);
+    for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
+    for (unsigned int i = lane; i < len; i += 32) out[i] = expf(x[i] - largest) / sum;
 }
 
-/// One block for each line. Every round finds the first element after the one
-/// that the previous round found.
-extern "C" __global__ void top_k(
-    const float *x, float *out, unsigned int len, unsigned int k, unsigned int want_indices)
+/// The largest of `value(j)` for the `j` in `from..to`, for every thread of a
+/// block of 256.
+template <typename Value>
+__device__ __forceinline__ float block_max(unsigned int from, unsigned int to, Value value)
 {
-    __shared__ float values[256];
-    __shared__ unsigned int positions[256];
-    const unsigned int t = threadIdx.x, none = 0xffffffffu;
-    x += (size_t)blockIdx.x * len;
-    out += (size_t)blockIdx.x * k;
-    float last_value = 0.0f;
-    unsigned int last = none;
-    for (unsigned int round = 0; round < k; round++) {
-        float value = 0.0f;
-        unsigned int best = none;
-        for (unsigned int i = t; i < len; i += 256) {
-            const float v = x[i];
-            if (last != none && !comes_before(last_value, last, v, i)) continue;
-            if (best == none || comes_before(v, i, value, best)) {
-                value = v;
-                best = i;
-            }
-        }
-        values[t] = value;
-        positions[t] = best;
+    __shared__ float shared[256];
+    const unsigned int t = threadIdx.x;
+    float largest = -INFINITY;
+    for (unsigned int j = from + t; j < to; j += 256) largest = fmaxf(largest, value(j));
+    shared[t] = largest;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) shared[t] = fmaxf(shared[t], shared[t + half]);
         __syncthreads();
-        for (unsigned int half = 128; half > 0; half /= 2) {
-            if (t < half && positions[t + half] != none
-                && (positions[t] == none
-                    || comes_before(values[t + half], positions[t + half], values[t], positions[t]))) {
-                values[t] = values[t + half];
-                positions[t] = positions[t + half];
+    }
+    largest = shared[0];
+    __syncthreads();
+    return largest;
+}
+
+/// The first step of `softmax` with `parts` blocks for each line. Each writes
+/// its largest element, and the sum of the exponentials relative to it.
+extern "C" __global__ void softmax_parts(
+    const float *x, float *partial, unsigned int len, unsigned int parts)
+{
+    const unsigned int part = blockIdx.x % parts;
+    x += (size_t)(blockIdx.x / parts) * len;
+    const unsigned int from = (unsigned long long)len * part / parts;
+    const unsigned int to = (unsigned long long)len * (part + 1) / parts;
+    const float largest = block_max(from, to, [=](unsigned int j) { return x[j]; });
+    // Another part may have a finite element.
+    const float base = largest == -INFINITY ? 0.0f : largest;
+    const float sum = block_sum(len, parts, part, [=](unsigned int j) { return expf(x[j] - base); });
+    if (threadIdx.x == 0) {
+        partial[2 * blockIdx.x] = largest;
+        partial[2 * blockIdx.x + 1] = sum;
+    }
+}
+
+/// The second step, with the same blocks.
+extern "C" __global__ void softmax_join(
+    const float *x, float *out, const float *partial, unsigned int len, unsigned int parts)
+{
+    const unsigned int line = blockIdx.x / parts, part = blockIdx.x % parts;
+    x += (size_t)line * len;
+    out += (size_t)line * len;
+    partial += (size_t)line * parts * 2;
+    const unsigned int from = (unsigned long long)len * part / parts;
+    const unsigned int to = (unsigned long long)len * (part + 1) / parts;
+    const float largest = block_max(0, parts, [=](unsigned int j) { return partial[2 * j]; });
+    const float sum = block_sum(parts, 1, 0,
+        [=](unsigned int j) { return expf(partial[2 * j] - largest) * partial[2 * j + 1]; });
+    for (unsigned int i = from + threadIdx.x; i < to; i += 256) out[i] = expf(x[i] - largest) / sum;
+}
+
+/// Element `i` as a number that is larger for the elements that `top_k` puts
+/// first: the larger ones, then those at a lower position. NaN comes last.
+/// Never 0.
+__device__ __forceinline__ unsigned long long top_key(float x, unsigned int i)
+{
+    const unsigned int bits = __float_as_uint(x + 0.0f); // -0 equals 0
+    const unsigned int order = isnan(x) ? 0 : bits >> 31 ? ~bits : bits | 0x80000000u;
+    return (unsigned long long)order << 32 | ~i;
+}
+
+__device__ __forceinline__ float top_result(const float *x, unsigned long long key, unsigned int want_indices)
+{
+    const unsigned int i = ~(unsigned int)key;
+    return want_indices ? __uint_as_float(i) : x[i];
+}
+
+/// For short lines. A thread for each element counts those that come before it.
+extern "C" __global__ void top_k_ranks(
+    const float *x, float *out, unsigned int lines, unsigned int len, unsigned int k, unsigned int want_indices)
+{
+    const unsigned int t = blockIdx.x * blockDim.x + threadIdx.x, line = t / len, i = t % len;
+    if (line >= lines) return;
+    x += (size_t)line * len;
+    const unsigned long long key = top_key(x[i], i);
+    unsigned int rank = 0;
+    for (unsigned int j = 0; j < len && rank < k; j++) rank += top_key(x[j], j) > key;
+    if (rank < k) out[(size_t)line * k + rank] = top_result(x, key, want_indices);
+}
+
+/// For k = 1, with a warp for each line.
+extern "C" __global__ void top_1(
+    const float *x, float *out, unsigned int lines, unsigned int len, unsigned int want_indices)
+{
+    const unsigned int line = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (line >= lines) return;
+    x += (size_t)line * len;
+    unsigned long long best = 0;
+    for (unsigned int i = lane; i < len; i += 32) best = max(best, top_key(x[i], i));
+    for (int d = 16; d; d >>= 1) best = max(best, __shfl_down_sync(0xffffffff, best, d));
+    if (lane == 0) out[line] = top_result(x, best, want_indices);
+}
+
+#define CANDIDATES 512
+
+/// Sorts `count` keys, a power of two up to twice the threads, largest first.
+__device__ __forceinline__ void sort_keys(unsigned long long *keys, unsigned int count)
+{
+    for (unsigned int size = 2; size <= count; size *= 2) {
+        for (unsigned int step = size / 2; step > 0; step /= 2) {
+            if (threadIdx.x < count / 2) {
+                const unsigned int i = threadIdx.x / step * 2 * step + threadIdx.x % step;
+                const unsigned long long a = keys[i], b = keys[i + step];
+                if ((a < b) == ((i / size) % 2 == 0)) {
+                    keys[i] = b;
+                    keys[i + step] = a;
+                }
             }
             __syncthreads();
         }
-        last_value = values[0];
-        last = positions[0];
-        if (t == 0) out[round] = want_indices ? __uint_as_float(last) : last_value;
-        __syncthreads();
     }
+}
+
+/// Leaves the first `k` of the keys `from..to`, in order, in `keys`.
+template <typename Key>
+__device__ __forceinline__ void select_top(
+    unsigned long long *keys, unsigned int from, unsigned int to, unsigned int k, Key key)
+{
+    __shared__ unsigned int found;
+    const unsigned int t = threadIdx.x;
+    // At least k keys are not below the k-th of the largest keys of each
+    // thread, and usually few more.
+    unsigned long long best = 0;
+    for (unsigned int i = from + t; i < to; i += 256) best = max(best, key(i));
+    keys[t] = best;
+    __syncthreads();
+    sort_keys(keys, 256);
+    for (;;) {
+        const unsigned long long least = keys[k - 1];
+        __syncthreads();
+        keys[t] = keys[t + 256] = 0;
+        if (t == 0) found = 0;
+        __syncthreads();
+        for (unsigned int i = from + t; i < to; i += 256) {
+            const unsigned long long candidate = key(i);
+            if (candidate < least) continue;
+            const unsigned int slot = atomicAdd(&found, 1);
+            if (slot < CANDIDATES) keys[slot] = candidate;
+        }
+        __syncthreads();
+        const unsigned int count = found;
+        __syncthreads();
+        sort_keys(keys, count <= 256 ? 256 : CANDIDATES);
+        // If some did not fit, the k-th of those that did is a higher limit.
+        if (count <= CANDIDATES) return;
+    }
+}
+
+/// With `parts` blocks for each line. Each writes the first `k` keys of its
+/// part to `partial`, or the results if it is the only one.
+extern "C" __global__ void top_k(
+    const float *x, float *out, unsigned long long *partial,
+    unsigned int len, unsigned int k, unsigned int parts, unsigned int want_indices)
+{
+    __shared__ unsigned long long keys[CANDIDATES];
+    const unsigned int part = blockIdx.x % parts, t = threadIdx.x;
+    x += (size_t)(blockIdx.x / parts) * len;
+    select_top(keys, (unsigned long long)len * part / parts, (unsigned long long)len * (part + 1) / parts, k,
+        [=](unsigned int i) { return top_key(x[i], i); });
+    if (t >= k) return;
+    if (parts > 1) partial[(size_t)blockIdx.x * k + t] = keys[t];
+    else out[(size_t)blockIdx.x * k + t] = top_result(x, keys[t], want_indices);
+}
+
+/// Merges the parts of each line of `top_k`.
+extern "C" __global__ void top_k_join(
+    const float *x, float *out, const unsigned long long *partial,
+    unsigned int len, unsigned int k, unsigned int parts, unsigned int want_indices)
+{
+    __shared__ unsigned long long keys[CANDIDATES];
+    const unsigned int t = threadIdx.x;
+    x += (size_t)blockIdx.x * len;
+    partial += (size_t)blockIdx.x * parts * k;
+    select_top(keys, 0, parts * k, k, [=](unsigned int i) { return partial[i]; });
+    if (t < k) out[(size_t)blockIdx.x * k + t] = top_result(x, keys[t], want_indices);
 }
 
 __device__ __forceinline__ int group_product(const signed char *q, const signed char *w, size_t step)
@@ -762,7 +1023,7 @@ extern "C" __global__ void expression_map(Expression e)
         ? ((const float *)e.leaf[0].data)[at[0]] : evaluate(e, at, 0);
 }
 
-/// Adds in order, like the CPU, in one thread for each result.
+/// Adds in order, in one thread for each result.
 extern "C" __global__ void expression_sum(Expression e)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -788,22 +1049,25 @@ extern "C" __global__ void expression_warp_sum(Expression e)
     if (lane == 0) ((float *)e.out)[out] = sum;
 }
 
-/// Adds in a tree, with a block for each result. Faster for long sums.
-extern "C" __global__ void expression_long_sum(Expression e)
+/// Adds in a tree, with `parts` blocks for each result. Faster for long sums.
+/// Several parts go to `partial`, for `expression_join_sums`.
+extern "C" __global__ void expression_long_sum(Expression e, float *partial, unsigned int parts)
 {
-    __shared__ float sums[256];
-    const unsigned int t = threadIdx.x;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, blockIdx.x / parts, at);
+    const float sum = block_sum(e.reduce_len, parts, blockIdx.x % parts,
+        [&](unsigned int j) { return evaluate(e, at, j); });
+    if (threadIdx.x == 0) *(parts > 1 ? partial + blockIdx.x : (float *)e.out + out) = sum;
+}
+
+/// Adds the parts of each result of `expression_long_sum`.
+extern "C" __global__ void expression_join_sums(Expression e, const float *partial, unsigned int parts)
+{
     long long at[LEAVES];
     const size_t out = locate_leaves(e, blockIdx.x, at);
-    float sum = 0.0f;
-    for (unsigned int j = t; j < e.reduce_len; j += 256) sum += evaluate(e, at, j);
-    sums[t] = sum;
-    __syncthreads();
-    for (unsigned int half = 128; half > 0; half /= 2) {
-        if (t < half) sums[t] += sums[t + half];
-        __syncthreads();
-    }
-    if (t == 0) ((float *)e.out)[out] = sums[0];
+    partial += (size_t)blockIdx.x * parts;
+    const float sum = block_sum(parts, 1, 0, [=](unsigned int j) { return partial[j]; });
+    if (threadIdx.x == 0) ((float *)e.out)[out] = sum;
 }
 
 #include <cuda_fp16.h>

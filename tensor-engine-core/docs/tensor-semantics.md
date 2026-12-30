@@ -38,7 +38,8 @@ through the graph API. The direct API batches with `TensorBatch::rows`.
 | `Float32` | `Float32`, `Int8` or `Q8_0` | `Float32` |
 | `Float64` | `Float64` | `Float64` |
 
-The CPU rounds the left operand in blocks for 8-bit products. For plain
+Products with 8-bit weights round the left operand in blocks. In a graph,
+`(matmul x (dequantize w))` does not round it. For plain
 `Int8` weights the caller supplies any weight scales separately. Multiplying
 by a matrix with a zero inner dimension gives a zero-filled result.
 

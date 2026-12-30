@@ -78,6 +78,7 @@ fn case(
             descriptor: &t.descriptor,
             offset: 0,
             is_constant: t.is_constant,
+            is_converted: false,
         })
         .collect();
     let op = DeviceOp {

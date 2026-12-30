@@ -8,6 +8,7 @@
 //! `concat` directly into the result. It works on any graph.
 mod epilogue;
 use super::graph::GraphBuffer;
+use super::strided::{Adders, blocks};
 use super::{Device, driver_error, error};
 use cudarc::driver::{
     CudaFunction, CudaModule, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
@@ -26,8 +27,6 @@ const STEPS: usize = 32;
 /// The axes of the output, and the one that `reduce_sum` adds up.
 const AXES: usize = MAX_RANK + 1;
 const SUM_AXIS: usize = MAX_RANK;
-/// From this length on, a sum gets a block of threads.
-const LONG_SUM: usize = 64;
 
 const LOAD: u8 = 5;
 const CONSTANT: u8 = 6;
@@ -40,6 +39,7 @@ pub(super) struct Functions {
     warp_sum: CudaFunction,
     sum: CudaFunction,
     long_sum: CudaFunction,
+    join_sums: CudaFunction,
 }
 
 impl Functions {
@@ -57,6 +57,7 @@ impl Functions {
             warp_sum: function("expression_warp_sum")?,
             sum: function("expression_sum")?,
             long_sum: function("expression_long_sum")?,
+            join_sums: function("expression_join_sums")?,
         })
     }
 }
@@ -705,7 +706,7 @@ impl Fusion<Device> for Expressions<'_> {
         id: ValueId,
         rows: usize,
     ) -> Option<Replacement> {
-        // Each part has at most one block per output element. Keep both
+        // Each part has at most one block per output element, or `MAX_PARTS`. Keep both
         // the linear thread index and grid.x within CUDA limits.
         let output = graph.descriptor(id)?;
         if !matches!(output.dtype, DType::Float32 | DType::UInt32)
@@ -763,36 +764,44 @@ impl Fusion<Device> for Expressions<'_> {
                     leaf.row_step = (if leaf.is_int8 != 0 { bytes } else { bytes / 4 }) as u32;
                 }
             }
-            let is_long = program.sums && expression.reduce_len as usize >= LONG_SUM;
-            let warp_sum = is_long && expression.reduce_len <= 256 && expression.count >= 256;
             let kernels = &device.expression;
-            let (function, blocks) = if warp_sum {
-                (&kernels.warp_sum, expression.count.div_ceil(8))
-            } else if is_long {
-                (&kernels.long_sum, expression.count)
-            } else {
-                let function = if program.sums {
-                    &kernels.sum
-                } else if expression.is_chain() {
+            let mut parts = None;
+            let (function, count) = if !program.sums {
+                let function = if expression.is_chain() {
                     &kernels.chain
                 } else {
                     &kernels.map
                 };
                 (function, expression.count.div_ceil(256))
+            } else {
+                match Adders::select(expression.count, expression.reduce_len) {
+                    Adders::Thread => (&kernels.sum, expression.count.div_ceil(256)),
+                    Adders::Warp => (&kernels.warp_sum, expression.count.div_ceil(8)),
+                    Adders::Blocks(n) => {
+                        parts = Some(n);
+                        (&kernels.long_sum, expression.count * n)
+                    }
+                }
             };
+            let failed = |e| driver_error("launch an expression", &e);
             let mut launch = stream.launch_builder(function);
             launch.arg(&expression);
+            if let Some(parts) = &parts {
+                launch.arg(&mut device.partial_sums).arg(parts);
+            }
             // SAFETY: every leaf stays inside of a value of the graph, whose
             // buffer the runtime provides, and the parts cover the output.
             // The stream frees memory in order, after this launch.
-            unsafe {
-                launch.launch(LaunchConfig {
-                    grid_dim: (blocks, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
+            unsafe { launch.launch(blocks(count)) }.map_err(failed)?;
+            if let Some(parts) = parts.filter(|&parts| parts > 1) {
+                let mut launch = stream.launch_builder(&kernels.join_sums);
+                launch
+                    .arg(&expression)
+                    .arg(&device.partial_sums)
+                    .arg(&parts);
+                // SAFETY: the launch above wrote the parts, on the same stream.
+                unsafe { launch.launch(blocks(expression.count)) }.map_err(failed)?;
             }
-            .map_err(|e| driver_error("launch an expression", &e))?;
         }
         Ok(out)
     }

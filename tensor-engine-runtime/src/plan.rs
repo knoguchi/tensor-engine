@@ -1,5 +1,5 @@
 use super::internal;
-use tensor_engine_core::{TensorBatch, TensorError};
+use tensor_engine_core::{DType, TensorBatch, TensorError};
 use tensor_engine_ir::{Cardinality, Extent, Node, ResolvedGraph, ValueId};
 
 /// Logical storage for a backend that records the original graph in order.
@@ -41,7 +41,8 @@ impl StoragePlan {
 }
 
 enum Execution<'a> {
-    Runtime(&'a [TensorBatch<'a>]),
+    /// With the inputs, and whether products can convert `Int8` matrices.
+    Runtime(&'a [TensorBatch<'a>], bool),
     Recorded,
 }
 
@@ -58,6 +59,8 @@ pub(super) struct Plan<'g> {
     pub(super) start: Vec<Option<usize>>,
     /// Values that are never computed on their own.
     pub(super) skip: Vec<bool>,
+    /// Results of `dequantize` that only products read, see `converted`.
+    converts: Vec<bool>,
     /// The output that a value is computed into, if nothing else reads it.
     pub(super) direct_output: Vec<Option<usize>>,
     /// Position of the last operator that reads a stored value.
@@ -69,8 +72,9 @@ impl<'g> Plan<'g> {
         graph: &'g ResolvedGraph<'g>,
         rows: usize,
         inputs: &[TensorBatch<'_>],
+        converts: bool,
     ) -> Result<Self, TensorError> {
-        Self::build(graph, rows, Execution::Runtime(inputs))
+        Self::build(graph, rows, Execution::Runtime(inputs, converts))
     }
 
     fn build(
@@ -86,6 +90,7 @@ impl<'g> Plan<'g> {
             byte_len: Vec::with_capacity(ir.nodes().count()),
             start: Vec::new(),
             skip: Vec::new(),
+            converts: Vec::new(),
             direct_output: Vec::new(),
             last_use: Vec::new(),
         };
@@ -93,20 +98,21 @@ impl<'g> Plan<'g> {
             let one_row = rows == 1 || ir.cardinality(id) == Cardinality::Shared;
             // Check before planning dependent slice offsets or writing any output.
             // Reducing an empty axis can give a nonempty, oversized result.
-            let bytes =
-                if let (Execution::Runtime(inputs), Node::Input { index }) = (&execution, node) {
-                    let input = &inputs[*index];
-                    input
-                        .descriptor
-                        .byte_size(if input.is_constant { 1 } else { rows })?
-                } else if ir.is_required(id) || matches!(node, Node::Input { .. }) {
-                    graph
-                        .descriptor(id)
-                        .ok_or_else(|| internal(id, "has no type"))?
-                        .byte_size(if one_row { 1 } else { rows })?
-                } else {
-                    0
-                };
+            let bytes = if let (Execution::Runtime(inputs, _), Node::Input { index }) =
+                (&execution, node)
+            {
+                let input = &inputs[*index];
+                input
+                    .descriptor
+                    .byte_size(if input.is_constant { 1 } else { rows })?
+            } else if ir.is_required(id) || matches!(node, Node::Input { .. }) {
+                graph
+                    .descriptor(id)
+                    .ok_or_else(|| internal(id, "has no type"))?
+                    .byte_size(if one_row { 1 } else { rows })?
+            } else {
+                0
+            };
             plan.byte_len.push(bytes);
             let part = match *graph.node(id) {
                 Node::Reshape { input, .. } => Some((input, plan.start[input.index()])),
@@ -115,7 +121,7 @@ impl<'g> Plan<'g> {
                     axis,
                     start: Extent::Fixed(start),
                     ..
-                } if one_row && matches!(execution, Execution::Runtime(_)) => plan
+                } if one_row && matches!(execution, Execution::Runtime(..)) => plan
                     .start_of_slice(input, axis, start)
                     .map(|start| (input, Some(start))),
                 _ => None,
@@ -130,8 +136,11 @@ impl<'g> Plan<'g> {
             plan.start.push(start);
         }
 
-        if matches!(execution, Execution::Runtime(_)) {
+        if let Execution::Runtime(_, converts) = execution {
             plan.select_products();
+            if converts {
+                plan.convert_products();
+            }
         }
 
         plan.last_use = vec![0; plan.skip.len()];
@@ -185,6 +194,53 @@ impl<'g> Plan<'g> {
         }
         for (skip, selects) in self.skip.iter_mut().zip(selects) {
             *skip |= selects;
+        }
+    }
+
+    /// `matmul` can convert the elements of an `Int8` matrix one by one. Do that
+    /// if nothing else needs the `Float32` matrix, which is four times as large.
+    fn convert_products(&mut self) {
+        let ir = self.graph.graph();
+        let is_int8 = |id: ValueId| {
+            let ty = self.graph.descriptor(id);
+            ty.is_some_and(|ty| ty.dtype == DType::Int8 && ty.rank() >= 2)
+        };
+        let mut converts: Vec<bool> = ir
+            .nodes()
+            .map(|(_, node)| matches!(*node, Node::Dequantize { input } if is_int8(input)))
+            .collect();
+        for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
+            let matrix = match *node {
+                Node::MatMul { lhs, rhs } if lhs != rhs => Some(rhs),
+                _ => None,
+            };
+            for operand in node.operands().filter(|&operand| Some(operand) != matrix) {
+                converts[operand.index()] = false;
+            }
+            if ir.outputs().contains(&id) {
+                converts[id.index()] = false;
+            }
+        }
+        for (id, _) in ir.nodes() {
+            // A reshaped matrix has other readers than the matrix itself.
+            let owner = self.storage[id.index()];
+            if owner != id {
+                converts[owner.index()] = false;
+            }
+        }
+        for (skip, &converts) in self.skip.iter_mut().zip(&converts) {
+            *skip |= converts;
+        }
+        self.converts = converts;
+    }
+
+    /// The `Int8` matrix of a right operand that the product converts.
+    pub(super) fn converted(&self, rhs: ValueId) -> Option<ValueId> {
+        match *self.graph.graph().node(rhs) {
+            Node::Dequantize { input } if self.converts.get(rhs.index()) == Some(&true) => {
+                Some(input)
+            }
+            _ => None,
         }
     }
 
@@ -282,7 +338,7 @@ impl<'g> Plan<'g> {
                     add(matrices);
                     add(indices);
                 }
-                None => add(operand),
+                None => add(self.converted(operand).unwrap_or(operand)),
             }
         }
         reads

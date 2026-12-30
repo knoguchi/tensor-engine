@@ -120,7 +120,10 @@ impl CostModel {
             let mut operands = Vec::new();
             for v in node.operands() {
                 let owner = plan.storage[v.index()];
-                if plan.selection(v).is_some() || plan.start[v.index()].is_some() {
+                if plan.selection(v).is_some()
+                    || plan.converted(v).is_some()
+                    || plan.start[v.index()].is_some()
+                {
                     return None;
                 }
                 let constant = match *ir.node(owner) {
@@ -131,6 +134,7 @@ impl CostModel {
                     descriptor: graph.descriptor(v)?,
                     offset: 0,
                     is_constant: constant,
+                    is_converted: false,
                 });
             }
             let op = DeviceOp {

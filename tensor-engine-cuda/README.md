@@ -80,6 +80,9 @@ operand with K features and a shared K × N weight matrix.
 - Repeated left rows and unsupported dimensions use the original
   `MatMul` kernel. The same fallback applies if cuBLAS is unavailable
   during initialization. An error during SGEMM propagates to the caller.
+- Batches of matrices, and products of two per-row matrices, use
+  `cublasSgemmStridedBatched`. Many small matrices stay on a kernel of
+  the crate, which is faster for them.
 
 Make `libcublas.so` discoverable by the dynamic loader before opening
 the device. Check `Device::has_cublas()` to confirm initialization.
@@ -95,6 +98,9 @@ The graph profiler labels the product `Int8_MMA`. The kernel needs
 at least eight output rows, K and N divisible by 32, and at most
 65,535 blocks of 16 rows. Other shapes keep their existing kernels.
 Selected banks and Q8_0 use separate paths.
+
+These products round the left operand to 8 bits. `(matmul x (dequantize w))`
+does not, and reads the Int8 weights directly.
 
 A warp produces 16 rows by 32 columns. Each lane transposes a 4 × 4
 weight fragment in registers, so uploading weights needs no repacking

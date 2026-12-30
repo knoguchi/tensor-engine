@@ -79,7 +79,8 @@ The backend has kernels for every operator on `Float32`, for products with
 accept view offsets, broadcasts and many rows. `Float64`, `gather` and
 `dequantize` on Q8_0, `contains`, and `top_k` with k above 64 use the CPU. A product with
 an 8-bit matrix gives the same result as on the CPU up to the order in which
-the CPU adds.
+the CPU adds. `(matmul x (dequantize w))` with an `Int8` matrix has kernels of
+its own, which convert the elements while they multiply.
 
 ### Expressions on CUDA
 
@@ -88,8 +89,8 @@ chains of elementwise operators in any graph and computes each result element
 in one launch. It reads through `reshape`, `slice` and `transpose`, writes the
 parts of nested `concat` in place, and takes in the operand of `reduce_sum`.
 An operator joins a chain only if nothing else reads its result. Results are
-the same as without fusion, except that sums over 64 elements or more are added
-in a different order. A single launch can process multiple logical rows,
+the same as without fusion, except that sums over 32 elements or more can be
+added in a different order. A single launch can process multiple logical rows,
 including inputs that repeat across the batch. A split concat can require
 one launch per part. The C API registers this optimization automatically.
 Rust callers register it with `DeviceSession::set_fusion`. See the

@@ -1,6 +1,7 @@
 #![doc = include_str!("../docs/cpu-execution.md")]
 
 mod bytes;
+mod exp;
 mod int8;
 pub mod ops;
 mod packed;
@@ -104,10 +105,14 @@ trait Float:
     + AddAssign
 {
     fn from_f64(value: f64) -> Self;
-    fn exp(self) -> Self;
     fn sqrt(self) -> Self;
     fn recip(self) -> Self;
     fn is_nan(self) -> bool;
+    /// An element and its position as one integer.
+    type Key: Ord + Copy;
+    /// Smaller for larger elements, then for lower positions. NaN comes last.
+    fn key(self, position: u32) -> Self::Key;
+    fn position(key: Self::Key) -> u32;
     /// Does the work of `kernel` with vector instructions, which must be
     /// available.
     fn vector_kernel(
@@ -125,13 +130,10 @@ trait Float:
 }
 
 macro_rules! impl_float {
-    ($($ty:ty => $module:ident),*) => {$(
+    ($($ty:ty => $module:ident, $bits:ty, $key:ty);*) => {$(
         impl Float for $ty {
             fn from_f64(value: f64) -> Self {
                 value as $ty
-            }
-            fn exp(self) -> Self {
-                self.exp()
             }
             fn sqrt(self) -> Self {
                 self.sqrt()
@@ -141,6 +143,23 @@ macro_rules! impl_float {
             }
             fn is_nan(self) -> bool {
                 self.is_nan()
+            }
+            type Key = $key;
+            fn key(self, position: u32) -> $key {
+                const SIGN: $bits = 1 << (<$bits>::BITS - 1);
+                // Adding 0 makes -0 equal to 0.
+                let bits = (self + 0.0).to_bits();
+                let descending = if self.is_nan() {
+                    <$bits>::MAX
+                } else if bits & SIGN != 0 {
+                    bits
+                } else {
+                    !(bits | SIGN)
+                };
+                <$key>::from(descending) << 32 | <$key>::from(position)
+            }
+            fn position(key: $key) -> u32 {
+                key as u32
             }
             #[cfg_attr(
                 not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -187,7 +206,7 @@ macro_rules! impl_float {
         }
     )*};
 }
-impl_float!(f32 => float32, f64 => float64);
+impl_float!(f32 => float32, u32, u64; f64 => float64, u64, u128);
 
 fn run<T: Float, M: Matrix<T>>(
     lhs: &TensorBatch<'_>,
