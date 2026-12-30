@@ -27,8 +27,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    [reuses a CPU worker and packed weights](../benchmarks/performance/README.md#reusing-the-cpu-worker-and-packed-weights)
    within a session. The cost model accounts for
    [worker startup and panel cache misses](../benchmarks/performance/README.md#planning-for-worker-startup-and-packing).
-   Next, test concurrent sessions and unseen shapes, including workloads
-   that alternate weights or could amortize preparation across requests.
+   [Concurrent sessions](../benchmarks/performance/README.md#concurrent-tiled-matmul)
+   sharing a model can select measured splits by active tiled calls.
+   Next, validate mixed shapes, alternating weights and shared admission
+   limits across sessions. Track tail latency as well as throughput.
 3. **Share resources.** Once completion and ownership are explicit, share
    immutable weights across models, enforce admission and cancellation
    across requests and extend the allocator to multiple devices. Measure

@@ -262,7 +262,9 @@ impl Tiles {
         let key = ((m, k, n), budget, pipeline);
         let sample = model.sharing.get(&key)?;
         let cpu = sample.cpu_ns as f64;
-        let gpu = sample.device_ns as f64;
+        let load = model.contention(&key);
+        let device_ns = load.and_then(|v| v.gpu).unwrap_or(sample.device_ns);
+        let gpu = device_ns as f64;
         let overhead = sample.worker_ns as f64;
         if m < 2 || base == 0. || cpu <= 0. || gpu <= overhead {
             return None;
@@ -281,7 +283,7 @@ impl Tiles {
                 model.packing.get(&(k, n)).copied().unwrap_or(0)
             }
         };
-        if let Some(joined) = model.joined.get(&key) {
+        if let Some(joined) = load.map(|v| &v.splits).or_else(|| model.joined.get(&key)) {
             let (time, host_rows) = joined
                 .iter()
                 .map(|(&rows, &warm)| {
@@ -300,7 +302,7 @@ impl Tiles {
                     (time.saturating_add(start), rows)
                 })
                 .min()?;
-            if time >= sample.device_ns.min(sample.cpu_ns) {
+            if time >= device_ns.min(sample.cpu_ns) {
                 return None;
             }
             let prefix = DeviceOp {

@@ -289,6 +289,29 @@ Whole products that already fit take the original device path. This choice
 is local to a tiled host-output call and does not automatically reserve
 cores across simultaneous sessions.
 
+### Concurrent tiled products
+
+Use one `Arc<CostModel>` per shared CPU and device resource group.
+For each shape, per-session budget, pipeline setting and concurrency
+level, call `matmul_contention_trials` once with zero CPU rows and once
+per candidate CPU block. Supply warm (start, end) times in nanoseconds
+from one clock for a batch of equally busy sessions. Each session must
+run the same number of calls. Omit warmups, barriers and idle time.
+
+The model counts active tiled products from split selection through
+completion, including GPU-only tiled calls. It uses the largest measured
+level at or below the current count with both GPU and split samples.
+An incomplete table falls back to a lower level or single-session costs.
+The count can change between calls. Other models, processes and
+non-tiled operations are invisible to this counter.
+
+For a split, compare the upper quartile of call latency with the batch
+duration divided by calls per session. Use the larger value so a slow
+session cannot hide behind fast individual calls. After accounting for
+startup and packing, the split must beat the lower quartile of GPU-only
+latency and the existing CPU estimate. This decision concerns row
+sharing only. Each session still controls its own memory budget.
+
 ### Cost-based placement
 
 Attach a machine-specific `Arc<CostModel>` with
