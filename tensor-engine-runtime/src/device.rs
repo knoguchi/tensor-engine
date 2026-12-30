@@ -183,6 +183,7 @@ impl<B> DeviceCache<B> {
 }
 
 struct Weight<B> {
+    // Bit zero represents the most recent execution of this model.
     recent: u8,
     key: [u8; 16],
     descriptor: TensorDescriptor,
@@ -205,6 +206,7 @@ pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     cache: DeviceCache<D::Buffer>,
+    // Shift on first execution in a frequency-tracked callback, then zero.
     pub(super) age: Option<u32>,
     pub(super) budget_limit: usize,
     profile: Option<Vec<OpProfile>>,

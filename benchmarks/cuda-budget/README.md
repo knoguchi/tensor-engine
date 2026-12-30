@@ -343,3 +343,106 @@ cargo build --locked --release -p tensor-engine-cuda --example budget
 taskset -c 2 target/release/examples/budget --weight-bytes > target/weight-bytes.csv
 python3 benchmarks/cuda-budget/weights.py benchmarks/cuda-budget/weights.csv.gz target/weight-bytes.csv
 ```
+
+## Weight frequency
+
+Recent use helped when a model was called in bursts. The frequency policy
+counts calls retaining each weight over the last four successful requests.
+It evicts the least frequent weights first, using model recency and byte
+pricing to break ties. The window spans one burst and two intervening
+requests. This is an opt-in policy. The runtime still defaults to LRU.
+
+We reused all 264 [byte samples from #92](weight-bytes.csv.gz) for cycle
+and hot. The [new recording](weight-frequency.csv.gz) contains 792 samples
+from black at `10e57b1` on the RTX 4070 Ti SUPER. We measured frequency
+on all four traces and added byte pricing only on the two new traces.
+The [weight eviction protocol](#weight-eviction) uses 32 rows, 12 requests
+per cold sequence, 11 measured trials and one warm-up. Each number below
+sums one sequence per capacity and width. D2H remained 0.75 MiB at width
+512 and 1.5 MiB at width 1024 per sequence.
+
+| Trace | Requests | Byte H2D MiB | Frequency H2D MiB | Comparison |
+| --- | --- | ---: | ---: | --- |
+| cycle | 012012012012 | 1006.5 | 1006.5 | Saved baseline |
+| hot | 220212202122 | 606.5 | 599.5 | Saved baseline |
+| burst | 001200120012 | 789.5 | 725.5 | Alternating policies |
+| shift | 001200112011 | 689.5 | 624.5 | Alternating policies |
+
+On the original 24 cases, H2D fell by only 7 MiB (0.43%). Three cases
+improved, 20 were unchanged and one regressed. At width 1024 and 24 MiB
+on hot, the frequency policy uploaded 93.5 versus 85.5 MiB. Peak logical
+bytes matched throughout. **Historical latency differences cannot be
+attributed to eviction.** Even with all weights resident, elapsed time
+fell by 23–30% between runs.
+
+On the 24 new cases both policies ran in alternating order. The 16 cases
+with fewer uploads by volume also ran faster. The largest observed saving
+was 23.1% on burst at width 1024 and 28 MiB. With all weights resident,
+frequency took up to 1.3% longer. Peak logical memory fell by 1 MiB on
+burst at width 512 and 14 MiB, and otherwise matched. These short traces
+cannot establish an optimal window or predict every popularity change.
+
+The [report](weights.py) checks all 1,056 samples against a replay with
+explicit per-slot timestamps. Each pair lists byte pricing then frequency.
+Times are medians in ms for the full sequence. The weight budget excludes
+the activation allowance. Peak includes activations and idle weights.
+
+| Width | Sequence | Weight MiB | Time ms | Observed time change (positive is faster) | H2D MiB | Peak MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 512 | cycle | 9 | 8.470 / 6.077 | 28.3% | 68.75 / 68.75 | 9.3125 / 9.3125 |
+| 512 | cycle | 10 | 8.382 / 6.116 | 27.0% | 68.75 / 68.75 | 10.3125 / 10.3125 |
+| 512 | cycle | 12 | 8.061 / 5.737 | 28.8% | 65.75 / 65.75 | 12.3125 / 12.3125 |
+| 512 | cycle | 14 | 6.710 / 4.865 | 27.5% | 53.75 / 53.75 | 14.3125 / 14.3125 |
+| 512 | cycle | 16 | 3.879 / 2.894 | 25.4% | 26.75 / 26.75 | 16.3125 / 16.3125 |
+| 512 | cycle | 17 | 2.742 / 2.104 | 23.3% | 17.75 / 17.75 | 17.3125 / 17.3125 |
+| 512 | hot | 9 | 6.252 / 4.268 | 31.7% | 51.75 / 45.75 | 9.3125 / 9.3125 |
+| 512 | hot | 10 | 5.406 / 4.025 | 25.5% | 43.75 / 42.75 | 10.3125 / 10.3125 |
+| 512 | hot | 12 | 4.829 / 3.588 | 25.7% | 35.75 / 35.75 | 12.3125 / 12.3125 |
+| 512 | hot | 14 | 3.635 / 2.736 | 24.7% | 24.75 / 24.75 | 14.3125 / 14.3125 |
+| 512 | hot | 16 | 3.061 / 2.382 | 22.2% | 19.75 / 19.75 | 16.3125 / 16.3125 |
+| 512 | hot | 17 | 2.850 / 2.161 | 24.2% | 17.75 / 17.75 | 17.3125 / 17.3125 |
+| 512 | burst | 9 | 4.745 / 4.693 | 1.1% | 51.75 / 51.75 | 9.3125 / 9.3125 |
+| 512 | burst | 10 | 4.667 / 4.519 | 3.2% | 51.75 / 49.75 | 10.3125 / 10.3125 |
+| 512 | burst | 12 | 4.493 / 3.956 | 12.0% | 49.75 / 43.75 | 12.3125 / 12.3125 |
+| 512 | burst | 14 | 3.989 / 3.414 | 14.4% | 41.75 / 35.75 | 14.3125 / 13.3125 |
+| 512 | burst | 16 | 2.637 / 2.468 | 6.4% | 23.75 / 21.75 | 16.3125 / 16.3125 |
+| 512 | burst | 17 | 2.086 / 2.100 | -0.7% | 17.75 / 17.75 | 17.3125 / 17.3125 |
+| 512 | shift | 9 | 4.206 / 4.059 | 3.5% | 42.75 / 42.75 | 9.3125 / 9.3125 |
+| 512 | shift | 10 | 4.021 / 3.843 | 4.4% | 42.75 / 40.75 | 10.3125 / 10.3125 |
+| 512 | shift | 12 | 3.954 / 3.446 | 12.8% | 41.75 / 35.75 | 12.3125 / 12.3125 |
+| 512 | shift | 14 | 3.558 / 2.993 | 15.9% | 36.75 / 29.75 | 14.3125 / 14.3125 |
+| 512 | shift | 16 | 2.533 / 2.383 | 5.9% | 22.75 / 20.75 | 16.3125 / 16.3125 |
+| 512 | shift | 17 | 2.074 / 2.091 | -0.8% | 17.75 / 17.75 | 17.3125 / 17.3125 |
+| 1024 | cycle | 20 | 20.459 / 13.738 | 32.9% | 161.5 / 161.5 | 20.375 / 20.375 |
+| 1024 | cycle | 24 | 18.832 / 13.813 | 26.7% | 161.5 / 161.5 | 24.375 / 24.375 |
+| 1024 | cycle | 28 | 18.319 / 13.538 | 26.1% | 149.5 / 149.5 | 28.375 / 28.375 |
+| 1024 | cycle | 32 | 14.550 / 10.072 | 30.8% | 113.5 / 113.5 | 32.375 / 32.375 |
+| 1024 | cycle | 36 | 10.437 / 7.417 | 28.9% | 77.5 / 77.5 | 36.375 / 36.375 |
+| 1024 | cycle | 40 | 6.635 / 4.648 | 29.9% | 41.5 / 41.5 | 40.375 / 40.375 |
+| 1024 | hot | 20 | 13.727 / 8.648 | 37.0% | 109.5 / 101.5 | 20.375 / 20.375 |
+| 1024 | hot | 24 | 10.884 / 8.191 | 24.7% | 85.5 / 93.5 | 24.375 / 24.375 |
+| 1024 | hot | 28 | 10.531 / 7.106 | 32.5% | 69.5 / 69.5 | 28.375 / 28.375 |
+| 1024 | hot | 32 | 8.647 / 6.072 | 29.8% | 57.5 / 57.5 | 32.375 / 32.375 |
+| 1024 | hot | 36 | 7.602 / 5.479 | 27.9% | 49.5 / 49.5 | 36.375 / 36.375 |
+| 1024 | hot | 40 | 6.721 / 4.818 | 28.3% | 41.5 / 41.5 | 40.375 / 40.375 |
+| 1024 | burst | 20 | 10.153 / 10.156 | -0.0% | 121.5 / 121.5 | 20.375 / 20.375 |
+| 1024 | burst | 24 | 10.191 / 9.425 | 7.5% | 121.5 / 113.5 | 24.375 / 24.375 |
+| 1024 | burst | 28 | 10.743 / 8.260 | 23.1% | 113.5 / 97.5 | 28.375 / 28.375 |
+| 1024 | burst | 32 | 8.312 / 6.947 | 16.4% | 89.5 / 73.5 | 32.375 / 32.375 |
+| 1024 | burst | 36 | 6.459 / 5.822 | 9.9% | 65.5 / 57.5 | 36.375 / 36.375 |
+| 1024 | burst | 40 | 4.624 / 4.684 | -1.3% | 41.5 / 41.5 | 40.375 / 40.375 |
+| 1024 | shift | 20 | 8.661 / 8.695 | -0.4% | 101.5 / 101.5 | 20.375 / 20.375 |
+| 1024 | shift | 24 | 8.734 / 8.112 | 7.1% | 101.5 / 93.5 | 24.375 / 24.375 |
+| 1024 | shift | 28 | 9.439 / 7.723 | 18.2% | 97.5 / 81.5 | 28.375 / 28.375 |
+| 1024 | shift | 32 | 7.774 / 6.468 | 16.8% | 81.5 / 65.5 | 32.375 / 32.375 |
+| 1024 | shift | 36 | 6.180 / 5.568 | 9.9% | 61.5 / 53.5 | 36.375 / 36.375 |
+| 1024 | shift | 40 | 4.625 / 4.626 | -0.0% | 41.5 / 41.5 | 40.375 / 40.375 |
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+taskset -c 2 target/release/examples/budget --weight-frequency > target/weight-frequency.csv
+python3 benchmarks/cuda-budget/weights.py --frequency benchmarks/cuda-budget/weight-bytes.csv.gz target/weight-frequency.csv
+```
+
+For offline analysis use `benchmarks/cuda-budget/weight-frequency.csv.gz`
+as the final argument.

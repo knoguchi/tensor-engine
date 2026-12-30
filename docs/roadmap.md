@@ -23,8 +23,10 @@ measures keyed shared inputs across batches. The
 found that second chance helps a stable hot model but can delay adaptation
 when demand shifts. [Weight eviction](../benchmarks/cuda-budget/README.md#weight-eviction)
 reduced transfers under pressure with unequal model sizes. The [pricing comparison](../benchmarks/cuda-budget/README.md#weight-pricing)
-found that byte estimates captured most of the benefit. Next, test whether
-recent reuse can improve victim selection when model popularity shifts.
+found that byte estimates captured most of the benefit. [Recent reuse](../benchmarks/cuda-budget/README.md#weight-frequency)
+helped repeated bursts, with little benefit for steady round robin. Next,
+test longer workload traces and measure the host overhead of tracking many
+weights per model.
 
 ## Test model-specific optimizations
 
