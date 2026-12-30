@@ -15,12 +15,16 @@ pub enum EvictionPolicy {
     /// Visit models in LRU order, dropping only the weights needed from
     /// the last victim. Use set_reload_costs to supply upload measurements.
     WeightCost,
+    /// Evict weights used least often in the last four successful calls.
+    /// Break ties by model recency and then the byte-based WeightCost rule.
+    WeightFrequency,
 }
 
 struct Entry<B> {
     id: u64,
     cache: DeviceCache<B>,
     protected: bool,
+    last: u64,
 }
 
 /// Shared budget for models taking turns on the same device. Model IDs
@@ -32,6 +36,7 @@ pub struct ModelCache<B> {
     budget: usize,
     bytes: usize,
     evictions: u64,
+    clock: u64,
     costs: Option<Arc<CostModel>>,
 }
 
@@ -43,6 +48,7 @@ impl<B> ModelCache<B> {
             budget,
             bytes: 0,
             evictions: 0,
+            clock: 0,
             costs: None,
         }
     }
@@ -64,11 +70,11 @@ impl<B> ModelCache<B> {
         self.evictions
     }
 
-    fn take(&mut self, id: u64) -> Option<DeviceCache<B>> {
+    fn take(&mut self, id: u64) -> Option<Entry<B>> {
         let i = self.queue.iter().position(|entry| entry.id == id)?;
         let entry = self.queue.remove(i)?;
         self.bytes -= entry.cache.bytes();
-        Some(entry.cache)
+        Some(entry)
     }
 
     /// Release one model, including its eviction history.
@@ -77,6 +83,10 @@ impl<B> ModelCache<B> {
     }
 
     fn trim(&mut self, limit: usize) {
+        if self.policy == EvictionPolicy::WeightFrequency && self.bytes > limit {
+            self.trim_frequency(limit);
+            return;
+        }
         while self.bytes > limit {
             let mut entry = self.queue.pop_front().expect("nonempty cache");
             let deficit = self.bytes - limit;
@@ -97,6 +107,44 @@ impl<B> ModelCache<B> {
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
+    }
+
+    fn trim_frequency(&mut self, limit: usize) {
+        // Collect once, in LRU order within each frequency. Delay removing
+        // empty models until the indices are no longer needed.
+        let mut buckets: [Vec<_>; 5] = std::array::from_fn(|_| Vec::new());
+        for (index, entry) in self.queue.iter().enumerate() {
+            let age = self.clock.saturating_sub(entry.last).min(4);
+            for (slot, bytes, recent) in entry.cache.slots() {
+                if bytes > 0 {
+                    let hits = ((recent << age) & 15).count_ones();
+                    buckets[hits as usize].push((index, slot, bytes));
+                }
+            }
+        }
+        'outer: for mut bucket in buckets {
+            for group in bucket.chunk_by_mut(|a, b| a.0 == b.0) {
+                let need = self.bytes - limit;
+                let cache = &mut self.queue[group[0].0].cache;
+                // All fitting weights cost one byte per useful byte.
+                // Prefer larger fits, then the smallest overshoot.
+                group.sort_unstable_by_key(|&(_, slot, size)| {
+                    (size.saturating_sub(need), std::cmp::Reverse(size), slot)
+                });
+                for &(_, slot, size) in group.iter() {
+                    cache.discard(slot);
+                    self.bytes -= size;
+                    if self.bytes <= limit {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let before = self.queue.len();
+        self.queue.retain(|e| e.cache.bytes() > 0);
+        self.evictions = self
+            .evictions
+            .saturating_add((before - self.queue.len()) as u64);
     }
 
     /// Reclaim idle caches immediately when the budget decreases.
@@ -120,12 +168,26 @@ impl<B> ModelCache<B> {
     where
         D: Device<Buffer = B>,
     {
-        let cache = self.take(id).unwrap_or_default();
+        let entry = self.take(id);
+        let age = (self.policy == EvictionPolicy::WeightFrequency).then(|| {
+            entry
+                .as_ref()
+                .map_or(0, |e| self.clock.saturating_sub(e.last).min(4) as u32 + 1)
+        });
+        let previous = entry.as_ref().map_or(self.clock, |e| e.last);
+        let cache = entry.map(|e| e.cache).unwrap_or_default();
         self.trim(self.budget.saturating_sub(working_set));
         let available = self.budget - self.bytes;
         let mut session = DeviceSession::with_cache(device, cache);
         session.budget_limit = available;
+        session.age = age;
         let result = run(&mut session, available)?;
+        self.clock = self.clock.saturating_add(1);
+        let last = if session.age == Some(0) {
+            self.clock
+        } else {
+            previous
+        };
         let protected = self.policy == EvictionPolicy::SecondChance
             && session.resources().matched_weight_bytes > 0;
         let cache = session.into_cache();
@@ -135,6 +197,7 @@ impl<B> ModelCache<B> {
                 id,
                 cache,
                 protected,
+                last,
             });
         }
         Ok(result)
@@ -147,8 +210,8 @@ impl<B> ModelCache<B> {
 fn trim_weights<B>(cache: &mut DeviceCache<B>, deficit: usize, costs: Option<&CostModel>) {
     let mut items: Vec<_> = cache
         .slots()
-        .filter(|&(_, bytes)| bytes > 0)
-        .map(|(slot, bytes)| (slot, bytes, costs.and_then(|c| c.upload_ns(bytes))))
+        .filter(|&(_, bytes, _)| bytes > 0)
+        .map(|(slot, bytes, _)| (slot, bytes, costs.and_then(|c| c.upload_ns(bytes))))
         .collect();
     let calibrated = items.iter().all(|item| item.2.is_some());
     let price = |bytes: usize, ns: Option<u64>| {

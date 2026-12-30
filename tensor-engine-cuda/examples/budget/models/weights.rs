@@ -5,9 +5,11 @@ use tensor_engine_runtime::CostModel;
 
 const ROWS: usize = 32;
 const MIB: usize = 1 << 20;
-const LOADS: [(&str, [usize; 12]); 2] = [
+const LOADS: [(&str, [usize; 12]); 4] = [
     ("cycle", [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]),
     ("hot", [2, 2, 0, 2, 1, 2, 2, 0, 2, 1, 2, 2]),
+    ("burst", [0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2]),
+    ("shift", [0, 0, 1, 2, 0, 0, 1, 1, 2, 0, 1, 1]),
 ];
 
 fn result(data: &mut [f32]) -> TensorBatchOutput<'_> {
@@ -18,7 +20,13 @@ fn result(data: &mut [f32]) -> TensorBatchOutput<'_> {
     }
 }
 
-pub fn run(bytes_only: bool) -> Result<(), TensorError> {
+pub enum Sweep {
+    Pricing,
+    Bytes,
+    Frequency,
+}
+
+pub fn run(sweep: Sweep) -> Result<(), TensorError> {
     // Upload medians from benchmarks/performance/placement.py (#81).
     let mut costs = CostModel::default();
     for (mib, ns) in [(1, 84829), (2, 147285), (4, 268782), (8, 549084)] {
@@ -83,13 +91,16 @@ pub fn run(bytes_only: bool) -> Result<(), TensorError> {
         }
         let io = 4 * ROWS * (width + 2048);
         let mut actual = vec![0.; ROWS * width];
-        let mut policies = if bytes_only {
-            vec![(EvictionPolicy::WeightCost, "WeightBytes")]
-        } else {
-            vec![
+        let mut policies = match sweep {
+            Sweep::Pricing => vec![
                 (EvictionPolicy::Lru, "Lru"),
                 (EvictionPolicy::WeightCost, "WeightCost"),
-            ]
+            ],
+            Sweep::Bytes => vec![(EvictionPolicy::WeightCost, "WeightBytes")],
+            Sweep::Frequency => vec![
+                (EvictionPolicy::WeightFrequency, "WeightFrequency"),
+                (EvictionPolicy::WeightCost, "WeightBytes"),
+            ],
         };
         for trial in 0..=11 {
             sizes.rotate_left(1);
@@ -97,10 +108,21 @@ pub fn run(bytes_only: bool) -> Result<(), TensorError> {
             for capacity in sizes {
                 let budget = capacity * MIB + io;
                 for (name, trace) in LOADS {
+                    let recorded = matches!(name, "cycle" | "hot");
+                    if !recorded && !matches!(sweep, Sweep::Frequency) {
+                        continue;
+                    }
                     for &(policy, label) in &policies {
+                        // #92 already measured the byte policy on the original traces.
+                        if recorded
+                            && matches!(sweep, Sweep::Frequency)
+                            && policy == EvictionPolicy::WeightCost
+                        {
+                            continue;
+                        }
                         meter.reset();
                         let mut pool = ModelCache::new(budget, policy);
-                        if !bytes_only {
+                        if matches!(sweep, Sweep::Pricing) {
                             pool.set_reload_costs(Some(costs.clone()));
                         }
                         let (mut elapsed, mut peak, mut matched, mut error) = (0, 0, 0, 0f32);

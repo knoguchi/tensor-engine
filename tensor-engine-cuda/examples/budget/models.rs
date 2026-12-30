@@ -17,7 +17,7 @@ const TRACES: [(&str, [usize; 12]); 3] = [
 ];
 
 mod weights;
-pub use weights::run as run_weights;
+pub use weights::{Sweep, run as run_weights};
 
 struct Trace {
     gpu: Cuda,

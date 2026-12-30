@@ -160,11 +160,12 @@ impl<B> Default for DeviceCache<B> {
 }
 
 impl<B> DeviceCache<B> {
-    pub(super) fn slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pub(super) fn slots(&self) -> impl Iterator<Item = (usize, usize, u8)> + '_ {
         self.weights.iter().map(|(&slot, w)| {
             (
                 slot,
                 w.descriptor.byte_size(1).expect("validated shared input"),
+                w.recent,
             )
         })
     }
@@ -182,6 +183,7 @@ impl<B> DeviceCache<B> {
 }
 
 struct Weight<B> {
+    recent: u8,
     key: [u8; 16],
     descriptor: TensorDescriptor,
     buffer: Arc<B>,
@@ -203,6 +205,7 @@ pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     cache: DeviceCache<D::Buffer>,
+    pub(super) age: Option<u32>,
     pub(super) budget_limit: usize,
     profile: Option<Vec<OpProfile>>,
     costs: Option<Arc<super::CostModel>>,
@@ -222,6 +225,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             device,
             fusion: None,
             cache,
+            age: None,
             budget_limit: usize::MAX,
             profile: None,
             costs: None,
@@ -491,12 +495,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 .take(cache_keys.len())
                 .filter_map(|(index, id)| Some((id, index, weight_key(id)?)))
         };
+        // Carry history across a validated slot only. A successful pool
+        // callback counts once even when it executes multiple graphs.
+        let mut recent = std::collections::BTreeMap::new();
+        let age = self.age;
+        self.age = age.map(|_| 0);
         for (id, index, key) in weights() {
             if ir.is_required(id)
                 && let Some(old) = self.cache.weights.remove(&index)
                 && old.key == key
                 && old.descriptor == inputs[index].descriptor
             {
+                if let Some(shift) = age {
+                    recent.insert(index, old.recent.checked_shl(shift).unwrap_or(0));
+                }
                 placement.stats.matched_weight_bytes += plan.byte_len[id.index()];
                 placement.insert_kept(id, old.buffer);
             }
@@ -700,6 +712,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 self.cache.weights.insert(
                     index,
                     Weight {
+                        recent: if age.is_some() {
+                            recent.remove(&index).unwrap_or(0) | 1
+                        } else {
+                            0
+                        },
                         key,
                         descriptor: inputs[index].descriptor.clone(),
                         buffer,
