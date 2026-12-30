@@ -1,6 +1,7 @@
 #![doc = include_str!("../docs/cpu-execution.md")]
 
 mod bytes;
+mod exp;
 mod int8;
 pub mod ops;
 mod packed;
@@ -104,7 +105,6 @@ trait Float:
     + AddAssign
 {
     fn from_f64(value: f64) -> Self;
-    fn exp(self) -> Self;
     fn sqrt(self) -> Self;
     fn recip(self) -> Self;
     fn is_nan(self) -> bool;
@@ -129,9 +129,6 @@ macro_rules! impl_float {
         impl Float for $ty {
             fn from_f64(value: f64) -> Self {
                 value as $ty
-            }
-            fn exp(self) -> Self {
-                self.exp()
             }
             fn sqrt(self) -> Self {
                 self.sqrt()

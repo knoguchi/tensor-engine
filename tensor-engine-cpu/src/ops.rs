@@ -11,6 +11,7 @@ use tensor_engine_core::{
     DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
 };
 
+use crate::exp::Exp;
 use crate::{Float, Matrix, int8};
 
 /// Calls a function generic over the element type of a floating-point dtype.
@@ -206,9 +207,23 @@ macro_rules! unary {
 }
 
 unary! {
-    exp => exp;
     sqrt => sqrt;
     reciprocal => recip;
+}
+
+pub fn exp(input: &TensorBatch<'_>, output: &mut TensorBatchOutput<'_>) -> Result<(), TensorError> {
+    fn run<T: Exp>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &input.descriptor.shape);
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            T::exp_all(input.row(row), out);
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(input, output))
 }
 
 pub fn add(
@@ -361,7 +376,7 @@ pub fn softmax(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float>(
+    fn run<T: Exp>(
         input: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
@@ -369,25 +384,7 @@ pub fn softmax(
         let len = last_dim(&input.descriptor.shape);
         let input = Rows::<T>::new(input)?;
         for_each_row(output, |row, out| {
-            for (xs, ys) in input
-                .row(row)
-                .chunks_exact(len)
-                .zip(out.chunks_exact_mut(len))
-            {
-                // Subtracting the largest keeps `exp` from overflowing.
-                let largest = xs.iter().fold(xs[0], |a, &b| if b > a { b } else { a });
-                let mut sum = T::default();
-                for (y, &x) in ys.iter_mut().zip(xs) {
-                    let e = (x - largest).exp();
-                    sum += e;
-                    y.write(e);
-                }
-                for y in ys {
-                    // SAFETY: the loop above initialized every element.
-                    let e = unsafe { y.assume_init() };
-                    y.write(e / sum);
-                }
-            }
+            T::softmax_all(input.row(row), out, len);
             Ok(())
         })
     }
