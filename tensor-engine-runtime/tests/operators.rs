@@ -373,6 +373,25 @@ fn invalid_operands_are_rejected_when_the_graph_is_built() {
     );
 }
 
+/// One position of the last axis, as a channel of an image, or of another one.
+#[test]
+fn slices_of_one_position() {
+    let mut builder = GraphBuilder::new();
+    let x = builder.input(unknown(Float32), PerRow);
+    let channel = builder.slice(x, 2, 1, 1).unwrap();
+    let line = builder.slice(x, 1, 1, 1).unwrap();
+    let graph = builder.finish([channel, line]).unwrap();
+    let data = (0..24).map(|i| i as f32).collect();
+    let x = operand::<f32>(&[2, 2, 3], Data::F32(data), false);
+    let results = run(&graph, &[x], 2).unwrap();
+    let channels = vec![1.0, 4.0, 7.0, 10.0, 13.0, 16.0, 19.0, 22.0];
+    assert_eq!(results[0], Data::F32(channels));
+    let lines = vec![
+        3.0, 4.0, 5.0, 9.0, 10.0, 11.0, 15.0, 16.0, 17.0, 21.0, 22.0, 23.0,
+    ];
+    assert_eq!(results[1], Data::F32(lines));
+}
+
 /// Slices of the first axis are used in place when there is one row.
 #[test]
 fn slices_of_slices() {

@@ -30,6 +30,7 @@ With `is_constant`, it holds one tensor shared by all rows, such as a weight mat
 | `Float64` | `f64` | arithmetic |
 | `UInt32` | `u32` | positions, for `gather` and `top_k_indices` |
 | `Int8` | `i8` | matrices that a `Float32` tensor is multiplied by |
+| `UInt8` | `u8` | bytes such as the channels of an image, for `convert` |
 | `Q8_0` | `Q8Block` | block-quantized GGUF weights (experimental) |
 
 ## Example

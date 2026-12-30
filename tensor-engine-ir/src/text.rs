@@ -110,8 +110,8 @@ fn write_parameters(
         | Node::Softmax { .. }
         | Node::Cumulative { .. }
         | Node::Contains { .. }
-        | Node::Dequantize { .. }
-        | Node::ToUInt32 { .. } => Ok(()),
+        | Node::Dequantize { .. } => Ok(()),
+        Node::Convert { dtype, .. } => write!(f, " {dtype:?}"),
     }
 }
 
@@ -153,7 +153,7 @@ fn name(node: &Node) -> &'static str {
         Node::Transpose { .. } => "transpose",
         Node::Gather { .. } => "gather",
         Node::Dequantize { .. } => "dequantize",
-        Node::ToUInt32 { .. } => "to_uint32",
+        Node::Convert { .. } => "convert",
         Node::TopKValues { .. } => "top_k_values",
         Node::TopKIndices { .. } => "top_k_indices",
         Node::Contains { .. } => "contains",
@@ -597,8 +597,13 @@ impl<'a> Parser<'a> {
                 indices: self.value(depth)?,
                 axis: self.number()?,
             },
-            "to_uint32" => Node::ToUInt32 {
+            "convert" => Node::Convert {
                 input: self.value(depth)?,
+                dtype: self.dtype()?,
+            },
+            "to_uint32" => Node::Convert {
+                input: self.value(depth)?,
+                dtype: DType::UInt32,
             },
             "dequantize" => Node::Dequantize {
                 input: self.value(depth)?,
@@ -649,6 +654,7 @@ impl<'a> Parser<'a> {
             "UInt32" => Ok(DType::UInt32),
             "Q8_0" => Ok(DType::Q8_0),
             "Int8" => Ok(DType::Int8),
+            "UInt8" => Ok(DType::UInt8),
             other => Err(TensorError::new(
                 ErrorCode::UnsupportedDType,
                 format!("unknown dtype {other}"),

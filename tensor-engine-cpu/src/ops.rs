@@ -29,6 +29,7 @@ macro_rules! dispatch {
         match $dtype {
             DType::UInt32 => $function::<u32>($($argument),*),
             DType::Int8 => $function::<i8>($($argument),*),
+            DType::UInt8 => $function::<u8>($($argument),*),
             other => dispatch_float!(other, $function($($argument),*)),
         }
     };
@@ -568,6 +569,13 @@ pub fn slice(
         let input = Rows::<T>::new(input)?;
         for_each_row(output, |row, out| {
             let input = input.row(row);
+            if len == 1 {
+                // One channel of an image. A call for every element is slow.
+                for (y, &x) in out.iter_mut().zip(input[start..].iter().step_by(stride)) {
+                    y.write(x);
+                }
+                return Ok(());
+            }
             for (outer, block) in out.chunks_exact_mut(len).enumerate() {
                 copy(&input[(outer * stride + start) * inner..][..len], block);
             }
@@ -777,26 +785,93 @@ pub fn gather(
     }
 }
 
-/// Numbers as `UInt32`, without the fraction. NaN and negative numbers become 0,
-/// and too large ones the largest `UInt32`.
-pub fn to_uint32(
+/// A type that `convert` reads.
+trait Number: Element {
+    fn to_f32(self) -> f32;
+    fn to_f64(self) -> f64;
+    fn to_u32(self) -> u32;
+    fn to_i8(self) -> i8;
+    fn to_u8(self) -> u8;
+}
+
+macro_rules! impl_number {
+    // `as` drops the fraction, takes the closest number, and makes NaN 0.
+    (float $source:ty) => {
+        impl_number!($source, |x, Target| x as Target);
+    };
+    // Between integers, `as` drops bits.
+    (integer $source:ty) => {
+        impl_number!($source, |x, Target| {
+            i64::from(x).clamp(i64::from(Target::MIN), i64::from(Target::MAX)) as Target
+        });
+    };
+    ($source:ty, |$x:ident, $target:ident| $convert:expr) => {
+        impl Number for $source {
+            fn to_f32(self) -> f32 {
+                self as f32
+            }
+            fn to_f64(self) -> f64 {
+                self as f64
+            }
+            fn to_u32(self) -> u32 {
+                type $target = u32;
+                let $x = self;
+                $convert
+            }
+            fn to_i8(self) -> i8 {
+                type $target = i8;
+                let $x = self;
+                $convert
+            }
+            fn to_u8(self) -> u8 {
+                type $target = u8;
+                let $x = self;
+                $convert
+            }
+        }
+    };
+}
+
+impl_number!(float f32);
+impl_number!(float f64);
+impl_number!(integer u32);
+impl_number!(integer i8);
+impl_number!(integer u8);
+
+/// The elements as numbers of the type of the output. An integer type takes the
+/// closest number that it has to the one without the fraction, and 0 for NaN.
+pub fn convert(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float>(
+    fn write<S: Element, T: Element>(
         input: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
+        convert: impl Fn(S) -> T,
     ) -> Result<(), TensorError> {
-        assert_shape(output, &input.descriptor.shape);
-        let input = Rows::<T>::new(input)?;
+        let input = Rows::<S>::new(input)?;
         for_each_row(output, |row, out| {
             for (y, &x) in out.iter_mut().zip(input.row(row)) {
-                y.write(x.to_u32());
+                y.write(convert(x));
             }
             Ok(())
         })
     }
-    dispatch_float!(input.descriptor.dtype, run(input, output))
+    fn run<S: Number>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        match output.descriptor.dtype {
+            DType::Float32 => write(input, output, S::to_f32),
+            DType::Float64 => write(input, output, S::to_f64),
+            DType::UInt32 => write(input, output, S::to_u32),
+            DType::Int8 => write(input, output, S::to_i8),
+            DType::UInt8 => write(input, output, S::to_u8),
+            other => Err(unsupported(other)),
+        }
+    }
+    assert_shape(output, &input.descriptor.shape);
+    dispatch!(input.descriptor.dtype, run(input, output))
 }
 
 /// The elements of an 8-bit tensor as `Float32`, row-major.

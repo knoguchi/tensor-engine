@@ -19,6 +19,7 @@ A host that supports nullable columns must decide how to handle missing rows.
 | `Float64` | `f64` | 8 | Floating-point values |
 | `UInt32` | `u32` | 4 | Zero-based indices |
 | `Int8` | `i8` | 1 | Signed integers with no embedded scale |
+| `UInt8` | `u8` | 1 | Unsigned integers, such as the channels of an image |
 | `Q8_0` | `Q8Block` | 1 | 32 weights in 34 bytes |
 
 Each Q8_0 matrix has shape `[n, m]` with `n` a multiple of 32. Store the

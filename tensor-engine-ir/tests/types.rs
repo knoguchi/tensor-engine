@@ -1,0 +1,119 @@
+//! The element types that each operator accepts, as documented.
+
+use tensor_engine_ir::Graph;
+
+const TYPES: [&str; 6] = ["Float32", "Float64", "UInt32", "Int8", "UInt8", "Q8_0"];
+
+/// Expressions of `x`, which has the type of the column.
+const OPERATORS: &[(&str, &[&str])] = &[
+    (
+        "`slice`, `reshape`, `transpose`, `concat`",
+        &[
+            "(slice x 0 0 1)",
+            "(reshape x _)",
+            "(transpose x 1 0)",
+            "(concat x x 0)",
+        ],
+    ),
+    ("`gather`", &["(gather x i 0)"]),
+    (
+        "`convert`, from and to",
+        &[
+            "(convert x Float32)",
+            "(convert x Float64)",
+            "(convert x UInt32)",
+            "(convert x Int8)",
+            "(convert x UInt8)",
+            "(to_uint32 x)",
+        ],
+    ),
+    ("`dequantize`", &["(dequantize x)"]),
+    (
+        "Arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k`",
+        &[
+            "(add x x)",
+            "(mul x x)",
+            "(max x x)",
+            "(min x x)",
+            "(less x x)",
+            "(equal x x)",
+            "(keep x x)",
+            "(exp x)",
+            "(sqrt x)",
+            "(reciprocal x)",
+            "(abs x)",
+            "(reduce_sum x 0)",
+            "(reduce_max x 0)",
+            "(reduce_min x 0)",
+            "(reduce_prod x 0)",
+            "(cumulative_sum x)",
+            "(cumulative_max x)",
+            "(cumulative_min x)",
+            "(softmax x)",
+            "(top_k_values x 1)",
+            "(top_k_indices x 1)",
+        ],
+    ),
+    ("`matmul`, `Float32` on the left", &["(matmul f x)"]),
+    ("`matmul`, `Float64` on the left", &["(matmul d x)"]),
+    (
+        "`contains`, and the indices of `gather`",
+        &["(contains x x)", "(gather f x 0)"],
+    ),
+];
+
+fn accepts(expression: &str, dtype: &str) -> bool {
+    let graph = format!(
+        "(graph (per_row x {dtype}) (per_row f Float32) (per_row d Float64) (per_row i UInt32)
+            (output {expression}))"
+    );
+    graph.parse::<Graph>().is_ok()
+}
+
+/// Operators in one row of the table must agree, so that nobody has to remember
+/// exceptions.
+#[test]
+fn the_documented_types_are_accepted() {
+    let mut table = format!(
+        "| Operators | {} |\n",
+        TYPES.map(|t| format!("`{t}`")).join(" | ")
+    );
+    table += &format!("| --- |{}\n", " :---: |".repeat(TYPES.len()));
+    for (name, expressions) in OPERATORS {
+        let cells = TYPES.map(|dtype| {
+            let accepted = accepts(expressions[0], dtype);
+            for expression in *expressions {
+                assert_eq!(
+                    accepts(expression, dtype),
+                    accepted,
+                    "{expression} of {dtype}"
+                );
+            }
+            if accepted { "yes" } else { "" }
+        });
+        table += &format!("| {name} | {} |\n", cells.join(" | "));
+    }
+    let guide = include_str!("../docs/graph-language.md");
+    assert!(
+        guide.contains(&table),
+        "docs/graph-language.md needs this table:\n{table}"
+    );
+}
+
+#[test]
+fn conversions_have_one_form() {
+    let printed = |body: &str| {
+        let text = format!("(graph (per_row x Int8) (output {body}))");
+        text.parse::<Graph>().unwrap().to_string()
+    };
+    assert_eq!(printed("(convert x Float32)"), printed("(dequantize x)"));
+    assert_eq!(printed("(convert x UInt32)"), printed("(to_uint32 x)"));
+    let text = printed("(convert x UInt8)");
+    assert!(text.contains("convert"), "{text}");
+    assert_eq!(text.parse::<Graph>().unwrap().to_string(), text);
+}
+
+#[test]
+fn blocks_are_not_converted_one_by_one() {
+    assert!(!accepts("(convert f Q8_0)", "Float32"));
+}

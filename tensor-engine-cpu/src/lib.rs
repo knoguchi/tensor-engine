@@ -108,8 +108,6 @@ trait Float:
     fn sqrt(self) -> Self;
     fn recip(self) -> Self;
     fn abs(self) -> Self;
-    /// Without the fraction, and the closest one for other numbers. 0 for NaN.
-    fn to_u32(self) -> u32;
     /// If one is NaN, the other one.
     fn larger(self, other: Self) -> Self;
     fn smaller(self, other: Self) -> Self;
@@ -149,9 +147,6 @@ macro_rules! impl_float {
             }
             fn abs(self) -> Self {
                 self.abs()
-            }
-            fn to_u32(self) -> u32 {
-                self as u32
             }
             fn larger(self, other: Self) -> Self {
                 self.max(other)

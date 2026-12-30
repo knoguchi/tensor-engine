@@ -210,7 +210,7 @@ fn infer_unknown(
     match node {
         Node::Input { .. } | Node::Scalar { .. } => Some(Vec::new()),
         Node::MatMul { .. } => matmul(operands[0], operands[1]),
-        Node::Unary { .. } | Node::Dequantize { .. } | Node::ToUInt32 { .. } => Some(first()),
+        Node::Unary { .. } | Node::Dequantize { .. } | Node::Convert { .. } => Some(first()),
         Node::Contains { .. } => Some(operands[1].clone()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]),
         Node::ReduceSum { axis, .. } | Node::Reduce { axis, .. } => {

@@ -163,8 +163,8 @@ impl GraphBuilder {
         self.operator(Node::Dequantize { input })
     }
 
-    pub fn to_uint32(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
-        self.operator(Node::ToUInt32 { input })
+    pub fn convert(&mut self, input: ValueId, dtype: DType) -> Result<ValueId, TensorError> {
+        self.operator(Node::Convert { input, dtype })
     }
 
     pub fn top_k_values(&mut self, input: ValueId, k: usize) -> Result<ValueId, TensorError> {
@@ -227,6 +227,14 @@ impl GraphBuilder {
     }
 
     pub(crate) fn operator(&mut self, node: Node) -> Result<ValueId, TensorError> {
+        // One form of this conversion, which products recognize.
+        let node = match node {
+            Node::Convert {
+                input,
+                dtype: DType::Float32,
+            } if self.dtype(input)? == DType::Int8 => Node::Dequantize { input },
+            node => node,
+        };
         let operands = node
             .operands()
             .map(|id| self.get(id))

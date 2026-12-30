@@ -407,8 +407,37 @@ __device__ __forceinline__ float more_elementwise(unsigned int op, float x, floa
     }
 }
 
-// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, 6 converts
-// Int8 to Float32, and 13 Float32 to UInt32.
+/// The conversions between `Float32`, `UInt32`, `Int8` and `UInt8`, which have
+/// the numbers 0 to 3. The octal digits of `op` are the types of `a` and `out`.
+/// Integers saturate, and NaN becomes 0.
+__device__ __forceinline__ void convert(
+    unsigned int op, const void *a, size_t x, void *out, size_t z)
+{
+    const unsigned int from = op >> 3 & 7, to = op & 7;
+    if (from == 0) {
+        const float v = ((const float *)a)[x];
+        switch (to) {
+            case 0: ((float *)out)[z] = v; break;
+            case 1: ((unsigned int *)out)[z] = __float2uint_rz(v); break;
+            // The conversion to int saturates and makes NaN 0.
+            case 2: ((signed char *)out)[z] = (signed char)min(max(__float2int_rz(v), -128), 127); break;
+            default: ((unsigned char *)out)[z] = (unsigned char)min(max(__float2int_rz(v), 0), 255); break;
+        }
+        return;
+    }
+    const long long v = from == 1 ? (long long)((const unsigned int *)a)[x]
+        : from == 2 ? (long long)((const signed char *)a)[x]
+        : (long long)((const unsigned char *)a)[x];
+    switch (to) {
+        case 0: ((float *)out)[z] = from == 1 ? (float)(unsigned int)v : (float)(int)v; break;
+        case 1: ((unsigned int *)out)[z] = v < 0 ? 0 : (unsigned int)v; break;
+        case 2: ((signed char *)out)[z] = (signed char)(v > 127 ? 127 : v); break;
+        default: ((unsigned char *)out)[z] = (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v); break;
+    }
+}
+
+// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and 14
+// copies 8. Codes from 64 convert.
 extern "C" __global__ void strided_map(
     const float *a, const float *b, float *out, Strided s)
 {
@@ -423,11 +452,12 @@ extern "C" __global__ void strided_map(
         case 3: out[z] = sqrtf(a[x]); break;
         case 4: out[z] = 1.0f / a[x]; break;
         case 5: ((unsigned int *)out)[z] = ((const unsigned int *)a)[x]; break;
-        case 6: out[z] = (float)((const signed char *)a)[x]; break;
         case 12: out[z] = fabsf(a[x]); break;
-        // Saturates, and NaN becomes 0.
-        case 13: ((unsigned int *)out)[z] = __float2uint_rz(a[x]); break;
-        default: out[z] = more_elementwise(s.op, a[x], b[y]); break;
+        case 14: ((unsigned char *)out)[z] = ((const unsigned char *)a)[x]; break;
+        default:
+            if (s.op >= 64) convert(s.op, a, x, out, z);
+            else out[z] = more_elementwise(s.op, a[x], b[y]);
+            break;
     }
 }
 
@@ -1085,11 +1115,13 @@ struct Leaf {
     unsigned int steps[AXES];
     /// Along the axis that is added up.
     unsigned int reduce_step;
-    unsigned int is_int8, row_step;
+    /// 0 for elements of 32 bits, 1 for `Int8`, and 2 for `UInt8`.
+    unsigned int kind, row_step;
 };
 
 /// Every step writes the register with its own number. Codes 0 to 4 match
-/// elementwise_f32. 5 loads leaf `a`, and 6 is the constant.
+/// elementwise_f32. 5 loads leaf `a`, 6 is the constant, and 14 converts the bits
+/// of a `UInt32`.
 struct Step {
     unsigned char op, a, b, unused;
     float constant;
@@ -1128,7 +1160,11 @@ __device__ __forceinline__ size_t locate_leaves(
 
 __device__ __forceinline__ float load(const Leaf &leaf, long long at)
 {
-    return leaf.is_int8 ? (float)((const signed char *)leaf.data)[at] : ((const float *)leaf.data)[at];
+    switch (leaf.kind) {
+        case 1: return (float)((const signed char *)leaf.data)[at];
+        case 2: return (float)((const unsigned char *)leaf.data)[at];
+        default: return ((const float *)leaf.data)[at];
+    }
 }
 
 /// `j` is the position along the axis that is added up.
@@ -1147,6 +1183,7 @@ __device__ __forceinline__ float evaluate(const Expression &e, const long long *
             case 5: value = load(e.leaf[step.a], at[step.a] + (long long)j * e.leaf[step.a].reduce_step); break;
             case 6: value = step.constant; break;
             case 12: value = fabsf(r[step.a]); break;
+            case 14: value = (float)__float_as_uint(r[step.a]); break;
             default: value = more_elementwise(step.op, r[step.a], r[step.b]); break;
         }
         r[s] = value;
@@ -1194,7 +1231,7 @@ extern "C" __global__ void expression_map(Expression e)
     long long at[LEAVES];
     const size_t out = locate_leaves(e, i, at);
     // A copy keeps the bits of any type.
-    ((float *)e.out)[out] = e.steps == 1 && e.leaves == 1 && !e.leaf[0].is_int8
+    ((float *)e.out)[out] = e.steps == 1 && e.leaves == 1 && e.leaf[0].kind == 0
         ? ((const float *)e.leaf[0].data)[at[0]] : evaluate(e, at, 0);
 }
 

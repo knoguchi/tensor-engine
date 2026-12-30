@@ -186,10 +186,12 @@ pub enum Node {
     Dequantize {
         input: ValueId,
     },
-    /// Numbers as `UInt32`, without the fraction. NaN and negative numbers become
-    /// 0, and too large ones the largest `UInt32`.
-    ToUInt32 {
+    /// The elements as numbers of another type, any but `Q8_0`. An integer type
+    /// takes the closest number that it has to the one without the fraction,
+    /// and 0 for NaN. A floating type rounds to the nearest number.
+    Convert {
         input: ValueId,
+        dtype: DType,
     },
     /// The `k` largest elements along the last axis, largest first.
     TopKValues {
@@ -227,7 +229,7 @@ impl Node {
             | Node::Reshape { input, .. }
             | Node::Transpose { input, .. }
             | Node::Dequantize { input }
-            | Node::ToUInt32 { input }
+            | Node::Convert { input, .. }
             | Node::TopKValues { input, .. }
             | Node::TopKIndices { input, .. } => (Some(input), None),
         };

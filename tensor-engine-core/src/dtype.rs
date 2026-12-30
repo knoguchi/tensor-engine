@@ -16,6 +16,9 @@ pub enum DType {
     /// the operators that only move elements. `matmul` rounds the left
     /// operand to 8 bits too.
     Int8 = 5,
+    /// For example, the channels of images. For `convert` and the operators
+    /// that only move elements.
+    UInt8 = 6,
 }
 
 impl DType {
@@ -24,7 +27,7 @@ impl DType {
         match self {
             DType::Float32 | DType::UInt32 => 4,
             DType::Float64 => 8,
-            DType::Q8_0 | DType::Int8 => 1,
+            DType::Q8_0 | DType::Int8 | DType::UInt8 => 1,
         }
     }
 
@@ -34,7 +37,7 @@ impl DType {
         match self {
             DType::Float32 | DType::UInt32 => (1, 4),
             DType::Float64 => (1, 8),
-            DType::Int8 => (1, 1),
+            DType::Int8 | DType::UInt8 => (1, 1),
             DType::Q8_0 => (Q8Block::LEN, size_of::<Q8Block>()),
         }
     }
@@ -54,6 +57,7 @@ impl TryFrom<u32> for DType {
             3 => Ok(DType::UInt32),
             4 => Ok(DType::Q8_0),
             5 => Ok(DType::Int8),
+            6 => Ok(DType::UInt8),
             _ => Err(TensorError::new(
                 ErrorCode::UnsupportedDType,
                 format!("unknown dtype code {code}"),
@@ -68,6 +72,7 @@ mod sealed {
     impl Sealed for f64 {}
     impl Sealed for u32 {}
     impl Sealed for i8 {}
+    impl Sealed for u8 {}
     impl Sealed for super::Q8Block {}
 }
 
@@ -107,6 +112,10 @@ impl Element for i8 {
     const DTYPE: DType = DType::Int8;
 }
 
+impl Element for u8 {
+    const DTYPE: DType = DType::UInt8;
+}
+
 impl Element for Q8Block {
     const DTYPE: DType = DType::Q8_0;
     const LEN: usize = 32;
@@ -139,10 +148,11 @@ mod tests {
             DType::UInt32,
             DType::Q8_0,
             DType::Int8,
+            DType::UInt8,
         ] {
             assert_eq!(DType::try_from(dtype as u32), Ok(dtype));
         }
-        for code in [0, 6, u32::MAX] {
+        for code in [0, 7, u32::MAX] {
             let error = DType::try_from(code).unwrap_err();
             assert_eq!(error.code(), ErrorCode::UnsupportedDType);
         }
