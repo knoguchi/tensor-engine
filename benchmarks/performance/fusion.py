@@ -28,10 +28,14 @@ def extract(folder):
         writer.writerow(["graph", "shape", "rows", "fused", "output_bytes", "kernels"])
         for row in csv.DictReader(line for line in log if line.startswith(("graph,", "sum,", "map,", "silu,", "sigmoid,"))):
             names = []
+            downloaded = 0
             for _, name, size in events:
                 if name is None:
-                    assert size == int(row["output_bytes"])
-                    writer.writerow([*key(row), size, " ".join(names)])
+                    downloaded += size
+                    assert downloaded <= int(row["output_bytes"])
+                    if downloaded < int(row["output_bytes"]):
+                        continue
+                    writer.writerow([*key(row), downloaded, " ".join(names)])
                     break
                 names.append(name)
             else:
