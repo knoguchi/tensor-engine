@@ -154,6 +154,10 @@ impl<'a, B> Placement<'a, B> {
         }
     }
 
+    pub fn remaining(&self) -> usize {
+        self.budget - self.used
+    }
+
     pub fn account_workspace(&mut self, workspace: usize) {
         debug_assert!(workspace <= self.budget - self.used);
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.used + workspace);

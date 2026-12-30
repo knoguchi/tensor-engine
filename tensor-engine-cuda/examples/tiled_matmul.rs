@@ -1,0 +1,79 @@
+//! Paired oversized products. Time host-output calls separately from profiling.
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), tensor_engine_core::TensorError> {
+    use std::time::Instant;
+    use tensor_engine_core::{
+        BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    };
+    use tensor_engine_runtime::DeviceSession;
+    let mut gpu = tensor_engine_cuda::Device::new()?;
+    let graph: tensor_engine_ir::Graph =
+        "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))".parse()?;
+    println!("m,k,n,budget,tiled,trial,ns,peak,h2d,d2h,error");
+    for (k, n) in [(1024usize, 1024usize), (2048, 1024)] {
+        let types = [vec![k], vec![k, n]].map(|s| TensorDescriptor::new(DType::Float32, s));
+        let resolved = graph.resolve(&types)?;
+        for m in [64, 512, 2048] {
+            let values = [m * k, k * n].map(|len| {
+                (0..len)
+                    .map(|i| ((i.wrapping_mul(397) % 23) as f32 - 11.) / 512.)
+                    .collect::<Vec<_>>()
+            });
+            let inputs = std::array::from_fn::<_, 2, _>(|i| TensorBatch {
+                descriptor: types[i].clone(),
+                rows: m,
+                is_constant: i == 1,
+                data: BufferView::from_slice(&values[i]),
+            });
+            let mut session = DeviceSession::new(&mut gpu);
+            let mut reference = vec![0f32; m * n];
+            let mut result = reference.clone();
+            let full = 4 * (m * k + k * n + m * n);
+            for budget in [2 * k * n, 4 * k * n + 4 * (m / 2) * (k + n), full] {
+                let mut metrics = [(0, 0, 0); 2];
+                for trial in 0..11 {
+                    for mode in [trial % 2, 1 - trial % 2] {
+                        session.set_matmul_tiling(mode == 1);
+                        session.set_profiling(trial == 0);
+                        result.fill(f32::NAN);
+                        let mut out = [TensorBatchOutput {
+                            descriptor: resolved.output_descriptors()[0].clone(),
+                            rows: m,
+                            data: MutableBufferView::from_slice(&mut result),
+                        }];
+                        let start = Instant::now();
+                        session.execute(&resolved, &inputs, &[], &mut out, budget)?;
+                        let ns = start.elapsed().as_nanos();
+                        let peak = session.resources().peak_bytes;
+                        assert!(peak <= budget);
+                        if trial == 0 {
+                            if mode == 0 && budget < full {
+                                reference.copy_from_slice(&result);
+                            }
+                            let op = &session.profile()[0];
+                            assert_eq!(op.on_device, mode == 1 || budget == full);
+                            // Full GPU products export after the per-op profile ends.
+                            let export = if budget == full { 4 * m * n } else { 0 };
+                            metrics[mode] = (peak, op.uploaded, op.downloaded + export);
+                        }
+                        let mut error = 0f32;
+                        for (&a, &b) in result.iter().zip(&reference) {
+                            assert!((a - b).abs() <= 1e-5 * b.abs().max(1.));
+                            error = error.max((a - b).abs());
+                        }
+                        if trial >= 2 {
+                            let (expected, up, down) = metrics[mode];
+                            assert_eq!(peak, expected);
+                            println!(
+                                "{m},{k},{n},{budget},{mode},{trial},{ns},{peak},{up},{down},{error}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn main() {}
