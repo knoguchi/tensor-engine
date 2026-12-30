@@ -54,9 +54,14 @@ impl Gpu {
         cache_keys: &[Option<[u8; 16]>],
         outputs: &mut [TensorBatchOutput<'_>],
     ) -> Result<(), TensorError> {
-        self.with_session(model, graph, inputs, cache_keys, |session, budget| {
-            session.execute(graph, inputs, cache_keys, outputs, budget)
-        })
+        self.with_session(
+            model,
+            graph,
+            inputs,
+            cache_keys,
+            Vec::new(),
+            |session, budget| session.execute(graph, inputs, cache_keys, outputs, budget),
+        )
     }
 
     /// Runs a graph for one row. A buffer replaces the data of its input. The
@@ -69,9 +74,14 @@ impl Gpu {
         buffers: &[Option<Arc<GraphBuffer>>],
         cache_keys: &[Option<[u8; 16]>],
     ) -> Result<Vec<Arc<GraphBuffer>>, TensorError> {
-        self.with_session(model, graph, inputs, cache_keys, |session, budget| {
-            session.execute_resident(graph, inputs, buffers, cache_keys, budget)
-        })
+        self.with_session(
+            model,
+            graph,
+            inputs,
+            cache_keys,
+            Vec::new(),
+            |session, budget| session.execute_resident(graph, inputs, buffers, cache_keys, budget),
+        )
     }
 
     pub fn upload(&mut self, data: BufferView<'_>) -> Result<Arc<GraphBuffer>, TensorError> {
@@ -89,6 +99,7 @@ impl Gpu {
         graph: &ResolvedGraph<'_>,
         inputs: &[TensorBatch<'_>],
         cache_keys: &[Option<[u8; 16]>],
+        destinations: Vec<(tensor_engine_ir::ValueId, GraphBuffer)>,
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
         self.clock += 1;
@@ -114,10 +125,15 @@ impl Gpu {
             };
             self.models.remove(&oldest);
         };
-        let mut session = DeviceSession::with_cache(self.products.device_mut(), cache);
-        session.set_fusion(Expressions::new(&cones));
-        let result = run(&mut session, budget);
-        let cache = session.into_cache();
+        let (result, cache) =
+            self.products
+                .device_mut()
+                .with_graph_outputs(destinations, |device| {
+                    let mut session = DeviceSession::with_cache(device, cache);
+                    session.set_fusion(Expressions::new(&cones));
+                    let result = run(&mut session, budget);
+                    (result, session.into_cache())
+                });
         let last_use = self.clock;
         self.models.insert(
             model,
@@ -154,6 +170,9 @@ impl Gpu {
         let rows = inputs.first().map_or(0, |(batch, _)| batch.rows);
         let mut batches: Vec<_> = inputs.iter().map(|(batch, _)| batch.clone()).collect();
         let part = self.batch_rows(graph, &batches, rows)?;
+        // SAFETY: the caller owns the stream through this call. One wait
+        // covers all chunks, including writes to caller-owned destinations.
+        unsafe { self.products.device_mut().wait_for_caller(cu_stream as _)? };
         for begin in (0..rows).step_by(part) {
             let count = part.min(rows - begin);
             let device: &mut Device = self.products.device_mut();
@@ -167,18 +186,46 @@ impl Gpu {
                 let row = batch.descriptor.byte_size(1)?;
                 let address = address + (begin * row) as u64;
                 // SAFETY: guaranteed by the caller.
-                let buffer = unsafe { device.copy_from(address, count * row, cu_stream as _)? };
+                let buffer = unsafe {
+                    match device.borrow_graph_buffer(address, count * row) {
+                        Some(buffer) => buffer,
+                        None => device.copy_from(address, count * row, cu_stream as _)?,
+                    }
+                };
                 buffers.push(Some(Arc::new(buffer)));
             }
-            let results =
-                self.with_session(model, graph, &batches, cache_keys, |session, budget| {
+            let mut destinations = Vec::new();
+            for (&id, &(address, bytes)) in graph.graph().outputs().iter().zip(outputs) {
+                let row = bytes / rows;
+                // SAFETY: output regions are disjoint. Only shared model
+                // inputs can enter the cache. DeviceSession drains all work
+                // before returning, including on submission errors.
+                if let Some(buffer) = unsafe {
+                    device.borrow_graph_buffer(address + (begin * row) as u64, count * row)
+                } {
+                    destinations.push((id, buffer));
+                }
+            }
+            let results = self.with_session(
+                model,
+                graph,
+                &batches,
+                cache_keys,
+                destinations,
+                |session, budget| {
                     session.execute_batch_resident(
                         graph, &batches, &buffers, cache_keys, count, budget,
                     )
-                })?;
+                },
+            )?;
             let device: &mut Device = self.products.device_mut();
             for (result, &(address, bytes)) in results.iter().zip(outputs) {
                 let row = bytes / rows;
+                // DeviceSession has synchronized the graph stream. Views,
+                // pass-throughs and duplicate outputs may still need a copy.
+                if result.is_at(address + (begin * row) as u64, count * row) {
+                    continue;
+                }
                 // SAFETY: guaranteed by the caller.
                 unsafe {
                     device.copy_to(

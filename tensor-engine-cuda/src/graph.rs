@@ -3,24 +3,40 @@ use crate::strided::Call;
 use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
+use tensor_engine_ir::ValueId;
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
-    words: CudaSlice<f32>,
+    words: ManuallyDrop<CudaSlice<f32>>,
+    borrowed: bool,
     bytes: usize,
 }
 
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
         crate::prepare_to_free(self.words.stream());
+        // SAFETY: taken exactly once, only in Drop. leak releases cudarc's
+        // stream and events without freeing the caller's allocation.
+        let words = unsafe { ManuallyDrop::take(&mut self.words) };
+        if self.borrowed {
+            words.leak();
+        }
     }
 }
 
 impl GraphBuffer {
+    /// Whether this result was written to the requested device address.
+    pub fn is_at(&self, address: sys::CUdeviceptr, bytes: usize) -> bool {
+        self.borrowed
+            && self.bytes == bytes
+            && self.values().device_ptr(self.words.stream()).0 == address
+    }
+
     /// Read an allocation for a custom kernel on the graph stream.
     pub fn values(&self) -> &CudaSlice<f32> {
         &self.words
@@ -30,7 +46,8 @@ impl GraphBuffer {
     pub fn from_values(values: CudaSlice<f32>) -> Self {
         let bytes = values.len() * 4;
         Self {
-            words: values,
+            words: ManuallyDrop::new(values),
+            borrowed: false,
             bytes,
         }
     }
@@ -41,7 +58,11 @@ impl GraphBuffer {
         // anything reads it. A failed launch discards the allocation.
         let words = unsafe { stream.alloc::<f32>(bytes.div_ceil(4).max(1)) }
             .map_err(|e| driver_error("allocate graph output", &e))?;
-        Ok(Self { words, bytes })
+        Ok(Self {
+            words: ManuallyDrop::new(words),
+            borrowed: false,
+            bytes,
+        })
     }
 
     /// Whether kernels of `device` can use this buffer.
@@ -90,6 +111,80 @@ impl GraphBuffer {
 }
 
 impl Device {
+    /// Order the graph's reads and writes after the caller's stream.
+    ///
+    /// # Safety
+    /// The stream belongs to this device's primary context.
+    pub unsafe fn wait_for_caller(&self, stream: sys::CUstream) -> Result<(), TensorError> {
+        let context = self.stream.context();
+        context
+            .bind_to_thread()
+            .map_err(|e| driver_error("bind graph context", &e))?;
+        if stream != self.stream.cu_stream() {
+            // SAFETY: the caller owns the stream through this call.
+            let caller = unsafe { context.wrap_borrowed_stream(stream) };
+            self.stream
+                .join(&caller)
+                .map_err(|e| driver_error("wait for caller", &e))?;
+        }
+        Ok(())
+    }
+
+    /// Borrow whole, aligned words. Partial words need padded private storage.
+    ///
+    /// # Safety
+    /// The device region must be accessible from the graph stream until
+    /// the buffer and all work using it are finished. Inputs are initialized,
+    /// outputs are exclusive and must be written before being read.
+    pub unsafe fn borrow_graph_buffer(
+        &self,
+        address: sys::CUdeviceptr,
+        bytes: usize,
+    ) -> Option<GraphBuffer> {
+        if bytes == 0 || !bytes.is_multiple_of(4) || !address.is_multiple_of(4) {
+            return None;
+        }
+        // SAFETY: the region covers exactly this many words. GraphBuffer
+        // relinquishes the pointer on all exits, including unwinding.
+        let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
+        Some(GraphBuffer {
+            words: ManuallyDrop::new(words),
+            borrowed: true,
+            bytes,
+        })
+    }
+
+    /// Route materialized results into caller buffers for one graph only.
+    /// Unused destinations (views or duplicate outputs) must also be
+    /// detached on errors and unwinding.
+    pub fn with_graph_outputs<R>(
+        &mut self,
+        outputs: Vec<(ValueId, GraphBuffer)>,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct Reset<'a>(&'a mut Device);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.graph_outputs.clear();
+            }
+        }
+        self.graph_outputs = outputs;
+        let guard = Reset(self);
+        run(guard.0)
+    }
+
+    pub(super) fn graph_output(&mut self, op: &DeviceOp<'_>) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(op.rows)?;
+        if let Some(i) = self
+            .graph_outputs
+            .iter()
+            .position(|(id, b)| *id == op.id && b.bytes == bytes && b.is_on(self))
+        {
+            return Ok(self.graph_outputs.swap_remove(i).1);
+        }
+        GraphBuffer::uninit(&self.stream, bytes)
+    }
+
     /// Copies `bytes` bytes of device memory of the caller, after the work
     /// queued on `stream` so far.
     ///
@@ -113,7 +208,7 @@ impl Device {
             .join(&stream)
             .map_err(|e| driver_error("wait for the caller", &e))?;
         if bytes != 0 {
-            let (target, _guard) = DevicePtr::device_ptr(&buffer.words, &self.stream);
+            let (target, _guard) = DevicePtr::device_ptr(buffer.values(), &self.stream);
             // SAFETY: the allocation has at least `bytes` bytes, and the rest
             // is guaranteed by the caller.
             unsafe {
@@ -153,7 +248,7 @@ impl Device {
             .bind_to_thread()
             .map_err(|e| driver_error("use the device", &e))?;
         if buffer.bytes != 0 {
-            let (source, _guard) = DevicePtr::device_ptr(&buffer.words, &self.stream);
+            let (source, _guard) = DevicePtr::device_ptr(buffer.values(), &self.stream);
             // SAFETY: a producer initialized all of these bytes, and the rest
             // is guaranteed by the caller.
             unsafe {
@@ -304,13 +399,9 @@ impl tensor_engine_runtime::Device for Device {
             return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
         }
         let count = (op.output.byte_size(op.rows)? / 4) as u32;
-        // SAFETY: bind established complete, nonempty output dimensions.
-        // Every branch overwrites all elements (SGEMM uses beta=0) before
-        // the next stream consumer. A failed launch discards the allocation.
-        let mut out = unsafe { self.stream.alloc::<f32>(count as usize) }
-            .map_err(|e| driver_error("allocate graph output", &e))?;
-        self.dense_into(kernel, inputs, count, &mut out)?;
-        Ok(GraphBuffer::from_values(out))
+        let mut out = self.graph_output(op)?;
+        self.dense_into(kernel, inputs, count, out.values_mut())?;
+        Ok(out)
     }
 }
 
@@ -394,10 +485,10 @@ impl Device {
                 ));
             }
         }
-        let mut out = self
-            .stream
-            .alloc_zeros::<f32>(op.output.byte_size(1)? / 4)
-            .map_err(|e| driver_error("allocate selected product", &e))?;
+        let mut out = self.graph_output(op)?;
+        self.stream
+            .memset_zeros(out.values_mut())
+            .map_err(|e| driver_error("zero selected product", &e))?;
         self.check_status = true;
         let cfg = LaunchConfig {
             grid_dim: (dims.n.div_ceil(32), dims.pairs, 1),
@@ -406,10 +497,10 @@ impl Device {
         };
         let mut launch = self.stream.launch_builder(&self.selected_f32);
         launch
-            .arg(&inputs[0].words)
-            .arg(&inputs[1].words)
-            .arg(&inputs[2].words)
-            .arg(&mut out)
+            .arg(inputs[0].values())
+            .arg(inputs[1].values())
+            .arg(inputs[2].values())
+            .arg(out.values_mut())
             .arg(&mut self.status)
             .arg(&dims.matrices)
             .arg(&dims.choices)
@@ -419,7 +510,7 @@ impl Device {
         // SAFETY: shapes and allocation lengths were checked above. The kernel
         // checks every UInt32 index before addressing the matrix bank.
         unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch selected product", &e))?;
-        Ok(GraphBuffer::from_values(out))
+        Ok(out)
     }
 }
 
@@ -543,8 +634,8 @@ impl Device {
                 let b = inputs.get(1).copied().unwrap_or(inputs[0]);
                 let mut launch = self.kernel_stream().launch_builder(&self.elementwise);
                 launch
-                    .arg(&inputs[0].words)
-                    .arg(&b.words)
+                    .arg(inputs[0].values())
+                    .arg(b.values())
                     .arg(out)
                     .arg(&count)
                     .arg(&code)

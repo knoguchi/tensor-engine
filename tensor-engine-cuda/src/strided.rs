@@ -567,7 +567,7 @@ impl Device {
                 ));
             }
         }
-        let mut out = GraphBuffer::uninit(&self.stream, op.output.byte_size(op.rows)?)?;
+        let mut out = self.graph_output(op)?;
         self.strided_into(call, op, inputs, &mut out)?;
         Ok(out)
     }
