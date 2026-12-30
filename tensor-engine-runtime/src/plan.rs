@@ -1,5 +1,5 @@
 use super::internal;
-use tensor_engine_core::{DType, TensorBatch, TensorError};
+use tensor_engine_core::{DType, TensorBatch, TensorDescriptor, TensorError};
 use tensor_engine_ir::{Cardinality, Extent, Node, ResolvedGraph, ValueId};
 
 /// Logical storage for a backend that records the original graph in order.
@@ -61,10 +61,28 @@ pub(super) struct Plan<'g> {
     pub(super) skip: Vec<bool>,
     /// Results of `dequantize` that only products read, see `converted`.
     converts: Vec<bool>,
+    /// For a converted matrix whose elements are those of a `gather`, see `selection`.
+    chosen: Vec<Option<Chosen>>,
     /// The output that a value is computed into, if nothing else reads it.
     pub(super) direct_output: Vec<Option<usize>>,
     /// Position of the last operator that reads a stored value.
     pub(super) last_use: Vec<usize>,
+}
+
+/// The indices of a `gather`, with the leading dimensions of the right operand.
+struct Chosen {
+    gather: ValueId,
+    indices: TensorDescriptor,
+}
+
+/// The matrices of a right operand that is used in place.
+#[derive(Clone, Copy)]
+pub(super) struct Selection<'a> {
+    pub matrices: ValueId,
+    pub indices: ValueId,
+    /// If the product converts the `Int8` matrices. A `reshape` can give the
+    /// indices other dimensions, but not another order.
+    pub converted: Option<&'a TensorDescriptor>,
 }
 
 impl<'g> Plan<'g> {
@@ -91,6 +109,7 @@ impl<'g> Plan<'g> {
             start: Vec::new(),
             skip: Vec::new(),
             converts: Vec::new(),
+            chosen: Vec::new(),
             direct_output: Vec::new(),
             last_use: Vec::new(),
         };
@@ -136,10 +155,11 @@ impl<'g> Plan<'g> {
             plan.start.push(start);
         }
 
-        if let Execution::Runtime(_, converts) = execution {
+        if let Execution::Runtime(inputs, converts) = execution {
             plan.select_products();
             if converts {
                 plan.convert_products();
+                plan.select_converted_products(inputs);
             }
         }
 
@@ -234,6 +254,65 @@ impl<'g> Plan<'g> {
         self.converts = converts;
     }
 
+    /// The matrices that `convert_products` found can also be selected in place.
+    /// Do that for a `gather` that nothing else reads.
+    fn select_converted_products(&mut self, inputs: &[TensorBatch<'_>]) {
+        let ir = self.graph.graph();
+        let is_constant = |id: ValueId| match *ir.node(self.storage[id.index()]) {
+            Node::Input { index } => inputs[index].is_constant,
+            _ => ir.cardinality(id) == Cardinality::Shared,
+        };
+        let shape = |id: ValueId| self.graph.descriptor(id).map(|ty| &ty.shape[..]);
+        // The `gather` with the same matrices in the same order.
+        let mut source: Vec<Option<ValueId>> = vec![None; self.skip.len()];
+        for (id, node) in ir.nodes() {
+            source[id.index()] = match *node {
+                Node::Gather { input, axis: 0, .. }
+                    if self.rank(input) == 3 && is_constant(input) =>
+                {
+                    Some(id)
+                }
+                Node::Reshape { input, .. } => source[input.index()].filter(|_| {
+                    let sizes = shape(id).zip(shape(input));
+                    sizes.is_some_and(|(to, from)| {
+                        to.len() >= 2 && to[to.len() - 2..] == from[from.len() - 2..]
+                    })
+                }),
+                Node::Dequantize { input } if self.converts[id.index()] => source[input.index()],
+                _ => None,
+            };
+        }
+        let mut selects = vec![true; self.skip.len()];
+        for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
+            for operand in node.operands() {
+                let Some(gather) = source[operand.index()] else {
+                    continue;
+                };
+                // Products are the only readers of a converted matrix.
+                if !self.converts[operand.index()] && source[id.index()] != Some(gather) {
+                    selects[gather.index()] = false;
+                }
+            }
+            if let Some(gather) = source[id.index()]
+                && ir.outputs().contains(&id)
+            {
+                selects[gather.index()] = false;
+            }
+        }
+        self.chosen.resize_with(self.skip.len(), || None);
+        for (id, _) in ir.nodes().filter(|&(id, _)| self.converts[id.index()]) {
+            if let Some(gather) = source[id.index()].filter(|gather| selects[gather.index()])
+                && let Some(shape) = shape(id)
+            {
+                self.skip[gather.index()] = true;
+                self.chosen[id.index()] = Some(Chosen {
+                    gather,
+                    indices: TensorDescriptor::new(DType::UInt32, &shape[..shape.len() - 2]),
+                });
+            }
+        }
+    }
+
     /// The `Int8` matrix of a right operand that the product converts.
     pub(super) fn converted(&self, rhs: ValueId) -> Option<ValueId> {
         match *self.graph.graph().node(rhs) {
@@ -262,11 +341,28 @@ impl<'g> Plan<'g> {
     }
 
     /// The matrices and indices of a right operand that is used in place.
-    pub(super) fn selection(&self, rhs: ValueId) -> Option<(ValueId, ValueId)> {
-        match *self.graph.graph().node(rhs) {
-            Node::Gather { input, indices, .. } if self.skip[rhs.index()] => Some((input, indices)),
+    pub(super) fn selection(&self, rhs: ValueId) -> Option<Selection<'_>> {
+        let chosen = self.chosen.get(rhs.index()).and_then(Option::as_ref);
+        let gather = chosen.map_or(rhs, |chosen| chosen.gather);
+        match *self.graph.graph().node(gather) {
+            Node::Gather { input, indices, .. } if self.skip[gather.index()] => Some(Selection {
+                matrices: input,
+                indices,
+                converted: chosen.map(|chosen| &chosen.indices),
+            }),
             _ => None,
         }
+    }
+
+    /// Whether the readers of a value compute it, so that it has no storage.
+    pub(super) fn is_in_place(&self, id: ValueId) -> bool {
+        self.selection(id).is_some()
+            || self.converted(id).is_some()
+            || self
+                .chosen
+                .iter()
+                .flatten()
+                .any(|chosen| chosen.gather == self.storage[id.index()])
     }
 
     // Recompute liveness backwards from all exported storage owners.
@@ -334,9 +430,9 @@ impl<'g> Plan<'g> {
         }
         for operand in node.operands() {
             match self.selection(operand) {
-                Some((matrices, indices)) => {
-                    add(matrices);
-                    add(indices);
+                Some(selection) => {
+                    add(selection.matrices);
+                    add(selection.indices);
                 }
                 None => add(self.converted(operand).unwrap_or(operand)),
             }

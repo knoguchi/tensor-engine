@@ -127,6 +127,41 @@ fn products_of_converted_matrices_are_not_rounded() {
         &[rows[2].clone(), rows[1].clone()].concat(),
     );
 
+    // The same matrices with other leading dimensions, for a matrix and a vector.
+    for reshape in [
+        "(reshape (gather w chosen 0) _ 2 3)",
+        "(reshape (gather w chosen 0) 1 _ 2 3)",
+    ] {
+        let body = format!(
+            "(per_row x Float32) (per_row chosen UInt32)
+             (output (matmul x (dequantize {reshape})))"
+        );
+        let inputs = [batch(&[2, 1, 2], &x), batch(&[1, 2], &[1u32, 0])];
+        close(
+            &run(&body, &inputs),
+            &[rows[2].clone(), rows[1].clone()].concat(),
+        );
+    }
+    let vector = "(per_row x Float32) (per_row chosen UInt32)
+                  (output (matmul x (dequantize (reshape (gather w chosen 0) 2 3))))";
+    let inputs = [batch(&[2], &x[..2]), batch(&[1], &[1u32])];
+    close(&run(vector, &inputs), &rows[2]);
+    // Other matrices than the selected ones.
+    let merged = "(per_row x Float32) (per_row chosen UInt32)
+                  (output (matmul x (dequantize (reshape (gather w chosen 0) 4 3))))";
+    let inputs = [batch(&[4], &x), batch(&[2], &[1u32, 0])];
+    let sum: Vec<f32> = (rows[2].iter().zip(&rows[1])).map(|(a, b)| a + b).collect();
+    close(&run(merged, &inputs), &sum);
+    // Something else also reads the selected matrices.
+    let read = "(per_row x Float32) (per_row chosen UInt32)
+                (let* ((g (gather w chosen 0)))
+                (output (add (matmul x (dequantize g))
+                    (reduce_sum (mul (dequantize (reshape g 2 2 3)) 0) 1))))";
+    let inputs = [batch(&[2, 1, 2], &x), batch(&[2], &[1u32, 0])];
+    let result = run(read, &inputs);
+    close(&result[..3], &rows[2]);
+    close(&result[result.len() - 3..], &rows[1]);
+
     // Something else also reads the converted matrix.
     let twice = "(per_row x Float32)
                  (let* ((d (dequantize w))) (output (matmul x (add d d))))";

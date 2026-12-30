@@ -20,7 +20,9 @@ pub struct Operand<'a> {
     pub is_constant: bool,
     /// The operand is `(dequantize x)`, and this is the `Int8` tensor `x`. The
     /// product is the one with the `Float32` elements, so it must not round the
-    /// left operand. Only for [Device::converts_matrices].
+    /// left operand. Only for [Device::converts_matrices]. `x` can also be the
+    /// matrix bank of a selected product. The indices then have any leading
+    /// dimensions that broadcast with those of the left operand.
     pub is_converted: bool,
 }
 
@@ -890,7 +892,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let (mut uploaded, mut downloaded) = (0, 0);
             let reads = plan.reads(id, node);
             let fused = plan.fused.get(id.index()).and_then(Option::as_ref);
-            let selection = selection_of(plan, node).filter(|_| fused.is_none());
+            let (selection, converted) =
+                selection_of(plan, node).filter(|_| fused.is_none()).unzip();
             // Preserve repeated operands and aliases in kernel order. Placement
             // separately charges each distinct backing allocation once.
             let bindings = || {
@@ -904,7 +907,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         ),
                     )
             };
-            let operands = operands_of(graph, plan, inputs, bindings());
+            let operands = operands_of(graph, plan, inputs, bindings(), converted.flatten());
             let op = operation(graph, id, &operands, rows)?;
             let victims = if cpu
                 || budget == 0
@@ -1080,10 +1083,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
 }
 
 /// The left operand, the matrices and the indices of a product with selected
-/// matrices.
-fn selection_of(plan: &Plan<'_>, node: &Node) -> Option<[ValueId; 3]> {
+/// matrices, and how the matrices are used.
+fn selection_of<'a>(
+    plan: &'a Plan<'_>,
+    node: &Node,
+) -> Option<([ValueId; 3], Option<&'a TensorDescriptor>)> {
     match *node {
-        Node::MatMul { lhs, rhs } => plan.selection(rhs).map(|(w, i)| [lhs, w, i]),
+        Node::MatMul { lhs, rhs } => plan
+            .selection(rhs)
+            .map(|s| ([lhs, s.matrices, s.indices], s.converted)),
         _ => None,
     }
 }
@@ -1093,9 +1101,10 @@ fn operands_of<'a>(
     plan: &Plan<'_>,
     inputs: &[TensorBatch<'_>],
     values: impl Iterator<Item = ValueId>,
+    converted_indices: Option<&'a TensorDescriptor>,
 ) -> Vec<Operand<'a>> {
     let ir = graph.graph();
-    values
+    let mut operands: Vec<_> = values
         .map(|value| {
             let converted = plan.converted(value);
             let input = converted.unwrap_or(value);
@@ -1111,7 +1120,12 @@ fn operands_of<'a>(
                 is_converted: converted.is_some(),
             }
         })
-        .collect()
+        .collect();
+    if let (Some(indices), [_, matrices, chosen]) = (converted_indices, &mut operands[..]) {
+        matrices.is_converted = true;
+        chosen.descriptor = indices;
+    }
+    operands
 }
 
 fn operation<'a>(
@@ -1149,7 +1163,7 @@ pub fn rows_per_batch<D: Device>(
     for (id, node) in ir.nodes() {
         // Slices have a place of their own if there are several rows.
         let size = match ir.is_required(id) {
-            true if one.converted(id).is_some() => 0,
+            true if one.is_in_place(id) => 0,
             true => one.byte_len[id.index()],
             false => 0,
         };
@@ -1182,10 +1196,10 @@ fn supports<D: Device>(
         if !ir.is_required(id) || plan.skip[id.index()] {
             continue;
         }
-        let selection = selection_of(&plan, node);
+        let (selection, converted) = selection_of(&plan, node).unzip();
         let values = (selection.into_iter().flatten())
             .chain(node.operands().filter(|_| selection.is_none()));
-        let operands = operands_of(graph, &plan, inputs, values);
+        let operands = operands_of(graph, &plan, inputs, values, converted.flatten());
         let op = operation(graph, id, &operands, rows)?;
         let workspace = match selection {
             Some(_) => device.selected_workspace(&op),

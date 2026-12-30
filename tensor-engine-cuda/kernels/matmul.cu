@@ -414,16 +414,42 @@ extern "C" __global__ void strided_map(
     }
 }
 
+/// The matrices of a product. Without `chosen`, they are at the positions that
+/// `Strided` gives. Otherwise those are positions in `chosen`, which has the
+/// number of each matrix.
+struct Bank {
+    const unsigned int *chosen;
+    unsigned int *invalid;
+    unsigned long long start;
+    unsigned int matrices;
+};
+
+/// Turns the position of an index into that of the matrix. False if there is no
+/// such matrix.
+__device__ __forceinline__ bool find_matrix(
+    const Bank &bank, size_t &y, unsigned int k, unsigned int m)
+{
+    if (!bank.chosen) return true;
+    const unsigned int matrix = bank.chosen[y];
+    if (matrix >= bank.matrices) {
+        atomicExch(bank.invalid, 1u);
+        return false;
+    }
+    y = bank.start + (size_t)matrix * k * m;
+    return true;
+}
+
 /// Products of the matrices that `s` visits, `[rows, k] x [k, m]` each.
 template <typename T>
 __device__ __forceinline__ void multiply_strided(
-    const float *a, const T *b, float *out, const Strided &s,
+    const float *a, const T *b, float *out, const Strided &s, const Bank &bank,
     unsigned int rows, unsigned int k, unsigned int m)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.count * rows * m) return;
     size_t x, y, z;
     locate(s, i / (rows * m), x, y, z);
+    if (!find_matrix(bank, y, k, m)) return;
     x += (size_t)(i / m % rows) * k;
     y += i % m;
     float sum = 0.0f;
@@ -435,25 +461,26 @@ extern "C" __global__ void strided_matmul(
     const float *a, const float *b, float *out, Strided s,
     unsigned int rows, unsigned int k, unsigned int m)
 {
-    multiply_strided(a, b, out, s, rows, k, m);
+    multiply_strided(a, b, out, s, Bank{}, rows, k, m);
 }
 
 // The products with Int8 matrices convert the elements of `b`, and do not
 // round those of `a`.
 extern "C" __global__ void strided_matmul_8(
-    const float *a, const signed char *b, float *out, Strided s,
+    const float *a, const signed char *b, float *out, Strided s, Bank bank,
     unsigned int rows, unsigned int k, unsigned int m)
 {
-    multiply_strided(a, b, out, s, rows, k, m);
+    multiply_strided(a, b, out, s, bank, rows, k, m);
 }
 
 /// For one row. A block computes 32 columns of the matrix `blockIdx.y`.
 extern "C" __global__ void strided_gemv_8(
-    const float *a, const signed char *b, float *out, Strided s,
+    const float *a, const signed char *b, float *out, Strided s, Bank bank,
     unsigned int k, unsigned int m)
 {
     size_t x, y, z;
     locate(s, blockIdx.y, x, y, z);
+    if (!find_matrix(bank, y, k, m)) return;
     vector_product(a + x, b + y, out + (size_t)blockIdx.y * m, k, m);
 }
 
@@ -464,7 +491,7 @@ extern "C" __global__ void strided_gemv_8(
 /// matrix `blockIdx.z`, so that it converts an element of `b` once for all of
 /// these rows.
 extern "C" __global__ void tiled_matmul_8(
-    const float *a, const signed char *b, float *out, Strided s,
+    const float *a, const signed char *b, float *out, Strided s, Bank bank,
     unsigned int rows, unsigned int k, unsigned int m)
 {
     __shared__ float left[TILE_ROWS][TILE_DEPTH], right[TILE_DEPTH][32];
@@ -473,6 +500,7 @@ extern "C" __global__ void tiled_matmul_8(
     const unsigned int height = min(rows - top, (unsigned int)TILE_ROWS);
     size_t x, y, z;
     locate(s, blockIdx.z, x, y, z);
+    if (!find_matrix(bank, y, k, m)) return;
     a += x + (size_t)top * k;
     b += y;
     float sums[TILE_ROWS / 8] = {};

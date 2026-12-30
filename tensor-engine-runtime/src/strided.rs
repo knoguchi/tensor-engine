@@ -47,6 +47,18 @@ pub enum Call {
         /// The matrix on the right is `Int8`. Its elements are converted.
         bytes: bool,
     },
+    /// A product with the `Int8` matrices of a bank that the indices select.
+    /// The elements of the matrices are converted.
+    SelectedMatMul {
+        /// The second operand is the indices.
+        batch: Strided,
+        rows: u32,
+        k: u32,
+        m: u32,
+        matrices: u32,
+        /// Where the bank starts, in elements.
+        bank: u64,
+    },
     Gather {
         outer: u32,
         len: u32,
@@ -123,6 +135,16 @@ fn row_step(operand: &Operand<'_>) -> usize {
     } else {
         operand.descriptor.shape.iter().product()
     }
+}
+
+/// The steps between the matrices of an operand along the rows of the batch and
+/// `rank` broadcast axes.
+fn of_matrices(operand: &Operand<'_>, shape: &[usize], rank: usize) -> Vec<usize> {
+    let (outer, matrix) = shape.split_at(shape.len() - 2);
+    let size = matrix[0] * matrix[1];
+    let mut all = vec![row_step(operand)];
+    all.extend(steps(outer, rank).iter().map(|step| step * size));
+    all
 }
 
 struct Space {
@@ -235,6 +257,9 @@ impl Call {
         };
 
         match (op.node, op.operands) {
+            (Node::MatMul { .. }, [_, bank, _]) if bank.is_converted => {
+                Self::selected_converted(op)
+            }
             (Node::MatMul { .. }, [_, _, _]) => Self::selected(op),
             (Node::MatMul { .. }, [lhs, rhs]) => {
                 if dtype(0) != DType::Float32 {
@@ -286,18 +311,11 @@ impl Call {
                     return None;
                 };
                 let m = b[b.len() - 1];
-                let of_matrices = |operand: &Operand<'_>, shape: &[usize]| {
-                    let (outer, matrix) = shape.split_at(shape.len() - 2);
-                    let size = matrix[0] * matrix[1];
-                    let mut all = vec![row_step(operand)];
-                    all.extend(steps(outer, batch.len()).iter().map(|step| step * size));
-                    all
-                };
                 let batch = Space {
                     dims: with_rows(batches, batch),
                     steps: [
-                        of_matrices(lhs, a),
-                        of_matrices(rhs, b),
+                        of_matrices(lhs, a, batch.len()),
+                        of_matrices(rhs, b, batch.len()),
                         vec![0; batch.len() + 1],
                     ],
                     starts: [start(lhs)?, start(rhs)?, 0],
@@ -412,6 +430,50 @@ impl Call {
             && (!operand.is_constant || op.rows == 1)
     }
 
+    /// The matrices of any number of axes, each selected by an index.
+    fn selected_converted(op: &DeviceOp<'_>) -> Option<Self> {
+        let [x, bank, ids] = op.operands else {
+            return None;
+        };
+        let types = [x, bank, ids].map(|operand| operand.descriptor.dtype);
+        let &[matrices, k, m] = bank.descriptor.shape.as_slice() else {
+            return None;
+        };
+        if types != [DType::Float32, DType::Int8, DType::UInt32]
+            || !bank.is_constant
+            || [matrices, k].contains(&0)
+        {
+            return None;
+        }
+        // A vector is a matrix of one row.
+        let x_shape = match x.descriptor.shape[..] {
+            [k] => vec![1, k],
+            ref shape => shape.to_vec(),
+        };
+        let rows = *x_shape.get(x_shape.len().checked_sub(2)?)?;
+        let outer = &op.output.shape[..op.output.rank().saturating_sub(2)];
+        let mut positions = vec![row_step(ids)];
+        positions.extend(steps(&ids.descriptor.shape, outer.len()));
+        let batch = Space {
+            dims: with_rows(op.rows, outer),
+            steps: [
+                of_matrices(x, &x_shape, outer.len()),
+                positions,
+                vec![0; outer.len() + 1],
+            ],
+            starts: [start(x)?, start(ids)?, 0],
+        }
+        .build(0)?;
+        Some(Self::SelectedMatMul {
+            batch,
+            rows: rows as u32,
+            k: k as u32,
+            m: m as u32,
+            matrices: matrices as u32,
+            bank: start(bank)? as u64,
+        })
+    }
+
     /// A row of the left operand for each token, or for each choice.
     fn selected(op: &DeviceOp<'_>) -> Option<Self> {
         let [x, bank, ids] = op.operands else {
@@ -460,7 +522,7 @@ impl Call {
         match self {
             // `quantized` is allocated in words.
             Self::Bytes(call) => call.quantized_bytes().next_multiple_of(4) + 4 * call.scales() + 4,
-            Self::Gather { .. } => 4,
+            Self::Gather { .. } | Self::SelectedMatMul { .. } => 4,
             _ => 0,
         }
     }

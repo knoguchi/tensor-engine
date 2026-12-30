@@ -74,7 +74,7 @@ impl Operators {
                 &self.top_parts,
                 &self.top_join,
             ]),
-            Call::MatMul { .. } => false,
+            Call::MatMul { .. } | Call::SelectedMatMul { .. } => false,
         }
     }
 }
@@ -296,7 +296,9 @@ impl Device {
                 }
             }
             Call::Bytes(call) => self.bytes(encoder, &call, inputs, out)?,
-            Call::MatMul { .. } => unreachable!("not an operator"),
+            Call::MatMul { .. } | Call::SelectedMatMul { .. } => {
+                unreachable!("not an operator")
+            }
         }
         Ok(())
     }

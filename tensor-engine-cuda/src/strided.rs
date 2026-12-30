@@ -83,6 +83,19 @@ struct Space(Strided);
 // SAFETY: plain integers, with the layout of the C struct.
 unsafe impl DeviceRepr for Space {}
 
+/// `Bank` in the kernels: the matrices that a product selects, or zeros.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Bank {
+    chosen: u64,
+    invalid: u64,
+    start: u64,
+    matrices: u32,
+}
+
+// SAFETY: plain integers, with the layout of the C struct.
+unsafe impl DeviceRepr for Bank {}
+
 /// Blocks that share the lines of `softmax`, if there are fewer lines.
 const SOFTMAX_PARTS: u32 = 256;
 /// Elements of `Device::partial_sums`.
@@ -305,6 +318,52 @@ impl Device {
         Ok(())
     }
 
+    /// Queues products `[rows, k] x [k, m]` with `Int8` matrices, one for each
+    /// position of `batch`. Their elements are converted.
+    fn converted_product(
+        &mut self,
+        batch: Strided,
+        [rows, k, m]: [u32; 3],
+        bank: Bank,
+        inputs: &[&GraphBuffer],
+        out: &mut GraphBuffer,
+    ) -> Result<(), TensorError> {
+        let functions = &self.strided;
+        let (columns, tiles) = (m.div_ceil(32), rows.div_ceil(64));
+        let is_row = rows == 1 && batch.count <= MAX_GRID;
+        let in_blocks = |y, z| LaunchConfig {
+            grid_dim: (columns, y, z),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: 0,
+        };
+        let (function, config) = if is_row {
+            (&functions.gemv_8, in_blocks(batch.count, 1))
+        } else if tiles <= MAX_GRID && batch.count <= MAX_GRID {
+            (&functions.tiled_matmul_8, in_blocks(tiles, batch.count))
+        } else {
+            (&functions.matmul_8, threads(batch.count * rows * m))
+        };
+        let space = Space(batch);
+        let stream = self.kernel_stream().clone();
+        let mut launch = stream.launch_builder(function);
+        launch
+            .arg(inputs[0].values())
+            .arg(inputs[1].values())
+            .arg(out.values_mut())
+            .arg(&space)
+            .arg(&bank);
+        if !is_row {
+            launch.arg(&rows);
+        }
+        launch.arg(&k).arg(&m);
+        // SAFETY: the space covers the operands, whose sizes the caller has
+        // checked, and every row of the output once. The kernels check every
+        // index before they read a matrix.
+        unsafe { launch.launch(config) }
+            .map(|_| ())
+            .map_err(|e| driver_error("launch a product of Int8 matrices", &e))
+    }
+
     /// Queues an operation that `Call::select` has accepted.
     pub(super) fn strided(
         &mut self,
@@ -374,26 +433,6 @@ impl Device {
                 m,
                 bytes,
             } => {
-                let blocks = (m.div_ceil(32), rows.div_ceil(64), batch.count);
-                let space = Space(batch);
-                let in_blocks = |grid_dim| LaunchConfig {
-                    grid_dim,
-                    block_dim: (32, 8, 1),
-                    shared_mem_bytes: 0,
-                };
-                if bytes && rows == 1 && batch.count <= MAX_GRID {
-                    let mut launch = stream.launch_builder(&functions.gemv_8);
-                    launch
-                        .arg(inputs[0].values())
-                        .arg(inputs[1].values())
-                        .arg(out.values_mut())
-                        .arg(&space)
-                        .arg(&k)
-                        .arg(&m);
-                    // SAFETY: as below. A block for 32 columns of each matrix.
-                    launched(unsafe { launch.launch(in_blocks((blocks.0, blocks.2, 1))) })?;
-                    return Ok(());
-                }
                 if !bytes
                     && let Some(blas) = &self.blas
                     && let Some(products) = Products::new(&batch, rows, k, m)
@@ -409,13 +448,17 @@ impl Device {
                         )
                     };
                 }
-                let is_tiled = bytes && blocks.1 <= MAX_GRID && blocks.2 <= MAX_GRID;
-                let (function, config) = match bytes {
-                    true if is_tiled => (&functions.tiled_matmul_8, in_blocks(blocks)),
-                    true => (&functions.matmul_8, threads(count)),
-                    false => (&functions.matmul, threads(count)),
-                };
-                let mut launch = stream.launch_builder(function);
+                if bytes {
+                    return self.converted_product(
+                        batch,
+                        [rows, k, m],
+                        Bank::default(),
+                        inputs,
+                        out,
+                    );
+                }
+                let space = Space(batch);
+                let mut launch = stream.launch_builder(&functions.matmul);
                 launch
                     .arg(inputs[0].values())
                     .arg(inputs[1].values())
@@ -425,7 +468,24 @@ impl Device {
                     .arg(&k)
                     .arg(&m);
                 // SAFETY: as above, for the matrices of the space.
-                launched(unsafe { launch.launch(config) })?;
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::SelectedMatMul {
+                batch,
+                rows,
+                k,
+                m,
+                matrices,
+                bank,
+            } => {
+                self.check_status = true;
+                let bank = Bank {
+                    chosen: inputs[2].values().device_ptr(&stream).0,
+                    invalid: self.status.device_ptr(&stream).0,
+                    start: bank,
+                    matrices,
+                };
+                self.converted_product(batch, [rows, k, m], bank, inputs, out)?;
             }
             Call::Gather {
                 outer,
