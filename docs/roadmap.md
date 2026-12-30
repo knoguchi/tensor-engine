@@ -53,7 +53,9 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    reduced the 64-row join tail. [Pinned readback](../benchmarks/performance/README.md#medium-cuda-graph-downloads)
    reduces the delay between medium output transfers.
    [Pageable reads and short Softmax lines](../benchmarks/performance/README.md#wide-input-join)
-   reduce latency variation on the 512×128 join. Next, investigate joint
+   reduce latency variation on the 512×128 join.
+   [Chunked downloads](../benchmarks/performance/README.md#overlapping-large-graph-downloads)
+   overlap DMA and CPU copies for 512 KiB through 1 MiB. Next, investigate joint
    placement across region boundaries under memory pressure.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent
    branches. Schedule CPU and device work concurrently, prefetch tensors

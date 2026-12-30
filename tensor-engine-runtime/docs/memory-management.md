@@ -440,9 +440,12 @@ host buffer is outside the GPU budget. CUDA drains producers before
 a download smaller than 64 KiB and waits for the read before returning.
 
 CUDA device downloads of 64 KiB through 1 MiB reuse a separate 1 MiB
-pinned host buffer. The first eligible read allocates it. Each read
-waits for the device copy and then copies the initialized prefix to
-the caller. If pinning fails, the device uses ordinary downloads for
+pinned host buffer. The first eligible read allocates it. Reads below
+512 KiB wait for a single device copy. Larger reads in this range use
+256 KiB chunks of the same allocation. After the first chunk completes,
+the CPU copies each completed chunk to the caller while the next transfer
+writes to a disjoint region. The caller receives the final chunk before
+the read returns. If pinning fails, the device uses ordinary downloads for
 its remaining lifetime. Together with upload staging this reserves
 at most 1,040 KiB of host payload per Device outside the GPU budget.
 Direct calls to `GraphBuffer::read` bypass device staging.
