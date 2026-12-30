@@ -414,7 +414,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
 
     /// Allow independent device and CPU branches to overlap on host-output
     /// calls. Off by default. The scheduler keeps placement decisions and
-    /// only changes order when the entire plan fits without eviction.
+    /// checks candidate orders against graph-order traffic under pressure.
     /// Profiling and resident calls always retain graph order.
     pub fn set_branch_overlap(&mut self, enabled: bool) {
         self.branch_overlap = enabled;
@@ -903,28 +903,31 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             && budget > 0
             && self.profile.is_none()
             && resident.is_none()
-            && placement.fits_all(0)
         {
-            placement.branch_order(plan, |id, node| {
-                if host_step(id, &plan.reads(id, node)) {
-                    return Ok(None);
-                }
-                if plan.fused.get(id.index()).is_some_and(Option::is_some) {
-                    return Ok(Some(0));
-                }
-                let (selection, converted) = selection_of(plan, node).unzip();
-                let values = selection
-                    .into_iter()
-                    .flatten()
-                    .chain(node.operands().filter(|_| selection.is_none()));
-                let operands = operands_of(graph, plan, inputs, values, converted.flatten());
-                let op = operation(graph, id, &operands, rows)?;
-                Ok(if selection.is_some() {
-                    self.device.selected_workspace(&op)
-                } else {
-                    self.device.workspace(&op)
-                })
-            })?
+            placement.branch_order(
+                plan,
+                |v| weight_key(v).is_some(),
+                |id, node, reads| {
+                    if host_step(id, reads) {
+                        return Ok(None);
+                    }
+                    if plan.fused.get(id.index()).is_some_and(Option::is_some) {
+                        return Ok(Some(0));
+                    }
+                    let (selection, converted) = selection_of(plan, node).unzip();
+                    let values = selection
+                        .into_iter()
+                        .flatten()
+                        .chain(node.operands().filter(|_| selection.is_none()));
+                    let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+                    let op = operation(graph, id, &operands, rows)?;
+                    Ok(if selection.is_some() {
+                        self.device.selected_workspace(&op)
+                    } else {
+                        self.device.workspace(&op)
+                    })
+                },
+            )?
         } else {
             None
         };

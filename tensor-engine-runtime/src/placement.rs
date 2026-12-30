@@ -4,7 +4,7 @@ use tensor_engine_core::TensorError;
 use tensor_engine_core::memory::{Held, Space, hold};
 use tensor_engine_ir::{Graph, Node, ValueId};
 
-/// A fixed placement that fits even if all owners are simultaneously live.
+/// A topological order with the same per-operation placement as graph order.
 pub(super) struct Schedule {
     pub order: Vec<ValueId>,
     /// None means CPU. Keep eligibility and workspace tied to the same query.
@@ -181,10 +181,12 @@ impl<'a, B> Placement<'a, B> {
     pub fn branch_order(
         &mut self,
         plan: &Plan<'_>,
-        classify: impl Fn(ValueId, &Node) -> Result<Option<usize>, TensorError>,
+        retained: impl Fn(ValueId) -> bool,
+        classify: impl Fn(ValueId, &Node, &[ValueId]) -> Result<Option<usize>, TensorError>,
     ) -> Result<Option<Schedule>, TensorError> {
         let ir = plan.graph.graph();
         let ids: Vec<_> = ir.nodes().map(|(id, _)| id).collect();
+        let mut dependencies = vec![Vec::new(); ids.len()];
         let mut workspace = vec![None; ids.len()];
         let mut pending = vec![0usize; ids.len()];
         let mut waits = vec![false; ids.len()];
@@ -195,19 +197,22 @@ impl<'a, B> Placement<'a, B> {
                 continue;
             }
             count += 1;
-            workspace[i] = classify(id, ir.node(id))?;
+            let reads = plan.reads(id, ir.node(id));
+            // An operation that cannot fit even after eviction runs on the
+            // host, just as in ordinary execution.
+            workspace[i] = classify(id, ir.node(id), &reads)?
+                .filter(|&w| self.room(&reads, self.sizes[i], w).is_some());
+            dependencies[i] = reads;
             gpu_count += usize::from(workspace[i].is_some());
             for &reader in &self.readers[i] {
                 pending[reader] += 1;
                 waits[reader] |= workspace[i].is_some();
             }
         }
-        if gpu_count == 0
-            || gpu_count == count
-            || !self.fits_all(workspace.iter().flatten().copied().max().unwrap_or(0))
-        {
+        if gpu_count == 0 || gpu_count == count {
             return Ok(None);
         }
+        let pressure = !self.fits_all(workspace.iter().flatten().copied().max().unwrap_or(0));
         let priority = |i: usize| match (workspace[i], waits[i]) {
             (Some(_), _) => 0,
             (None, false) => 1,
@@ -219,30 +224,162 @@ impl<'a, B> Placement<'a, B> {
                 ready[priority(i)].push_back(i);
             }
         }
-        let mut order = Vec::with_capacity(count);
-        while let Some(i) = ready.iter_mut().find_map(VecDeque::pop_front) {
-            order.push(ids[i]);
-            for &reader in self.readers[i].iter().rev() {
-                pending[reader] -= 1;
-                if pending[reader] == 0 {
-                    ready[priority(reader)].push_back(reader);
+        let build =
+            |consume_first: bool, mut pending: Vec<usize>, mut ready: [VecDeque<usize>; 3]| {
+                let mut order = Vec::with_capacity(count);
+                while let Some(i) = ready.iter_mut().find_map(VecDeque::pop_front) {
+                    order.push(ids[i]);
+                    for &reader in self.readers[i].iter().rev() {
+                        pending[reader] -= 1;
+                        if pending[reader] == 0 {
+                            let queue = &mut ready[priority(reader)];
+                            if consume_first {
+                                // Finish a branch before opening another live range.
+                                queue.push_front(reader);
+                            } else {
+                                queue.push_back(reader);
+                            }
+                        }
+                    }
                 }
-            }
-        }
-        if order.len() != count || order.windows(2).all(|w| w[0].index() < w[1].index()) {
+                order
+            };
+        let compact = pressure.then(|| build(true, pending.clone(), ready.clone()));
+        let mut order = build(false, pending, ready);
+        if order.len() != count {
             return Ok(None);
         }
+        if let Some(compact) = compact {
+            let original: Vec<_> = ids
+                .into_iter()
+                .filter(|&id| ir.is_required(id) && !plan.skip[id.index()])
+                .collect();
+            if order == original && compact == original {
+                return Ok(None);
+            }
+            let estimate =
+                |steps: &[ValueId]| self.replay(plan, steps, &dependencies, &workspace, &retained);
+            let baseline = estimate(&original);
+            let mut best = baseline.score();
+            let mut selected = None;
+            for candidate in std::iter::once(&order).chain((compact != order).then_some(&compact)) {
+                if candidate == &original {
+                    continue;
+                }
+                let cost = estimate(candidate);
+                if cost.no_worse_than(&baseline)
+                    && (cost.score() < best || (selected.is_none() && cost.score() == best))
+                {
+                    best = cost.score();
+                    selected = Some(candidate);
+                }
+            }
+            let Some(winner) = selected else {
+                return Ok(None);
+            };
+            if winner == &compact {
+                order = compact;
+            }
+        } else if order.windows(2).all(|w| w[0].index() < w[1].index()) {
+            return Ok(None);
+        }
+        self.reindex(&dependencies, &order);
+        Ok(Some(Schedule { order, workspace }))
+    }
+
+    fn reindex(&mut self, dependencies: &[Vec<ValueId>], order: &[ValueId]) {
         // Rebuild last-reader positions in the new order. A view and its
         // source share an entry even when their uses change relative order.
         for uses in &mut self.readers {
             uses.clear();
         }
         for (position, &id) in order.iter().enumerate().rev() {
-            for owner in plan.reads(id, ir.node(id)) {
+            for owner in &dependencies[id.index()] {
                 self.readers[owner.index()].push(position);
             }
         }
-        Ok(Some(Schedule { order, workspace }))
+    }
+
+    /// Dry-run only metadata. The same reader positions and victims() policy
+    /// are used by execution, including retained weights and host copies.
+    fn replay(
+        &self,
+        plan: &Plan<'_>,
+        order: &[ValueId],
+        dependencies: &[Vec<ValueId>],
+        workspace: &[Option<usize>],
+        retained: &impl Fn(ValueId) -> bool,
+    ) -> Traffic {
+        let mut state = self.snapshot();
+        state.reindex(dependencies, order);
+        let ir = plan.graph.graph();
+        let mut host: Vec<_> = ir
+            .nodes()
+            .map(|(_, node)| matches!(node, Node::Input { .. }))
+            .collect();
+        let mut up = 0u128;
+        let mut down = 0u128;
+        for (position, &id) in order.iter().enumerate() {
+            let reads = &dependencies[id.index()];
+            let i = id.index();
+            if let Some(w) = workspace[i] {
+                let victims = state
+                    .victims(reads, self.sizes[i], w, |v| host[v.index()])
+                    .expect("classification checked the operation working set");
+                for v in victims {
+                    let spill = if host[v.index()] {
+                        0
+                    } else {
+                        self.sizes[v.index()]
+                    };
+                    down += spill as u128;
+                    host[v.index()] = true;
+                    state.evict(v, spill);
+                }
+                for &v in reads {
+                    if state.get(v).is_none() {
+                        up += self.sizes[v.index()] as u128;
+                        state.insert(v, ());
+                    }
+                }
+                state.insert(id, ());
+                state.account_workspace(w);
+            } else {
+                for &v in reads {
+                    if !host[v.index()] {
+                        down += self.sizes[v.index()] as u128;
+                        host[v.index()] = true;
+                    }
+                }
+                host[i] = true;
+            }
+            for &v in reads {
+                if state.consumed(v, position)
+                    && plan.last_use[v.index()] != usize::MAX
+                    && !retained(v)
+                {
+                    state.remove(v);
+                }
+            }
+        }
+        for output in ir.outputs() {
+            let i = plan.storage[output.index()].index();
+            if !host[i] {
+                down += self.sizes[i] as u128;
+                host[i] = true;
+            }
+        }
+        let kept = ir
+            .inputs()
+            .iter()
+            .map(|&v| retained(v) && state.get(v).is_some())
+            .collect();
+        Traffic {
+            up,
+            down,
+            kept,
+            stats: state.stats,
+        }
     }
 
     /// True when this is the last operator reading this storage owner.
@@ -299,5 +436,35 @@ impl<'a, B> Placement<'a, B> {
             }
         }
         Some(victims)
+    }
+}
+
+struct Traffic {
+    up: u128,
+    down: u128,
+    kept: Vec<bool>,
+    stats: DeviceResources,
+}
+
+impl Traffic {
+    fn score(&self) -> (u128, usize, usize) {
+        (
+            self.up + self.down,
+            self.stats.evictions,
+            self.stats.peak_bytes,
+        )
+    }
+
+    fn no_worse_than(&self, baseline: &Self) -> bool {
+        self.up <= baseline.up
+            && self.down <= baseline.down
+            && self.stats.evictions <= baseline.stats.evictions
+            && self.stats.spill_bytes <= baseline.stats.spill_bytes
+            && self.stats.reload_bytes <= baseline.stats.reload_bytes
+            && baseline
+                .kept
+                .iter()
+                .zip(&self.kept)
+                .all(|(&old, &new)| !old || new)
     }
 }

@@ -1593,7 +1593,8 @@ fn overlap_submits_independent_work_before_blocking_on_a_device_result() {
         (true, false, 64, true),
         (false, false, 64, false),
         (true, true, 64, false),
-        (true, false, 16, false),
+        (true, false, 16, true),
+        (true, false, 8, false),
     ] {
         let mut mock = Mock::default();
         let mut session = DeviceSession::new(&mut mock);
@@ -1715,4 +1716,48 @@ fn overlap_preserves_calibrated_cpu_and_device_placements() {
         session.device().events,
         [Upload(vec![3., 4.]), Ran(large), Download(vec![6., 8.])]
     );
+}
+
+#[test]
+fn overlap_consumes_a_branch_before_spilling_an_export() {
+    use tensor_engine_runtime::DeviceSession;
+    let mut builder = GraphBuilder::new();
+    let x = input(&mut builder, Cardinality::PerRow);
+    let y = input(&mut builder, Cardinality::PerRow);
+    let cpu = builder.unary(Sqrt, x).unwrap();
+    let a = builder.binary(Add, x, x).unwrap();
+    let b = builder.binary(Add, y, y).unwrap();
+    let c = builder.binary(Add, a, a).unwrap();
+    let d = builder.binary(Add, b, b).unwrap();
+    let graph = builder.finish([cpu, c, d]).unwrap();
+    let args = [batch(&[4.], 1, false), batch(&[3.], 1, false)];
+    let desc = args[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    // In compact order x is still needed by the CPU. Its clean GPU copy
+    // can be discarded without a download before spilling the export c.
+    for (enabled, evictions, spill, reload) in [(false, 3, 12, 8), (true, 2, 4, 0)] {
+        let mut mock = Mock {
+            workspace: 4,
+            ..Mock::default()
+        };
+        let mut session = DeviceSession::new(&mut mock);
+        session.set_branch_overlap(enabled);
+        let mut result = [[0f32]; 3];
+        let mut outputs = result.each_mut().map(|data| TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(data),
+        });
+        session
+            .execute(&resolved, &args, &[], &mut outputs, 12)
+            .unwrap();
+        assert_eq!(result, [[2.], [16.], [12.]]);
+        let stats = session.resources();
+        assert_eq!(stats.peak_bytes, 12);
+        assert_eq!(session.device().peak, 12);
+        assert_eq!(stats.evictions, evictions);
+        assert_eq!(stats.spill_bytes, spill);
+        assert_eq!(stats.reload_bytes, reload);
+        assert_eq!(session.device().live.get(), 0);
+    }
 }

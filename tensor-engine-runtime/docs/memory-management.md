@@ -479,12 +479,24 @@ with no device producers, then CPU calls that may require a download.
 Last-use positions follow that order. Independent errors can consequently
 surface in a different order.
 
-The first implementation conservatively requires the sum of planned
-byte lengths plus the largest workspace to fit the device budget.
-It keeps graph order for tighter budgets, resident calls and per-operation
-profiling. It does not split an operation or change the cost of a placement
-to account for overlap. Scheduling work is included on every enabled call,
-so compare both modes on representative inputs.
+When all planned buffers plus the largest workspace fit, this order
+requires no eviction. Under tighter budgets the scheduler also tries
+consuming newly ready results first. This can shrink a large intermediate
+before the next branch needs its storage. Each operation must still fit
+with its distinct inputs, output and workspace or it runs on the CPU.
+
+The scheduler simulates graph order and each distinct candidate from the
+same cached weights. It uses the execution policy for selecting victims
+and accounts for host copies, spills, reloads and final exports. It rejects
+orders that increase either direction of traffic, spill or reload bytes,
+eviction count, or lose a weight retained by graph order. Among remaining
+orders it minimizes total bytes transferred, then evictions, then logical
+peak bytes. A tie favors device-first execution. Peak bytes can increase
+within the budget when this avoids transfers.
+
+Resident calls and per-operation profiling keep graph order. The scheduler
+does not split an operation or predict concurrent elapsed time. Planning
+runs on each enabled call, so compare both modes on representative inputs.
 
 ## Register fused device kernels
 

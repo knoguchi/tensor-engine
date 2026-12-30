@@ -22,7 +22,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Schedule prefetch for arbitrary dependencies |
-| Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) can overlap when the full graph fits. Extend scheduling to memory pressure |
+| Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
 | Products exceeding GPU capacity | S | Partial | #20 streams column tiles in the [test harness](../benchmarks/performance/README.md#test-matrix). Automate tiling in the runtime |
 | CPU and GPU sharing one MatMul | A | Partial | #20 measures fixed row splits. Choose splits at runtime |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
@@ -62,8 +62,8 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    placement across region boundaries under memory pressure.
 2. **CPU and GPU cooperation.** The opt-in [branch scheduler](../tensor-engine-runtime/docs/memory-management.md#independent-branches)
    submits ready device work before independent CPU work and delays
-   CPU reads of device results. Next, simulate candidate schedules against
-   live memory and eviction costs. Price the critical path including
+   CPU reads of device results. Under pressure it compares live buffers,
+   evictions and transfers across topological orders. Next, price the critical path including
    transfer dependencies, then prefetch inputs with explicit completion
    events. Compare against the same placements in graph order.
 3. **Oversized tensors.** Choose tile sizes within the budget including
