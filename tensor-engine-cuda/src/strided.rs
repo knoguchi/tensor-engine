@@ -30,6 +30,9 @@ pub(super) struct Functions {
     warp_reduce_sum: CudaFunction,
     block_reduce_sum: CudaFunction,
     softmax: CudaFunction,
+    warp_softmax: CudaFunction,
+    softmax_parts: CudaFunction,
+    softmax_join: CudaFunction,
     top_k: CudaFunction,
     rows_i8: CudaFunction,
     rows_q8: CudaFunction,
@@ -54,6 +57,9 @@ impl Functions {
             warp_reduce_sum: function("warp_reduce_sum")?,
             block_reduce_sum: function("block_reduce_sum")?,
             softmax: function("softmax")?,
+            warp_softmax: function("warp_softmax")?,
+            softmax_parts: function("softmax_parts")?,
+            softmax_join: function("softmax_join")?,
             top_k: function("top_k")?,
             rows_i8: function("rows_i8")?,
             rows_q8: function("rows_q8")?,
@@ -518,6 +524,8 @@ impl Bytes {
     }
 }
 
+/// Blocks that share the lines of `softmax`, if there are fewer lines.
+const SOFTMAX_PARTS: u32 = 256;
 /// Elements of `Device::partial_sums`.
 pub(super) const MAX_PARTS: u32 = 1024;
 
@@ -780,13 +788,43 @@ impl Device {
                 self.launch_reduce_sum(inputs[0], out, count, len, inner, adders)?;
             }
             Call::Softmax { lines, len } => {
-                let mut launch = stream.launch_builder(&functions.softmax);
-                launch
-                    .arg(inputs[0].values())
-                    .arg(out.values_mut())
-                    .arg(&len);
-                // SAFETY: one block of 256 threads for each stored line.
-                launched(unsafe { launch.launch(blocks(lines)) })?;
+                let (x, out) = (inputs[0].values(), out.values_mut());
+                // As measured. 64 lines keep the device busy with a block each.
+                let parts = if lines < 64 && len >= 8192 {
+                    (SOFTMAX_PARTS / lines).min(len / 1024)
+                } else {
+                    1
+                };
+                if len <= 512 {
+                    let mut launch = stream.launch_builder(&functions.warp_softmax);
+                    launch.arg(x).arg(out).arg(&lines).arg(&len);
+                    // SAFETY: as above, with a warp for each stored line.
+                    launched(unsafe { launch.launch(blocks(lines.div_ceil(8))) })?;
+                } else if parts == 1 {
+                    let mut launch = stream.launch_builder(&functions.softmax);
+                    launch.arg(x).arg(out).arg(&len);
+                    // SAFETY: one block of 256 threads for each stored line.
+                    launched(unsafe { launch.launch(blocks(lines)) })?;
+                } else {
+                    let mut launch = stream.launch_builder(&functions.softmax_parts);
+                    launch
+                        .arg(x)
+                        .arg(&mut self.partial_sums)
+                        .arg(&len)
+                        .arg(&parts);
+                    // SAFETY: as above. Two values of at most `SOFTMAX_PARTS`
+                    // blocks fit in `partial_sums`.
+                    launched(unsafe { launch.launch(blocks(lines * parts)) })?;
+                    let mut launch = stream.launch_builder(&functions.softmax_join);
+                    launch
+                        .arg(x)
+                        .arg(out)
+                        .arg(&self.partial_sums)
+                        .arg(&len)
+                        .arg(&parts);
+                    // SAFETY: the launch above wrote the values, on the same stream.
+                    launched(unsafe { launch.launch(blocks(lines * parts)) })?;
+                }
             }
             Call::TopK {
                 lines,

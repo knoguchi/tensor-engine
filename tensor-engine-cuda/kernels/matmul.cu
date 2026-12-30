@@ -485,7 +485,7 @@ extern "C" __global__ void reduce_sum(
 }
 
 /// Adds `value(j)` for the `j` of one of `parts` equal parts of `0..len`, in a
-/// tree, with a whole block of 256 threads. Only thread 0 has the result.
+/// tree, with a whole block of 256 threads. Every thread returns the sum.
 template <typename Value>
 __device__ __forceinline__ float block_sum(
     unsigned int len, unsigned int parts, unsigned int part, Value value)
@@ -555,6 +555,76 @@ extern "C" __global__ void softmax(const float *x, float *out, unsigned int len)
         __syncthreads();
     }
     for (unsigned int i = t; i < len; i += 256) out[i] = expf(x[i] - largest) / shared[0];
+}
+
+/// `softmax` with a warp for each line.
+extern "C" __global__ void warp_softmax(const float *x, float *out, unsigned int lines, unsigned int len)
+{
+    const unsigned int line = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (line >= lines) return;
+    x += (size_t)line * len;
+    out += (size_t)line * len;
+    float largest = -INFINITY, sum = 0.0f;
+    for (unsigned int i = lane; i < len; i += 32) largest = fmaxf(largest, x[i]);
+    for (int d = 16; d; d >>= 1) largest = fmaxf(largest, __shfl_xor_sync(0xffffffff, largest, d));
+    for (unsigned int i = lane; i < len; i += 32) sum += expf(x[i] - largest);
+    for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
+    for (unsigned int i = lane; i < len; i += 32) out[i] = expf(x[i] - largest) / sum;
+}
+
+/// The largest of `value(j)` for the `j` in `from..to`, for every thread of a
+/// block of 256.
+template <typename Value>
+__device__ __forceinline__ float block_max(unsigned int from, unsigned int to, Value value)
+{
+    __shared__ float shared[256];
+    const unsigned int t = threadIdx.x;
+    float largest = -INFINITY;
+    for (unsigned int j = from + t; j < to; j += 256) largest = fmaxf(largest, value(j));
+    shared[t] = largest;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) shared[t] = fmaxf(shared[t], shared[t + half]);
+        __syncthreads();
+    }
+    largest = shared[0];
+    __syncthreads();
+    return largest;
+}
+
+/// The first step of `softmax` with `parts` blocks for each line. Each writes
+/// its largest element, and the sum of the exponentials relative to it.
+extern "C" __global__ void softmax_parts(
+    const float *x, float *partial, unsigned int len, unsigned int parts)
+{
+    const unsigned int part = blockIdx.x % parts;
+    x += (size_t)(blockIdx.x / parts) * len;
+    const unsigned int from = (unsigned long long)len * part / parts;
+    const unsigned int to = (unsigned long long)len * (part + 1) / parts;
+    const float largest = block_max(from, to, [=](unsigned int j) { return x[j]; });
+    // Another part may have a finite element.
+    const float base = largest == -INFINITY ? 0.0f : largest;
+    const float sum = block_sum(len, parts, part, [=](unsigned int j) { return expf(x[j] - base); });
+    if (threadIdx.x == 0) {
+        partial[2 * blockIdx.x] = largest;
+        partial[2 * blockIdx.x + 1] = sum;
+    }
+}
+
+/// The second step, with the same blocks.
+extern "C" __global__ void softmax_join(
+    const float *x, float *out, const float *partial, unsigned int len, unsigned int parts)
+{
+    const unsigned int line = blockIdx.x / parts, part = blockIdx.x % parts;
+    x += (size_t)line * len;
+    out += (size_t)line * len;
+    partial += (size_t)line * parts * 2;
+    const unsigned int from = (unsigned long long)len * part / parts;
+    const unsigned int to = (unsigned long long)len * (part + 1) / parts;
+    const float largest = block_max(0, parts, [=](unsigned int j) { return partial[2 * j]; });
+    const float sum = block_sum(parts, 1, 0,
+        [=](unsigned int j) { return expf(partial[2 * j] - largest) * partial[2 * j + 1]; });
+    for (unsigned int i = from + threadIdx.x; i < to; i += 256) out[i] = expf(x[i] - largest) / sum;
 }
 
 /// Whether element `i` comes before `j`: larger first, then in order of

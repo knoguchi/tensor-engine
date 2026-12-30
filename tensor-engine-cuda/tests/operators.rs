@@ -375,6 +375,62 @@ fn an_invalid_index_fails_once() {
 }
 
 /// Each graph becomes the given number of steps.
+/// Warps, blocks, and several blocks for each line. The reference has double
+/// precision, because the results of long lines are small.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn softmax_of_any_length_is_exact() {
+    let mut device = Device::new().unwrap();
+    let values: [fn(usize) -> f32; 5] = [
+        |i| (i * 7919 % 1000) as f32 / 100.0 - 5.0,
+        // Whole parts of a line have no finite element.
+        |i| {
+            if i % 100_000 == 5 {
+                2.0
+            } else {
+                f32::NEG_INFINITY
+            }
+        },
+        // The parts have very different largest elements.
+        |i| i as f32 / 50.0,
+        |i| if i == 3 { f32::NAN } else { 1.0 },
+        |_| f32::NEG_INFINITY,
+    ];
+    let graph = "(graph (per_row x Float32) (output (softmax x)))";
+    for (lines, len) in [
+        (9, 1),
+        (9, 33),
+        (3, 512),
+        (3, 513),
+        (2, 8191),
+        (3, 8193),
+        (63, 8192),
+        (1, 300_001),
+    ] {
+        for value in values {
+            let xs: Vec<f32> = (0..lines * len).map(value).collect();
+            let input = Input {
+                shape: vec![lines, len],
+                data: Data::F32(xs.clone()),
+                shared: false,
+            };
+            let result = run(Some(&mut device), graph, 1, &[input], false).unwrap();
+            assert!(result.on_device.iter().all(|&on_device| on_device));
+            for (xs, ys) in xs.chunks(len).zip(result.data[0].chunks(len)) {
+                let largest = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exp = |&x: &f32| (f64::from(x) - f64::from(largest)).exp();
+                let sum: f64 = xs.iter().map(exp).sum();
+                for (x, &y) in xs.iter().zip(ys) {
+                    let (expected, y) = (exp(x) / sum, f64::from(f32::from_bits(y)));
+                    let same = expected.is_nan() && y.is_nan()
+                        || (expected - y).abs() <= 1e-5 * expected + 1e-37;
+                    assert!(same, "{lines} x {len}: {expected:e} {y:e}");
+                }
+            }
+        }
+    }
+}
+
 /// Threads, warps and blocks add, depending on the number of sums and elements.
 #[test]
 #[ignore = "needs a CUDA GPU"]
