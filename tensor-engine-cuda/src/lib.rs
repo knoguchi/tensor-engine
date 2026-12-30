@@ -107,6 +107,12 @@ pub struct Device {
 impl Drop for Device {
     fn drop(&mut self) {
         prepare_to_free(self.status.stream());
+        if matches!(
+            self.graph_upload,
+            graph::Upload::Pinned { pending: true, .. }
+        ) {
+            self.stream.context().record_err(self.stream.synchronize());
+        }
     }
 }
 

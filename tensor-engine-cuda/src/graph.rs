@@ -1,8 +1,8 @@
 use super::{BLOCK, Device, driver_error, error};
+use cudarc::driver::PinnedHostSlice;
 use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
-use cudarc::driver::{HostSlice, PinnedHostSlice, SyncOnDrop};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
@@ -22,32 +22,17 @@ pub(super) enum Upload {
     #[default]
     Unused,
     Pageable,
-    Pinned(PinnedHostSlice<i8>),
+    Pinned {
+        host: PinnedHostSlice<i8>,
+        pending: bool,
+    },
 }
 
-// Slicing the raw host memory would lose cudarc's completion event.
-// Forward the owner's synchronization guard and transfer only live bytes.
-struct Prefix<'a>(&'a mut PinnedHostSlice<i8>, usize);
-
-impl HostSlice<i8> for Prefix<'_> {
-    fn len(&self) -> usize {
-        self.1
-    }
-    unsafe fn stream_synced_slice<'a>(
-        &'a self,
-        stream: &'a CudaStream,
-    ) -> (&'a [i8], SyncOnDrop<'a>) {
-        // SAFETY: the caller uses this view on the same stream.
-        let (data, guard) = unsafe { self.0.stream_synced_slice(stream) };
-        (&data[..self.1], guard)
-    }
-    unsafe fn stream_synced_mut_slice<'a>(
-        &'a mut self,
-        stream: &'a CudaStream,
-    ) -> (&'a mut [i8], SyncOnDrop<'a>) {
-        // SAFETY: the caller uses this exclusive view on the same stream.
-        let (data, guard) = unsafe { self.0.stream_synced_mut_slice(stream) };
-        (&mut data[..self.1], guard)
+impl Upload {
+    fn completed(&mut self) {
+        if let Self::Pinned { pending, .. } = self {
+            *pending = false;
+        }
     }
 }
 
@@ -377,6 +362,7 @@ impl Device {
         self.stream
             .synchronize()
             .map_err(|e| driver_error("complete graph step", &e))?;
+        self.graph_upload.completed();
         self.check_graph_status()
     }
 
@@ -455,25 +441,35 @@ impl tensor_engine_runtime::Device for Device {
                         host.as_mut_slice()
                             .map_err(|e| driver_error("initialize graph input", &e))?
                             .fill(0);
-                        Upload::Pinned(host)
+                        Upload::Pinned {
+                            host,
+                            pending: false,
+                        }
                     }
                     Err(_) => Upload::Pageable,
                 };
         }
-        let Upload::Pinned(host) = &mut self.graph_upload else {
+        let Upload::Pinned { host, pending } = &mut self.graph_upload else {
             return self.upload(data);
         };
-        host.as_mut_slice()
-            .map_err(|e| driver_error("stage graph input", &e))?[..bytes.len()]
-            .copy_from_slice(bytes);
+        // The pinned slice's own event does not track a subslice copy.
+        // A download or session finish normally drains it first.
+        if *pending {
+            self.stream
+                .synchronize()
+                .map_err(|e| driver_error("wait for graph input", &e))?;
+        }
+        let staged = &mut host
+            .as_mut_slice()
+            .map_err(|e| driver_error("stage graph input", &e))?[..bytes.len()];
+        staged.copy_from_slice(bytes);
         let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
         // SAFETY: GraphBuffer rounds up to a whole number of words.
         let mut dst = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
             .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
-        // Passing the pinned owner records an event. Its next mutable borrow
-        // and its destructor wait for this upload before touching the bytes.
+        *pending = true;
         self.stream
-            .memcpy_htod(&Prefix(host, bytes.len()), &mut dst)
+            .memcpy_htod(staged, &mut dst)
             .map_err(|e| driver_error("queue graph input", &e))?;
         Ok(buffer)
     }
@@ -499,6 +495,7 @@ impl tensor_engine_runtime::Device for Device {
             self.finish_graph_step()?;
         }
         buffer.read(data)?;
+        self.graph_upload.completed();
         self.check_graph_status()
     }
 
