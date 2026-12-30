@@ -75,6 +75,7 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     kernel_f32: CudaFunction,
+    graph_scratch: graph::Scratch,
     graph_outputs: Vec<(tensor_engine_ir::ValueId, GraphBuffer)>,
     graph_kernel: Option<&'static str>,
     gemv: CudaFunction,
@@ -436,6 +437,7 @@ impl Device {
             check_status: false,
             blas: product::open_blas(&stream),
             stream,
+            graph_scratch: Default::default(),
             graph_outputs: Vec::new(),
             graph_kernel: None,
             gemv: function("gemv_f32")?,

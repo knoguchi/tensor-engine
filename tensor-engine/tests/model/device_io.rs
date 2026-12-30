@@ -110,12 +110,12 @@ fn device_io_sweep() {
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn duplicate_and_input_outputs() {
+fn duplicate_and_reshaped_outputs() {
     // SAFETY: a null error pointer is allowed.
     assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
     let model = load(
-        b"(graph (per_row x Float32) (let* ((a (add x x)) (b (mul a x))) (output a b a x)))",
+        b"(graph (per_row x Float32) (let* ((a (add x x)) (b (mul a x))) (output a b a (reshape x 2))))",
         &[],
     )
     .unwrap();

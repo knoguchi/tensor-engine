@@ -4,16 +4,28 @@ use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_ir::ValueId;
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
+
+// Keep at most one same-size intermediate across synchronous calls.
+// Without the I/O allocations keeping the CUDA pool warm, synchronization
+// can release all of its backing pages on every call.
+pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
+const MAX_SCRATCH: usize = 16 << 20;
+
+enum Storage {
+    Owned,
+    Borrowed,
+    Reusable(Scratch),
+}
 
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
     words: ManuallyDrop<CudaSlice<f32>>,
-    borrowed: bool,
+    storage: Storage,
     bytes: usize,
 }
 
@@ -23,8 +35,14 @@ impl Drop for GraphBuffer {
         // SAFETY: taken exactly once, only in Drop. leak releases cudarc's
         // stream and events without freeing the caller's allocation.
         let words = unsafe { ManuallyDrop::take(&mut self.words) };
-        if self.borrowed {
-            words.leak();
+        match &self.storage {
+            Storage::Owned => (),
+            Storage::Borrowed => {
+                words.leak();
+            }
+            Storage::Reusable(slot) => {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(words);
+            }
         }
     }
 }
@@ -32,7 +50,7 @@ impl Drop for GraphBuffer {
 impl GraphBuffer {
     /// Whether this result was written to the requested device address.
     pub fn is_at(&self, address: sys::CUdeviceptr, bytes: usize) -> bool {
-        self.borrowed
+        matches!(self.storage, Storage::Borrowed)
             && self.bytes == bytes
             && self.values().device_ptr(self.words.stream()).0 == address
     }
@@ -47,7 +65,7 @@ impl GraphBuffer {
         let bytes = values.len() * 4;
         Self {
             words: ManuallyDrop::new(values),
-            borrowed: false,
+            storage: Storage::Owned,
             bytes,
         }
     }
@@ -60,7 +78,7 @@ impl GraphBuffer {
             .map_err(|e| driver_error("allocate graph output", &e))?;
         Ok(Self {
             words: ManuallyDrop::new(words),
-            borrowed: false,
+            storage: Storage::Owned,
             bytes,
         })
     }
@@ -149,7 +167,7 @@ impl Device {
         let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
         Some(GraphBuffer {
             words: ManuallyDrop::new(words),
-            borrowed: true,
+            storage: Storage::Borrowed,
             bytes,
         })
     }
@@ -168,6 +186,17 @@ impl Device {
                 self.0.graph_outputs.clear();
             }
         }
+        // Charge any retained scratch against a same-sized output whose
+        // private allocation we have eliminated. Drop it on shape changes.
+        {
+            let mut slot = self.graph_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|w| !outputs.iter().any(|(_, b)| b.bytes == w.num_bytes()))
+            {
+                slot.take();
+            }
+        }
         self.graph_outputs = outputs;
         let guard = Reset(self);
         run(guard.0)
@@ -182,7 +211,20 @@ impl Device {
         {
             return Ok(self.graph_outputs.swap_remove(i).1);
         }
-        GraphBuffer::uninit(&self.stream, bytes)
+        if bytes > MAX_SCRATCH || !self.graph_outputs.iter().any(|(_, b)| b.bytes == bytes) {
+            return GraphBuffer::uninit(&self.stream, bytes);
+        }
+        let saved = self
+            .graph_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let mut result = match saved {
+            Some(words) if words.num_bytes() == bytes => GraphBuffer::from_values(words),
+            _ => GraphBuffer::uninit(&self.stream, bytes)?,
+        };
+        result.storage = Storage::Reusable(self.graph_scratch.clone());
+        Ok(result)
     }
 
     /// Copies `bytes` bytes of device memory of the caller, after the work
