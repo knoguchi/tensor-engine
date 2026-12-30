@@ -3,7 +3,6 @@
 //! Each acts on every row of its operands. Shapes and dtypes must already
 //! fit together, as graph resolution ensures: a mismatch panics.
 
-use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
 use tensor_engine_core::memory::{Space, hold};
@@ -745,6 +744,31 @@ pub fn contains(
     })
 }
 
+/// Elements that `top_k` skips at once.
+const CHUNK: usize = 32;
+
+/// The position of the first of the largest elements. NaN is the smallest.
+fn position_of_largest<T: Float>(xs: &[T]) -> u32 {
+    if xs.len() < 16 {
+        let keys = (0..).zip(xs).map(|(position, x)| x.key(position));
+        return keys.min().map_or(0, T::position);
+    }
+    let larger = |a: T, b: T| if b > a { b } else { a };
+    let mut lanes = [T::from_f64(f64::NEG_INFINITY); 16];
+    let (chunks, rest) = xs.as_chunks::<16>();
+    for chunk in chunks {
+        for (a, &b) in lanes.iter_mut().zip(chunk) {
+            *a = larger(*a, b);
+        }
+    }
+    let largest = lanes
+        .iter()
+        .chain(rest)
+        .fold(lanes[0], |a, &b| larger(a, b));
+    // Without a number, the first NaN.
+    xs.iter().position(|&x| x == largest).unwrap_or(0) as u32
+}
+
 fn top_k<T: Float, R: Element>(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
@@ -755,7 +779,7 @@ fn top_k<T: Float, R: Element>(
     let axis = input.descriptor.rank() - 1;
     assert_shape(output, &with_dim(&input.descriptor.shape, axis, k));
     let input = Rows::<T>::new(input)?;
-    let mut order: Vec<u32> = Vec::new();
+    let mut order: Vec<T::Key> = Vec::new();
     let mut held = hold(Space::Host, 0);
     for_each_row(output, |row, out| {
         for (xs, ys) in input
@@ -763,36 +787,45 @@ fn top_k<T: Float, R: Element>(
             .chunks_exact(len)
             .zip(out.chunks_exact_mut(k))
         {
-            // Largest first, then in order of position. NaN comes last.
-            let compare = |&a: &u32, &b: &u32| {
-                let (x, y) = (xs[a as usize], xs[b as usize]);
-                y.partial_cmp(&x)
-                    .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
-                    .then(a.cmp(&b))
-            };
             if k == 1 {
-                let first = (0..len as u32).reduce(|a, b| match compare(&a, &b) {
-                    Ordering::Greater => b,
-                    _ => a,
-                });
-                ys[0].write(result(xs, first.unwrap_or(0)));
+                ys[0].write(result(xs, position_of_largest(xs)));
                 continue;
             }
             order.clear();
-            order.try_reserve_exact(len).map_err(|error| {
+            // Room for the results and as many candidates, and one chunk.
+            let limit = k + k.max(CHUNK);
+            let capacity = len.min(limit + CHUNK);
+            order.try_reserve_exact(capacity).map_err(|error| {
                 TensorError::new(
                     ErrorCode::ResourceExhausted,
-                    format!("cannot allocate {len} top-k indices: {error}"),
+                    format!("cannot allocate {capacity} top-k indices: {error}"),
                 )
             })?;
-            held.resize(order.capacity() * size_of::<u32>());
-            order.extend(0..len as u32);
-            if k < len {
-                order.select_nth_unstable_by(k, compare);
+            held.resize(order.capacity() * size_of::<T::Key>());
+            // The smallest of k elements. Later ones must be larger.
+            let mut least = None;
+            for (chunk, first) in xs.chunks(CHUNK).zip((0..).step_by(CHUNK)) {
+                if let Some(least) = least {
+                    if !chunk.iter().fold(false, |any, &x| any | (x > least)) {
+                        continue;
+                    }
+                    let larger = (first..).zip(chunk).filter(|&(_, &x)| x > least);
+                    order.extend(larger.map(|(position, &x)| x.key(position)));
+                } else {
+                    order.extend((first..).zip(chunk).map(|(position, &x)| x.key(position)));
+                }
+                if order.len() > limit {
+                    order.select_nth_unstable(k - 1);
+                    order.truncate(k);
+                    least = Some(xs[T::position(order[k - 1]) as usize]).filter(|x| !x.is_nan());
+                }
             }
-            order[..k].sort_unstable_by(compare);
-            for (y, &index) in ys.iter_mut().zip(&order) {
-                y.write(result(xs, index));
+            if k < order.len() {
+                order.select_nth_unstable(k);
+            }
+            order[..k].sort_unstable();
+            for (y, &key) in ys.iter_mut().zip(&order) {
+                y.write(result(xs, T::position(key)));
             }
         }
         Ok(())
@@ -1018,6 +1051,56 @@ mod tests {
                     };
                     reduce_sum(&input, 1, &mut output).unwrap();
                     assert_eq!(y, expected, "{outer} x {len} x {inner}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_k_of_any_values() {
+        let values: [fn(usize) -> f32; 7] = [
+            |i| (i * 7919 % 1009) as f32,
+            |_| 1.5,
+            |i| i as f32,
+            |i| -(i as f32),
+            |i| [0.0, -0.0, f32::NEG_INFINITY, f32::NAN, -f32::NAN][i * 7 % 5],
+            |i| if i % 90 == 80 { 3.0 } else { f32::NAN },
+            |_| f32::NEG_INFINITY,
+        ];
+        for len in [1, 15, 16, 17, 33, 100, 1000] {
+            for value in values {
+                let x: Vec<f32> = (0..2 * len).map(value).collect();
+                for k in [1, 2, 10, 40, 400, len].into_iter().filter(|&k| k <= len) {
+                    let mut expected = Vec::new();
+                    for line in x.chunks(len) {
+                        let mut order: Vec<u32> = (0..len as u32).collect();
+                        // A stable sort keeps equal elements in order.
+                        order.sort_by(|&a, &b| {
+                            let (x, y) = (line[a as usize], line[b as usize]);
+                            (y.partial_cmp(&x)).unwrap_or(x.is_nan().cmp(&y.is_nan()))
+                        });
+                        expected.extend_from_slice(&order[..k]);
+                    }
+                    let wide: Vec<f64> = x.iter().copied().map(f64::from).collect();
+                    for (dtype, data) in [
+                        (DType::Float32, BufferView::from_slice(&x)),
+                        (DType::Float64, BufferView::from_slice(&wide)),
+                    ] {
+                        let mut y = vec![u32::MAX; 2 * k];
+                        let input = TensorBatch {
+                            descriptor: TensorDescriptor::new(dtype, [2, len]),
+                            data,
+                            rows: 1,
+                            is_constant: false,
+                        };
+                        let mut output = TensorBatchOutput {
+                            descriptor: TensorDescriptor::new(DType::UInt32, [2, k]),
+                            data: MutableBufferView::from_slice(&mut y),
+                            rows: 1,
+                        };
+                        top_k_indices(&input, &mut output).unwrap();
+                        assert_eq!(y, expected, "{k} of {len} {dtype:?}, from {:?}", x[0]);
+                    }
                 }
             }
         }
