@@ -130,7 +130,7 @@ trait Float:
     );
     /// Copies the `[n, m]` matrix `b` for `vector_kernel` with the same
     /// instructions. Returns `None` without memory for the copy.
-    fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<Box<Panels>>;
+    fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<(Box<Panels>, usize)>;
 }
 
 macro_rules! impl_float {
@@ -203,7 +203,7 @@ macro_rules! impl_float {
                 not(any(target_arch = "x86_64", target_arch = "aarch64")),
                 expect(unused_variables)
             )]
-            fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<Box<Panels>> {
+            fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<(Box<Panels>, usize)> {
                 match simd {
                     // SAFETY: `Simd::available` found the instructions.
                     #[cfg(target_arch = "x86_64")]
@@ -396,7 +396,7 @@ mod tests {
                 let all = multiply(simd, &a, &b, n, m);
                 assert_eq!(all, single, "{simd:?} {rows} {n} {m}");
                 if let Some(simd) = simd {
-                    let panels = f32::pack(simd, &b, n, m).unwrap();
+                    let (panels, _) = f32::pack(simd, &b, n, m).unwrap();
                     let mut out = vec![MaybeUninit::new(f32::NAN); rows * m];
                     f32::vector_kernel(simd, &a, &b, Some(&*panels), &mut out, n, m);
                     // SAFETY: all elements were initialized above.

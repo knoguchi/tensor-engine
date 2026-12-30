@@ -58,12 +58,15 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             }
             Arc::new(model)
         });
+    let keyed = std::env::args().any(|s| s == "--keyed");
     let pipeline = std::env::args().any(|s| s == "--pipeline");
     let trace = std::env::args().any(|s| s == "--trace");
     let mut gpu = tensor_engine_cuda::Device::new()?;
     let graph: tensor_engine_ir::Graph =
         "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))".parse()?;
-    println!("m,k,n,budget,tiled,trial,ns,peak,h2d,d2h,error,cpu_rows");
+    println!(
+        "m,k,n,budget,tiled,trial,ns,peak,h2d,d2h,error,cpu_rows,starts,calls,packs,hits,host_peak,cold_ns"
+    );
     for (k, n) in [(1024usize, 1024usize), (2048, 1024)] {
         let types = [vec![k], vec![k, n]].map(|s| TensorDescriptor::new(DType::Float32, s));
         let resolved = graph.resolve(&types)?;
@@ -79,9 +82,6 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 is_constant: i == 1,
                 data: BufferView::from_slice(&values[i]),
             });
-            let mut session = DeviceSession::new(&mut gpu);
-            session.set_tile_pipeline(pipeline);
-            session.set_cost_model(costs.clone());
             let mut reference = vec![0f32; m * n];
             let mut result = reference.clone();
             if costs.is_some() {
@@ -100,6 +100,17 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 if probe.is_some_and(|r| r >= m || budget == full) {
                     continue;
                 }
+                let mut session = DeviceSession::new(&mut gpu);
+                session.set_tile_pipeline(pipeline);
+                session.set_cost_model(costs.clone());
+                // Keep full-budget controls unkeyed to preserve GPU uploads.
+                let keys = [None, Some([1; 16])];
+                let keys = if keyed && budget < full {
+                    &keys[..]
+                } else {
+                    &[]
+                };
+                let mut cold = [0; 2];
                 let mut metrics = [(0, 0, 0, 0); 2];
                 'calls: for trial in 0..if trace { 4 } else { 11 } {
                     for mode in [trial % 2, 1 - trial % 2] {
@@ -115,11 +126,12 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                             data: MutableBufferView::from_slice(&mut result),
                         }];
                         let start = Instant::now();
-                        session.execute(&resolved, &inputs, &[], &mut out, budget)?;
+                        session.execute(&resolved, &inputs, keys, &mut out, budget)?;
                         let ns = start.elapsed().as_nanos();
                         let peak = session.resources().peak_bytes;
                         assert!(peak <= budget);
                         if trial == 0 {
+                            cold[mode] = ns;
                             if mode == 0 && budget < full {
                                 reference.copy_from_slice(&result);
                             }
@@ -145,8 +157,10 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         if trial >= 2 {
                             let (expected, up, down, cpu_rows) = metrics[mode];
                             assert_eq!(peak, expected);
+                            let s = session.worker_stats();
                             println!(
-                                "{m},{k},{n},{budget},{mode},{trial},{ns},{peak},{up},{down},{error},{cpu_rows}"
+                                "{m},{k},{n},{budget},{mode},{trial},{ns},{peak},{up},{down},{error},{cpu_rows},{},{},{},{},{},{}",
+                                s.starts, s.calls, s.packs, s.hits, s.peak_packed_bytes, cold[mode]
                             );
                         }
                     }

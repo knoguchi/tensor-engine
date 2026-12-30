@@ -23,8 +23,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
    overlaps DMA with compute inside the existing budget. The runtime
    [splits rows across CPU and GPU](../benchmarks/performance/README.md#sharing-a-tiled-matmul)
-   for calibrated shapes. Next, measure worker reuse and packing costs
-   under contention, then test how estimates transfer to new shapes.
+   for calibrated shapes and
+   [reuses a CPU worker and packed weights](../benchmarks/performance/README.md#reusing-the-cpu-worker-and-packed-weights)
+   within a session. Next, distinguish cold starts from warm hits in the
+   cost model and test concurrent sessions and unseen shapes.
 3. **Share resources.** Once completion and ownership are explicit, share
    immutable weights across models, enforce admission and cancellation
    across requests and extend the allocator to multiple devices. Measure

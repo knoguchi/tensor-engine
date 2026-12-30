@@ -2058,3 +2058,80 @@ fn shared_rows_are_disjoint_and_charged_only_on_the_device_prefix() {
         }
     }
 }
+
+#[test]
+fn matmul_worker_reuses_only_identical_keyed_weights() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, MatmulSharing, Operation};
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))"
+        .parse()
+        .unwrap();
+    let (m, k, n) = (32, 8, 5);
+    let budget = 480;
+    let mut costs = CostModel::default();
+    costs.operation(Operation::MatMul, (1, k, 1), 100, 10);
+    costs.upload(4, 1);
+    costs.download(4, 1);
+    costs.matmul_sharing(
+        (m, k, n),
+        budget,
+        false,
+        MatmulSharing {
+            cpu_ns: 5000,
+            device_ns: 3000,
+            worker_ns: 5,
+        },
+    );
+    costs.matmul_sharing_trials((m, k, n), budget, false, 16, &[1000]);
+    let mut mock = Mock {
+        matmul: true,
+        ..Mock::default()
+    };
+    let mut session = DeviceSession::new(&mut mock);
+    session.set_matmul_tiling(true);
+    session.set_cost_model(Some(std::sync::Arc::new(costs)));
+    for (i, (id, value)) in [
+        (Some(1), 1.),
+        (Some(1), 1.),
+        (Some(2), 2.),
+        (None, 3.),
+        (None, 4.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = vec![(i + 1) as f32; m * k];
+        let w = vec![value; k * n];
+        let mut weight = batch(&w, m, true);
+        weight.descriptor.shape = vec![k, n];
+        let args = [batch(&x, m, false), weight];
+        let resolved = graph
+            .resolve(&args.each_ref().map(|v| v.descriptor.clone()))
+            .unwrap();
+        let mut result = vec![f32::NAN; m * n];
+        let mut out = [TensorBatchOutput {
+            descriptor: resolved.output_descriptors()[0].clone(),
+            rows: m,
+            data: MutableBufferView::from_slice(&mut result),
+        }];
+        session
+            .execute(
+                &resolved,
+                &args,
+                &[None, id.map(|b| [b; 16])],
+                &mut out,
+                budget,
+            )
+            .unwrap();
+        assert!(result.iter().all(|&v| v == value * (k * (i + 1)) as f32));
+        let stats = session.worker_stats();
+        assert_eq!((stats.starts, stats.calls), (1, i + 1));
+        if tensor_engine_cpu::PackedMatrix::new(&args[1]).is_some() {
+            assert_eq!(stats.packs, if i < 2 { 1 } else { 2 });
+            assert_eq!(stats.hits, usize::from(i > 0));
+            assert_eq!(stats.packed_bytes > 0, id.is_some());
+            assert!(stats.peak_packed_bytes >= k * n * 4);
+        }
+    }
+    session.clear();
+    assert_eq!(session.worker_stats(), Default::default());
+}

@@ -121,12 +121,13 @@ macro_rules! kernel {
             /// Copies all of `b`, an `[n, m]` matrix, into panels. Returns `None`
             /// without memory for them.
             #[target_feature(enable = $features)]
-            pub(crate) fn pack_all(b: &[$t], n: usize, m: usize) -> Option<Box<Panels>> {
+            pub(crate) fn pack_all(b: &[$t], n: usize, m: usize) -> Option<(Box<Panels>, usize)> {
                 assert!(b.len() == n * m);
                 let mut packed: Vec<Panel> = Vec::new();
                 packed.try_reserve_exact(n * m.div_ceil(WIDTH)).ok()?;
                 pack(b, m, 0, m, &mut packed);
-                Some(Box::new(packed))
+                let bytes=packed.capacity()*size_of::<Panel>();
+                Some((Box::new(packed),bytes))
             }
 
             /// Dense `[_, n] × [n, m]`. Initializes all of `out`. `all` is the

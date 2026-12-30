@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rayon-core = "1.13"
 tensor-engine-cpu.workspace = true
 tensor-engine-core.workspace = true
 tensor-engine-ir.workspace = true

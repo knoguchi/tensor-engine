@@ -3,8 +3,8 @@
 use crate::{CostModel, Device, DeviceOp, Operand, cost::TileCosts};
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError,
+    BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    TensorError,
 };
 use tensor_engine_ir::Node;
 
@@ -304,6 +304,7 @@ impl Tiles {
         winner
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run<D: Device>(
         &self,
         device: &mut D,
@@ -312,6 +313,8 @@ impl Tiles {
         w: BufferView<'_>,
         out: &mut [u8],
         pipeline: bool,
+        worker: &mut crate::worker::Worker,
+        key: Option<crate::worker::WeightId>,
     ) -> Result<usize, TensorError> {
         let (m, k, n) = self.shape();
         let x = x.as_slice::<f32>()?;
@@ -324,40 +327,27 @@ impl Tiles {
         let (gpu_out, cpu_out) = out.split_at_mut(4 * m * n);
         // Keep device ownership on the caller. Both sides read the same
         // immutable weight and write directly to disjoint output rows.
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    tensor_engine_cpu::matmul(
-                        &TensorBatch {
-                            descriptor: TensorDescriptor::new(DType::Float32, [k]),
-                            rows,
-                            is_constant: false,
-                            data: BufferView::from_slice(cpu_x),
-                        },
-                        &TensorBatch {
-                            descriptor: TensorDescriptor::new(DType::Float32, [k, n]),
-                            rows,
-                            is_constant: true,
-                            data: BufferView::from_slice(w),
-                        },
-                        &mut TensorBatchOutput {
-                            descriptor: TensorDescriptor::new(DType::Float32, [n]),
-                            rows,
-                            data: MutableBufferView::from_slice(cpu_out),
-                        },
-                    )
-                })
-                .map_err(|e| {
-                    TensorError::new(ErrorCode::ResourceExhausted, format!("MatMul worker: {e}"))
-                })?;
-            let result = self.run_device(device, op, gpu_x, w, gpu_out, pipeline);
-            let host = worker
-                .join()
-                .map_err(|_| TensorError::new(ErrorCode::Internal, "MatMul worker panicked"));
-            let bytes = result?;
-            host??;
-            Ok(bytes)
-        })
+        worker.run(
+            key,
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Float32, [k]),
+                rows,
+                is_constant: false,
+                data: BufferView::from_slice(cpu_x),
+            },
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Float32, [k, n]),
+                rows,
+                is_constant: true,
+                data: BufferView::from_slice(w),
+            },
+            TensorBatchOutput {
+                descriptor: TensorDescriptor::new(DType::Float32, [n]),
+                rows,
+                data: MutableBufferView::from_slice(cpu_out),
+            },
+            || self.run_device(device, op, gpu_x, w, gpu_out, pipeline),
+        )
     }
 
     fn run_device<D: Device>(
