@@ -437,7 +437,7 @@ one lazily allocated pinned host buffer per device and queues the copy
 on the compute stream. Reuse and destruction wait for pending copies.
 Larger inputs and failed pin allocations use blocking uploads. The
 host buffer is outside the GPU budget. CUDA drains producers before
-a download of at most 16 KiB and waits for the read before returning.
+a download smaller than 64 KiB and waits for the read before returning.
 
 CUDA device downloads of 64 KiB through 1 MiB reuse a separate 1 MiB
 pinned host buffer. The first eligible read allocates it. Each read

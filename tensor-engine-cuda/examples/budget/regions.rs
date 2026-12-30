@@ -15,6 +15,7 @@ fn probe_shape() -> Option<(bool, usize, usize, usize)> {
         Some("--probe-join") => Some((true, 64, 64, 8)),
         Some("--probe-join-64") => Some((true, 64, 64, 64)),
         Some("--probe-fork-512") => Some((false, 128, 512, 512)),
+        Some("--probe-wide-join") => Some((true, 512, 128, 64)),
         _ => None,
     }
 }

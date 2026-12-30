@@ -51,9 +51,10 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    [Short CUDA transfers](../benchmarks/performance/README.md#short-graph-transfers)
    reduced eight-row join latency. [Extending the bound to 16 KiB](../benchmarks/performance/README.md#sixteen-kib-graph-transfers)
    reduced the 64-row join tail. [Pinned readback](../benchmarks/performance/README.md#medium-cuda-graph-downloads)
-   reduces the delay between medium output transfers. Next, investigate
-   joint placement across
-   region boundaries under memory pressure.
+   reduces the delay between medium output transfers.
+   [Pageable reads and short Softmax lines](../benchmarks/performance/README.md#wide-input-join)
+   reduce latency variation on the 512×128 join. Next, investigate joint
+   placement across region boundaries under memory pressure.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent
    branches. Schedule CPU and device work concurrently, prefetch tensors
    with explicit completion dependencies, and account for overlap in the

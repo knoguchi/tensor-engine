@@ -17,7 +17,7 @@ def timings(path):
     return [int(r["elapsed_ns"]) for r in rows]
 
 
-def probe(folder, name, launches=6, size=2048):
+def probe(folder, name, launches=6, size=2048, output_size=None):
     wall = timings(folder / (name + ".csv"))
     traced = timings(folder / (name + ".log"))
     with sqlite3.connect((folder / (name + ".sqlite")).as_uri()+"?mode=ro", uri=True) as db:
@@ -34,7 +34,7 @@ def probe(folder, name, launches=6, size=2048):
             # Five additional weight uploads during the first call.
             h, d = copies[2*i+5:2*i+7]
             group = kernels[launches*i:launches*(i+1)]
-            assert h[2:] == (1, size) and d[2:] == (2, size)
+            assert h[2:] == (1, size) and d[2:] == (2, size if output_size is None else output_size)
             assert h[1] <= group[0][0] < group[-1][1] <= d[0]
             w.writerow([i, wall[i], traced[i], sum(b-a for a, b in group),
                         h[1]-h[0], d[1]-d[0], group[0][0]-h[1], api[i][1]-api[i][0],

@@ -655,12 +655,40 @@ extern "C" __global__ void warp_softmax(const float *x, float *out, unsigned int
     if (line >= lines) return;
     x += (size_t)line * len;
     out += (size_t)line * len;
+    // For short lines keep up to four values per lane through both reductions.
+    if (len > 128) {
+        float largest = -INFINITY, sum = 0.0f;
+        for (unsigned int i = lane; i < len; i += 32) largest = fmaxf(largest, x[i]);
+        for (int d = 16; d; d >>= 1) largest = fmaxf(largest, __shfl_xor_sync(0xffffffff, largest, d));
+        for (unsigned int i = lane; i < len; i += 32) sum += expf(x[i] - largest);
+        for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
+        for (unsigned int i = lane; i < len; i += 32) out[i] = expf(x[i] - largest) / sum;
+        return;
+    }
+    float values[4];
     float largest = -INFINITY, sum = 0.0f;
-    for (unsigned int i = lane; i < len; i += 32) largest = fmaxf(largest, x[i]);
+    #pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) {
+        const unsigned int i = lane + j * 32;
+        if (i < len) {
+            values[j] = x[i];
+            largest = fmaxf(largest, values[j]);
+        }
+    }
     for (int d = 16; d; d >>= 1) largest = fmaxf(largest, __shfl_xor_sync(0xffffffff, largest, d));
-    for (unsigned int i = lane; i < len; i += 32) sum += expf(x[i] - largest);
+    #pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) {
+        if (lane + j * 32 < len) {
+            values[j] = expf(values[j] - largest);
+            sum += values[j];
+        }
+    }
     for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
-    for (unsigned int i = lane; i < len; i += 32) out[i] = expf(x[i] - largest) / sum;
+    #pragma unroll
+    for (unsigned int j = 0; j < 4; ++j) {
+        const unsigned int i = lane + j * 32;
+        if (i < len) out[i] = values[j] / sum;
+    }
 }
 
 /// The largest of `value(j)` for the `j` in `from..to`, for every thread of a
