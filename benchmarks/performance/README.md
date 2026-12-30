@@ -2094,6 +2094,88 @@ TE_IO_BENCH=trace nsys profile --trace=cuda --sample=none --cpuctxsw=none \
 python3 "$report" --collect . >samples.csv
 ```
 
+## Multi-row expression fusion
+
+PR #94 compares the same CUDA DeviceSession with and without Expressions
+on black (RTX 4070 Ti SUPER, driver 595.112.07, commit `12202ab`).
+The [driver](../../tensor-engine-cuda/examples/budget/fusion.rs) runs
+two Float32 graphs. Both start with `z = x + b` where a shared bias
+broadcasts along the last dimension. Map computes `1 / sqrt(z * z)`.
+Sum reduces `z * z` along the last axis of each logical row. The one-row
+case is a control for pre-existing fusion.
+
+Among 24 multi-row pairs, 20 had lower median latency with fusion. At
+64 rows of width 1024, sum took 39.0 instead of 67.8 µs. At eight rows
+of shape 3×17 the same graph took 21.7 instead of 17.8 µs. Lower launch
+counts alone do not guarantee a speedup. Large map calls still transfer
+an entire input and output. Their logical peak stays at two full tensors
+plus bias because the ordinary path already releases intermediates after
+their last use. For sum, fusion replaces one full tensor at the peak with
+the much smaller reduced result. At 4,096 rows of width 1024 this saves
+15.98 MiB.
+
+The [timings](history/graph-pr94/fusion.csv) cover planning, uploads of
+fresh input, execution, result download and synchronization under a 128 MiB
+budget. Each policy keeps its own warm bias. The driver alternates order,
+discards three warmups and retains 21 calls per case. Graph resolution,
+cone discovery and CPU checks are outside the timer. Every output must
+match CPU within 1e-5 times the larger of one and the absolute reference.
+Peak bytes come from DeviceResources for the active session, including
+the bias and workspace, excluding driver pools and other sessions.
+
+A separate Nsight Systems pass records one cold call per case. The
+[report script](fusion.py) groups CUDA kernel activities by result
+download, checks output sizes and saves the [ordered kernel names](history/graph-pr94/kernels.csv).
+In these graphs bias residency changes copies only. Each pair below
+lists fusion off / on. A negative saving means fusion took longer.
+
+| Graph | Shape | Rows | Median µs | Time saved | Launches | Peak bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| map | 3x17 | 1 | 19.931 / 21.690 | -8.8% | 4 / 1 | 476 / 476 |
+| map | 3x17 | 8 | 20.304 / 21.997 | -8.3% | 4 / 1 | 3332 / 3332 |
+| map | 3x17 | 64 | 31.400 / 25.887 | 17.6% | 4 / 1 | 26180 / 26180 |
+| map | 3x17 | 512 | 42.641 / 36.171 | 15.2% | 4 / 1 | 208964 / 208964 |
+| map | 3x17 | 4096 | 240.084 / 237.860 | 0.9% | 4 / 1 | 1671236 / 1671236 |
+| sum | 3x17 | 1 | 17.603 / 21.554 | -22.4% | 3 / 1 | 476 / 284 |
+| sum | 3x17 | 8 | 17.756 / 21.743 | -22.5% | 3 / 1 | 3332 / 1796 |
+| sum | 3x17 | 64 | 26.744 / 22.463 | 16.0% | 3 / 1 | 26180 / 13892 |
+| sum | 3x17 | 512 | 33.857 / 29.895 | 11.7% | 3 / 1 | 208964 / 110660 |
+| sum | 3x17 | 4096 | 96.198 / 94.118 | 2.2% | 3 / 1 | 1671236 / 884804 |
+| map | 1024 | 1 | 20.496 / 22.361 | -9.1% | 4 / 1 | 12288 / 12288 |
+| map | 1024 | 8 | 28.396 / 23.807 | 16.2% | 4 / 1 | 69632 / 69632 |
+| map | 1024 | 64 | 78.996 / 72.427 | 8.3% | 4 / 1 | 528384 / 528384 |
+| map | 1024 | 512 | 438.645 / 439.245 | -0.1% | 4 / 1 | 4198400 / 4198400 |
+| map | 1024 | 4096 | 3124.911 / 3103.526 | 0.7% | 4 / 1 | 33558528 / 33558528 |
+| sum | 1024 | 1 | 34.188 / 21.855 | 36.1% | 3 / 1 | 12288 / 8196 |
+| sum | 1024 | 8 | 36.148 / 23.831 | 34.1% | 3 / 1 | 69632 / 36896 |
+| sum | 1024 | 64 | 67.764 / 38.997 | 42.5% | 3 / 1 | 528384 / 266496 |
+| sum | 1024 | 512 | 268.609 / 173.963 | 35.2% | 3 / 1 | 4198400 / 2103296 |
+| sum | 1024 | 4096 | 1764.559 / 1617.594 | 8.3% | 3 / 1 | 33558528 / 16797696 |
+| map | 8x128 | 1 | 28.354 / 22.312 | 21.3% | 4 / 1 | 8704 / 8704 |
+| map | 8x128 | 8 | 27.947 / 29.612 | -6.0% | 4 / 1 | 66048 / 66048 |
+| map | 8x128 | 64 | 75.644 / 69.562 | 8.0% | 4 / 1 | 524800 / 524800 |
+| map | 8x128 | 512 | 440.006 / 431.643 | 1.9% | 4 / 1 | 4194816 / 4194816 |
+| map | 8x128 | 4096 | 3250.737 / 3224.139 | 0.8% | 4 / 1 | 33554944 / 33554944 |
+| sum | 8x128 | 1 | 25.316 / 20.956 | 17.2% | 3 / 1 | 8704 / 4640 |
+| sum | 8x128 | 8 | 28.911 / 24.655 | 14.7% | 3 / 1 | 66048 / 33536 |
+| sum | 8x128 | 64 | 51.191 / 39.349 | 23.1% | 3 / 1 | 524800 / 264704 |
+| sum | 8x128 | 512 | 182.060 / 177.201 | 2.7% | 3 / 1 | 4194816 / 2114048 |
+| sum | 8x128 | 4096 | 1624.367 / 1583.209 | 2.5% | 3 / 1 | 33554944 / 16908800 |
+
+Run `python3 benchmarks/performance/fusion.py` to validate the saved
+data. For a fresh run, use a new output directory on a CUDA machine with
+Nsight Systems installed.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+out=$(mktemp -d)
+bin=target/release/examples/budget
+taskset -c 2 "$bin" --fusion > "$out/fusion.csv"
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/kernels" \
+    taskset -c 2 "$bin" --fusion-trace > "$out/trace.log" 2>&1
+python3 benchmarks/performance/fusion.py "$out"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

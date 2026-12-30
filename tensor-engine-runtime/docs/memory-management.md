@@ -311,7 +311,11 @@ execution time of earlier submissions.
 
 `DeviceSession::set_fusion` accepts a graph-specific `Fusion` implementation.
 For a single logical row, `select` can offer an equivalent implementation
-of a materialized output. Its `Replacement` lists earlier storage owners
+of a materialized output. For multiple rows, implement `select_batch`.
+The default declines all batches to preserve existing single-row kernels.
+CUDA `Expressions` uses the full owner stride for varying inputs and a
+zero stride for constants. Each reduction operates within a row.
+A `Replacement` lists earlier storage owners
 in kernel argument order. Check graph identity, shapes and types before
 offering a kernel. It must use no extra device workspace and produce the
 original output descriptor. The default `Fusion::enqueue` waits for queued

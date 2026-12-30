@@ -1,42 +1,77 @@
 # Roadmap
 
-The [backend guide](backends.md) describes current support. These experiments
-have no scheduled release.
+The next milestone is to execute a graph across CPU and GPU even when
+one matrix exceeds device memory. Today the runtime can move live values
+between the CPU and one device. An operation that cannot fit runs on the
+CPU. The [backend guide](backends.md) lists supported operations and types.
 
-## Measure device placement
+## Progress against the original review
 
-The runtime already moves live tensors between host memory and one GPU.
-The [CUDA budget sweep](../benchmarks/cuda-budget/README.md) measures
-when those transfers cost more than the computation they enable. Extend
-that baseline to additional graphs and backends.
+The review proposed 19 items. At #93, seven were implemented, five had a
+prototype or partial coverage, and seven were open. Multi-row expressions
+in #94 move one item from open to implemented. Counts give every item
+equal weight and do not estimate engineering effort. Numbers below refer
+to actual GitHub pull requests. Future work has no assigned PR or date.
 
-- Run the same graph with a zero budget, a budget that forces eviction and
-  a budget large enough to keep every intermediate on the GPU.
-- Record peak bytes, transfer counts, time spent waiting and total latency.
-  Vary the batch size independently of the weight matrix.
-- Check shapes, output order, rounding error and non-finite values against
-  CPU execution before comparing speed.
+| Item | Priority | Status | Evidence or remaining scope |
+| --- | :---: | --- | --- |
+| General CUDA graph execution | S | Implemented | #77 [Float32 graph replay](../benchmarks/performance/README.md#replaying-a-general-cuda-tensor-graph) |
+| Common storage ownership and lifetimes | S | Implemented | #78 [Shared storage plan](../benchmarks/performance/README.md#shared-storage-planning-for-cuda-replay) |
+| Persistent buffer plan | S | Implemented | #79 [CUDA Graph bindings](../benchmarks/performance/README.md#persistent-buffer-bindings-for-cuda-graphs) |
+| CPU, GPU, transfer and synchronization costs | S | Implemented | #81 [Calibration](../benchmarks/performance/README.md#operator-costs-for-device-placement) |
+| Cost-based device placement | S | Implemented | #82, #85 [Opt-in placement for calibrated shapes](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement) |
+| Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
+| General MatMul epilogues | A | Open | Fuse compatible bias and activation operations into the product |
+| Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Schedule prefetch for arbitrary dependencies |
+| Concurrent CPU and GPU scheduling | S | Open | Run independent graph branches concurrently |
+| Products exceeding GPU capacity | S | Partial | #20 streams column tiles in the [test harness](../benchmarks/performance/README.md#test-matrix). Automate tiling in the runtime |
+| CPU and GPU sharing one MatMul | A | Partial | #20 measures fixed row splits. Choose splits at runtime |
+| Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
+| End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
+| Scheduling concurrent queries | S | Open | Admission, cancellation and GPU queues |
+| Sharing weights between models and requests | A | Partial | #90–93 share capacity. Model IDs still partition cached inputs |
+| General execution infrastructure in Granite | A | Partial | #22, #57–58 use device sessions and common products. Evaluate general replay with model-specific kernels |
+| Paged KV cache | A | Open | The [resident cache](../tensor-engine-llm/README.md#resident-kv-and-cuda-attention) needs page allocation and reclamation |
+| Continuous batching | A | Open | Admit and retire sequences while decoding |
+| Multi-GPU and expert parallelism | B | Open | Measure communication and load balance across devices |
 
-The [weight residency benchmark](../benchmarks/cuda-budget/README.md#weight-residency)
-measures keyed shared inputs across batches. The
-[competing models experiment](../benchmarks/cuda-budget/README.md#competing-models)
-found that second chance helps a stable hot model but can delay adaptation
-when demand shifts. [Weight eviction](../benchmarks/cuda-budget/README.md#weight-eviction)
-reduced transfers under pressure with unequal model sizes. The [pricing comparison](../benchmarks/cuda-budget/README.md#weight-pricing)
-found that byte estimates captured most of the benefit. [Recent reuse](../benchmarks/cuda-budget/README.md#weight-frequency)
-helped repeated bursts, with little benefit for steady round robin. Next,
-test longer workload traces and measure the host overhead of tracking many
-weights per model.
+## Next milestones
 
-## Test model-specific optimizations
+1. **Fusion.** Add general MatMul epilogues. Measure fused and unfused
+   operations with the same inputs. Price planning, transfers and kernels
+   before selecting fusion, especially for small batches. The current cost
+   model skips graphs containing replacements.
+2. **CPU and GPU cooperation.** Use the existing plan to identify independent
+   branches. Schedule CPU and device work concurrently, prefetch tensors
+   with explicit completion dependencies, and account for overlap in the
+   cost model. Compare elapsed time with sequential placement.
+3. **Oversized tensors.** Choose tile sizes within the budget including
+   workspace and staging. Double-buffer transfers, distribute tiles based
+   on observed throughput, then verify results and peak memory on products
+   larger than physical VRAM.
+4. **Multiple devices.** Define allocation ownership and scheduling across
+   a device pool. For distributed attention compare partitioned and complete
+   KV caches at the same precision. Test uneven and fully masked partitions,
+   cancellation and retries. Record communication per token, peak bytes
+   per device and latency as context grows.
 
-Use the [Granite comparison](../benchmarks/granite/README.md) to identify
-expensive sequences of operations. Prototype fused kernels in
-[tensor-engine-llm](../tensor-engine-llm/README.md). Keep the graph built
-from generic operations as a reference for correctness. Report prompt
-processing and single-token decoding separately.
+Application-specific tuning and query scheduling are deferred while the
+general runtime advances. Keep [Granite](../benchmarks/granite/README.md)
+as a stress test with separate prefill and decode results. Keep specialized
+kernels in [tensor-engine-llm](../tensor-engine-llm/README.md) and retain
+the portable graph for correctness comparisons.
 
-For distributed attention, compare a partitioned key-value cache with a
-single cache at the same precision. Test uneven and fully masked partitions.
-Track bytes exchanged per token, peak memory and latency as context grows.
-Define who releases partitions after cancellation or a retry.
+## Measurement criteria
+
+Use [the release matrix](../benchmarks/performance/README.md) and the
+[budget sweep](../benchmarks/cuda-budget/README.md) to compare CPU-only,
+constrained and fully resident execution. Vary batch and tensor shape
+independently. Check output order, shapes, rounding error and non-finite
+values against CPU results. Record transfer counts and bytes, wait time,
+logical peak memory and elapsed time separately.
+
+The [residency](../benchmarks/cuda-budget/README.md#weight-residency),
+[competing models](../benchmarks/cuda-budget/README.md#competing-models),
+[partial eviction](../benchmarks/cuda-budget/README.md#weight-eviction)
+and [pricing](../benchmarks/cuda-budget/README.md#weight-pricing)
+experiments provide baselines for longer traces and host overhead studies.
