@@ -47,7 +47,10 @@ def summary(label, rows, cutoff=28):
           f">={cutoff}us", sum(int(r["elapsed_ns"]) >= cutoff*1000 for r in rows), file=sys.stderr)
 
 
-def comparison(folder, previous, version_id, baseline="regions", base_id=112):
+def comparison(folder, previous, version_id, baseline="regions", base_id=112, previous_id=None):
+    if previous_id is None:
+        previous_id = version_id - 1
+
     def aggregate(path, suffixes=("", "2", "3")):
         runs = [dict(samples(path, "regions"+suffix)) for suffix in suffixes]
         for case, row in runs[0].items():
@@ -56,8 +59,8 @@ def comparison(folder, previous, version_id, baseline="regions", base_id=112):
 
     base = dict(aggregate(history / baseline, ("",) if base_id == 112 else ("", "2", "3")))
     runs = [dict(aggregate(path)) for path in (history / previous, folder)]
-    print(f"| Graph | K×N / M | Rows | µs #{base_id} / #{version_id-1} / #{version_id} | "
-          f"Saved vs #{base_id} / #{version_id-1} | Launches | H2D / D2H bytes | Peak bytes |")
+    print(f"| Graph | K×N / M | Rows | µs #{base_id} / #{previous_id} / #{version_id} | "
+          f"Saved vs #{base_id} / #{previous_id} | Launches | H2D / D2H bytes | Peak bytes |")
     print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     changes = {}
     for case, (old, peak, plan, trace) in base.items():
@@ -68,7 +71,7 @@ def comparison(folder, previous, version_id, baseline="regions", base_id=112):
         changes[case] = (a, b)
         print(f"| {graph} | {k}×{n} / {m} | {rows} | {old/1000:.3f} / {prev/1000:.3f} / {now/1000:.3f} "
               f"| {a:.2%} / {b:.2%} | {len(trace['kernels'].split())} | {trace['h2d']} / {trace['d2h']} | {peak} |")
-    for version, values in zip((base_id, version_id-1), zip(*changes.values())):
+    for version, values in zip((base_id, previous_id), zip(*changes.values())):
         print(version, sum(x > 0 for x in values), median(values), min(values), file=sys.stderr)
     return changes
 

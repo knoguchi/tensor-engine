@@ -1,4 +1,4 @@
-"""Extract Nsight copy intervals for the 512-row fork and replay #116."""
+"""Extract Nsight copy intervals for the 512-row fork and replay #117."""
 import csv
 import gzip
 import sqlite3
@@ -60,7 +60,7 @@ def collect(folder):
 
 
 def report(folder):
-    changes = comparison(folder, "medium-graph", 116, "short-graph", 114)
+    changes = comparison(folder, "medium-graph", 117, "short-graph", 114, 115)
     eligible = [b for (_, _, n, m, rows, _), (_, b) in changes.items()
                 if any(65536 <= rows * width * 4 <= 1048576 for width in (n, m))]
     print("Eligible", len(eligible), sum(x > 0 for x in eligible),

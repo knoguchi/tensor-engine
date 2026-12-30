@@ -3439,7 +3439,7 @@ python3 -B benchmarks/performance/fork_graph.py "$out"
 
 Positive savings indicate less time. Resource columns apply to all three versions.
 
-| Graph | K×N / M | Rows | µs #114 / #115 / #116 | Saved vs #114 / #115 | Launches | H2D / D2H bytes | Peak bytes |
+| Graph | K×N / M | Rows | µs #114 / #115 / #117 | Saved vs #114 / #115 | Launches | H2D / D2H bytes | Peak bytes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | fork | 64×64 / 64 | 1 | 21.367 / 21.468 / 21.339 | 0.13% / 0.60% | 3 | 256 / 512 | 34304 |
 | fork | 64×64 / 64 | 8 | 22.164 / 22.248 / 22.065 | 0.45% / 0.82% | 3 | 2048 / 4096 | 39680 |
