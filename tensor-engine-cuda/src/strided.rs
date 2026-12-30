@@ -2,8 +2,11 @@
 //! layouts that need no index arithmetic, and is tried first.
 use super::graph::GraphBuffer;
 use super::{Device, GROUP, driver_error, error};
+use cudarc::cublas::CudaBlas;
+use cudarc::cublas::sys::{self, cublasOperation_t::CUBLAS_OP_N};
 use cudarc::driver::{
-    CudaFunction, CudaModule, CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg,
+    CudaFunction, CudaModule, CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig,
+    PushKernelArg,
 };
 use std::sync::Arc;
 use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
@@ -15,8 +18,14 @@ const AXES: usize = 8;
 const MAX_GRID: u32 = 65535;
 const COPY: u32 = 5;
 const DEQUANTIZE: u32 = 6;
-/// `top_k` reads every line once for each result.
+/// The kernels keep the results of a line in shared memory.
 const MAX_K: usize = 64;
+/// Blocks that share the lines of `top_k`, if there are fewer lines.
+const TOP_PARTS: u32 = 256;
+/// The least elements of a line for each of those blocks.
+const PART_LEN: u32 = 4096;
+/// Elements of `Device::partial_keys`.
+pub(super) const PARTIAL_KEYS: usize = TOP_PARTS as usize * MAX_K;
 
 pub(super) struct Functions {
     map: CudaFunction,
@@ -34,6 +43,9 @@ pub(super) struct Functions {
     softmax_parts: CudaFunction,
     softmax_join: CudaFunction,
     top_k: CudaFunction,
+    top_k_join: CudaFunction,
+    top_k_ranks: CudaFunction,
+    top_1: CudaFunction,
     rows_i8: CudaFunction,
     rows_q8: CudaFunction,
 }
@@ -61,6 +73,9 @@ impl Functions {
             softmax_parts: function("softmax_parts")?,
             softmax_join: function("softmax_join")?,
             top_k: function("top_k")?,
+            top_k_join: function("top_k_join")?,
+            top_k_ranks: function("top_k_ranks")?,
+            top_1: function("top_1")?,
             rows_i8: function("rows_i8")?,
             rows_q8: function("rows_q8")?,
         })
@@ -552,6 +567,115 @@ impl Adders {
     }
 }
 
+/// The products of a `Call::MatMul` as calls of cuBLAS.
+struct Products {
+    /// Starts of the operands and of the output of each call.
+    calls: Vec<[u64; 3]>,
+    /// Matrices of each call, and the elements from one to the next.
+    count: i32,
+    steps: [i64; 3],
+    rows: i32,
+    k: i32,
+    m: i32,
+}
+
+impl Products {
+    /// None if `strided_matmul` is faster, as measured, or a size does not fit
+    /// cuBLAS.
+    fn new(batch: &Strided, rows: u32, k: u32, m: u32) -> Option<Self> {
+        let mut axes: Vec<_> = (0..batch.axes as usize)
+            .map(|axis| (batch.dims[axis], batch.a[axis], batch.b[axis]))
+            .collect();
+        // Matrices next to each other that are multiplied by the same matrix
+        // are one matrix.
+        let mut all_rows = rows;
+        if let Some(&(dim, a, 0)) = axes.last()
+            && u64::from(a) == u64::from(rows) * u64::from(k)
+        {
+            all_rows = rows.checked_mul(dim)?;
+            axes.pop();
+        }
+        let size = u64::from(all_rows) * u64::from(m);
+        let (count, a, b) = axes.pop().unwrap_or((1, 0, 0));
+        let outer: u64 = axes.iter().map(|&(dim, ..)| u64::from(dim)).product();
+        // A call takes about as long as `strided_matmul` for 2^24 products of
+        // elements, and cuBLAS is slow for many small matrices.
+        let work = size.saturating_mul(k.into());
+        let is_single = outer == 1 && count == 1;
+        let is_small = work < 1 << 16 && k < 128;
+        if (outer > 1 && work.saturating_mul(count.into()) < 1 << 24) || (is_small && !is_single) {
+            return None;
+        }
+        let calls = (0..outer)
+            .map(|call| {
+                let mut starts = [batch.a_start, batch.b_start, call * u64::from(count) * size];
+                let mut rest = call;
+                for &(dim, a, b) in axes.iter().rev() {
+                    let position = rest % u64::from(dim);
+                    rest /= u64::from(dim);
+                    starts[0] += position * u64::from(a);
+                    starts[1] += position * u64::from(b);
+                }
+                starts
+            })
+            .collect();
+        Some(Self {
+            calls,
+            count: count.try_into().ok()?,
+            steps: [a.into(), b.into(), size.try_into().ok()?],
+            rows: all_rows.try_into().ok()?,
+            k: k.try_into().ok().filter(|&k| k > 0)?,
+            m: m.try_into().ok()?,
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The products are inside of the buffers, which are on the stream of `blas`.
+    unsafe fn run(
+        &self,
+        blas: &CudaBlas,
+        a: &CudaSlice<f32>,
+        b: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), TensorError> {
+        let stream = out.stream().clone();
+        let (a, _a) = a.device_ptr(&stream);
+        let (b, _b) = b.device_ptr(&stream);
+        let (out, _out) = out.device_ptr_mut(&stream);
+        let Self { rows, k, m, .. } = *self;
+        for &[a_start, b_start, out_start] in &self.calls {
+            // SAFETY: guaranteed by the caller. Row-major A B = Y is
+            // column-major Bᵀ Aᵀ = Yᵀ in the same bytes.
+            unsafe {
+                sys::cublasSgemmStridedBatched(
+                    *blas.handle(),
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    m,
+                    rows,
+                    k,
+                    &1.0,
+                    (b + 4 * b_start) as *const f32,
+                    m,
+                    self.steps[1],
+                    (a + 4 * a_start) as *const f32,
+                    k,
+                    self.steps[0],
+                    &0.0,
+                    (out + 4 * out_start) as *mut f32,
+                    m,
+                    self.steps[2],
+                    self.count,
+                )
+                .result()
+            }
+            .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS SGEMM: {e:?}")))?;
+        }
+        Ok(())
+    }
+}
+
 fn threads(count: u32) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (count.div_ceil(256), 1, 1),
@@ -729,6 +853,21 @@ impl Device {
                     launched(unsafe { launch.launch(in_blocks((blocks.0, blocks.2, 1))) })?;
                     return Ok(());
                 }
+                if !bytes
+                    && let Some(blas) = &self.blas
+                    && let Some(products) = Products::new(&batch, rows, k, m)
+                {
+                    // SAFETY: the space covers the operands, whose sizes are
+                    // checked above, and the output, a separate allocation.
+                    return unsafe {
+                        products.run(
+                            blas,
+                            inputs[0].values(),
+                            inputs[1].values(),
+                            out.values_mut(),
+                        )
+                    };
+                }
                 let is_tiled = bytes && blocks.1 <= MAX_GRID && blocks.2 <= MAX_GRID;
                 let (function, config) = match bytes {
                     true if is_tiled => (&functions.tiled_matmul_8, in_blocks(blocks)),
@@ -833,15 +972,51 @@ impl Device {
                 indices,
             } => {
                 let indices = u32::from(indices);
+                let (x, out) = (inputs[0].values(), out.values_mut());
+                if k == 1 && len <= PART_LEN {
+                    let mut launch = stream.launch_builder(&functions.top_1);
+                    launch.arg(x).arg(out).arg(&lines).arg(&len).arg(&indices);
+                    // SAFETY: as above, with a warp for each line.
+                    return launched(unsafe { launch.launch(blocks(lines.div_ceil(8))) });
+                }
+                if k > 1 && len <= 128 {
+                    let mut launch = stream.launch_builder(&functions.top_k_ranks);
+                    launch
+                        .arg(x)
+                        .arg(out)
+                        .arg(&lines)
+                        .arg(&len)
+                        .arg(&k)
+                        .arg(&indices);
+                    // SAFETY: as above, with a thread for each element.
+                    return launched(unsafe { launch.launch(threads(lines * len)) });
+                }
+                let parts = (TOP_PARTS / lines).min(len / PART_LEN).max(1);
                 let mut launch = stream.launch_builder(&functions.top_k);
                 launch
-                    .arg(inputs[0].values())
-                    .arg(out.values_mut())
+                    .arg(x)
+                    .arg(&mut *out)
+                    .arg(&mut self.partial_keys)
                     .arg(&len)
                     .arg(&k)
+                    .arg(&parts)
                     .arg(&indices);
-                // SAFETY: as above, and k is at most `len`.
-                launched(unsafe { launch.launch(blocks(lines)) })?;
+                // SAFETY: as above, and k is at most the length of a part. The
+                // keys of at most `TOP_PARTS` parts fit in `partial_keys`.
+                launched(unsafe { launch.launch(blocks(lines * parts)) })?;
+                if parts > 1 {
+                    let mut launch = stream.launch_builder(&functions.top_k_join);
+                    launch
+                        .arg(x)
+                        .arg(out)
+                        .arg(&self.partial_keys)
+                        .arg(&len)
+                        .arg(&k)
+                        .arg(&parts)
+                        .arg(&indices);
+                    // SAFETY: the launch above wrote the keys, on the same stream.
+                    launched(unsafe { launch.launch(blocks(lines)) })?;
+                }
             }
             Call::Bytes(call) => {
                 let quantized = GraphBuffer::uninit(&self.stream, call.quantized_bytes())?;

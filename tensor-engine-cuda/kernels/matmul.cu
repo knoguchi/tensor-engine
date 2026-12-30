@@ -627,56 +627,130 @@ extern "C" __global__ void softmax_join(
     for (unsigned int i = from + threadIdx.x; i < to; i += 256) out[i] = expf(x[i] - largest) / sum;
 }
 
-/// Whether element `i` comes before `j`: larger first, then in order of
-/// position. NaN comes last.
-__device__ __forceinline__ bool comes_before(float x, unsigned int i, float y, unsigned int j)
+/// Element `i` as a number that is larger for the elements that `top_k` puts
+/// first: the larger ones, then those at a lower position. NaN comes last.
+/// Never 0.
+__device__ __forceinline__ unsigned long long top_key(float x, unsigned int i)
 {
-    if (x > y) return true;
-    if (x < y) return false;
-    if (isnan(x) != isnan(y)) return isnan(y);
-    return i < j;
+    const unsigned int bits = __float_as_uint(x + 0.0f); // -0 equals 0
+    const unsigned int order = isnan(x) ? 0 : bits >> 31 ? ~bits : bits | 0x80000000u;
+    return (unsigned long long)order << 32 | ~i;
 }
 
-/// One block for each line. Every round finds the first element after the one
-/// that the previous round found.
-extern "C" __global__ void top_k(
-    const float *x, float *out, unsigned int len, unsigned int k, unsigned int want_indices)
+__device__ __forceinline__ float top_result(const float *x, unsigned long long key, unsigned int want_indices)
 {
-    __shared__ float values[256];
-    __shared__ unsigned int positions[256];
-    const unsigned int t = threadIdx.x, none = 0xffffffffu;
-    x += (size_t)blockIdx.x * len;
-    out += (size_t)blockIdx.x * k;
-    float last_value = 0.0f;
-    unsigned int last = none;
-    for (unsigned int round = 0; round < k; round++) {
-        float value = 0.0f;
-        unsigned int best = none;
-        for (unsigned int i = t; i < len; i += 256) {
-            const float v = x[i];
-            if (last != none && !comes_before(last_value, last, v, i)) continue;
-            if (best == none || comes_before(v, i, value, best)) {
-                value = v;
-                best = i;
-            }
-        }
-        values[t] = value;
-        positions[t] = best;
-        __syncthreads();
-        for (unsigned int half = 128; half > 0; half /= 2) {
-            if (t < half && positions[t + half] != none
-                && (positions[t] == none
-                    || comes_before(values[t + half], positions[t + half], values[t], positions[t]))) {
-                values[t] = values[t + half];
-                positions[t] = positions[t + half];
+    const unsigned int i = ~(unsigned int)key;
+    return want_indices ? __uint_as_float(i) : x[i];
+}
+
+/// For short lines. A thread for each element counts those that come before it.
+extern "C" __global__ void top_k_ranks(
+    const float *x, float *out, unsigned int lines, unsigned int len, unsigned int k, unsigned int want_indices)
+{
+    const unsigned int t = blockIdx.x * blockDim.x + threadIdx.x, line = t / len, i = t % len;
+    if (line >= lines) return;
+    x += (size_t)line * len;
+    const unsigned long long key = top_key(x[i], i);
+    unsigned int rank = 0;
+    for (unsigned int j = 0; j < len && rank < k; j++) rank += top_key(x[j], j) > key;
+    if (rank < k) out[(size_t)line * k + rank] = top_result(x, key, want_indices);
+}
+
+/// For k = 1, with a warp for each line.
+extern "C" __global__ void top_1(
+    const float *x, float *out, unsigned int lines, unsigned int len, unsigned int want_indices)
+{
+    const unsigned int line = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (line >= lines) return;
+    x += (size_t)line * len;
+    unsigned long long best = 0;
+    for (unsigned int i = lane; i < len; i += 32) best = max(best, top_key(x[i], i));
+    for (int d = 16; d; d >>= 1) best = max(best, __shfl_down_sync(0xffffffff, best, d));
+    if (lane == 0) out[line] = top_result(x, best, want_indices);
+}
+
+#define CANDIDATES 512
+
+/// Sorts `count` keys, a power of two up to twice the threads, largest first.
+__device__ __forceinline__ void sort_keys(unsigned long long *keys, unsigned int count)
+{
+    for (unsigned int size = 2; size <= count; size *= 2) {
+        for (unsigned int step = size / 2; step > 0; step /= 2) {
+            if (threadIdx.x < count / 2) {
+                const unsigned int i = threadIdx.x / step * 2 * step + threadIdx.x % step;
+                const unsigned long long a = keys[i], b = keys[i + step];
+                if ((a < b) == ((i / size) % 2 == 0)) {
+                    keys[i] = b;
+                    keys[i + step] = a;
+                }
             }
             __syncthreads();
         }
-        last_value = values[0];
-        last = positions[0];
-        if (t == 0) out[round] = want_indices ? __uint_as_float(last) : last_value;
-        __syncthreads();
     }
+}
+
+/// Leaves the first `k` of the keys `from..to`, in order, in `keys`.
+template <typename Key>
+__device__ __forceinline__ void select_top(
+    unsigned long long *keys, unsigned int from, unsigned int to, unsigned int k, Key key)
+{
+    __shared__ unsigned int found;
+    const unsigned int t = threadIdx.x;
+    // At least k keys are not below the k-th of the largest keys of each
+    // thread, and usually few more.
+    unsigned long long best = 0;
+    for (unsigned int i = from + t; i < to; i += 256) best = max(best, key(i));
+    keys[t] = best;
+    __syncthreads();
+    sort_keys(keys, 256);
+    for (;;) {
+        const unsigned long long least = keys[k - 1];
+        __syncthreads();
+        keys[t] = keys[t + 256] = 0;
+        if (t == 0) found = 0;
+        __syncthreads();
+        for (unsigned int i = from + t; i < to; i += 256) {
+            const unsigned long long candidate = key(i);
+            if (candidate < least) continue;
+            const unsigned int slot = atomicAdd(&found, 1);
+            if (slot < CANDIDATES) keys[slot] = candidate;
+        }
+        __syncthreads();
+        const unsigned int count = found;
+        __syncthreads();
+        sort_keys(keys, count <= 256 ? 256 : CANDIDATES);
+        // If some did not fit, the k-th of those that did is a higher limit.
+        if (count <= CANDIDATES) return;
+    }
+}
+
+/// With `parts` blocks for each line. Each writes the first `k` keys of its
+/// part to `partial`, or the results if it is the only one.
+extern "C" __global__ void top_k(
+    const float *x, float *out, unsigned long long *partial,
+    unsigned int len, unsigned int k, unsigned int parts, unsigned int want_indices)
+{
+    __shared__ unsigned long long keys[CANDIDATES];
+    const unsigned int part = blockIdx.x % parts, t = threadIdx.x;
+    x += (size_t)(blockIdx.x / parts) * len;
+    select_top(keys, (unsigned long long)len * part / parts, (unsigned long long)len * (part + 1) / parts, k,
+        [=](unsigned int i) { return top_key(x[i], i); });
+    if (t >= k) return;
+    if (parts > 1) partial[(size_t)blockIdx.x * k + t] = keys[t];
+    else out[(size_t)blockIdx.x * k + t] = top_result(x, keys[t], want_indices);
+}
+
+/// Merges the parts of each line of `top_k`.
+extern "C" __global__ void top_k_join(
+    const float *x, float *out, const unsigned long long *partial,
+    unsigned int len, unsigned int k, unsigned int parts, unsigned int want_indices)
+{
+    __shared__ unsigned long long keys[CANDIDATES];
+    const unsigned int t = threadIdx.x;
+    x += (size_t)blockIdx.x * len;
+    partial += (size_t)blockIdx.x * parts * k;
+    select_top(keys, 0, parts * k, k, [=](unsigned int i) { return partial[i]; });
+    if (t < k) out[(size_t)blockIdx.x * k + t] = top_result(x, keys[t], want_indices);
 }
 
 __device__ __forceinline__ int group_product(const signed char *q, const signed char *w, size_t step)

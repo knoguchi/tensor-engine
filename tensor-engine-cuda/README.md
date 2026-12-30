@@ -80,6 +80,9 @@ operand with K features and a shared K × N weight matrix.
 - Repeated left rows and unsupported dimensions use the original
   `MatMul` kernel. The same fallback applies if cuBLAS is unavailable
   during initialization. An error during SGEMM propagates to the caller.
+- Batches of matrices, and products of two per-row matrices, use
+  `cublasSgemmStridedBatched`. Many small matrices stay on a kernel of
+  the crate, which is faster for them.
 
 Make `libcublas.so` discoverable by the dynamic loader before opening
 the device. Check `Device::has_cublas()` to confirm initialization.

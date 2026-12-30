@@ -99,6 +99,8 @@ pub struct Device {
     check_status: bool,
     /// Sums of the parts of long sums, for the next launch on the stream.
     partial_sums: CudaSlice<f32>,
+    /// The same for the parts of long lines of `top_k`.
+    partial_keys: CudaSlice<u64>,
 }
 
 impl Drop for Device {
@@ -437,7 +439,11 @@ impl Device {
         let partial_sums = stream
             .alloc_zeros::<f32>(strided::MAX_PARTS as usize)
             .map_err(|e| driver_error("allocate partial sums", &e))?;
+        let partial_keys = stream
+            .alloc_zeros::<u64>(strided::PARTIAL_KEYS)
+            .map_err(|e| driver_error("allocate partial keys", &e))?;
         Ok(Self {
+            partial_keys,
             partial_sums,
             strided: strided::Functions::load(&module)?,
             expression: expression::Functions::load(&module)?,
