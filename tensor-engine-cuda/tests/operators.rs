@@ -467,6 +467,18 @@ fn resident_values_survive_any_budget() {
 fn fused_rows_keep_their_own_offsets_and_share_constants() {
     let mut device = Device::new().unwrap();
     for rows in [2, 7, 129] {
+        // A constant-only concat part has no leaf address to copy from.
+        let graph = "(graph (per_row x Float32) (output (concat x (reshape 1.0 1) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[3], rows, false)],
+                true
+            ),
+            1
+        );
         for width in [17, 64, 127, 128, 257] {
             let graph = "(graph (per_row x Float32) (shared b Float32) (output (reduce_sum (mul (add x b) x) 1)))";
             let inputs = [

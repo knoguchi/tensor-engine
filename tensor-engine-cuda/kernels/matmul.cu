@@ -695,7 +695,7 @@ extern "C" __global__ void expression_map(Expression e)
     long long at[LEAVES];
     const size_t out = locate_leaves(e, i, at);
     // A copy keeps the bits of any type.
-    ((float *)e.out)[out] = e.steps == 1 && !e.leaf[0].is_int8
+    ((float *)e.out)[out] = e.steps == 1 && e.leaves == 1 && !e.leaf[0].is_int8
         ? ((const float *)e.leaf[0].data)[at[0]] : evaluate(e, at, 0);
 }
 
