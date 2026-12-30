@@ -292,16 +292,18 @@ impl Call {
                     }
                     .checked();
                 }
+                // A vector is a matrix of one row.
+                let row = [1, a.last().copied().unwrap_or(0)];
+                let a = if a.len() == 1 { &row[..] } else { &a[..] };
                 if dtype(1) != DType::Float32 || a.len() < 2 || b.len() < 2 || b.contains(&0) {
                     return None;
                 }
-                let batch = &shape[..rank - 2];
+                let batch = &shape[..rank.saturating_sub(2)];
                 let [rows, k] = a[a.len() - 2..] else {
                     return None;
                 };
                 let m = b[b.len() - 1];
-                let of_matrices = |operand: &Operand<'_>| {
-                    let shape = &operand.descriptor.shape;
+                let of_matrices = |operand: &Operand<'_>, shape: &[usize]| {
                     let (outer, matrix) = shape.split_at(shape.len() - 2);
                     let size = matrix[0] * matrix[1];
                     let mut all = vec![row_step(operand)];
@@ -310,7 +312,11 @@ impl Call {
                 };
                 let batch = Space {
                     dims: with_rows(op.rows, batch),
-                    steps: [of_matrices(lhs), of_matrices(rhs), vec![0; batch.len() + 1]],
+                    steps: [
+                        of_matrices(lhs, a),
+                        of_matrices(rhs, b),
+                        vec![0; batch.len() + 1],
+                    ],
                     starts: [start(lhs)?, start(rhs)?, 0],
                 }
                 .build(0)?;

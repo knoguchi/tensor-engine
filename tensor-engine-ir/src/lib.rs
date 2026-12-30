@@ -3,6 +3,7 @@
 mod graph;
 mod infer;
 mod node;
+mod partial;
 mod program;
 mod resolve;
 mod text;
@@ -13,6 +14,7 @@ pub const MAX_RANK: usize = 8;
 
 pub use graph::{Graph, GraphBuilder, ValueId};
 pub use node::{BinaryOp, Dim, Extent, Node, UnaryOp};
+pub use partial::PartialShape;
 pub use program::{Limit, Loop, Program, Source};
 pub use resolve::ResolvedGraph;
 pub use types::{Cardinality, ShapeConstraint, TensorType};

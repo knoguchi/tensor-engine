@@ -135,7 +135,7 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
     }
 }
 
-fn infer_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, TensorError> {
+pub(crate) fn infer_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, TensorError> {
     let shape = infer_any_shape(node, operands)?;
     // Without a limit, a few operators could make a shape of any length.
     if shape.len() > MAX_RANK {

@@ -31,6 +31,8 @@ pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};
 pub use grouped_graph::{
     GroupedBatch, GroupedGraph, GroupedGraphCache, GroupedPipeline, SharedGroupedGraphCache,
 };
+mod on_device;
+pub use on_device::DeviceProduct;
 mod product;
 mod q81;
 pub use q81::Q81Gemm;
@@ -124,6 +126,8 @@ struct CachedMatrix {
     matrix: DeviceMatrix,
     bytes: usize,
     last_use: u64,
+    /// Whether streams of callers read the matrix, see `CachedDevice::matmul_on_device`.
+    shared: bool,
 }
 
 impl CachedDevice {
@@ -181,36 +185,19 @@ impl CachedDevice {
     }
 }
 
-impl MatmulAccelerator for CachedDevice {
-    fn forget(&mut self, identity: &[u8; 16]) {
-        let cached_bytes = &mut self.cached_bytes;
-        self.matrices.retain(|(id, _, _), entry| {
-            if id != identity {
-                return true;
-            }
-            *cached_bytes -= entry.bytes;
-            false
-        });
-    }
+/// Names a constant matrix. Equal cache keys name equal contents. The
+/// descriptor and size are part of the key, so a mismatched reuse cannot happen.
+type MatrixKey = ([u8; 16], TensorDescriptor, usize);
 
-    fn matmul(
-        &mut self,
-        cache_key: &[u8; 16],
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<bool, TensorError> {
-        // Equal cache_keys name equal contents, and the descriptor and size
-        // are part of the key, so a mismatched reuse cannot happen.
-        let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
+impl CachedDevice {
+    /// Uploads the matrix of `key` unless the device has it. Returns false,
+    /// without an upload, for a matrix over the whole limit.
+    fn keep(&mut self, key: &MatrixKey, rhs: &TensorBatch<'_>) -> Result<bool, TensorError> {
         self.clock += 1;
-        if !self.matrices.contains_key(&key) {
+        if !self.matrices.contains_key(key) {
             let bytes = rhs.data.byte_len();
             if bytes > self.limit {
-                // Too large to keep: compute with a matrix that is dropped.
-                let matrix = self.device.upload(rhs)?;
-                self.device.matmul(lhs, &matrix, output)?;
-                return Ok(true);
+                return Ok(false);
             }
             while self.cached_bytes + bytes > self.limit {
                 let oldest = self
@@ -219,9 +206,7 @@ impl MatmulAccelerator for CachedDevice {
                     .min_by_key(|(_, entry)| entry.last_use)
                     .map(|(key, _)| key.clone());
                 let Some(oldest) = oldest else { break };
-                if let Some(entry) = self.matrices.remove(&oldest) {
-                    self.cached_bytes -= entry.bytes;
-                }
+                self.remove(&oldest)?;
             }
             let matrix = self.device.upload(rhs)?;
             self.cached_bytes += bytes;
@@ -231,14 +216,70 @@ impl MatmulAccelerator for CachedDevice {
                     matrix,
                     bytes,
                     last_use: 0,
+                    shared: false,
                 },
             );
         }
+        let clock = self.clock;
+        self.entry(key)?.last_use = clock;
+        Ok(true)
+    }
+
+    fn entry(&mut self, key: &MatrixKey) -> Result<&mut CachedMatrix, TensorError> {
+        self.matrices
+            .get_mut(key)
+            .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a matrix"))
+    }
+
+    /// Frees a matrix, once the streams that read it are done.
+    fn remove(&mut self, key: &MatrixKey) -> Result<(), TensorError> {
+        if self.matrices.get(key).is_some_and(|entry| entry.shared) {
+            self.device
+                .stream
+                .context()
+                .synchronize()
+                .map_err(|e| driver_error("wait for the device", &e))?;
+        }
+        if let Some(entry) = self.matrices.remove(key) {
+            self.cached_bytes -= entry.bytes;
+        }
+        Ok(())
+    }
+}
+
+impl MatmulAccelerator for CachedDevice {
+    fn forget(&mut self, identity: &[u8; 16]) {
+        let keys: Vec<_> = self
+            .matrices
+            .keys()
+            .filter(|(id, _, _)| id == identity)
+            .cloned()
+            .collect();
+        for key in keys {
+            // If the wait fails, the device has failed. The matrix is then
+            // kept: other streams may still read it.
+            let _ = self.remove(&key);
+        }
+    }
+
+    fn matmul(
+        &mut self,
+        cache_key: &[u8; 16],
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<bool, TensorError> {
+        let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
+        if !self.keep(&key, rhs)? {
+            // Too large to keep: compute with a matrix that is dropped.
+            let matrix = self.device.upload(rhs)?;
+            self.device.matmul(lhs, &matrix, output)?;
+            return Ok(true);
+        }
         let entry = self
             .matrices
-            .get_mut(&key)
+            .get(&key)
             .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a matrix"))?;
-        entry.last_use = self.clock;
         self.device.matmul(lhs, &entry.matrix, output)?;
         Ok(true)
     }
