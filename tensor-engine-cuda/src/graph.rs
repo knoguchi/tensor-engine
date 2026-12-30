@@ -1,4 +1,5 @@
 use super::{BLOCK, Device, driver_error, error};
+use cudarc::driver::PinnedHostSlice;
 use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
@@ -13,7 +14,27 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 // Without the I/O allocations keeping the CUDA pool warm, synchronization
 // can release all of its backing pages on every call.
 pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
+const SHORT_COPY: usize = 4096;
 const MAX_SCRATCH: usize = 16 << 20;
+
+#[derive(Default)]
+pub(super) enum Upload {
+    #[default]
+    Unused,
+    Pageable,
+    Pinned {
+        host: PinnedHostSlice<i8>,
+        pending: bool,
+    },
+}
+
+impl Upload {
+    fn completed(&mut self) {
+        if let Self::Pinned { pending, .. } = self {
+            *pending = false;
+        }
+    }
+}
 
 enum Storage {
     Owned,
@@ -341,6 +362,11 @@ impl Device {
         self.stream
             .synchronize()
             .map_err(|e| driver_error("complete graph step", &e))?;
+        self.graph_upload.completed();
+        self.check_graph_status()
+    }
+
+    fn check_graph_status(&mut self) -> Result<(), TensorError> {
         if !std::mem::take(&mut self.check_status) {
             return Ok(());
         }
@@ -402,6 +428,52 @@ impl tensor_engine_runtime::Device for Device {
         Ok(buffer)
     }
 
+    fn enqueue_input(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
+        let bytes = data.as_slice::<i8>()?;
+        if bytes.is_empty() || bytes.len() > SHORT_COPY {
+            return self.upload(data);
+        }
+        if matches!(self.graph_upload, Upload::Unused) {
+            // SAFETY: initialize the entire allocation before using any prefix.
+            self.graph_upload =
+                match unsafe { self.stream.context().alloc_pinned_with_flags(SHORT_COPY, 0) } {
+                    Ok(mut host) => {
+                        host.as_mut_slice()
+                            .map_err(|e| driver_error("initialize graph input", &e))?
+                            .fill(0);
+                        Upload::Pinned {
+                            host,
+                            pending: false,
+                        }
+                    }
+                    Err(_) => Upload::Pageable,
+                };
+        }
+        let Upload::Pinned { host, pending } = &mut self.graph_upload else {
+            return self.upload(data);
+        };
+        // The pinned slice's own event does not track a subslice copy.
+        // A download or session finish normally drains it first.
+        if *pending {
+            self.stream
+                .synchronize()
+                .map_err(|e| driver_error("wait for graph input", &e))?;
+        }
+        let staged = &mut host
+            .as_mut_slice()
+            .map_err(|e| driver_error("stage graph input", &e))?[..bytes.len()];
+        staged.copy_from_slice(bytes);
+        let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
+        // SAFETY: GraphBuffer rounds up to a whole number of words.
+        let mut dst = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
+            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
+        *pending = true;
+        self.stream
+            .memcpy_htod(staged, &mut dst)
+            .map_err(|e| driver_error("queue graph input", &e))?;
+        Ok(buffer)
+    }
+
     fn download_output(
         &mut self,
         buffer: &GraphBuffer,
@@ -417,8 +489,14 @@ impl tensor_engine_runtime::Device for Device {
                 "invalid CUDA graph download",
             ));
         }
+        // A small pageable read behind queued kernels can spend longer
+        // waiting in the copy API than draining the stream first.
+        if data.len() <= SHORT_COPY {
+            self.finish_graph_step()?;
+        }
         buffer.read(data)?;
-        self.finish_graph_step()
+        self.graph_upload.completed();
+        self.check_graph_status()
     }
 
     fn compute(

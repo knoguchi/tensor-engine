@@ -818,3 +818,23 @@ fn discover_projection_and_expressions_in_graph_order() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn queued_graph_inputs_reuse_staging_across_sizes() {
+    use tensor_engine_runtime::Device as Backend;
+    let mut d = Device::new().unwrap();
+    let mut pending = Vec::new();
+    for (i, n) in [2048, 1, 4096, 4097, 0, 31, 2048].into_iter().enumerate() {
+        let mut data = vec![(i + 1) as i8; n];
+        let buffer = d.enqueue_input(BufferView::from_slice(&data)).unwrap();
+        data.fill(0);
+        pending.push((i, n, buffer));
+    }
+    for (i, n, buffer) in pending.into_iter().rev() {
+        let mut output = vec![0; n];
+        d.download(&buffer, &mut output).unwrap();
+        assert_eq!(output, vec![(i + 1) as u8; n]);
+    }
+    d.finish().unwrap();
+}

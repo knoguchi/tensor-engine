@@ -425,7 +425,16 @@ A session returns only after the graph finishes. Within a call,
 `Device::enqueue` can submit consecutive computations in order. Its
 default implementation calls synchronous `compute`. A queued backend
 must keep storage valid through its last use, even if the runtime drops
-the buffer earlier. Uploads and downloads complete before returning.
+the buffer earlier. Ordinary uploads and downloads complete before returning.
+
+For varying inputs outside profiling, the session can call
+`Device::enqueue_input`. The caller may immediately reuse the source.
+The default calls `upload`. CUDA stages nonempty inputs up to 4 KiB in
+one lazily allocated pinned host buffer per device and queues the copy
+on the compute stream. Reuse and destruction wait for pending copies.
+Larger inputs and failed pin allocations use blocking uploads. The
+host buffer is outside the GPU budget. CUDA drains producers before
+a download of at most 4 KiB and waits for the read before returning.
 
 With profiling disabled and a positive budget, the session calls
 `Device::finish` on success and error. A deferred failure invalidates
