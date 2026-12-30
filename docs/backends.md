@@ -79,6 +79,12 @@ projection output, the separate plan keeps bias and activation in a single
 expression after MatMul. For an expression graph the separate plan disables
 expression fusion. See the [comparison](../benchmarks/performance/README.md#cost-based-fusion).
 
+With [per-region prices](../tensor-engine-runtime/docs/memory-management.md#per-region-fusion),
+each projection can select its own epilogue even when another projection
+shares its input. Separate projections retain the bias and activation
+expression. For ordinary expressions a separate decision declines the
+replacement at the specified root.
+
 ### Selected matrix products on CUDA
 
 For a rank-three shared Float32 bank, CUDA can multiply a vector by each

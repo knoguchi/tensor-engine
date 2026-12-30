@@ -2855,3 +2855,121 @@ Values appear in order of #108, #110 and the current policy.
 | silu | 127x255 | 64 | Separate | 20 | 37.756 / 42.217 / 36.969 | 2.08% | 12.43% | 2 / 2 / 2 | 261120 / 261120 / 261120 |
 | silu | 127x255 | 512 | Separate | 20 | 128.193 / 129.761 / 143.074 | -11.61% | -10.26% | 1 / 2 / 2 | 912896 / 1175040 / 1175040 |
 | silu | 127x255 | 4096 | Fused | 20 | 582.918 / 553.363 / 574.129 | 1.51% | -3.75% | 1 / 1 / 1 | 6389248 / 6389248 / 6389248 |
+
+## Fusion in branched graphs
+
+On black (RTX 4070 Ti SUPER), the region model changed five of 50
+plans. Each changed plan fused the left projection and kept the right
+product separate. Those calls took 5.64% to 8.66% less time. Across
+all cases the median change was **0.51% slower**. Eleven cases were
+faster overall. The largest slowdown was 10.36% on the 64-row 128×512
+join with unchanged kernels. The timings include model lookup and
+planning as well as run-to-run variation.
+
+| Graph | Changed | Median time saved | Launches | H2D bytes | D2H bytes | Largest device peak in bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fork | 2/25 | −0.55% | 99 → 99 | 25,146,332 | 33,534,684 | 26,349,824 |
+| Join | 3/25 | −0.46% | 174 → 173 | 25,146,332 | 27,543,004 | 27,269,120 |
+| Both | 5/50 | −0.51% | 273 → 272 | 50,292,664 | 61,077,688 | 27,269,120 |
+
+The 512-row 128×512 fork saved 5.64% and reduced peak logical bytes from
+2,657,024 to 1,739,520. Both 64-row 64×64 cases improved despite launching
+one more kernel. Neither the largest peak nor the transfer volumes changed.
+The table sums one warm call per case. Peak excludes allocator pools and
+driver memory.
+
+### Graphs and protocol
+
+A shared Float32 shift is added to each K-vector once. Both branches
+read that intermediate. The left branch projects to N columns with bias
+and sigmoid. The right branch projects to M columns with bias and square.
+Fork exports both tensors with M = 64. Join uses M = N and adds the two
+softmax outputs. The baseline uses the existing automatic CUDA shape
+rule without region prices. Both policies run the same build and inputs
+with independent caches and a 128 MiB budget.
+
+Calibrate left then right, keeping the other branch fixed. Alternate
+the order of separate and fused calls. After four warmup pairs, require
+a gain above 5% in at least 15 of 20 [pairs](history/regions/pairs.csv.gz)
+to change the incumbent. Each pair includes full host-to-host calls,
+so the shared input and output transfers enter each time once.
+Calibration is offline. Measure both policies in alternating order
+after four warmups and compare [21-call medians](history/regions/regions.csv.gz).
+Check every output against CPU within 1e-5 times max(1, absolute reference).
+
+A separate Nsight Systems run primes both caches and replays each policy
+once. The [activity summary](history/regions/kernels.csv) preserves kernel
+order and transfer bytes. The extractor verifies exactly one varying
+input upload, the expected weight uploads during priming, and one or two
+result downloads per call. The shared intermediate stays on the device.
+No device-to-device copy events were observed.
+
+Run `python3 -B benchmarks/performance/regions.py` to check the saved
+report. To collect a fresh comparison on a CUDA host use the commands below.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+bin=target/release/examples/budget
+out=$(mktemp -d)
+taskset -c 2 "$bin" --regions > "$out/regions.csv" 2> "$out/pairs.csv"
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/kernels" \
+    taskset -c 2 "$bin" --regions-trace "$out/regions.csv" > "$out/trace.log" 2>&1
+python3 -B benchmarks/performance/regions.py "$out"
+```
+
+F means fused and S means separate, in left then right order. The
+baseline appears first. Transfer columns give upload and download bytes
+common to both plans. Positive savings indicate lower latency.
+
+| Graph | K×N / M | Rows | Plans | Median µs | Saved | Launches | H2D / D2H bytes | Peak bytes |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| fork | 64×64 / 64 | 1 | FF → FF | 24.420 / 23.833 | 2.40% | 3 / 3 | 256 / 512 | 34304 / 34304 |
+| fork | 64×64 / 64 | 8 | FF → FF | 31.913 / 32.362 | -1.41% | 3 / 3 | 2048 / 4096 | 39680 / 39680 |
+| fork | 64×64 / 64 | 64 | FF → FS | 46.730 / 43.543 | 6.82% | 3 / 4 | 16384 / 32768 | 82688 / 82688 |
+| fork | 64×64 / 64 | 512 | FF → FF | 80.908 / 81.281 | -0.46% | 3 / 3 | 131072 / 262144 | 426752 / 426752 |
+| fork | 64×64 / 64 | 4096 | FF → FF | 422.840 / 442.739 | -4.71% | 3 / 3 | 1048576 / 2097152 | 3179264 / 3179264 |
+| fork | 128×512 / 64 | 1 | FF → FF | 31.257 / 31.301 | -0.14% | 3 / 3 | 512 / 2304 | 300544 / 300544 |
+| fork | 128×512 / 64 | 8 | FF → FF | 34.078 / 34.639 | -1.65% | 3 / 3 | 4096 / 18432 | 320256 / 320256 |
+| fork | 128×512 / 64 | 64 | SS → SS | 61.437 / 63.074 | -2.66% | 5 / 5 | 32768 / 147456 | 592640 / 592640 |
+| fork | 128×512 / 64 | 512 | SS → FS | 251.497 / 237.306 | 5.64% | 5 / 4 | 262144 / 1179648 | 2657024 / 1739520 |
+| fork | 128×512 / 64 | 4096 | SS → SS | 1204.213 / 1213.630 | -0.78% | 5 / 5 | 2097152 / 9437184 | 19172096 / 19172096 |
+| fork | 512×128 / 64 | 1 | FF → FF | 31.585 / 31.665 | -0.25% | 3 / 3 | 2048 / 768 | 400128 / 400128 |
+| fork | 512×128 / 64 | 8 | FF → FF | 33.802 / 33.160 | 1.90% | 3 / 3 | 16384 / 6144 | 428800 / 428800 |
+| fork | 512×128 / 64 | 64 | SS → SS | 66.727 / 72.001 | -7.90% | 5 / 5 | 131072 / 49152 | 658176 / 658176 |
+| fork | 512×128 / 64 | 512 | SS → SS | 200.557 / 201.206 | -0.32% | 5 / 5 | 1048576 / 393216 | 2493184 / 2493184 |
+| fork | 512×128 / 64 | 4096 | SS → SS | 1065.009 / 1073.456 | -0.79% | 5 / 5 | 8388608 / 3145728 | 17173248 / 17173248 |
+| fork | 127×255 / 64 | 1 | FF → FF | 31.305 / 31.579 | -0.88% | 3 / 3 | 508 / 1276 | 165620 / 165620 |
+| fork | 127×255 / 64 | 8 | FF → FF | 33.127 / 33.367 | -0.72% | 3 / 3 | 4064 / 10208 | 178108 / 178108 |
+| fork | 127×255 / 64 | 64 | SS → SS | 56.050 / 56.159 | -0.19% | 5 / 5 | 32512 / 81664 | 326908 / 326908 |
+| fork | 127×255 / 64 | 512 | SS → SS | 157.863 / 158.649 | -0.50% | 5 / 5 | 260096 / 653312 | 1468412 / 1468412 |
+| fork | 127×255 / 64 | 4096 | SS → SS | 793.250 / 782.385 | 1.37% | 5 / 5 | 2080768 / 5226496 | 10600444 / 10600444 |
+| fork | 512×512 / 64 | 1 | FF → FF | 31.378 / 31.830 | -1.44% | 3 / 3 | 2048 / 2304 | 1188352 / 1188352 |
+| fork | 512×512 / 64 | 8 | FF → FF | 35.195 / 35.295 | -0.28% | 3 / 3 | 16384 / 18432 | 1218816 / 1218816 |
+| fork | 512×512 / 64 | 64 | SS → SS | 72.748 / 73.249 | -0.69% | 5 / 5 | 131072 / 147456 | 1577216 / 1577216 |
+| fork | 512×512 / 64 | 512 | SS → SS | 317.864 / 320.316 | -0.77% | 5 / 5 | 1048576 / 1179648 | 4329728 / 4329728 |
+| fork | 512×512 / 64 | 4096 | SS → SS | 1648.438 / 1657.437 | -0.55% | 5 / 5 | 8388608 / 9437184 | 26349824 / 26349824 |
+| join | 64×64 / 64 | 1 | FF → FF | 25.095 / 25.537 | -1.76% | 6 / 6 | 256 / 256 | 34304 / 34304 |
+| join | 64×64 / 64 | 8 | FF → FF | 25.568 / 25.636 | -0.27% | 6 / 6 | 2048 / 2048 | 39680 / 39680 |
+| join | 64×64 / 64 | 64 | FF → FS | 45.222 / 41.308 | 8.66% | 6 / 7 | 16384 / 16384 | 82688 / 82688 |
+| join | 64×64 / 64 | 512 | FF → FF | 64.773 / 65.146 | -0.58% | 6 / 6 | 131072 / 131072 | 426752 / 426752 |
+| join | 64×64 / 64 | 4096 | FF → FF | 277.588 / 278.085 | -0.18% | 6 / 6 | 1048576 / 1048576 | 3179264 / 3179264 |
+| join | 128×512 / 512 | 1 | FF → FF | 34.429 / 34.505 | -0.22% | 6 / 6 | 512 / 2048 | 535040 / 535040 |
+| join | 128×512 / 512 | 8 | FF → FF | 37.286 / 37.536 | -0.67% | 6 / 6 | 4096 / 16384 | 578048 / 578048 |
+| join | 128×512 / 512 | 64 | SS → SS | 61.132 / 67.468 | -10.36% | 8 / 8 | 32768 / 131072 | 922112 / 922112 |
+| join | 128×512 / 512 | 512 | SS → SS | 261.575 / 263.980 | -0.92% | 8 / 8 | 262144 / 1048576 | 3674624 / 3674624 |
+| join | 128×512 / 512 | 4096 | SS → FS | 1123.078 / 1030.754 | 8.22% | 8 / 7 | 2097152 / 8388608 | 25694720 / 25694720 |
+| join | 512×128 / 128 | 1 | FF → FF | 33.591 / 34.032 | -1.31% | 6 / 6 | 2048 / 512 | 531456 / 531456 |
+| join | 512×128 / 128 | 8 | FF → FF | 35.529 / 35.692 | -0.46% | 6 / 6 | 16384 / 4096 | 560128 / 560128 |
+| join | 512×128 / 128 | 64 | SS → SS | 70.952 / 69.942 | 1.42% | 8 / 8 | 131072 / 32768 | 789504 / 789504 |
+| join | 512×128 / 128 | 512 | SS → SS | 184.246 / 185.219 | -0.53% | 8 / 8 | 1048576 / 262144 | 2624512 / 2624512 |
+| join | 512×128 / 128 | 4096 | SS → SS | 913.568 / 918.271 | -0.51% | 8 / 8 | 8388608 / 2097152 | 17304576 / 17304576 |
+| join | 127×255 / 255 | 1 | FF → FF | 34.347 / 34.540 | -0.56% | 6 / 6 | 508 / 1020 | 264688 / 264688 |
+| join | 127×255 / 255 | 8 | FF → FF | 35.902 / 35.925 | -0.06% | 6 / 6 | 4064 / 8160 | 286108 / 286108 |
+| join | 127×255 / 255 | 64 | SS → SS | 52.949 / 54.094 | -2.16% | 8 / 8 | 32512 / 65280 | 457468 / 457468 |
+| join | 127×255 / 255 | 512 | SS → SS | 166.072 / 165.965 | 0.06% | 8 / 8 | 260096 / 522240 | 1828348 / 1828348 |
+| join | 127×255 / 255 | 4096 | SS → FS | 653.596 / 608.825 | 6.85% | 8 / 7 | 2080768 / 4177920 | 12795388 / 12795388 |
+| join | 512×512 / 512 | 1 | FF → FF | 33.293 / 33.565 | -0.82% | 6 / 6 | 2048 / 2048 | 2109440 / 2109440 |
+| join | 512×512 / 512 | 8 | FF → FF | 45.303 / 45.535 | -0.51% | 6 / 6 | 16384 / 16384 | 2152448 / 2152448 |
+| join | 512×512 / 512 | 64 | SS → SS | 81.182 / 81.040 | 0.17% | 8 / 8 | 131072 / 131072 | 2496512 / 2496512 |
+| join | 512×512 / 512 | 512 | SS → SS | 302.682 / 303.294 | -0.20% | 8 / 8 | 1048576 / 1048576 | 5249024 / 5249024 |
+| join | 512×512 / 512 | 4096 | SS → SS | 1595.355 / 1597.901 | -0.16% | 8 / 8 | 8388608 / 8388608 | 27269120 / 27269120 |
