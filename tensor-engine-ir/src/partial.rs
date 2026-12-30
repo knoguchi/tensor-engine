@@ -210,15 +210,15 @@ fn infer_unknown(
     match node {
         Node::Input { .. } | Node::Scalar { .. } => Some(Vec::new()),
         Node::MatMul { .. } => matmul(operands[0], operands[1]),
-        Node::Unary { .. } | Node::Dequantize { .. } => Some(first()),
+        Node::Unary { .. } | Node::Dequantize { .. } | Node::ToUInt32 { .. } => Some(first()),
         Node::Contains { .. } => Some(operands[1].clone()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]),
-        Node::ReduceSum { axis, .. } => {
+        Node::ReduceSum { axis, .. } | Node::Reduce { axis, .. } => {
             let mut shape = first();
             *shape.get_mut(*axis)? = Some(1);
             Some(shape)
         }
-        Node::Softmax { .. } => (!operands[0].is_empty()).then(first),
+        Node::Softmax { .. } | Node::Cumulative { .. } => (!operands[0].is_empty()).then(first),
         Node::Concat { axis, .. } => {
             let (lhs, rhs) = (operands[0], operands[1]);
             if lhs.len() != rhs.len() || *axis >= lhs.len() {

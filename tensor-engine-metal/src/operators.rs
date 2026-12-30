@@ -26,6 +26,10 @@ pub(super) struct Operators {
     top_groups: Pipeline,
     top_parts: Pipeline,
     top_join: Pipeline,
+    reduce_threads: Pipeline,
+    reduce_groups: Pipeline,
+    cumulative_groups: Pipeline,
+    sort_groups: Pipeline,
 }
 
 impl Operators {
@@ -49,6 +53,10 @@ impl Operators {
             top_groups: pipeline("top_groups")?,
             top_parts: pipeline("top_parts")?,
             top_join: pipeline("top_join")?,
+            reduce_threads: pipeline("reduce_threads")?,
+            reduce_groups: pipeline("reduce_groups")?,
+            cumulative_groups: pipeline("cumulative_groups")?,
+            sort_groups: pipeline("sort_groups")?,
         })
     }
 
@@ -62,6 +70,9 @@ impl Operators {
         match call {
             Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
             Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
+            Call::Reduce { .. } => fits(&[&self.reduce_groups]),
+            Call::Cumulative { .. } => fits(&[&self.cumulative_groups]),
+            Call::Sort { .. } => fits(&[&self.sort_groups]),
             Call::Softmax { .. } => fits(&[
                 &self.softmax_simds,
                 &self.softmax_groups,
@@ -176,6 +187,55 @@ impl Device {
                     indices: 0,
                 };
                 self.sums(encoder, params, inputs[0], out)?;
+            }
+            Call::Reduce { op, len, inner } => {
+                let params = Lines {
+                    count: count as u32,
+                    len,
+                    inner,
+                    parts: 1,
+                    k: op,
+                    indices: 0,
+                };
+                let buffers = [inputs[0], out];
+                // Many results keep the device busy with a thread each.
+                if len < 64 || count >= 4096 {
+                    let grid = [count, 1, 1];
+                    self.step(encoder, &kernels.reduce_threads, &buffers, &params, grid);
+                } else {
+                    self.groups(encoder, &kernels.reduce_groups, &buffers, &params, count);
+                }
+            }
+            Call::Cumulative { op, lines, len } => {
+                let params = Lines {
+                    count: lines,
+                    len,
+                    inner: 1,
+                    parts: 1,
+                    k: op,
+                    indices: 0,
+                };
+                let buffers = [inputs[0], out];
+                let pipeline = &kernels.cumulative_groups;
+                self.groups(encoder, pipeline, &buffers, &params, lines as usize);
+            }
+            Call::Sort {
+                lines,
+                len,
+                k,
+                indices,
+            } => {
+                let params = Lines {
+                    count: lines,
+                    len,
+                    inner: 1,
+                    parts: 1,
+                    k,
+                    indices: indices.into(),
+                };
+                let buffers = [inputs[0], out];
+                let pipeline = &kernels.sort_groups;
+                self.groups(encoder, pipeline, &buffers, &params, lines as usize);
             }
             Call::Softmax { lines, len } => {
                 // As measured. Many threadgroups keep all cores busy to the end.

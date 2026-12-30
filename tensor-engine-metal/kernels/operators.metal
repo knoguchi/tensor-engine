@@ -18,6 +18,18 @@ kernel void strided_map(
         case 4: out[at.z] = 1.0f / a[at.x]; break;
         case 5: ((device uint *)out)[at.z] = ((device const uint *)a)[at.x]; break;
         case 6: out[at.z] = float(((device const char *)a)[at.x]); break;
+        case 7: out[at.z] = fmax(a[at.x], b[at.y]); break;
+        case 8: out[at.z] = fmin(a[at.x], b[at.y]); break;
+        case 9: out[at.z] = a[at.x] < b[at.y] ? 1.0f : 0.0f; break;
+        case 10: out[at.z] = a[at.x] == b[at.y] ? 1.0f : 0.0f; break;
+        case 11: out[at.z] = b[at.y] == 0.0f ? -0.0f : a[at.x]; break;
+        case 12: out[at.z] = fabs(a[at.x]); break;
+        case 13: {
+            // The conversion is undefined for other numbers.
+            const float x = a[at.x];
+            ((device uint *)out)[at.z] = x >= 4294967296.0f ? 0xffffffffu : x > 0.0f ? uint(x) : 0u;
+            break;
+        }
     }
 }
 
@@ -140,6 +152,82 @@ kernel void sum_groups(
     for (uint j = range.x + thread_index; j < range.y; j += threads) sum += x[ulong(j) * p.inner];
     sum = group_sum(sum, shared, simd, simds, lane);
     if (thread_index == 0) out[group] = sum;
+}
+
+/// The codes of `Call::Reduce` and `Call::Cumulative`, which are in `k`.
+inline float combine(uint op, float a, float b)
+{
+    return op == 0 ? fmax(a, b) : op == 1 ? fmin(a, b) : op == 2 ? a * b : a + b;
+}
+
+/// Changes nothing in `combine`: of NaN and a number, the number is the result.
+inline float neutral(uint op)
+{
+    return op == 2 ? 1.0f : op == 3 ? 0.0f : NAN;
+}
+
+/// Combines along one axis, in one thread for each result.
+kernel void reduce_threads(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+    float value = neutral(p.k);
+    for (uint j = 0; j < p.len; j++) value = combine(p.k, value, x[ulong(j) * p.inner]);
+    out[i] = value;
+}
+
+/// With a threadgroup of 256 threads for each result.
+kernel void reduce_groups(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup float shared[256];
+    x += ulong(group / p.inner) * p.len * p.inner + group % p.inner;
+    float value = neutral(p.k);
+    for (uint j = t; j < p.len; j += 256) value = combine(p.k, value, x[ulong(j) * p.inner]);
+    shared[t] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint half_size = 128; half_size > 0; half_size /= 2) {
+        if (t < half_size) shared[t] = combine(p.k, shared[t], shared[t + half_size]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t == 0) out[group] = shared[0];
+}
+
+/// With a threadgroup of 256 threads for each line, each of which has a part.
+kernel void cumulative_groups(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup float shared[2][256];
+    x += ulong(group) * p.len;
+    out += ulong(group) * p.len;
+    const uint2 range = part_of(p.len, 256, t);
+    float value = neutral(p.k);
+    for (uint i = range.x; i < range.y; i++) value = combine(p.k, value, x[i]);
+    shared[0][t] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Each step doubles the parts that a value covers.
+    uint now = 0;
+    for (uint step = 1; step < 256; step *= 2) {
+        shared[1 - now][t] = t < step ? shared[now][t] : combine(p.k, shared[now][t - step], shared[now][t]);
+        now = 1 - now;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    value = t == 0 ? neutral(p.k) : shared[now][t - 1];
+    for (uint i = range.x; i < range.y; i++) {
+        value = combine(p.k, value, x[i]);
+        out[i] = value;
+    }
 }
 
 /// With a SIMD group for each line.
@@ -411,4 +499,39 @@ kernel void top_join(
     partial += ulong(group) * p.parts * p.k;
     select_top(keys, found, uint2(0, p.parts * p.k), p.k, t, StoredKeys{partial});
     if (t < p.k) out[ulong(group) * p.k + t] = top_result(x, keys[t], p.indices);
+}
+
+/// `MAX_SORTED` of tensor_engine_runtime::strided.
+constant uint MAX_SORTED = 2048;
+
+/// Sorts each line in a threadgroup of 256 threads, and writes the first `k`
+/// results.
+kernel void sort_groups(
+    device const float *x [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup ulong keys[MAX_SORTED];
+    x += ulong(group) * p.len;
+    out += ulong(group) * p.k;
+    uint count = 512;
+    while (count < p.len) count *= 2;
+    for (uint i = t; i < count; i += 256) keys[i] = i < p.len ? top_key(x[i], i) : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint size = 2; size <= count; size *= 2) {
+        for (uint step = size / 2; step > 0; step /= 2) {
+            for (uint pair = t; pair < count / 2; pair += 256) {
+                const uint i = pair / step * 2 * step + pair % step;
+                const ulong a = keys[i], b = keys[i + step];
+                if ((a < b) == ((i / size) % 2 == 0)) {
+                    keys[i] = b;
+                    keys[i + step] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint i = t; i < p.k; i += 256) out[i] = top_result(x, keys[i], p.indices);
 }

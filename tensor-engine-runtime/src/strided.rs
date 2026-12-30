@@ -3,7 +3,7 @@
 //! and is tried first.
 use crate::{DeviceOp, Operand};
 use tensor_engine_core::{DType, TensorDescriptor};
-use tensor_engine_ir::{BinaryOp, Extent, Node, UnaryOp};
+use tensor_engine_ir::{BinaryOp, CumulativeOp, Extent, Node, ReduceOp, UnaryOp};
 
 /// The most axes of a [Strided].
 pub const AXES: usize = 8;
@@ -11,15 +11,45 @@ pub const AXES: usize = 8;
 pub const COPY: u32 = 5;
 /// A code of [Strided::op] that converts `Int8` to `Float32`.
 pub const DEQUANTIZE: u32 = 6;
-/// The largest k of `top_k`. Kernels keep the results of a line in memory
-/// that the threads share.
+/// The operation of `Strided` that converts Float32 to UInt32.
+pub const TO_UINT32: u32 = 13;
+/// The largest k of `top_k` for lines of any length. Kernels keep the results
+/// of a line in memory that the threads share.
 pub const MAX_K: usize = 64;
+/// The longest line that kernels sort for a larger k, in the same memory.
+pub const MAX_SORTED: usize = 2048;
+
+/// The code of an elementwise operation in the kernels.
+pub fn unary_code(op: UnaryOp) -> Option<u8> {
+    match op {
+        UnaryOp::Exp => Some(2),
+        UnaryOp::Sqrt => Some(3),
+        UnaryOp::Reciprocal => Some(4),
+        UnaryOp::Abs => Some(12),
+        _ => None,
+    }
+}
+
+/// Like [unary_code].
+pub fn binary_code(op: BinaryOp) -> Option<u8> {
+    match op {
+        BinaryOp::Add => Some(0),
+        BinaryOp::Mul => Some(1),
+        BinaryOp::Max => Some(7),
+        BinaryOp::Min => Some(8),
+        BinaryOp::Less => Some(9),
+        BinaryOp::Equal => Some(10),
+        BinaryOp::Keep => Some(11),
+        _ => None,
+    }
+}
+
 /// Consecutive values of the left operand that are rounded with one scale.
 const GROUP: u32 = 32;
 
 /// Where the elements of both operands and the output are. The layout is that
-/// of `Strided` in the kernels. `op` is a code of `dense::Elementwise`,
-/// [COPY] or [DEQUANTIZE].
+/// of `Strided` in the kernels. `op` is a code of [unary_code] or
+/// [binary_code], [COPY], [DEQUANTIZE] or [TO_UINT32].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Strided {
@@ -72,9 +102,30 @@ pub enum Call {
         len: u32,
         inner: u32,
     },
+    /// `op` is 0 for the largest element, 1 for the smallest, and 2 for the
+    /// product.
+    Reduce {
+        op: u32,
+        len: u32,
+        inner: u32,
+    },
+    /// `op` is as for `Reduce`, or 3 for sums.
+    Cumulative {
+        op: u32,
+        lines: u32,
+        len: u32,
+    },
     Softmax {
         lines: u32,
         len: u32,
+    },
+    /// All elements of short lines in the order of `top_k`, of which the first
+    /// `k` are results.
+    Sort {
+        lines: u32,
+        len: u32,
+        k: u32,
+        indices: bool,
     },
     TopK {
         lines: u32,
@@ -330,21 +381,14 @@ impl Call {
                 })
             }
             (Node::Binary { op: code, .. }, [a, b]) if op.output.dtype == DType::Float32 => {
-                let code = match code {
-                    BinaryOp::Add => 0,
-                    BinaryOp::Mul => 1,
-                    _ => return None,
-                };
-                map(code, batched(a), start(a)?, Some((batched(b), start(b)?)))
+                let b = Some((batched(b), start(b)?));
+                map(binary_code(*code)?.into(), batched(a), start(a)?, b)
             }
             (Node::Unary { op: code, .. }, [a]) if op.output.dtype == DType::Float32 => {
-                let code = match code {
-                    UnaryOp::Exp => 2,
-                    UnaryOp::Sqrt => 3,
-                    UnaryOp::Reciprocal => 4,
-                    _ => return None,
-                };
-                map(code, batched(a), start(a)?, None)
+                map(unary_code(*code)?.into(), batched(a), start(a)?, None)
+            }
+            (Node::ToUInt32 { .. }, [a]) if dtype(0) == DType::Float32 => {
+                map(TO_UINT32, batched(a), start(a)?, None)
             }
             (Node::Dequantize { .. }, [a]) if dtype(0) == DType::Int8 => {
                 map(DEQUANTIZE, batched(a), start(a)?, None)
@@ -403,6 +447,32 @@ impl Call {
                     inner: inner as u32,
                 })
             }
+            (Node::Reduce { op: code, axis, .. }, [a]) if Self::is_dense(op, a) => {
+                let (_, len, inner) = split(&a.descriptor.shape, *axis);
+                Some(Self::Reduce {
+                    op: match code {
+                        ReduceOp::Max => 0,
+                        ReduceOp::Min => 1,
+                        ReduceOp::Prod => 2,
+                        _ => return None,
+                    },
+                    len: len as u32,
+                    inner: inner as u32,
+                })
+            }
+            (Node::Cumulative { op: code, .. }, [a]) if Self::is_dense(op, a) => {
+                let len = *a.descriptor.shape.last()?;
+                Some(Self::Cumulative {
+                    op: match code {
+                        CumulativeOp::Max => 0,
+                        CumulativeOp::Min => 1,
+                        CumulativeOp::Sum => 3,
+                        _ => return None,
+                    },
+                    lines: (op.rows * a.descriptor.shape.iter().product::<usize>() / len) as u32,
+                    len: len as u32,
+                })
+            }
             (Node::Softmax { .. }, [a]) if Self::is_dense(op, a) => {
                 let len = *a.descriptor.shape.last()?;
                 Some(Self::Softmax {
@@ -412,12 +482,24 @@ impl Call {
             }
             (Node::TopKValues { .. } | Node::TopKIndices { .. }, [a]) if Self::is_dense(op, a) => {
                 let (len, k) = (*a.descriptor.shape.last()?, *shape.last()?);
-                (k <= MAX_K).then_some(Self::TopK {
-                    lines: (op.rows * shape.iter().product::<usize>() / k) as u32,
-                    len: len as u32,
-                    k: k as u32,
-                    indices: matches!(op.node, Node::TopKIndices { .. }),
-                })
+                let lines = (op.rows * shape.iter().product::<usize>() / k) as u32;
+                let indices = matches!(op.node, Node::TopKIndices { .. });
+                let (len, k) = (len as u32, k as u32);
+                if k as usize <= MAX_K {
+                    Some(Self::TopK {
+                        lines,
+                        len,
+                        k,
+                        indices,
+                    })
+                } else {
+                    (len as usize <= MAX_SORTED).then_some(Self::Sort {
+                        lines,
+                        len,
+                        k,
+                        indices,
+                    })
+                }
             }
             _ => None,
         }

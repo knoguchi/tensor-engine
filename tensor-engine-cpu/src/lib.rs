@@ -107,6 +107,12 @@ trait Float:
     fn from_f64(value: f64) -> Self;
     fn sqrt(self) -> Self;
     fn recip(self) -> Self;
+    fn abs(self) -> Self;
+    /// Without the fraction, and the closest one for other numbers. 0 for NaN.
+    fn to_u32(self) -> u32;
+    /// If one is NaN, the other one.
+    fn larger(self, other: Self) -> Self;
+    fn smaller(self, other: Self) -> Self;
     fn is_nan(self) -> bool;
     /// An element and its position as one integer.
     type Key: Ord + Copy;
@@ -140,6 +146,18 @@ macro_rules! impl_float {
             }
             fn recip(self) -> Self {
                 self.recip()
+            }
+            fn abs(self) -> Self {
+                self.abs()
+            }
+            fn to_u32(self) -> u32 {
+                self as u32
+            }
+            fn larger(self, other: Self) -> Self {
+                self.max(other)
+            }
+            fn smaller(self, other: Self) -> Self {
+                self.min(other)
             }
             fn is_nan(self) -> bool {
                 self.is_nan()

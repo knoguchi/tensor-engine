@@ -32,6 +32,10 @@ pub(super) struct Functions {
     reduce_sum: CudaFunction,
     warp_reduce_sum: CudaFunction,
     block_reduce_sum: CudaFunction,
+    reduce_in_threads: CudaFunction,
+    reduce_in_blocks: CudaFunction,
+    cumulative: CudaFunction,
+    sort_lines: CudaFunction,
     softmax: CudaFunction,
     warp_softmax: CudaFunction,
     softmax_parts: CudaFunction,
@@ -62,6 +66,10 @@ impl Functions {
             reduce_sum: function("reduce_sum")?,
             warp_reduce_sum: function("warp_reduce_sum")?,
             block_reduce_sum: function("block_reduce_sum")?,
+            reduce_in_threads: function("reduce_in_threads")?,
+            reduce_in_blocks: function("reduce_in_blocks")?,
+            cumulative: function("cumulative")?,
+            sort_lines: function("sort_lines")?,
             softmax: function("softmax")?,
             warp_softmax: function("warp_softmax")?,
             softmax_parts: function("softmax_parts")?,
@@ -526,6 +534,50 @@ impl Device {
                     Adders::select(count, len)
                 };
                 self.launch_reduce_sum(inputs[0], out, count, len, inner, adders)?;
+            }
+            Call::Reduce { op, len, inner } => {
+                let (x, out) = (inputs[0].values(), out.values_mut());
+                // Many results keep the device busy with a thread each.
+                if len < 64 || count >= 4096 {
+                    let mut launch = stream.launch_builder(&functions.reduce_in_threads);
+                    launch.arg(x).arg(out).arg(&count).arg(&len).arg(&inner);
+                    launch.arg(&op);
+                    // SAFETY: as above, with a thread for each result.
+                    launched(unsafe { launch.launch(threads(count)) })?;
+                } else {
+                    let mut launch = stream.launch_builder(&functions.reduce_in_blocks);
+                    launch.arg(x).arg(out).arg(&len).arg(&inner).arg(&op);
+                    // SAFETY: as above, with a block for each result.
+                    launched(unsafe { launch.launch(blocks(count)) })?;
+                }
+            }
+            Call::Cumulative { op, lines, len } => {
+                let mut launch = stream.launch_builder(&functions.cumulative);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&len)
+                    .arg(&op);
+                // SAFETY: as above, with a block for each stored line.
+                launched(unsafe { launch.launch(blocks(lines)) })?;
+            }
+            Call::Sort {
+                lines,
+                len,
+                k,
+                indices,
+            } => {
+                let indices = u32::from(indices);
+                let mut launch = stream.launch_builder(&functions.sort_lines);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&len)
+                    .arg(&k)
+                    .arg(&indices);
+                // SAFETY: as above, with a block for each stored line of at
+                // most `MAX_SORTED` elements.
+                launched(unsafe { launch.launch(blocks(lines)) })?;
             }
             Call::Softmax { lines, len } => {
                 let (x, out) = (inputs[0].values(), out.values_mut());

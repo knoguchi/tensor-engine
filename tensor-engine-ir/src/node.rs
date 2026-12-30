@@ -8,6 +8,7 @@ pub enum UnaryOp {
     Exp,
     Sqrt,
     Reciprocal,
+    Abs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,37 @@ pub enum UnaryOp {
 pub enum BinaryOp {
     Add,
     Mul,
+    /// The larger operand. If one is NaN, the other one.
+    Max,
+    /// The smaller operand. If one is NaN, the other one.
+    Min,
+    /// 1 if the operand on the left is less, and 0 otherwise.
+    Less,
+    /// 1 if the operands are equal, and 0 otherwise.
+    Equal,
+    /// The operand on the left where the one on the right is not 0, and -0
+    /// elsewhere, which adds nothing to any number.
+    Keep,
+}
+
+/// How [`Node::Reduce`] combines the elements. NaN counts only for `Prod`,
+/// or if there is nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReduceOp {
+    Max,
+    Min,
+    Prod,
+}
+
+/// What [`Node::Cumulative`] keeps of the elements so far. NaN is as in
+/// [`ReduceOp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CumulativeOp {
+    Sum,
+    Max,
+    Min,
 }
 
 /// One dimension of a reshaped tensor.
@@ -106,6 +138,18 @@ pub enum Node {
         input: ValueId,
         axis: usize,
     },
+    /// Keeps `axis` with size 1.
+    Reduce {
+        op: ReduceOp,
+        input: ValueId,
+        axis: usize,
+    },
+    /// For each element, the result for it and those before it along the last
+    /// axis.
+    Cumulative {
+        op: CumulativeOp,
+        input: ValueId,
+    },
     /// Along the last axis.
     Softmax {
         input: ValueId,
@@ -142,6 +186,11 @@ pub enum Node {
     Dequantize {
         input: ValueId,
     },
+    /// Numbers as `UInt32`, without the fraction. NaN and negative numbers become
+    /// 0, and too large ones the largest `UInt32`.
+    ToUInt32 {
+        input: ValueId,
+    },
     /// The `k` largest elements along the last axis, largest first.
     TopKValues {
         input: ValueId,
@@ -171,11 +220,14 @@ impl Node {
             Node::Gather { input, indices, .. } => (Some(input), Some(indices)),
             Node::Unary { input, .. }
             | Node::ReduceSum { input, .. }
+            | Node::Reduce { input, .. }
+            | Node::Cumulative { input, .. }
             | Node::Softmax { input }
             | Node::Slice { input, .. }
             | Node::Reshape { input, .. }
             | Node::Transpose { input, .. }
             | Node::Dequantize { input }
+            | Node::ToUInt32 { input }
             | Node::TopKValues { input, .. }
             | Node::TopKIndices { input, .. } => (Some(input), None),
         };

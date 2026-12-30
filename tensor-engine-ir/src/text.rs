@@ -7,8 +7,8 @@ use std::str::FromStr;
 use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 use crate::{
-    BinaryOp, Cardinality, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK, Node, Program,
-    ShapeConstraint, Source, TensorType, UnaryOp, ValueId,
+    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK,
+    Node, Program, ReduceOp, ShapeConstraint, Source, TensorType, UnaryOp, ValueId,
 };
 
 /// How deep expressions can be nested. Reading is recursive, so this bounds
@@ -83,9 +83,10 @@ fn write_parameters(
     match node {
         // `{:?}` gives the digits that identify the value.
         Node::Scalar { dtype, value } => write!(f, " {dtype:?} {value:?}"),
-        Node::ReduceSum { axis, .. } | Node::Concat { axis, .. } | Node::Gather { axis, .. } => {
-            write!(f, " {axis}")
-        }
+        Node::ReduceSum { axis, .. }
+        | Node::Reduce { axis, .. }
+        | Node::Concat { axis, .. }
+        | Node::Gather { axis, .. } => write!(f, " {axis}"),
         Node::Slice {
             axis, start, len, ..
         } => {
@@ -107,8 +108,10 @@ fn write_parameters(
         | Node::Unary { .. }
         | Node::Binary { .. }
         | Node::Softmax { .. }
+        | Node::Cumulative { .. }
         | Node::Contains { .. }
-        | Node::Dequantize { .. } => Ok(()),
+        | Node::Dequantize { .. }
+        | Node::ToUInt32 { .. } => Ok(()),
     }
 }
 
@@ -121,12 +124,28 @@ fn name(node: &Node) -> &'static str {
             UnaryOp::Exp => "exp",
             UnaryOp::Sqrt => "sqrt",
             UnaryOp::Reciprocal => "reciprocal",
+            UnaryOp::Abs => "abs",
         },
         Node::Binary { op, .. } => match op {
             BinaryOp::Add => "add",
             BinaryOp::Mul => "mul",
+            BinaryOp::Max => "max",
+            BinaryOp::Min => "min",
+            BinaryOp::Less => "less",
+            BinaryOp::Equal => "equal",
+            BinaryOp::Keep => "keep",
         },
         Node::ReduceSum { .. } => "reduce_sum",
+        Node::Reduce { op, .. } => match op {
+            ReduceOp::Max => "reduce_max",
+            ReduceOp::Min => "reduce_min",
+            ReduceOp::Prod => "reduce_prod",
+        },
+        Node::Cumulative { op, .. } => match op {
+            CumulativeOp::Sum => "cumulative_sum",
+            CumulativeOp::Max => "cumulative_max",
+            CumulativeOp::Min => "cumulative_min",
+        },
         Node::Softmax { .. } => "softmax",
         Node::Concat { .. } => "concat",
         Node::Slice { .. } => "slice",
@@ -134,6 +153,7 @@ fn name(node: &Node) -> &'static str {
         Node::Transpose { .. } => "transpose",
         Node::Gather { .. } => "gather",
         Node::Dequantize { .. } => "dequantize",
+        Node::ToUInt32 { .. } => "to_uint32",
         Node::TopKValues { .. } => "top_k_values",
         Node::TopKIndices { .. } => "top_k_indices",
         Node::Contains { .. } => "contains",
@@ -493,15 +513,16 @@ impl<'a> Parser<'a> {
                 lhs: self.value(depth)?,
                 rhs: self.value(depth)?,
             },
-            "exp" | "sqrt" | "reciprocal" => Node::Unary {
+            "exp" | "sqrt" | "reciprocal" | "abs" => Node::Unary {
                 op: match name {
                     "exp" => UnaryOp::Exp,
                     "sqrt" => UnaryOp::Sqrt,
+                    "abs" => UnaryOp::Abs,
                     _ => UnaryOp::Reciprocal,
                 },
                 input: self.value(depth)?,
             },
-            "add" | "mul" => {
+            "add" | "mul" | "max" | "min" | "less" | "equal" | "keep" => {
                 let operands = (self.operand(depth)?, self.operand(depth)?);
                 let (lhs, rhs) = match operands {
                     (Operand::Value(lhs), Operand::Value(rhs)) => (lhs, rhs),
@@ -513,13 +534,35 @@ impl<'a> Parser<'a> {
                 };
                 let op = match name {
                     "add" => BinaryOp::Add,
-                    _ => BinaryOp::Mul,
+                    "mul" => BinaryOp::Mul,
+                    "max" => BinaryOp::Max,
+                    "min" => BinaryOp::Min,
+                    "less" => BinaryOp::Less,
+                    "equal" => BinaryOp::Equal,
+                    _ => BinaryOp::Keep,
                 };
                 Node::Binary { op, lhs, rhs }
             }
             "reduce_sum" => Node::ReduceSum {
                 input: self.value(depth)?,
                 axis: self.number()?,
+            },
+            "reduce_max" | "reduce_min" | "reduce_prod" => Node::Reduce {
+                op: match name {
+                    "reduce_max" => ReduceOp::Max,
+                    "reduce_min" => ReduceOp::Min,
+                    _ => ReduceOp::Prod,
+                },
+                input: self.value(depth)?,
+                axis: self.number()?,
+            },
+            "cumulative_sum" | "cumulative_max" | "cumulative_min" => Node::Cumulative {
+                op: match name {
+                    "cumulative_sum" => CumulativeOp::Sum,
+                    "cumulative_max" => CumulativeOp::Max,
+                    _ => CumulativeOp::Min,
+                },
+                input: self.value(depth)?,
             },
             "softmax" => Node::Softmax {
                 input: self.value(depth)?,
@@ -553,6 +596,9 @@ impl<'a> Parser<'a> {
                 input: self.value(depth)?,
                 indices: self.value(depth)?,
                 axis: self.number()?,
+            },
+            "to_uint32" => Node::ToUInt32 {
+                input: self.value(depth)?,
             },
             "dequantize" => Node::Dequantize {
                 input: self.value(depth)?,

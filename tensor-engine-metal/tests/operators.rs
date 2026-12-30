@@ -202,6 +202,20 @@ fn every_operator_matches_the_cpu() {
                 "(reshape (transpose x 1 0 2 3) (size 1) _)",
                 "(top_k_values x 2)",
                 "(top_k_indices x 2)",
+                "(to_uint32 (mul x 3e9))",
+                "(gather x (to_uint32 (abs (slice x 0 0 1))) 3)",
+                "(max x 0.5)",
+                "(min x (reduce_max x 3))",
+                "(less x (exp x))",
+                "(equal x (reduce_max x 3))",
+                "(add (keep x (less x 0.5)) (keep 2.0 (equal (less x 0.5) 0.0)))",
+                "(abs x)",
+                "(reduce_max x 0)",
+                "(reduce_min x 2)",
+                "(reduce_max x 3)",
+                "(cumulative_max x)",
+                "(cumulative_min x)",
+                "(reduce_max (abs (add x 0.1)) 1)",
             ] {
                 check(device, &on(body), rows, &[x(shape)]);
             }
@@ -470,5 +484,58 @@ fn sums_of_any_length_match_the_cpu() {
                 check(&mut device, &graph, rows, &inputs);
             }
         }
+    }
+}
+
+/// Lines for threads and blocks, sorted ones, and special values.
+#[test]
+fn reductions_cumulative_operators_and_sorts_match_the_cpu() {
+    let mut device = Device::new().unwrap();
+    let values: [fn(usize) -> f32; 3] = [
+        |i| ((i * 7919 + 13) % 1009) as f32 / 300. - 1.5,
+        |i| [0.5, 2.0, 1.0, f32::NEG_INFINITY, f32::NAN][i * 7 % 5],
+        |_| f32::NAN,
+    ];
+    for shape in [
+        &[3, 7][..],
+        &[2, 65, 3],
+        &[5000, 70],
+        &[2, 300],
+        &[3, 2048],
+        &[1, 100_003],
+    ] {
+        for value in values {
+            let input = || Input {
+                shape: shape.to_vec(),
+                data: Data::F32((0..shape.iter().product()).map(value).collect()),
+                shared: false,
+            };
+            let (axis, len) = (shape.len() - 1, shape[shape.len() - 1]);
+            let mut graph = format!(
+                "(graph (per_row x Float32) (output (reduce_max x {axis}) (reduce_min x 0)
+                    (cumulative_max x) (cumulative_min x)"
+            );
+            if len <= 2048 {
+                graph += &format!("(top_k_indices x {len}) (top_k_values x {len})");
+            }
+            graph += "))";
+            check(&mut device, &graph, 1, &[input()]);
+        }
+    }
+
+    // Sums and products of integers are exact.
+    for len in [5, 100, 300, 10_000] {
+        let input = Input {
+            shape: vec![2, len],
+            data: Data::F32(
+                (0..2 * len)
+                    .map(|i| if i % 97 == 3 { 2.0 } else { 1.0 })
+                    .collect(),
+            ),
+            shared: false,
+        };
+        let graph = "(graph (per_row x Float32)
+            (output (cumulative_sum x) (reduce_prod x 1) (reduce_prod x 0)))";
+        check(&mut device, graph, 1, &[input]);
     }
 }

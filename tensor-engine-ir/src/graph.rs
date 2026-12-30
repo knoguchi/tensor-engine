@@ -2,7 +2,8 @@ use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::infer::infer_type;
 use crate::{
-    BinaryOp, Cardinality, Dim, Extent, MAX_RANK, Node, ShapeConstraint, TensorType, UnaryOp,
+    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, MAX_RANK, Node, ReduceOp, ShapeConstraint,
+    TensorType, UnaryOp,
 };
 
 /// A value in a graph: the position of the node that defines it.
@@ -69,6 +70,19 @@ impl GraphBuilder {
 
     pub fn reduce_sum(&mut self, input: ValueId, axis: usize) -> Result<ValueId, TensorError> {
         self.operator(Node::ReduceSum { input, axis })
+    }
+
+    pub fn reduce(
+        &mut self,
+        op: ReduceOp,
+        input: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Reduce { op, input, axis })
+    }
+
+    pub fn cumulative(&mut self, op: CumulativeOp, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::Cumulative { op, input })
     }
 
     pub fn softmax(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
@@ -147,6 +161,10 @@ impl GraphBuilder {
 
     pub fn dequantize(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
         self.operator(Node::Dequantize { input })
+    }
+
+    pub fn to_uint32(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::ToUInt32 { input })
     }
 
     pub fn top_k_values(&mut self, input: ValueId, k: usize) -> Result<ValueId, TensorError> {
