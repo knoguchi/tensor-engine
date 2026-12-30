@@ -4248,3 +4248,60 @@ for i in 1 2 3 4 5 6; do
 done
 python3 benchmarks/performance/branch_pressure.py "$out"
 ```
+
+## Tiled products under a device budget
+
+On black (RTX 4070 Ti SUPER), #122 compares the same session with
+`set_matmul_tiling` disabled and enabled. For each Float32 product, the
+first budget holds half the weight, the second holds the weight and half
+the input and output rows, and the third fits the whole operation. The
+first two budgets previously forced CPU execution. Both modes use a single
+GPU product in the third case. These are logical budgets on a larger GPU.
+
+All 12 constrained cases improved. When the weight itself exceeded the
+budget, speedups ranged from 1.63× to 4.55×. When a whole weight fit,
+splitting rows gave 2.58× to 18.28×. The largest tight case uploaded
+88 MiB including five passes over the 16 MiB input. At 20 MiB the same
+product uploaded 24 MiB. Controls stayed within 0.4% of parity.
+
+Times include planning, packing, transfers, kernels and host assembly.
+Each time is the median of three process medians with nine alternating
+pairs per process after two warmups. All 972 timed results matched CPU
+exactly on these inputs. Peak and transfer columns describe the enabled
+mode. The disabled mode used zero device bytes under pressure and the
+same bytes in the full-budget control. Peak counts runtime-managed GPU
+memory. Transfer totals use a separate profiled warmup with the final
+export added for whole-device products. No weights were cached across calls.
+
+| K×N | Rows | Budget MiB | Off / on ms | Speedup | Peak MiB | H2D MiB | D2H MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 1.001 / 0.614 | 1.630× | 1.9973 | 4.2500 | 0.2500 |
+| 1024×1024 | 64 | 4.25 | 0.987 / 0.382 | 2.584× | 4.2500 | 4.2500 | 0.2500 |
+| 1024×1024 | 64 | 4.5 | 0.358 / 0.357 | 1.003× | 4.5000 | 4.2500 | 0.2500 |
+| 1024×1024 | 512 | 2 | 6.468 / 2.184 | 2.962× | 1.9961 | 16.0000 | 2.0000 |
+| 1024×1024 | 512 | 6 | 6.467 / 0.712 | 9.083× | 6.0000 | 6.0000 | 2.0000 |
+| 1024×1024 | 512 | 8 | 0.696 / 0.696 | 1.000× | 8.0000 | 6.0000 | 2.0000 |
+| 1024×1024 | 2048 | 2 | 25.612 / 7.959 | 3.218× | 1.9961 | 52.0000 | 8.0000 |
+| 1024×1024 | 2048 | 12 | 25.561 / 1.862 | 13.727× | 12.0000 | 12.0000 | 8.0000 |
+| 1024×1024 | 2048 | 20 | 1.671 / 1.669 | 1.001× | 20.0000 | 12.0000 | 8.0000 |
+| 2048×1024 | 64 | 4 | 1.981 / 1.117 | 1.773× | 3.9966 | 8.5000 | 0.2500 |
+| 2048×1024 | 64 | 8.375 | 1.968 / 0.670 | 2.938× | 8.3750 | 8.5000 | 0.2500 |
+| 2048×1024 | 64 | 8.75 | 0.634 / 0.635 | 0.997× | 8.7500 | 8.5000 | 0.2500 |
+| 2048×1024 | 512 | 4 | 13.076 / 3.212 | 4.070× | 3.9951 | 28.0000 | 2.0000 |
+| 2048×1024 | 512 | 11 | 13.111 / 1.150 | 11.401× | 11.0000 | 12.0000 | 2.0000 |
+| 2048×1024 | 512 | 14 | 1.126 / 1.128 | 0.998× | 14.0000 | 12.0000 | 2.0000 |
+| 2048×1024 | 2048 | 4 | 51.882 / 11.410 | 4.547× | 3.9951 | 88.0000 | 8.0000 |
+| 2048×1024 | 2048 | 20 | 51.837 / 2.836 | 18.277× | 20.0000 | 24.0000 | 8.0000 |
+| 2048×1024 | 2048 | 32 | 2.705 / 2.707 | 0.999× | 32.0000 | 24.0000 | 8.0000 |
+
+Replay the archive in `history/tiled-matmul/` with
+`python3 benchmarks/performance/tiled_matmul.py`. To collect new runs on Linux with CUDA:
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example tiled_matmul
+out=$(mktemp -d)
+for i in 1 2 3; do
+    target/release/examples/tiled_matmul > "$out/tiles$i.csv"
+done
+python3 benchmarks/performance/tiled_matmul.py "$out"
+```

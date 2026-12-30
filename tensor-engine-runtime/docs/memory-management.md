@@ -152,10 +152,36 @@ scalars needs twelve. With an eight-byte budget the CPU handles the second
 operation and a later operation may run on the device again.
 
 A zero budget selects the CPU for the entire call. The CPU also handles
-operations that the device declines and operations too large for the budget. A transfer or kernel
+operations that the device declines and, by default, operations too large
+for the budget. A transfer or kernel
 failure ends the call. The runtime never retries a failed kernel on the CPU.
 The caller receives host outputs, and all per-call device buffers are
 released on return.
+
+### Tiled matrix products
+
+Enable `session.set_matmul_tiling(true)` to try smaller device calls before
+falling back to CPU. The ordinary whole-operation path still runs first.
+This option supports a Float32 vector of length K per row and a shared
+Float32 matrix of shape K×N. It applies to host-output graphs, including
+intermediates. Explicit host placement, a cost-model CPU decision, resident
+execution and a reordered branch schedule take precedence.
+
+A tile of R rows and C columns needs 4(RK + KC + RC) device bytes plus
+backend workspace. The planner uses the remaining budget after live buffers
+and checks every distinct edge shape before uploading anything. It samples
+successively smaller row counts and column widths, preferring fewer device
+calls, then fewer uploaded bytes, then fewer column panels. No tile splits
+the reduction dimension. Unsupported plans keep CPU execution.
+
+Execution uploads one weight panel at a time and reuses it across row
+tiles. When all input rows fit together, they stay resident across panels.
+Otherwise the input is uploaded again for each panel. Column splits require
+host packing and a staging buffer for the result. The assembled result is
+on the host, so a later device consumer needs a new upload. Device operation
+profiles include these tile uploads and downloads. Tiling is synchronous,
+does not cache panels across calls and can be expensive for very small
+budgets. It is disabled by default.
 
 ### Cost-based placement
 

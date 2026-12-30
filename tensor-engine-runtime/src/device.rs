@@ -354,6 +354,7 @@ pub struct DeviceSession<'d, D: Device> {
     resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
     branch_overlap: bool,
+    matmul_tiling: bool,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -376,6 +377,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             resources: Default::default(),
             host_inputs: Default::default(),
             branch_overlap: false,
+            matmul_tiling: false,
         }
     }
 
@@ -418,6 +420,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// Profiling and resident calls always retain graph order.
     pub fn set_branch_overlap(&mut self, enabled: bool) {
         self.branch_overlap = enabled;
+    }
+
+    /// Try budget-sized tiles for oversized Float32 vector × shared matrix
+    /// products on host-output calls. Disabled by default. Tiles use only
+    /// free capacity and never evict other live buffers.
+    pub fn set_matmul_tiling(&mut self, enabled: bool) {
+        self.matmul_tiling = enabled;
     }
 
     /// Enable per-operation wall-clock sampling for subsequent calls.
@@ -982,7 +991,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     })
                     .map(|victims| (victims, workspace))
             });
-            let on_device = victims.is_some();
+            let mut on_device = victims.is_some();
             if let Some((victims, workspace)) = victims {
                 for owner in victims {
                     let spill = host.ensure(owner, plan, &mut pool, device, &placement)?;
@@ -1044,7 +1053,34 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 for &owner in &reads {
                     downloaded += host.ensure(owner, plan, &mut pool, device, &placement)?;
                 }
-                host.compute_host(id, plan, &mut pool, outputs)?;
+                if self.matmul_tiling
+                    && resident.is_none()
+                    && schedule.is_none()
+                    && fused.is_none()
+                    && selection.is_none()
+                    && !host_step(id, &reads)
+                    && let Node::MatMul { lhs, rhs } = *node
+                    && let Some(tiles) =
+                        super::tiles::Tiles::plan(device, &op, placement.remaining())
+                {
+                    let x = host.operand(lhs, plan, rows)?;
+                    let w = host.operand(rhs, plan, rows)?;
+                    let bytes = plan.byte_len[id.index()];
+                    let run = |out: &mut [u8]| tiles.run(device, &op, x.data, w.data, out);
+                    if let Some(index) = plan.direct_output[id.index()] {
+                        let mut run = run;
+                        run(outputs[index].data.overwrite_bytes()?)?;
+                    } else {
+                        let result = Scratch::download(&mut pool, bytes, run)?;
+                        host.results[id.index()] = Some(result);
+                    }
+                    placement.account_workspace(tiles.peak);
+                    uploaded += tiles.uploaded;
+                    downloaded += bytes;
+                    on_device = true;
+                } else {
+                    host.compute_host(id, plan, &mut pool, outputs)?;
+                }
             }
             for owner in reads {
                 if placement.consumed(owner, position) && plan.last_use[owner.index()] != usize::MAX

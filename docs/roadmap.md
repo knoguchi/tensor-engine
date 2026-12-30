@@ -1,9 +1,34 @@
 # Roadmap
 
-The next milestone is to execute a graph across CPU and GPU even when
-one matrix exceeds device memory. Today the runtime can move live values
-between the CPU and one device. An operation that cannot fit runs on the
-CPU. The [backend guide](backends.md) lists supported operations and types.
+The goal is one execution plan for a graph that spans the CPU and one or
+more GPUs, even when a single tensor exceeds a device budget. Today one
+session can move live values, schedule independent branches and optionally
+[tile a Float32 product](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
+The [backend guide](backends.md) lists supported operations and types.
+
+## Implementation sequence
+
+Plan the dependencies together and land each algorithm with a separate
+comparison against the preceding behavior. Keep the existing graph and
+storage plan as the source of truth for aliases, consumers and exports.
+
+1. **Partition work.** #122 splits dense products along rows and columns.
+   Next, compare whole CPU, whole GPU and tiled execution including packing,
+   repeated uploads and workspace. Expose tile lifetimes to the branch
+   scheduler so eviction and overlap can be planned together. Test with
+   weights larger than physical VRAM as well as smaller logical budgets.
+2. **Schedule computation and transfers.** Use the same tile dependencies
+   to estimate completion times on CPU workers, the device queue and copy
+   engines. Add completion events and two staging buffers only when both
+   fit. First compare synchronous and pipelined tiles at identical splits,
+   then let CPU and GPU process disjoint output tiles of the same MatMul.
+3. **Share resources.** Once completion and ownership are explicit, share
+   immutable weights across models, enforce admission and cancellation
+   across requests and extend the allocator to multiple devices. Measure
+   throughput, tail latency, transfer volume and peak bytes per device.
+4. **Validate applications.** Exercise these paths in Granite. Keep paged KV
+   allocation, continuous batching and specialized kernels in the LLM crate.
+   Compare prefill and decode separately and test cancellation and release.
 
 ## Progress against the original review
 
@@ -23,7 +48,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Schedule prefetch for arbitrary dependencies |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
-| Products exceeding GPU capacity | S | Partial | #20 streams column tiles in the [test harness](../benchmarks/performance/README.md#test-matrix). Automate tiling in the runtime |
+| Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verify beyond physical VRAM |
 | CPU and GPU sharing one MatMul | A | Partial | #20 measures fixed row splits. Choose splits at runtime |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
@@ -34,7 +59,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Continuous batching | A | Open | Admit and retire sequences while decoding |
 | Multi-GPU and expert parallelism | B | Open | Measure communication and load balance across devices |
 
-## Next milestones
+## Evidence and remaining work
 
 1. **Fusion.** [Measured whole-graph selection](../benchmarks/performance/README.md#cost-based-fusion)
    now compares CPU, separate CUDA kernels and fused CUDA kernels for
@@ -66,10 +91,10 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    evictions and transfers across topological orders. Next, price the critical path including
    transfer dependencies, then prefetch inputs with explicit completion
    events. Compare against the same placements in graph order.
-3. **Oversized tensors.** Choose tile sizes within the budget including
-   workspace and staging. Double-buffer transfers, distribute tiles based
-   on observed throughput, then verify results and peak memory on products
-   larger than physical VRAM.
+3. **Oversized tensors.** #122 covers dense Float32 products with shared
+   weights. Under the tightest budget a 16 MiB input was uploaded five
+   times. Compare retaining input tiles against repeated weight packing
+   and measure both transfer directions before choosing the loop order.
 4. **Multiple devices.** Define allocation ownership and scheduling across
    a device pool. For distributed attention compare partitioned and complete
    KV caches at the same precision. Test uneven and fully masked partitions,

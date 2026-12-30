@@ -10,6 +10,7 @@ mod placement;
 mod plan;
 mod scratch;
 pub mod strided;
+mod tiles;
 
 pub use buffer::{Allocation, BufferPlan};
 pub use cost::{CostModel, FusionChoice, FusionCosts, Operation};
