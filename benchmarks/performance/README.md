@@ -4441,3 +4441,87 @@ for mode in sync pipe; do
 done
 python3 -B benchmarks/performance/tile_pipeline.py "$out"
 ```
+
+## Sharing a tiled MatMul
+
+On black (i7-14700KF and RTX 4070 Ti SUPER), compare the saved #127
+pipeline with automatic CPU row sharing. The model selected 64 CPU rows
+and 1984 GPU rows for both 2048-row products at half the weight size.
+This was the best measured candidate in each case. The other ten tiled
+cases stayed on the device, as did six controls that fit without tiling.
+
+- At K=1024 and 2 MiB, elapsed time fell 18.12%. Kernel coverage dropped
+  from 36.04% to 33.02% and transfer overlap rose from 70.66% to 76.88%.
+  The logical GPU peak increased slightly within budget. Replanning the
+  prefix also changes the tile geometry. The full gain cannot be attributed
+  to the 3.125% of rows computed on the CPU alone.
+- At K=2048 and 4 MiB, elapsed time fell 2.72%. Kernel coverage rose
+  from 35.16% to 35.87%. Transfer overlap rose from 61.11% to 65.57%.
+- The largest slowdown was 5.84% at 64 rows, K=1024 and 2 MiB. No worker
+  started there. Transfers and peak matched. The three #127 process
+  medians were 486, 455 and 457 µs vs 475, 485 and 483 µs. These historical
+  runs do not isolate planning overhead from variation between runs.
+
+Calibration combines #81 operator and copy costs, #122 CPU fallbacks and
+#127 pipeline times. The median empty worker took 17,385 ns over 101 calls.
+For each K×N, the model evaluated CPU blocks of 8 through 1024 rows in
+powers of two using the upper quartile of 17 worker samples after two
+warmups. Eleven proposed splits advanced to concurrent trials. Each got
+nine samples after two warmups. The fastest upper quartile had to beat
+both standalone medians. Calibration samples are separate from final
+timings. These results describe the calibrated shapes on this host.
+
+Pairs show #127 / new except the CPU / GPU row counts. Single byte
+counters are unchanged. Times include dispatch, threads, transfers and
+completion. All 486 timed outputs matched CPU exactly. Each time is the
+median of three process medians with nine timed calls after two warmups.
+The archived #127 trace and a new Nsight Systems trace provide kernel
+active time and DMA overlap using the [same interval definitions](#overlapping-tiled-matmul-transfers).
+Kernel active time covers the GPU activity window, excluding any remaining
+CPU tail. It does not measure SM occupancy. Peak is logical device memory.
+
+| K×N | M | Budget MiB | CPU / GPU rows | Time ms | Saved | H2D MiB | D2H MiB | Peak MiB | Kernel active % | DMA overlap % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 0 / 64 | 0.457 / 0.483 | -5.84% | 4.25 | 0.25 | 1.9973 | 19.26 / 19.90 | 22.90 / 23.47 |
+| 1024×1024 | 64 | 4.25 | 0 / 64 | 0.373 / 0.377 | -1.07% | 4.25 | 0.25 | 4.25 | 10.33 / 10.45 | 8.09 / 7.93 |
+| 1024×1024 | 64 | 4.5 | 0 / 64 | 0.358 / 0.360 | -0.60% | 4.25 | 0.25 | 4.5 | 4.73 / 4.82 | 0.00 / 0.00 |
+| 1024×1024 | 512 | 2 | 0 / 512 | 1.190 / 1.197 | -0.58% | 9.3398 | 2 | 1.835 | 27.89 / 28.06 | 58.01 / 58.67 |
+| 1024×1024 | 512 | 6 | 0 / 512 | 0.723 / 0.733 | -1.36% | 6 | 2 | 6 | 9.97 / 10.33 | 12.58 / 13.15 |
+| 1024×1024 | 512 | 8 | 0 / 512 | 0.694 / 0.705 | -1.67% | 6 | 2 | 8 | 8.84 / 8.88 | 0.00 / 0.00 |
+| 1024×1024 | 2048 | 2 | 64 / 1984 | 4.903 / 4.015 | 18.12% | 27 / 26.2812 | 8 / 7.75 | 1.9973 / 1.9996 | 36.04 / 33.02 | 70.66 / 76.88 |
+| 1024×1024 | 2048 | 12 | 0 / 2048 | 1.856 / 1.829 | 1.48% | 12 | 8 | 12 | 11.94 / 12.07 | 15.90 / 16.41 |
+| 1024×1024 | 2048 | 20 | 0 / 2048 | 1.678 / 1.682 | -0.25% | 12 | 8 | 20 | 9.01 / 8.97 | 0.00 / 0.00 |
+| 2048×1024 | 64 | 4 | 0 / 64 | 0.810 / 0.802 | 1.00% | 8.5 | 0.25 | 3.9966 | 21.01 / 20.54 | 22.72 / 22.75 |
+| 2048×1024 | 64 | 8.375 | 0 / 64 | 0.648 / 0.649 | -0.04% | 8.5 | 0.25 | 8.375 | 10.73 / 10.81 | 5.49 / 5.48 |
+| 2048×1024 | 64 | 8.75 | 0 / 64 | 0.639 / 0.643 | -0.68% | 8.5 | 0.25 | 8.75 | 4.17 / 4.28 | 0.00 / 0.00 |
+| 2048×1024 | 512 | 4 | 0 / 512 | 1.962 / 1.961 | 0.03% | 18.4062 | 2 | 3.8018 | 28.17 / 26.16 | 35.21 / 35.35 |
+| 2048×1024 | 512 | 11 | 0 / 512 | 1.102 / 1.106 | -0.39% | 12 | 2 | 11 | 11.71 / 11.49 | 13.01 / 12.78 |
+| 2048×1024 | 512 | 14 | 0 / 512 | 1.130 / 1.133 | -0.22% | 12 | 2 | 14 | 10.03 / 9.99 | 0.00 / 0.00 |
+| 2048×1024 | 2048 | 4 | 64 / 1984 | 7.424 / 7.222 | 2.72% | 54 / 52.5625 | 8 / 7.75 | 3.9966 / 3.993 | 35.16 / 35.87 | 61.11 / 65.57 |
+| 2048×1024 | 2048 | 20 | 0 / 2048 | 2.887 / 2.885 | 0.04% | 24 | 8 | 20 | 14.77 / 14.89 | 19.54 / 19.94 |
+| 2048×1024 | 2048 | 32 | 0 / 2048 | 2.715 / 2.715 | -0.00% | 24 | 8 | 32 | 10.69 / 10.74 | 0.00 / 0.00 |
+
+Replay the archived comparison with
+`python3 -B benchmarks/performance/shared_matmul.py`. The worker and
+candidate measurements live alongside the final timings and GPU events
+in `history/shared-matmul/`. To calibrate and measure on black, run
+
+```bash
+out=$(mktemp -d)
+cargo build --locked --release -p tensor-engine-cuda --example worker_cost --example tiled_matmul
+worker=target/release/examples/worker_cost
+bin=target/release/examples/tiled_matmul
+"$worker" --launch > "$out/worker.txt"
+"$worker" > "$out/worker.csv"
+python3 -B benchmarks/performance/share_calibration.py "$out" > "$out/initial.txt"
+for r in 8 16 32 64 128 256 512 1024; do
+    "$bin" "$out/initial.txt" --pipeline --probe="$r" > "$out/probe$r.csv"
+done
+python3 -B benchmarks/performance/share_calibration.py "$out" > "$out/share.txt"
+for i in 1 2 3; do
+    "$bin" "$out/share.txt" --pipeline > "$out/tiles$i.csv"
+done
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+    -o "$out/shared" "$bin" "$out/share.txt" --pipeline --trace
+python3 -B benchmarks/performance/shared_matmul.py "$out"
+```

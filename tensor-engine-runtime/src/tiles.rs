@@ -2,7 +2,10 @@
 //! cross-device accumulation or partial sums.
 use crate::{CostModel, Device, DeviceOp, Operand, cost::TileCosts};
 use tensor_engine_core::memory::{Space, hold};
-use tensor_engine_core::{BufferView, DType, TensorDescriptor, TensorError};
+use tensor_engine_core::{
+    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
+    TensorDescriptor, TensorError,
+};
 use tensor_engine_ir::Node;
 
 /// Shape and device storage bound for a dense tiled Float32 product.
@@ -243,6 +246,64 @@ impl Tiles {
         }
     }
 
+    /// Compare measured worker blocks against the projected device prefix.
+    /// Full-device wall time calibrates the tile model for pipeline overlap.
+    pub(crate) fn split<D: Device>(
+        &self,
+        device: &D,
+        op: &DeviceOp<'_>,
+        budget: usize,
+        model: &CostModel,
+        pipeline: bool,
+    ) -> Option<Self> {
+        let (m, k, n) = self.shape();
+        let base = self.ns? as f64;
+        let key = ((m, k, n), budget, pipeline);
+        let sample = model.sharing.get(&key)?;
+        let cpu = sample.cpu_ns as f64;
+        let gpu = sample.device_ns as f64;
+        let overhead = sample.worker_ns as f64;
+        if m < 2 || base == 0. || cpu <= 0. || gpu <= overhead {
+            return None;
+        }
+        if let Some(joined) = model.joined.get(&key) {
+            let (&host_rows, &time) = joined.iter().min_by_key(|(_, ns)| *ns)?;
+            if time >= sample.device_ns.min(sample.cpu_ns) {
+                return None;
+            }
+            let prefix = DeviceOp {
+                rows: m - host_rows,
+                ..*op
+            };
+            return Self::plan(device, &prefix, budget, Some(model));
+        }
+        let fixed = model.tile_costs()?.upload(4 * k * n).min(gpu);
+        // A worker block includes its launch. Only the device side pays
+        // the launch delay separately. Prune splits that cannot hide it.
+        let mut best = gpu.min(cpu);
+        let mut winner = None;
+        for (&(_, _, host_rows), &worker_ns) in
+            model.worker_blocks.range((k, n, 1)..(k, n, m)).rev()
+        {
+            let host_time = worker_ns as f64;
+            if host_time >= best || host_time == 0. {
+                continue;
+            }
+            let rows = m - host_rows;
+            let prefix = DeviceOp { rows, ..*op };
+            let Some(plan) = Self::plan(device, &prefix, budget, Some(model)) else {
+                continue;
+            };
+            let gpu_time = gpu * (plan.ns? as f64 / base);
+            let elapsed = host_time.max(gpu_time.max(fixed) + overhead);
+            if elapsed < best {
+                best = elapsed;
+                winner = Some(plan);
+            }
+        }
+        winner
+    }
+
     pub(crate) fn run<D: Device>(
         &self,
         device: &mut D,
@@ -252,9 +313,63 @@ impl Tiles {
         out: &mut [u8],
         pipeline: bool,
     ) -> Result<usize, TensorError> {
-        let (m, k, n) = (op.rows, self.k, self.n);
+        let (m, k, n) = self.shape();
         let x = x.as_slice::<f32>()?;
         let w = w.as_slice::<f32>()?;
+        let rows = op.rows - m;
+        if rows == 0 {
+            return self.run_device(device, op, x, w, out, pipeline);
+        }
+        let (gpu_x, cpu_x) = x.split_at(m * k);
+        let (gpu_out, cpu_out) = out.split_at_mut(4 * m * n);
+        // Keep device ownership on the caller. Both sides read the same
+        // immutable weight and write directly to disjoint output rows.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    tensor_engine_cpu::matmul(
+                        &TensorBatch {
+                            descriptor: TensorDescriptor::new(DType::Float32, [k]),
+                            rows,
+                            is_constant: false,
+                            data: BufferView::from_slice(cpu_x),
+                        },
+                        &TensorBatch {
+                            descriptor: TensorDescriptor::new(DType::Float32, [k, n]),
+                            rows,
+                            is_constant: true,
+                            data: BufferView::from_slice(w),
+                        },
+                        &mut TensorBatchOutput {
+                            descriptor: TensorDescriptor::new(DType::Float32, [n]),
+                            rows,
+                            data: MutableBufferView::from_slice(cpu_out),
+                        },
+                    )
+                })
+                .map_err(|e| {
+                    TensorError::new(ErrorCode::ResourceExhausted, format!("MatMul worker: {e}"))
+                })?;
+            let result = self.run_device(device, op, gpu_x, w, gpu_out, pipeline);
+            let host = worker
+                .join()
+                .map_err(|_| TensorError::new(ErrorCode::Internal, "MatMul worker panicked"));
+            let bytes = result?;
+            host??;
+            Ok(bytes)
+        })
+    }
+
+    fn run_device<D: Device>(
+        &self,
+        device: &mut D,
+        op: &DeviceOp<'_>,
+        x: &[f32],
+        w: &[f32],
+        out: &mut [u8],
+        pipeline: bool,
+    ) -> Result<usize, TensorError> {
+        let (m, k, n) = self.shape();
         let _allocation = hold(Space::Device, self.peak);
         if pipeline && let Some(bytes) = device.pipeline_matmul(self, x, w, out)? {
             return Ok(bytes);

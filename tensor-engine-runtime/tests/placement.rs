@@ -1960,3 +1960,101 @@ fn tile_costs_choose_the_resident_operand_and_respect_cpu_cost() {
         assert!(session.device().peak <= budget);
     }
 }
+
+#[test]
+fn shared_rows_are_disjoint_and_charged_only_on_the_device_prefix() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::{CostModel, DeviceSession, MatmulSharing, Operation};
+    let (m, k, n) = (11, 7, 5);
+    let x: Vec<_> = (1..=m * k).map(|v| v as f32).collect();
+    let w: Vec<_> = (1..=k * n).map(|v| v as f32).collect();
+    let mut weight = batch(&w, m, true);
+    weight.descriptor.shape = vec![k, n];
+    let args = [batch(&x, m, false), weight];
+    let shape = (m, k, n);
+    let budget = 300;
+    for expr in ["(matmul x w)", "(sqrt (matmul x w))"] {
+        let graph: Graph =
+            format!("(graph (per_row x Float32) (shared w Float32) (output {expr}))")
+                .parse()
+                .unwrap();
+        let resolved = graph
+            .resolve(&args.each_ref().map(|v| v.descriptor.clone()))
+            .unwrap();
+        let desc = resolved.output_descriptors()[0].clone();
+        let mut expected = vec![0f32; m * n];
+        execute(
+            &resolved,
+            &args,
+            &mut [TensorBatchOutput {
+                descriptor: desc.clone(),
+                rows: m,
+                data: MutableBufferView::from_slice(&mut expected),
+            }],
+        )
+        .unwrap();
+        for (pipeline, trial, host_rows) in [
+            (true, 0, 0),
+            (false, 0, 4),
+            (false, 12000, 0),
+            (false, 500, 3),
+        ] {
+            let mut costs = CostModel::default();
+            costs.operation(Operation::MatMul, (1, k, 1), 100, 10);
+            costs.upload(4, 1);
+            costs.download(4, 1);
+            costs.matmul_worker((4, k, n), 500);
+            costs.matmul_worker((5, k, n), 11000);
+            costs.matmul_sharing(
+                shape,
+                budget,
+                false,
+                MatmulSharing {
+                    cpu_ns: 20000,
+                    device_ns: 10000,
+                    worker_ns: 10,
+                },
+            );
+            if trial > 0 {
+                costs.matmul_sharing_trials(
+                    shape,
+                    budget,
+                    false,
+                    3,
+                    &[200, trial, trial, trial, trial],
+                );
+                costs.matmul_sharing_trials(shape, budget, false, m, &[1]);
+            }
+            let mut mock = Mock {
+                matmul: true,
+                ..Mock::default()
+            };
+            let mut session = DeviceSession::new(&mut mock);
+            session.set_matmul_tiling(true);
+            session.set_tile_pipeline(pipeline);
+            session.set_profiling(true);
+            session.set_cost_model(Some(Arc::new(costs)));
+            let mut result = vec![f32::NAN; m * n];
+            session
+                .execute(
+                    &resolved,
+                    &args,
+                    &[],
+                    &mut [TensorBatchOutput {
+                        descriptor: desc.clone(),
+                        rows: m,
+                        data: MutableBufferView::from_slice(&mut result),
+                    }],
+                    budget,
+                )
+                .unwrap();
+            assert_eq!(result, expected);
+            let op = &session.profile()[0];
+            assert_eq!(op.shared_cpu_rows, host_rows);
+            assert_eq!(op.downloaded, (m - host_rows) * n * 4);
+            assert_eq!(session.resources().peak_bytes, session.device().peak);
+            assert!(session.device().peak <= budget);
+            assert_eq!(session.device().live.get(), 0);
+        }
+    }
+}
