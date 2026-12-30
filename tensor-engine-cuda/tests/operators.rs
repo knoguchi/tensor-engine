@@ -849,7 +849,8 @@ fn graph_readback_reuses_prefixes_and_preserves_output_bounds() {
     let mut device = Device::new().unwrap();
     for n in [65535, 65536, 1048576, 131073, 1048577, 65537] {
         let data: Vec<u8> = (0..n).map(|i| (i ^ n) as u8).collect();
-        let buffer = device.upload(BufferView::from_slice(&data)).unwrap();
+        let input: Vec<i8> = data.iter().map(|&x| x as i8).collect();
+        let buffer = Backend::upload(&mut device, BufferView::from_slice(&input)).unwrap();
         let mut out = vec![0xaa; n + 2];
         device.download(&buffer, &mut out[1..=n]).unwrap();
         assert_eq!(&out[1..=n], data);
