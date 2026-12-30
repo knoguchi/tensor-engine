@@ -16,18 +16,24 @@ pub struct PackedMatrix {
     m: usize,
     simd: Simd,
     panels: Box<Panels>,
+    bytes: usize,
 }
 
 impl PackedMatrix {
     /// The number of left rows from which on a product uses the copy.
     pub const MIN_ROWS: usize = vector::MIN_PACKED_ROWS;
 
+    /// Host panel capacity in bytes, including padding.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Copies a constant `Float32` or `Float64` matrix.
     ///
     /// Returns `None` if a copy does not help or there is no memory for it. Use
     /// [`matmul`](crate::matmul) then.
     pub fn new(matrix: &TensorBatch<'_>) -> Option<Self> {
-        fn pack<T: Float>(simd: Simd, matrix: &TensorBatch<'_>) -> Option<Box<Panels>> {
+        fn pack<T: Float>(simd: Simd, matrix: &TensorBatch<'_>) -> Option<(Box<Panels>, usize)> {
             let &[n, m] = &matrix.descriptor.shape[..] else {
                 return None;
             };
@@ -41,7 +47,7 @@ impl PackedMatrix {
         }
         let simd = Simd::best()?;
         let dtype = matrix.descriptor.dtype;
-        let panels = match dtype {
+        let (panels, bytes) = match dtype {
             DType::Float32 => pack::<f32>(simd, matrix)?,
             DType::Float64 => pack::<f64>(simd, matrix)?,
             _ => return None,
@@ -52,6 +58,7 @@ impl PackedMatrix {
             m,
             simd,
             panels,
+            bytes,
         })
     }
 }

@@ -4525,3 +4525,80 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
     -o "$out/shared" "$bin" "$out/share.txt" --pipeline --trace
 python3 -B benchmarks/performance/shared_matmul.py "$out"
 ```
+
+## Reusing the CPU worker and packed weights
+
+On black, the median empty dispatch and wait fell from 17.385 µs in
+#128 to 2.594 µs with a persistent worker (101 samples). For 256 CPU
+rows, median calibration times fell from 6.043 to 3.191 ms at K=1024
+and from 9.665 to 6.290 ms at K=2048. These include a change from graph
+execution to a direct CPU kernel with warm panels. They do not isolate
+packing alone.
+
+The two tightest 2048-row cases moved from 3.125% to 12.5% CPU.
+At 2 MiB this saved 4.33% wall time. At 4 MiB transfers fell but kernel
+coverage and DMA overlap also fell, and wall time rose 0.28%. The first
+profiled calls took 12.364 and 10.200 ms respectively, including setup.
+Each session started one thread and packed once with ten subsequent hits.
+Two looser budgets chose eight CPU rows (0.39%) without packing. The
+other 14 cases started no worker, including the largest slowdown (4.39%).
+Historical timings include run-to-run variation.
+
+Pairs show saved #128 / new results. Single transfer and GPU peak values
+are unchanged. Packed MiB is the new peak capacity of retained CPU panels.
+The logical GPU peak excludes driver allocations. Neither peak includes
+host staging, stacks or transient CPU allocations. Kernel active measures
+the fraction of the first-to-last GPU event interval covered by kernels,
+not SM occupancy. DMA overlap measures the fraction of copy time covered
+by kernels. Both use the last two of four calls in a separate Nsight
+Systems trace. CPU rows divided by M gives the CPU share.
+
+| K×N | M | Budget MiB | CPU rows | Time ms | Saved | H2D MiB | D2H MiB | GPU peak MiB | Packed MiB | Kernel active % | DMA overlap % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 0 / 0 | 0.483 / 0.461 | 4.74% | 4.25 | 0.25 | 1.9973 | 0 | 19.90 / 19.56 | 23.47 / 22.31 |
+| 1024×1024 | 64 | 4.25 | 0 / 0 | 0.377 / 0.374 | 0.74% | 4.25 | 0.25 | 4.25 | 0 | 10.45 / 10.36 | 7.93 / 8.06 |
+| 1024×1024 | 64 | 4.5 | 0 / 0 | 0.360 / 0.360 | -0.15% | 4.25 | 0.25 | 4.5 | 0 | 4.82 / 4.72 | 0.00 / 0.00 |
+| 1024×1024 | 512 | 2 | 0 / 0 | 1.197 / 1.197 | -0.02% | 9.3398 | 2 | 1.835 | 0 | 28.06 / 28.40 | 58.67 / 57.65 |
+| 1024×1024 | 512 | 6 | 0 / 0 | 0.733 / 0.729 | 0.55% | 6 | 2 | 6 | 0 | 10.33 / 10.01 | 13.15 / 12.55 |
+| 1024×1024 | 512 | 8 | 0 / 0 | 0.705 / 0.697 | 1.24% | 6 | 2 | 8 | 0 | 8.88 / 8.77 | 0.00 / 0.00 |
+| 1024×1024 | 2048 | 2 | 64 / 256 | 4.015 / 3.841 | 4.33% | 26.2812 / 24.125 | 7.75 / 7 | 1.9996 / 1.9976 | 4 | 33.02 / 33.78 | 76.88 / 74.98 |
+| 1024×1024 | 2048 | 12 | 0 / 8 | 1.829 / 1.863 | -1.89% | 12 / 11.9688 | 8 / 7.9688 | 12 / 11.9688 | 0 | 12.07 / 12.13 | 16.41 / 15.98 |
+| 1024×1024 | 2048 | 20 | 0 / 0 | 1.682 / 1.674 | 0.47% | 12 | 8 | 20 | 0 | 8.97 / 9.06 | 0.00 / 0.00 |
+| 2048×1024 | 64 | 4 | 0 / 0 | 0.802 / 0.837 | -4.39% | 8.5 | 0.25 | 3.9966 | 0 | 20.54 / 20.35 | 22.75 / 22.58 |
+| 2048×1024 | 64 | 8.375 | 0 / 0 | 0.649 / 0.653 | -0.65% | 8.5 | 0.25 | 8.375 | 0 | 10.81 / 10.72 | 5.48 / 5.35 |
+| 2048×1024 | 64 | 8.75 | 0 / 0 | 0.643 / 0.648 | -0.72% | 8.5 | 0.25 | 8.75 | 0 | 4.28 / 4.28 | 0.00 / 0.00 |
+| 2048×1024 | 512 | 4 | 0 / 0 | 1.961 / 1.961 | 0.03% | 18.4062 | 2 | 3.8018 | 0 | 26.16 / 27.50 | 35.35 / 35.41 |
+| 2048×1024 | 512 | 11 | 0 / 0 | 1.106 / 1.111 | -0.47% | 12 | 2 | 11 | 0 | 11.49 / 10.87 | 12.78 / 12.75 |
+| 2048×1024 | 512 | 14 | 0 / 0 | 1.133 / 1.132 | 0.07% | 12 | 2 | 14 | 0 | 9.99 / 9.80 | 0.00 / 0.00 |
+| 2048×1024 | 2048 | 4 | 64 / 256 | 7.222 / 7.242 | -0.28% | 52.5625 / 50 | 7.75 / 7 | 3.993 / 3.9966 | 8 | 35.87 / 31.26 | 65.57 / 51.62 |
+| 2048×1024 | 2048 | 20 | 0 / 8 | 2.885 / 2.872 | 0.46% | 24 / 23.9375 | 8 / 7.9688 | 20 / 19.9531 | 0 | 14.89 / 14.27 | 19.94 / 19.07 |
+| 2048×1024 | 2048 | 32 | 0 / 0 | 2.715 / 2.724 | -0.33% | 24 | 8 | 32 | 0 | 10.74 / 10.90 | 0.00 / 0.00 |
+
+Replay the saved runs in `history/reused-worker` with
+`python3 -B benchmarks/performance/reused_worker.py`. Each of three
+processes used two warmups and nine timed calls per case. All 486 timed
+outputs matched the CPU reference exactly. Each budget starts a fresh
+session. Only tiled cases get a stable weight key so full-budget controls
+still upload every call. The calibration uses the same historical
+standalone costs as #128 and measures concurrent candidates before the
+final runs. To reproduce on black, run the following from the repository root.
+
+```sh
+out=$(mktemp -d)
+cargo build --locked --release -p tensor-engine-runtime -p tensor-engine-cuda --example tiled_matmul --example reused_worker
+worker=target/release/examples/reused_worker
+bin=target/release/examples/tiled_matmul
+"$worker" --launch > "$out/worker.txt"
+"$worker" > "$out/worker.csv"
+python3 -B benchmarks/performance/share_calibration.py "$out" > "$out/initial.txt"
+for r in 8 16 32 64 128 256 512 1024; do
+    "$bin" "$out/initial.txt" --pipeline --keyed --probe="$r" > "$out/probe$r.csv"
+done
+python3 -B benchmarks/performance/share_calibration.py "$out" > "$out/share.txt"
+for i in 1 2 3; do
+    "$bin" "$out/share.txt" --pipeline --keyed > "$out/tiles$i.csv"
+done
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+    -o "$out/reuse" "$bin" "$out/share.txt" --pipeline --keyed --trace
+python3 -B benchmarks/performance/reused_worker.py "$out"
+```

@@ -371,6 +371,7 @@ pub struct DeviceSession<'d, D: Device> {
     branch_overlap: bool,
     matmul_tiling: bool,
     tile_pipeline: bool,
+    worker: crate::worker::Worker,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -395,6 +396,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             branch_overlap: false,
             matmul_tiling: false,
             tile_pipeline: false,
+            worker: Default::default(),
         }
     }
 
@@ -468,6 +470,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.resources
     }
 
+    /// Host resources for shared MatMul calls.
+    pub fn worker_stats(&self) -> crate::WorkerStats {
+        self.worker.stats
+    }
+
     /// Inspect backend statistics without replacing the device.
     pub fn device(&self) -> &D {
         self.device
@@ -485,6 +492,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     }
 
     pub fn clear(&mut self) {
+        self.worker = Default::default();
         self.cache.weights.clear();
         self.cache.bytes = 0;
     }
@@ -1120,9 +1128,22 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     let x = host.operand(lhs, plan, rows)?;
                     let w = host.operand(rhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
+                    // Only a whole shared graph input has a stable identity.
+                    let key = match *ir.node(rhs) {
+                        Node::Input { index } => weight_key(rhs).map(|key| (index, key)),
+                        _ => None,
+                    };
                     let run = |out: &mut [u8]| {
-                        uploaded +=
-                            tiles.run(device, &op, x.data, w.data, out, self.tile_pipeline)?;
+                        uploaded += tiles.run(
+                            device,
+                            &op,
+                            x.data,
+                            w.data,
+                            out,
+                            self.tile_pipeline,
+                            &mut self.worker,
+                            key,
+                        )?;
                         Ok(())
                     };
                     if let Some(index) = plan.direct_output[id.index()] {

@@ -11,7 +11,9 @@ mod plan;
 mod scratch;
 pub mod strided;
 mod tiles;
+mod worker;
 pub use tiles::Tiles as MatmulTiles;
+pub use worker::WorkerStats;
 
 pub use buffer::{Allocation, BufferPlan};
 pub use cost::{CostModel, FusionChoice, FusionCosts, MatmulSharing, Operation};

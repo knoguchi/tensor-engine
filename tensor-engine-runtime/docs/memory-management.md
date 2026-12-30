@@ -226,13 +226,23 @@ to check whether the extra kernel submissions pay off for your shapes.
 
 ### Sharing rows with the CPU
 
-For tiled Float32 products, a session can let one scoped CPU worker
+For tiled Float32 products, a session can let one reusable CPU worker
 compute the final rows while the calling thread submits the leading
 rows to the device. Both read the same immutable host weights and write
-disjoint rows directly into the destination. The worker joins before
+disjoint rows directly into the destination. The call waits for the CPU task before
 return, including on a device error. The GPU plan is rebuilt for its
 smaller product. Only device rows incur output downloads. Inspect
 `OpProfile::shared_cpu_rows` to see the selected CPU row count.
+
+The first split starts a private thread for this session. For a direct
+shared weight input, pass a stable cache key to `execute` and change it
+whenever the contents change. The CPU worker keeps one packed matrix
+when the kernel supports packing and the CPU block has at least 12 rows.
+A different input index, key or shape, or an unkeyed CPU task, discards
+the previous entry. Intermediate weights never enter this cache.
+`worker_stats()` reports starts, calls, cache fills, hits and current
+and peak panel capacity in host bytes, outside the device budget.
+`clear()` releases the worker and panels and resets these counters.
 
 Enable tiling and supply a calibrated `CostModel` with MatMul, upload and
 download measurements. In addition, register the following measurements
@@ -240,9 +250,10 @@ in nanoseconds for the target machine.
 
 - `matmul_sharing` takes the full (M,K,N) shape, available GPU bytes,
   pipeline flag and `MatmulSharing` timings for CPU only, device only and
-  starting and joining an empty worker.
+  dispatching an empty task and waiting for it.
 - `matmul_worker` records elapsed time for a candidate CPU block
-  (rows,K,N), including worker startup and weight packing. The model
+  (rows,K,N), including dispatch. Measure preparation and packing for
+  cold or changing inputs. Use warm timings only for repeated keys. The model
   scales measured full-device time by the ratio of predicted tile costs
   for the prefix and the whole product. It charges at least one weight
   upload and adds worker launch time on the device side. A split must
