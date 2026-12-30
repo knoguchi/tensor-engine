@@ -91,6 +91,10 @@ def tails(folder):
 
 def report(folder):
     base, mixed = (results(folder, name) for name in ("base", "mixed"))
+    comparison(base, mixed)
+
+
+def comparison(base, mixed):
     print("| Sessions | Pair | Budget | Calls/s | Change | p50 ms | p95 ms | CPU A % | CPU B % | DMA MiB | GPU peak MiB | Panels MiB | Active % |")
     print("| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for key in sorted(base):

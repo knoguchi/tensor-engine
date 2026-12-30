@@ -30,9 +30,11 @@ storage plan as the source of truth for aliases, consumers and exports.
    [Concurrent sessions](../benchmarks/performance/README.md#concurrent-tiled-matmul)
    sharing a model can select measured splits by active tiled calls.
    [Mixed-shape planning](../benchmarks/performance/README.md#mixed-shape-contention)
-   matches measured active workloads including budgets. Next, test
-   staggered arrivals, alternating weights and shared admission limits.
-   Track tail latency as well as throughput.
+   matches measured active workloads including budgets. Optional
+   [fairness calibration](../benchmarks/performance/README.md#mixed-session-fairness)
+   prices per-shape p95 and the slowest session mean. It has yet to
+   show a consistent tail benefit. Next, validate staggered arrivals,
+   changing active sets and shared admission limits across sessions.
 3. **Share resources.** Once completion and ownership are explicit, share
    immutable weights across models, enforce admission and cancellation
    across requests and extend the allocator to multiple devices. Measure

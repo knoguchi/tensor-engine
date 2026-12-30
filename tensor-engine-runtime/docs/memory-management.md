@@ -335,6 +335,24 @@ Validate the choices with staggered arrivals and departures before
 deploying the table. The runtime does not enforce simultaneous starts,
 reserve a global budget or infer costs for unseen mixes.
 
+### Session fairness and tail latency
+
+Use `CostModel::matmul_fair_trials` in place of `matmul_mixed_trials`
+for every candidate and the GPU control in a mix. Pass one slice of
+positive warm latencies in nanoseconds per session, in job order, with
+equal sample counts. The model pools samples within each workload for
+nearest-rank p95 and separately records its slowest session mean.
+A throughput-only sample and a latency-aware control are incompatible,
+as are the reverse pair.
+
+For each workload, divide each metric by the corresponding GPU-only
+metric in the same mix. Multiply median batch time by the largest ratio
+across workloads and metrics, with a minimum multiplier of one. A 10%
+increase in both metrics therefore costs 10% once. This calibration
+penalizes persistent delays and long tails without comparing absolute
+latencies of different shapes. It retains summaries only. It cannot
+guarantee fairness or a latency bound for live requests.
+
 ### Cost-based placement
 
 Attach a machine-specific `Arc<CostModel>` with

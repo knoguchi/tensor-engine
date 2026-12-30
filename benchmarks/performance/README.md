@@ -5023,3 +5023,101 @@ The archive in `history/mixed-matmul` keeps training and validation
 separate from the `evaluation` timings and extracted CUDA intervals.
 To repeat the complete experiment on a CUDA host from the repository
 root run `bash benchmarks/performance/run_mixed.sh "$(mktemp -d)"`.
+
+## Mixed-session fairness
+
+The optional [fairness model](../../tensor-engine-runtime/docs/memory-management.md#session-fairness-and-tail-latency)
+uses the same 14 validated mixes and fixed-split training records as
+#133. Each session contributes 27 training calls. The model penalizes
+a split by its largest relative increase in workload p95 or slowest
+session mean against the GPU control. Six of the 14 preferred joint
+splits changed before runtime checks. A session can observe a smaller
+mix during startup or drain.
+
+Run `bash benchmarks/performance/run_fair.sh "$(mktemp -d)"` on black
+or replay the saved results with
+`python3 -B benchmarks/performance/fair_matmul.py`. The comparison uses
+the [same pairs, budgets and metrics](#mixed-shape-contention).
+Values show archived #133 / new results. Equal displayed values appear
+once in the first table. Each mode has four process runs, each with two
+warmups and nine timed calls per session. The slowest mean is the
+largest mean across session slots of that shape, pooling 36 calls per
+slot. Each shape contributes 36, 72 or 144 calls to its p95. Active
+is CUDA kernel time coverage from a separate Nsight Systems trace.
+The replay verifies both traces against transfer counters. GPU peak
+and retained CPU panels are per-session maxima.
+
+### Results on black
+
+The measurement did not establish a general fairness improvement.
+Shape p95 fell in 19 of 48 comparisons and rose 1.73% at the median.
+The slowest mean improved in 24 of 48 with median change +0.05%.
+Median throughput changed by −0.29%, −0.42% and −0.92% at two, four
+and eight sessions respectively. These historical measurements include
+run-to-run variation. Even the largest throughput loss (4.21%) occurred
+with unchanged GPU-only execution.
+
+- For pair 4 at four sessions and low budgets, A's p95 fell from 7.40
+  to 7.03 ms and B's from 12.54 to 11.73 ms. This exact four-session
+  mix lacked a validated profile, so the differences cannot be credited
+  to a new four-session decision.
+- For pair 1 at two sessions and low budgets, A's slowest mean fell
+  from 4.28 to 2.80 ms but B's p95 rose from 10.01 to 11.98 ms.
+  The fixed-split training penalty did not protect B as the live set
+  changed. Keep the existing throughput-only API available.
+
+| Sessions | Pair | Budget | Calls/s | Change | p50 ms | p95 ms | CPU A % | CPU B % | DMA MiB | GPU peak MiB | Panels MiB | Active % |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | Low | 252.1 / 241.9 | -4.06% | 5.81 / 5.49 | 9.06 / 11.82 | 23.6 / 0.0 | 12.5 / 9.4 | 34.97 / 39.33 | 3.997 | 8.00 | 20.5 / 19.8 |
+| 2 | 1 | High | 557.2 / 561.8 | +0.82% | 2.83 / 3.25 | 4.47 / 4.41 | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 12.7 / 10.9 |
+| 2 | 2 | Low | 820.8 / 807.0 | -1.67% | 2.37 / 2.39 | 3.26 / 2.61 | 0.0 | 0.0 | 15.87 | 3.802 | 0.00 | 34.1 / 32.3 |
+| 2 | 2 | High | 1180.0 / 1163.1 | -1.43% | 1.69 | 2.17 / 2.19 | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 9.7 / 8.6 |
+| 2 | 3 | Low | 269.7 / 273.1 | +1.27% | 4.94 / 4.67 | 8.20 / 7.90 | 0.0 | 12.5 | 34.17 | 3.997 | 8.00 | 32.8 / 31.6 |
+| 2 | 3 | High | 623.6 / 620.7 | -0.46% | 2.55 / 2.54 | 3.65 / 3.73 | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 12.8 / 13.0 |
+| 2 | 4 | Low | 393.8 / 393.4 | -0.11% | 3.34 / 3.53 | 7.68 / 7.99 | 0.0 | 12.5 | 25.77 | 3.802 | 4.00 | 30.4 / 28.6 |
+| 2 | 4 | High | 762.1 / 761.7 | -0.05% | 2.57 / 2.54 | 3.07 / 3.28 | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 12.0 / 11.2 |
+| 4 | 1 | Low | 323.7 / 319.3 | -1.37% | 8.95 / 7.92 | 17.38 / 19.11 | 22.9 | 12.5 / 9.0 | 35.08 / 35.77 | 3.997 | 8.00 | 39.1 / 39.3 |
+| 4 | 1 | High | 579.8 / 587.1 | +1.26% | 6.65 / 6.53 | 8.90 / 8.72 | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 14.5 / 12.7 |
+| 4 | 2 | Low | 881.9 / 876.5 | -0.62% | 4.31 / 4.36 | 6.25 / 5.51 | 22.6 / 21.5 | 0.0 | 13.91 / 14.00 | 3.802 | 4.00 | 35.4 / 33.7 |
+| 4 | 2 | High | 1065.7 / 1020.8 | -4.21% | 3.60 / 3.47 | 5.26 / 5.55 | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 9.8 / 10.5 |
+| 4 | 3 | Low | 341.3 / 344.6 | +0.95% | 8.13 / 7.39 | 17.46 / 17.25 | 0.0 | 9.7 / 9.4 | 34.73 / 34.79 | 3.997 | 8.00 | 40.6 / 40.4 |
+| 4 | 3 | High | 676.1 / 683.2 | +1.05% | 5.26 / 5.25 | 7.42 / 7.12 | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 14.2 / 14.7 |
+| 4 | 4 | Low | 499.2 / 498.1 | -0.22% | 5.60 / 5.58 | 11.48 / 10.96 | 23.3 / 22.9 | 12.5 | 22.09 / 22.14 | 3.993 | 8.00 | 46.1 / 41.6 |
+| 4 | 4 | High | 770.2 / 752.6 | -2.28% | 5.03 / 4.93 | 6.72 / 7.22 | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 11.0 / 12.1 |
+| 8 | 1 | Low | 329.9 / 339.9 | +3.03% | 14.75 / 15.97 | 42.75 / 40.37 | 24.7 / 24.0 | 19.1 / 19.5 | 31.93 / 31.87 | 3.997 | 8.00 | 42.8 / 44.3 |
+| 8 | 1 | High | 560.4 / 549.9 | -1.88% | 13.59 / 13.92 | 18.60 / 19.34 | 0.0 | 0.0 | 23.00 | 20.000 | 0.00 | 12.8 / 13.2 |
+| 8 | 2 | Low | 898.1 / 906.8 | +0.96% | 8.42 / 8.39 | 11.67 / 11.73 | 0.0 / 0.3 | 23.6 / 22.7 | 12.14 / 12.25 | 3.993 | 8.00 | 37.2 / 36.1 |
+| 8 | 2 | High | 1045.3 / 1006.5 | -3.71% | 7.42 / 7.31 | 11.42 / 12.31 | 0.0 | 0.0 | 11.00 | 11.000 | 0.00 | 11.4 / 10.7 |
+| 8 | 3 | Low | 354.7 / 350.3 | -1.23% | 13.06 / 15.02 | 32.14 / 34.28 | 0.0 | 21.3 / 18.7 | 30.90 / 31.38 | 3.997 | 8.00 | 43.2 / 43.0 |
+| 8 | 3 | High | 645.7 / 646.6 | +0.14% | 11.67 / 11.45 | 16.41 / 15.83 | 0.0 | 0.0 | 20.00 | 20.000 | 0.00 | 12.0 / 12.7 |
+| 8 | 4 | Low | 522.3 / 519.1 | -0.61% | 10.10 / 10.06 | 28.58 / 28.84 | 24.3 / 23.8 | 12.5 | 21.92 / 22.00 | 3.993 | 8.00 | 44.8 / 45.9 |
+| 8 | 4 | High | 707.9 / 696.0 | -1.68% | 10.74 / 11.04 | 15.23 / 15.96 | 0.0 | 0.0 | 17.00 | 12.000 | 0.00 | 11.5 / 10.8 |
+
+#### Session and shape latency
+
+| Sessions | Pair | Budget | A p95 ms | A slowest mean ms | B p95 ms | B slowest mean ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 2 | 1 | Low | 4.57 / 4.09 | 4.28 / 2.80 | 10.01 / 11.98 | 7.94 / 8.22 |
+| 2 | 1 | High | 3.51 / 3.70 | 2.37 / 2.67 | 4.89 / 4.55 | 3.62 / 3.56 |
+| 2 | 2 | Low | 3.32 / 2.61 | 2.46 / 2.37 | 2.58 / 2.77 | 2.39 / 2.47 |
+| 2 | 2 | High | 2.17 / 2.12 | 1.70 / 1.70 | 2.62 / 2.38 | 1.76 / 1.74 |
+| 2 | 3 | Low | 2.57 / 2.51 | 2.22 / 2.20 | 8.39 / 8.57 | 7.39 / 7.33 |
+| 2 | 3 | High | 2.22 / 2.25 | 1.83 / 1.90 | 3.71 / 3.86 | 3.20 / 3.24 |
+| 2 | 4 | Low | 2.93 / 3.00 | 2.55 / 2.52 | 7.72 / 8.55 | 5.08 / 5.12 |
+| 2 | 4 | High | 2.87 / 2.88 | 2.47 / 2.34 | 3.08 / 3.36 | 2.61 / 2.63 |
+| 4 | 1 | Low | 7.96 / 6.49 | 5.34 / 4.89 | 18.07 / 20.86 | 12.33 / 12.51 |
+| 4 | 1 | High | 8.65 / 9.79 | 6.33 / 6.28 | 9.13 / 8.66 | 6.93 / 6.75 |
+| 4 | 2 | Low | 5.42 / 5.28 | 4.23 / 4.41 | 6.96 / 7.16 | 4.41 / 4.56 |
+| 4 | 2 | High | 5.26 / 4.43 | 3.57 / 3.48 | 5.30 / 5.90 | 3.68 / 3.77 |
+| 4 | 3 | Low | 5.55 / 5.42 | 4.29 / 4.16 | 18.27 / 18.37 | 11.69 / 11.62 |
+| 4 | 3 | High | 7.42 / 7.03 | 4.88 / 5.00 | 7.52 / 7.36 | 5.87 / 5.80 |
+| 4 | 4 | Low | 7.40 / 7.03 | 5.01 / 4.86 | 12.54 / 11.73 | 7.99 / 7.94 |
+| 4 | 4 | High | 6.29 / 6.29 | 4.95 / 4.77 | 6.85 / 7.60 | 5.24 / 5.18 |
+| 8 | 1 | Low | 13.93 / 14.22 | 10.53 / 11.15 | 45.11 / 43.48 | 24.13 / 23.49 |
+| 8 | 1 | High | 17.91 / 19.17 | 13.36 / 13.81 | 19.15 / 19.92 | 14.21 / 14.37 |
+| 8 | 2 | Low | 11.83 / 12.35 | 8.71 / 8.71 | 11.54 / 11.66 | 8.66 / 8.66 |
+| 8 | 2 | High | 11.07 / 12.17 | 7.69 / 7.76 | 11.45 / 12.31 | 7.77 / 7.91 |
+| 8 | 3 | Low | 12.28 / 12.60 | 9.86 / 9.16 | 33.67 / 36.07 | 22.28 / 22.73 |
+| 8 | 3 | High | 16.41 / 15.17 | 11.41 / 11.54 | 16.15 / 16.56 | 12.22 / 12.33 |
+| 8 | 4 | Low | 11.75 / 11.73 | 8.85 / 9.12 | 31.12 / 30.99 | 15.34 / 15.31 |
+| 8 | 4 | High | 14.68 / 15.78 | 10.91 / 10.96 | 15.57 / 16.94 | 11.06 / 11.17 |
