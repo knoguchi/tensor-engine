@@ -1,6 +1,7 @@
 //! Synchronous execution with a single optional device and CPU fallback.
 use super::{
-    Plan, Pool, Scratch, State, check_inputs, check_outputs, internal, placement::Placement,
+    FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
+    placement::Placement,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -113,6 +114,24 @@ pub trait Fusion<D: Device> {
         _rows: usize,
     ) -> Option<Replacement> {
         None
+    }
+
+    /// Choose the calibrated GPU variant. The default compares no
+    /// replacements with regular selection, preserving batch opt-in.
+    fn select_priced(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        if !fused {
+            None
+        } else if rows == 1 {
+            self.select(graph, id)
+        } else {
+            self.select_batch(graph, id, rows)
+        }
     }
 
     fn compute(
@@ -233,6 +252,7 @@ pub struct DeviceSession<'d, D: Device> {
     pub(super) budget_limit: usize,
     profile: Option<Vec<OpProfile>>,
     costs: Option<Arc<super::CostModel>>,
+    choice: Option<FusionChoice>,
     resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
 }
@@ -253,6 +273,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             budget_limit: usize::MAX,
             profile: None,
             costs: None,
+            choice: None,
             resources: Default::default(),
             host_inputs: Default::default(),
         }
@@ -268,6 +289,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// with forced host inputs or missing measurements use ordinary placement.
     pub fn set_cost_model(&mut self, model: Option<Arc<super::CostModel>>) {
         self.costs = model;
+    }
+
+    /// Preferred whole-graph variant for the last successful call.
+    /// None means no matching calibration. Kernel eligibility still applies.
+    pub fn fusion_choice(&self) -> Option<FusionChoice> {
+        self.choice
     }
 
     /// Install optional replacement kernels for subsequent executions.
@@ -433,6 +460,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         budget: usize,
         run: impl FnOnce(&mut Self) -> Result<(), TensorError>,
     ) -> Result<(), TensorError> {
+        self.choice = None;
         self.resources = Default::default();
         let result = run(self);
         // Also drain after a failed submission. Keep the first error and
@@ -443,6 +471,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             result
         };
         if result.is_err() {
+            self.choice = None;
             self.resources = Default::default();
             if let Some(profile) = &mut self.profile {
                 profile.clear();
@@ -480,6 +509,19 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
 
         let ir = graph.graph();
+        if budget > 0
+            && resident.is_none()
+            && self.host_inputs.is_empty()
+            && self.fusion.is_some()
+            && let Some(model) = &self.costs
+        {
+            self.choice = model.fusion_choice(graph, inputs, budget, |i| {
+                self.cache.weights.get(&i).is_some_and(|w| {
+                    cache_keys.get(i) == Some(&Some(w.key)) && w.descriptor == inputs[i].descriptor
+                })
+            });
+        }
+        let cpu = self.choice == Some(FusionChoice::Cpu);
         let mut plan = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
         if resident.is_some() {
             // The results stay where they are computed.
@@ -487,10 +529,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         if budget > 0
+            && !cpu
             && let Some(fusion) = &self.fusion
         {
             plan.fuse(budget, |id| {
-                let selected = if rows == 1 {
+                let selected = if let Some(choice) = self.choice {
+                    fusion.select_priced(graph, id, rows, choice == FusionChoice::Fused)
+                } else if rows == 1 {
                     fusion.select(graph, id)
                 } else {
                     fusion.select_batch(graph, id, rows)
@@ -562,7 +607,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let decisions = self
             .costs
             .as_ref()
-            .filter(|_| budget > 0 && resident.is_none() && self.host_inputs.is_empty())
+            .filter(|_| {
+                self.choice.is_none()
+                    && budget > 0
+                    && resident.is_none()
+                    && self.host_inputs.is_empty()
+            })
             .and_then(|model| {
                 model.place(graph, &plan, inputs, self.device, &placement, |v| {
                     weight_key(v).is_some()
@@ -593,7 +643,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             };
             let operands = operands_of(graph, &plan, inputs, bindings());
             let op = operation(graph, id, &operands, rows)?;
-            let victims = if budget == 0
+            let victims = if cpu
+                || budget == 0
                 || decisions.as_ref().is_some_and(|d| !d[id.index()])
                 || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
             {

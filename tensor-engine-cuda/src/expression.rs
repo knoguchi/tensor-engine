@@ -655,9 +655,20 @@ impl<'a> Expressions<'a> {
         graph: &ResolvedGraph<'_>,
         id: ValueId,
         rows: usize,
+        mode: EpilogueMode,
     ) -> Option<Replacement> {
+        if rows > 1 {
+            // Each part has at most one block per output element, or `MAX_PARTS`. Keep both
+            // the linear thread index and grid.x within CUDA limits.
+            let output = graph.descriptor(id)?;
+            if !matches!(output.dtype, DType::Float32 | DType::UInt32)
+                || output.byte_size(rows).ok()? / 4 > i32::MAX as usize
+            {
+                return None;
+            }
+        }
         if let Some(projection) = self.cones.projections.get(&id)
-            && let Some(spec) = projection.select(graph, id, rows, self.mode)
+            && let Some(spec) = projection.select(graph, id, rows, mode)
         {
             self.programs.borrow_mut().insert(id, None);
             return Some(spec);
@@ -698,7 +709,7 @@ impl<'a> Expressions<'a> {
 
 impl Fusion<Device> for Expressions<'_> {
     fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
-        self.select_rows(graph, id, 1)
+        self.select_rows(graph, id, 1, self.mode)
     }
 
     fn select_batch(
@@ -707,15 +718,30 @@ impl Fusion<Device> for Expressions<'_> {
         id: ValueId,
         rows: usize,
     ) -> Option<Replacement> {
-        // Each part has at most one block per output element, or `MAX_PARTS`. Keep both
-        // the linear thread index and grid.x within CUDA limits.
-        let output = graph.descriptor(id)?;
-        if !matches!(output.dtype, DType::Float32 | DType::UInt32)
-            || output.byte_size(rows).ok()? / 4 > i32::MAX as usize
+        self.select_rows(graph, id, rows, self.mode)
+    }
+
+    fn select_priced(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        // For a projection the separate baseline still combines bias and
+        // activation. For an expression-only graph it runs each operation.
+        let mode = if fused {
+            EpilogueMode::Fused
+        } else if self
+            .cones
+            .projections
+            .contains_key(graph.graph().outputs().first()?)
         {
+            EpilogueMode::Separate
+        } else {
             return None;
-        }
-        self.select_rows(graph, id, rows)
+        };
+        self.select_rows(graph, id, rows, mode)
     }
 
     fn compute(

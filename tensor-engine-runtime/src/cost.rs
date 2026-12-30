@@ -19,9 +19,133 @@ pub enum Operation {
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
+    fusions: BTreeMap<usize, Vec<Sample>>,
     ops: BTreeMap<(Operation, usize, usize, usize), (u64, u64)>,
     uploads: BTreeMap<usize, u64>,
     downloads: BTreeMap<usize, u64>,
+}
+
+/// Whole-graph measurements for one exact graph and batch shape. GPU
+/// times include graph execution with resident inputs and device output.
+/// Peaks include all inputs, retained weights and live intermediates.
+#[derive(Clone, Copy, Debug)]
+pub struct FusionCosts {
+    pub cpu_ns: u64,
+    pub separate_ns: u64,
+    pub fused_ns: u64,
+    pub separate_peak: usize,
+    pub fused_peak: usize,
+}
+
+/// Preferred execution of a calibrated graph before backend eligibility checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FusionChoice {
+    Cpu,
+    Separate,
+    Fused,
+}
+
+struct Sample {
+    nodes: Vec<(Node, Cardinality)>,
+    outputs: Vec<ValueId>,
+    inputs: Vec<tensor_engine_core::TensorDescriptor>,
+    costs: FusionCosts,
+}
+
+impl Sample {
+    fn matches(&self, graph: &ResolvedGraph<'_>) -> bool {
+        let ir = graph.graph();
+        self.outputs == ir.outputs()
+            && self.inputs.len() == ir.inputs().len()
+            && self
+                .inputs
+                .iter()
+                .zip(ir.inputs())
+                .all(|(ty, &v)| graph.descriptor(v) == Some(ty))
+            && self
+                .nodes
+                .iter()
+                .map(|(node, c)| (node, *c))
+                .eq(ir.nodes().map(|(v, node)| (node, ir.cardinality(v))))
+    }
+}
+
+impl CostModel {
+    /// Register a pair of GPU plans on a single-output graph. Replaces
+    /// an earlier calibration with the same IR, descriptors and row count.
+    pub fn fusion(&mut self, graph: &ResolvedGraph<'_>, rows: usize, costs: FusionCosts) {
+        let samples = self.fusions.entry(rows).or_default();
+        if let Some(existing) = samples.iter_mut().find(|s| s.matches(graph)) {
+            existing.costs = costs;
+            return;
+        }
+        let ir = graph.graph();
+        samples.push(Sample {
+            nodes: ir
+                .nodes()
+                .map(|(v, n)| (n.clone(), ir.cardinality(v)))
+                .collect(),
+            outputs: ir.outputs().to_vec(),
+            inputs: ir
+                .inputs()
+                .iter()
+                .map(|&v| graph.descriptor(v).expect("resolved input").clone())
+                .collect(),
+            costs,
+        });
+    }
+
+    /// Inputs already on this device need no upload. GPU alternatives
+    /// have identical external I/O. Copies affect their competition with CPU.
+    pub(super) fn fusion_choice(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        budget: usize,
+        cached: impl Fn(usize) -> bool,
+    ) -> Option<FusionChoice> {
+        let rows = inputs.first()?.rows;
+        let [output] = graph.output_descriptors() else {
+            return None;
+        };
+        let costs = self
+            .fusions
+            .get(&rows)?
+            .iter()
+            .find(|s| s.matches(graph))?
+            .costs;
+        let ir = graph.graph();
+        if ir.cardinality(ir.outputs()[0]) == Cardinality::Shared {
+            return None;
+        }
+        let mut transfers = u128::from(*self.downloads.get(&output.byte_size(rows).ok()?)?);
+        for (i, (&v, input)) in ir.inputs().iter().zip(inputs).enumerate() {
+            let shared = ir.cardinality(v) == Cardinality::Shared;
+            if input.is_constant != shared {
+                return None;
+            }
+            if ir.is_required(v) && !(shared && cached(i)) {
+                transfers += u128::from(self.upload_ns(input.data.byte_len())?);
+            }
+        }
+        let mut choice = FusionChoice::Cpu;
+        let mut best = u128::from(costs.cpu_ns);
+        for (mode, ns, peak) in [
+            (
+                FusionChoice::Separate,
+                costs.separate_ns,
+                costs.separate_peak,
+            ),
+            (FusionChoice::Fused, costs.fused_ns, costs.fused_peak),
+        ] {
+            let time = u128::from(ns) + transfers;
+            if peak <= budget && time < best {
+                best = time;
+                choice = mode;
+            }
+        }
+        Some(choice)
+    }
 }
 
 impl CostModel {

@@ -1194,3 +1194,99 @@ fn frequency_is_per_weight_and_expires_after_four_calls() {
         .unwrap();
     }
 }
+
+#[test]
+fn calibrated_fusion_prices_transfers_cache_and_budget() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::{
+        CostModel, DeviceSession, Fusion, FusionChoice::*, FusionCosts, Replacement,
+    };
+    struct TwicePlusBias(ValueId, ValueId, ValueId);
+    impl Fusion<Mock> for TwicePlusBias {
+        fn select(
+            &self,
+            _: &tensor_engine_ir::ResolvedGraph<'_>,
+            id: ValueId,
+        ) -> Option<Replacement> {
+            (id == self.2).then(|| Replacement {
+                name: "twice_plus_bias",
+                inputs: vec![self.0, self.1],
+            })
+        }
+        fn compute(
+            &self,
+            d: &mut Mock,
+            _: &DeviceOp<'_>,
+            b: &[&Allocation],
+        ) -> Result<Allocation, TensorError> {
+            Ok(d.allocate(vec![2. * b[0].values[0] + b[1].values[0]], 0))
+        }
+    }
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let b = input(&mut g, Cardinality::Shared);
+    let twice = g.binary(Add, x, x).unwrap();
+    let y = g.binary(Add, twice, b).unwrap();
+    let graph = g.finish([y]).unwrap();
+    let inputs = [batch(&[2.], 1, false), batch(&[3.], 1, true)];
+    let types = inputs.clone().map(|v| v.descriptor);
+    let resolved = graph.resolve(&types).unwrap();
+    let mut device = Mock::default();
+    let mut s = DeviceSession::new(&mut device);
+    s.set_fusion(TwicePlusBias(x, b, y));
+    s.set_profiling(true);
+    let mut model = CostModel::default();
+    let costs = FusionCosts {
+        cpu_ns: 28,
+        separate_ns: 6,
+        fused_ns: 5,
+        separate_peak: 16,
+        fused_peak: 12,
+    };
+    model.upload(4, 10);
+    model.fusion(&resolved, 1, costs);
+    let mut run = |model: &Arc<CostModel>, key: u8, budget, expected| {
+        s.set_cost_model(Some(model.clone()));
+        let mut data = [0f32];
+        s.execute(
+            &resolved,
+            &inputs,
+            &[None, Some([key; 16])],
+            &mut [TensorBatchOutput {
+                descriptor: types[0].clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(&mut data),
+            }],
+            budget,
+        )
+        .unwrap();
+        assert_eq!(data, [7.]);
+        assert_eq!(s.fusion_choice(), expected);
+        assert_eq!(
+            s.profile().iter().any(|p| p.fused.is_some()),
+            matches!(expected, None | Some(Fused))
+        );
+        s.set_cost_model(None);
+    };
+    let model = Arc::new(model);
+    run(&model, 1, 16, None); // Missing D2H measurement falls back and primes the weight.
+    let mut model = Arc::try_unwrap(model).ok().unwrap();
+    model.download(4, 10);
+    let model = Arc::new(model);
+    run(&model, 1, 16, Some(Fused));
+    run(&model, 2, 16, Some(Cpu)); // An additional upload makes CPU cheaper.
+    let mut model = Arc::try_unwrap(model).ok().unwrap();
+    model.fusion(
+        &resolved,
+        1,
+        FusionCosts {
+            cpu_ns: 100,
+            separate_ns: 4,
+            ..costs
+        },
+    );
+    let model = Arc::new(model);
+    run(&model, 2, 16, Some(Separate));
+    run(&model, 2, 12, Some(Fused));
+    run(&model, 2, 11, Some(Cpu));
+}

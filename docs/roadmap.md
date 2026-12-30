@@ -20,7 +20,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | CPU, GPU, transfer and synchronization costs | S | Implemented | #81 [Calibration](../benchmarks/performance/README.md#operator-costs-for-device-placement) |
 | Cost-based device placement | S | Implemented | #82, #85 [Opt-in placement for calibrated shapes](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement) |
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
-| General MatMul epilogues | A | Implemented | [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
+| General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Schedule prefetch for arbitrary dependencies |
 | Concurrent CPU and GPU scheduling | S | Open | Run independent graph branches concurrently |
 | Products exceeding GPU capacity | S | Partial | #20 streams column tiles in the [test harness](../benchmarks/performance/README.md#test-matrix). Automate tiling in the runtime |
@@ -36,9 +36,12 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 
 ## Next milestones
 
-1. **Fusion.** Extend the shape rule with costs for planning, transfers and kernels
-   before selecting fusion, especially for small batches. The current cost
-   model skips graphs containing replacements.
+1. **Fusion.** [Measured whole-graph selection](../benchmarks/performance/README.md#cost-based-fusion)
+   now compares CPU, separate CUDA kernels and fused CUDA kernels for
+   calibrated single-output graphs. The largest gains came from avoiding
+   transfers on small inputs. Next, measure uncertainty near the crossover,
+   then price individual regions in branched and multi-output graphs.
+   Include shared transfers and live intermediates in those decisions.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent
    branches. Schedule CPU and device work concurrently, prefetch tensors
    with explicit completion dependencies, and account for overlap in the
