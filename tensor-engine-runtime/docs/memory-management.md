@@ -456,6 +456,36 @@ the outputs and clears cached weights. A zero budget skips the queue.
 Profiling uses synchronous `compute` so one node cannot inherit the
 execution time of earlier submissions.
 
+### Independent branches
+
+Enable `session.set_branch_overlap(true)` for host-output calls with
+independent CPU and device work. The default is graph order. The option
+uses the same device eligibility, host input restrictions, cache and
+cost-based placement as ordinary execution. A backend must defer work
+in `enqueue` to achieve concurrency. No extra CPU worker is required.
+
+For example, suppose the graph computes two matrix products and adds
+them. The first product runs on the CPU and the second on the GPU.
+Once both products have their inputs, the session submits the second
+product, computes the first on the calling thread and then runs the add.
+An operation that reads a device result on the CPU waits at download.
+Device consumers use stream order. The final session fence still runs
+after errors. Output positions follow the graph declaration.
+
+The scheduler treats storage owners as dependencies, so aliases, repeated
+inputs, selected products and fused inputs use the same edges as the
+lifetime plan. It prioritizes ready device calls, then ready CPU calls
+with no device producers, then CPU calls that may require a download.
+Last-use positions follow that order. Independent errors can consequently
+surface in a different order.
+
+The first implementation conservatively requires the sum of planned
+byte lengths plus the largest workspace to fit the device budget.
+It keeps graph order for tighter budgets, resident calls and per-operation
+profiling. It does not split an operation or change the cost of a placement
+to account for overlap. Scheduling work is included on every enabled call,
+so compare both modes on representative inputs.
+
 ## Register fused device kernels
 
 `DeviceSession::set_fusion` accepts a graph-specific `Fusion` implementation.
