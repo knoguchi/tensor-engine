@@ -9,7 +9,7 @@ use tensor_engine_core::{
     BufferView, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     TensorError,
 };
-use tensor_engine_ir::{Limit, Loop, Source};
+use tensor_engine_ir::{Limit, Loop, Source, Start};
 use tensor_engine_runtime::execute_packed;
 
 use crate::model::{array, null};
@@ -64,6 +64,13 @@ impl Memory {
 }
 
 impl te_tensor {
+    fn zeros(descriptor: &TensorDescriptor) -> Result<Self, TensorError> {
+        Ok(Self {
+            descriptor: descriptor.clone(),
+            storage: Storage::Host(Memory::zeroed(descriptor.byte_size(1)?)?),
+        })
+    }
+
     fn byte_len(&self) -> Result<usize, TensorError> {
         self.descriptor.byte_size(1)
     }
@@ -443,10 +450,22 @@ fn run_loop(
         Limit::Fixed(limit) => limit,
         Limit::Input(index) => read_one(inputs[index], "the limit")?,
     };
+    let mut values: Vec<_> = inputs.iter().map(|&input| Value::Borrowed(input)).collect();
+    for start in &repeat.states {
+        if let Start::Zeros(descriptor) = start {
+            let zeros = Kept::new(te_tensor::zeros(descriptor)?)?;
+            values.push(Value::Owned(Rc::new(zeros)));
+        }
+    }
     // Otherwise, every step would copy them.
-    let mut values = place_on_device(model, inputs)?;
-    let states: Vec<_> = repeat.states.iter().map(|&i| values[i].clone()).collect();
-    values.extend(states);
+    let mut values = place_on_device(model, values)?;
+    let mut zeros = values.split_off(expected).into_iter();
+    for start in &repeat.states {
+        values.extend(match start {
+            Start::Input(index) => Some(values[*index].clone()),
+            Start::Zeros(_) => zeros.next(),
+        });
+    }
 
     // Checks the first step, and gives types to the results of no steps.
     let types = values.iter().map(|value| value.descriptor.clone());
@@ -484,27 +503,29 @@ fn run_loop(
     collected.into_iter().map(Collected::finish).collect()
 }
 
-/// Copies inputs to the device if it runs the model.
+/// Copies values to the device if it runs the model.
 fn place_on_device<'a>(
     model: &te_model,
-    inputs: &[&'a te_tensor],
+    values: Vec<Value<'a>>,
 ) -> Result<Vec<Value<'a>>, TensorError> {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     if model.runs_on_device() {
         let mut device = lock_device();
         if let Some(device) = device.as_mut() {
-            let upload = |&input: &&'a te_tensor| match &input.storage {
-                Storage::Device(_) => Ok(Value::Borrowed(input)),
-                Storage::Host(memory) => Ok(Value::Owned(Rc::new(Kept::new(te_tensor {
-                    descriptor: input.descriptor.clone(),
+            let upload = |value: Value<'a>| {
+                let Storage::Host(memory) = &value.storage else {
+                    return Ok(value);
+                };
+                Ok(Value::Owned(Rc::new(Kept::new(te_tensor {
+                    descriptor: value.descriptor.clone(),
                     storage: Storage::Device(device.upload(memory.view())?),
-                })?))),
+                })?)))
             };
-            return inputs.iter().map(upload).collect();
+            return values.into_iter().map(upload).collect();
         }
     }
     let _ = model;
-    Ok(inputs.iter().map(|&input| Value::Borrowed(input)).collect())
+    Ok(values)
 }
 
 fn hold_copies(copies: &[Option<Memory>]) -> Held {

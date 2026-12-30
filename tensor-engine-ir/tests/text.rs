@@ -1,5 +1,5 @@
 use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
-use tensor_engine_ir::{Cardinality, Graph, Limit, Loop, Program, ShapeConstraint, Source};
+use tensor_engine_ir::{Cardinality, Graph, Limit, Loop, Program, ShapeConstraint, Source, Start};
 
 const EVERY_OPERATOR: &str = "\
 (graph
@@ -203,7 +203,7 @@ fn a_loop_describes_its_steps() {
     assert_eq!(program.graph.outputs().len(), 3);
     let expected = Loop {
         limit: Limit::Input(0),
-        states: vec![1, 1],
+        states: vec![Start::Input(1), Start::Input(1)],
         next: vec![Source::Output(1), Source::Input(2)],
         until: Some(0),
         collect: vec![1, 2],
@@ -231,10 +231,48 @@ fn a_loop_describes_its_steps() {
         "loop 1 ((a x)) (next a)",
         "loop 1 ((a x)) (next a) (until (exp a)) (collect (exp a))",
         "loop 1 ((a x)) (let* ((y (exp a))) (next y)) (collect y)",
+        "loop 1 ((a (zeros Float32))) (next a) (collect (exp a))",
+        "loop 1 ((a (zeros Float32 (-1)))) (next a) (collect (exp a))",
+        "loop 1 ((a (zeros UInt32 (1)))) (next x) (collect (exp x))",
+        "loop 1 ((a x)) (next (zeros Float32 (1))) (collect (exp a))",
+        "loop 1 ((zeros x)) (next zeros) (collect (zeros Float32 (1)))",
     ] {
         let text =
             format!("(graph (per_row x Float32) (shared w Float32) (per_row i UInt32) ({body}))");
         let error = text.parse::<Program>().unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidGraph, "{body}: {error}");
+    }
+}
+
+#[test]
+fn a_state_can_start_with_zeros() {
+    let parse = |start: &str| {
+        let text = format!(
+            "(graph (per_row x Float32)
+               (loop 2 ((a {start}) (b x)) (next (concat a b 0) b) (collect (exp b))))"
+        );
+        text.parse::<Program>()
+    };
+    let program = parse("(zeros Float32 (0 2))").unwrap();
+    assert_eq!(program.input_count(), 1);
+    assert_eq!(program.graph.inputs().len(), 3);
+    let zeros = TensorDescriptor::new(DType::Float32, [0, 2]);
+    assert_eq!(
+        program.repeat.unwrap().states,
+        vec![Start::Zeros(zeros), Start::Input(0)]
+    );
+
+    for (start, code) in [
+        ("(zeros Q8_0 (32 32))", ErrorCode::UnsupportedDType),
+        (
+            "(zeros Float32 (1 1 1 1 1 1 1 1 1))",
+            ErrorCode::UnsupportedRank,
+        ),
+        (
+            "(zeros Float32 (18446744073709551615 2))",
+            ErrorCode::SizeOverflow,
+        ),
+    ] {
+        assert_eq!(parse(start).unwrap_err().code(), code, "{start}");
     }
 }

@@ -635,9 +635,41 @@ fn check_graph_loop() {
     assert_eq!(run_with(&[], 7).err(), Some(4));
 }
 
+/// The states start with nothing and with zeros, which are not inputs.
+fn check_loop_from_zeros() {
+    let text = "(graph (per_row x Float32) (per_row limit UInt32)
+      (loop limit ((history (zeros Float32 (0 2))) (same x) (sum (zeros Float32 (1 2))))
+        (let* ((all (concat history same 0)) (new (add sum same)))
+          (next all same new)
+          (collect new (reshape (reduce_sum all 0) 1 2)))))";
+    let model = load(text.as_bytes(), &[]).unwrap();
+    // SAFETY: the model is valid.
+    assert_eq!(unsafe { te_model_input_count(model.0) }, 2);
+    let x = tensor(&[1, 2], &[1.0, -3.0]);
+    for limit in [3, 1, 0] {
+        let [sums, totals] = run(&model, &[&x, &indices(&[limit])]).unwrap();
+        let steps = (1..=limit).map(|step| step as f32);
+        let expected: Vec<f32> = steps.flat_map(|step| [step, -3.0 * step]).collect();
+        let expected = (vec![limit.into(), 2], expected);
+        assert_eq!(read(&sums), expected);
+        assert_eq!(read(&totals), expected);
+    }
+    assert_eq!(
+        output_shapes(&model, &[(1, &[1, 2]), (3, &[1])]),
+        Ok(vec![vec![TE_UNKNOWN_DIM, 2]; 2])
+    );
+    let wide = tensor(&[1, 3], &[0.0; 3]);
+    assert_eq!(
+        run::<2>(&model, &[&wide, &indices(&[1])]).err(),
+        Some(4),
+        "shape"
+    );
+}
+
 #[test]
 fn a_loop_runs_until_its_condition_or_limit() {
     check_graph_loop();
+    check_loop_from_zeros();
 }
 
 #[test]
@@ -692,6 +724,7 @@ fn tensors_go_from_step_to_step_on_any_device() {
     select(0);
     check_loop(|_| ());
     check_graph_loop();
+    check_loop_from_zeros();
     select(0);
     check_loop(|step| match step {
         2 => select(-1),

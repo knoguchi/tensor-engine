@@ -43,7 +43,8 @@ body        = output | "(" "let*" "(" binding* ")" output ")"
 binding     = "(" name value ")"
 output      = "(" "output" value+ ")"
 value       = name | operation
-loop        = "(" "loop" limit "(" ("(" name value ")")* ")" steps ")"
+loop        = "(" "loop" limit "(" ("(" name start ")")* ")" steps ")"
+start       = name | "(" "zeros" dtype shape ")"
 steps       = step | "(" "let*" "(" binding* ")" step ")"
 step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value+ ")"
 ```
@@ -159,15 +160,14 @@ and `(sub a b)` combine two sizes. A negative result is an error.
 
 A loop runs one graph many times, for example once per generated token. This
 one multiplies `x` by a matrix until the position of the largest element is in
-`stop`:
+`stop`, and keeps the results of all steps in `history`:
 
 ```text
 (graph
   (shared w Float32 (2 2))
   (per_row x Float32)
-  (per_row none Float32)            ; shape (0 2)
   (per_row stop UInt32)
-  (loop 100 ((state x) (history none))
+  (loop 100 ((state x) (history (zeros Float32 (0 2))))
     (let* ((new (matmul state w))
            (largest (reshape (top_k_indices new 1) _)))
       (next new (concat history new 0))
@@ -177,9 +177,11 @@ one multiplies `x` by a matrix until the position of the largest element is in
 
 - **Limit.** The highest number of steps, an integer or a `per_row` input of
   type `UInt32` with one element.
-- **States.** Each has a name and the `per_row` input that it starts with. In a
-  step, a state is an input, so `(size history 0)` is allowed. Its shape
-  can change from step to step.
+- **States.** Each has a name and what it starts with: a `per_row` input, or
+  `(zeros dtype shape)`, a plain tensor of zeros. A dimension of 0 makes it
+  empty, for a state that grows, such as the KV cache of a language model. In a
+  step, a state is an input, so `(size history 0)` is allowed. Its shape can
+  change from step to step, but not the number of dimensions.
 - **`next`.** The states of the next step, in order. The types must match. A
   `per_row` input or a state is allowed here too.
 - **`until`.** Optional. A `UInt32` value with one element. If it is not zero, the
