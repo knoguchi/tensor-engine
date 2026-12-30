@@ -109,9 +109,9 @@ The portable IR and serialized model stay unchanged.
 
 ## Any operator on Metal
 
-Metal has the same kernels as [CUDA](#any-operator-on-cuda), except for graph
-products with `Int8` and Q8_0 matrices, which use the CPU. Expressions are not
-fused.
+Metal has the same kernels as [CUDA](#any-operator-on-cuda), with the same
+limits. `(matmul x (dequantize w))` converts the whole matrix first, and
+expressions are not fused.
 
 ## C and C++ callers
 

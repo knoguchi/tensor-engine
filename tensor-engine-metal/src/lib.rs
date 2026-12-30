@@ -16,6 +16,7 @@
 
 #![cfg(target_os = "macos")]
 
+mod bytes;
 mod graph;
 mod operators;
 mod product;
@@ -43,185 +44,7 @@ use tensor_engine_core::{
     DType, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
     infer_matmul,
 };
-
-/// Kernels. Each output element is one thread, except in `quantize`, where
-/// one thread rounds one group of up to 32 values of the left operand.
-///
-/// `lhs_period` is 0 when the left operand has a row for every output row,
-/// and otherwise the number of rows it is stored with, since a constant
-/// operand repeats.
-const SOURCE: &str = r#"
-constant uint GROUP = 32;
-
-struct Params {
-    uint rows;
-    uint n;
-    uint m;
-    uint lhs_period;
-    uint blocks;
-    uint stored_rows;
-};
-
-// Codes match tensor_engine_runtime::dense::Elementwise.
-struct Elementwise {
-    uint op, width, aw, a_stride, bw, b_stride;
-};
-
-kernel void elementwise_f32(
-    device const float *a [[buffer(0)]],
-    device const float *b [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant Elementwise &p [[buffer(3)]],
-    uint i [[thread_position_in_grid]])
-{
-    uint row = i / p.width, col = i % p.width;
-    float x = a[row * p.a_stride + col % p.aw];
-    switch (p.op) {
-        case 0: out[i] = x + b[row * p.b_stride + col % p.bw]; break;
-        case 1: out[i] = x * b[row * p.b_stride + col % p.bw]; break;
-        case 2: out[i] = exp(x); break;
-        case 3: out[i] = sqrt(x); break;
-        case 4: out[i] = 1.0f / x; break;
-    }
-}
-
-/// Rounds one group of up to 32 values of the left operand to 8 bits, as the
-/// CPU does: the scale is max|x| / 127, and values are rounded to the nearest
-/// integer with ties to even. A group with NaN or infinity gets a NaN scale,
-/// and an all-zero group gets scale 0.
-kernel void quantize(
-    device const float *x [[buffer(0)]],
-    device char *q [[buffer(1)]],
-    device float *scales [[buffer(2)]],
-    constant Params &p [[buffer(3)]],
-    uint idx [[thread_position_in_grid]])
-{
-    if (idx >= p.stored_rows * p.blocks) {
-        return;
-    }
-    uint r = idx / p.blocks;
-    uint b = idx % p.blocks;
-    uint start = b * GROUP;
-    uint end = min(p.n, start + GROUP);
-    device const float *xs = x + r * p.n;
-    device char *qs = q + r * p.n;
-
-    float maxabs = 0.0f;
-    bool finite = true;
-    for (uint i = start; i < end; i++) {
-        float v = xs[i];
-        finite = finite && isfinite(v);
-        maxabs = max(maxabs, fabs(v));
-    }
-    if (!finite) {
-        scales[idx] = as_type<float>(0x7fc00000u);
-        for (uint i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    if (maxabs == 0.0f) {
-        scales[idx] = 0.0f;
-        for (uint i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    float s = maxabs / 127.0f;
-    float inv = 1.0f / s;
-    for (uint i = start; i < end; i++) {
-        // A subnormal scale has no finite reciprocal. Dividing by the scale
-        // then saturates the largest values, which is the right result.
-        float v = isfinite(inv) ? rint(xs[i] * inv) : rint(xs[i] / s);
-        qs[i] = char(clamp(v, -127.0f, 127.0f));
-    }
-    scales[idx] = s;
-}
-
-/// Products of quantized rows and `Int8` weights, which are row-major.
-kernel void matmul_i8(
-    device const char *q [[buffer(0)]],
-    device const float *scales [[buffer(1)]],
-    device const char *w [[buffer(2)]],
-    device float *out [[buffer(3)]],
-    constant Params &p [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint col = gid.x;
-    uint row = gid.y;
-    if (row >= p.rows || col >= p.m) {
-        return;
-    }
-    uint lr = p.lhs_period == 0 ? row : row % p.lhs_period;
-    device const char *qr = q + lr * p.n;
-    device const float *sr = scales + lr * p.blocks;
-    float acc = 0.0f;
-    for (uint b = 0; b < p.blocks; b++) {
-        uint start = b * GROUP;
-        uint end = min(p.n, start + GROUP);
-        int isum = 0;
-        if (end - start == GROUP) {
-            // A full group needs no bounds checks, so the loop unrolls.
-            #pragma unroll
-            for (uint k = 0; k < GROUP; k++) {
-                uint i = start + k;
-                isum += int(qr[i]) * int(w[i * p.m + col]);
-            }
-        } else {
-            for (uint i = start; i < end; i++) {
-                isum += int(qr[i]) * int(w[i * p.m + col]);
-            }
-        }
-        acc = fma(float(isum), sr[b], acc);
-    }
-    out[row * p.m + col] = acc;
-}
-
-/// Products of quantized rows and `Q8_0` weights. Each column is a run of
-/// 34-byte blocks: a half-precision scale, then 32 values.
-kernel void matmul_q8(
-    device const char *q [[buffer(0)]],
-    device const float *scales [[buffer(1)]],
-    device const uchar *w [[buffer(2)]],
-    device float *out [[buffer(3)]],
-    constant Params &p [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint col = gid.x;
-    uint row = gid.y;
-    if (row >= p.rows || col >= p.m) {
-        return;
-    }
-    uint lr = p.lhs_period == 0 ? row : row % p.lhs_period;
-    device const char *qr = q + lr * p.n;
-    device const float *sr = scales + lr * p.blocks;
-    float acc = 0.0f;
-    for (uint b = 0; b < p.blocks; b++) {
-        device const uchar *blk = w + (col * p.blocks + b) * 34;
-        ushort bits = ushort(blk[0]) | (ushort(blk[1]) << 8);
-        float wscale = float(as_type<half>(bits));
-        device const char *vals = (device const char *)(blk + 2);
-        uint start = b * GROUP;
-        uint end = min(p.n, start + GROUP);
-        int isum = 0;
-        for (uint i = start; i < end; i++) {
-            isum += int(qr[i]) * int(vals[i - start]);
-        }
-        acc = fma(float(isum) * wscale, sr[b], acc);
-    }
-    out[row * p.m + col] = acc;
-}
-"#;
-
-const GROUP: usize = 32;
-
-/// Arguments of the kernels. The layout matches `Params` in [`SOURCE`].
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Params {
-    rows: u32,
-    n: u32,
-    m: u32,
-    lhs_period: u32,
-    blocks: u32,
-    stored_rows: u32,
-}
+use tensor_engine_runtime::strided::Bytes;
 
 /// A Metal device with a command queue and the compiled kernels.
 pub struct Device {
@@ -232,9 +55,7 @@ pub struct Device {
     operators: Operators,
     /// Not 0 if `gather` has found an index out of range.
     invalid_index: SharedBuffer,
-    quantize: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    matmul_i8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    matmul_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    byte_products: bytes::Pipelines,
     /// Buffers reused by every call, grown when a call needs more room.
     scratch: Scratch,
     /// Operations of graphs.
@@ -254,8 +75,6 @@ type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 struct Scratch {
     lhs: RefCell<Option<SharedBuffer>>,
     out: RefCell<Option<SharedBuffer>>,
-    quantized: RefCell<Option<SharedBuffer>>,
-    scales: RefCell<Option<SharedBuffer>>,
 }
 
 /// A constant matrix `[n, m]` that stays in device memory.
@@ -302,10 +121,13 @@ impl Device {
         #[allow(deprecated)]
         exact.setFastMathEnabled(false);
         let operators = include_str!("../kernels/operators.metal");
-        let operators = library([STRIDED, operators, ""], Some(&exact))?;
-        let operators = Operators::new(|name| pipeline(&operators, name))?;
+        let bytes = include_str!("../kernels/bytes.metal");
+        let exact = library([STRIDED, operators, bytes], Some(&exact))?;
+        let operators = Operators::new(|name| pipeline(&exact, name))?;
+        let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
         let products = include_str!("../kernels/product.metal");
-        let library = library([STRIDED, SOURCE, products], None)?;
+        let elementwise = include_str!("../kernels/elementwise.metal");
+        let library = library([STRIDED, elementwise, products], None)?;
         let pipeline = |name| pipeline(&library, name);
         let invalid_index = device
             .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
@@ -313,9 +135,7 @@ impl Device {
         Ok(Self {
             elementwise: pipeline("elementwise_f32")?,
             product_elements: pipeline("product_elements")?,
-            quantize: pipeline("quantize")?,
-            matmul_i8: pipeline("matmul_i8")?,
-            matmul_q8: pipeline("matmul_q8")?,
+            byte_products,
             operators,
             invalid_index,
             device,
@@ -403,19 +223,12 @@ impl Device {
         if out_elements == 0 {
             return Ok(());
         }
-        let blocks = n.div_ceil(GROUP);
         let stored_rows = if lhs.is_constant { k } else { rows };
         // Every buffer is indexed with 32-bit integers in the kernels.
-        let params = Params {
-            rows: to_u32(rows)?,
-            n: to_u32(n)?,
-            m: to_u32(m)?,
-            lhs_period: if lhs.is_constant { to_u32(k)? } else { 0 },
-            blocks: to_u32(blocks)?,
-            stored_rows: to_u32(stored_rows)?,
-        };
+        let [rows, n, m] = [to_u32(rows)?, to_u32(n)?, to_u32(m)?];
+        let period = if lhs.is_constant { to_u32(k)? } else { 0 };
         to_u32(out_elements)?;
-        to_u32(stored_rows * n)?;
+        to_u32(stored_rows.checked_mul(n as usize).ok_or_else(overflow)?)?;
 
         let lhs_values = lhs.data.as_slice::<f32>()?;
         let lhs_buffer = self.staged(&self.scratch.lhs, lhs_values)?;
@@ -426,36 +239,22 @@ impl Device {
         match rhs.descriptor.dtype {
             DType::Float32 => self.product(
                 &mut queue,
-                &Product::new(params.rows, params.n, params.m, params.lhs_period),
+                &Product::new(rows, n, m, period),
                 [&lhs_buffer, &rhs.buffer, &out_buffer],
             )?,
             dtype => {
-                let encoder = queue.encoder()?;
-                // The left rows are rounded to 8 bits first, then multiplied.
-                let quantized = self.reusable(&self.scratch.quantized, stored_rows * n)?;
-                let scales = self.reusable(
-                    &self.scratch.scales,
-                    stored_rows * blocks * size_of::<f32>(),
-                )?;
-                let kernel = if dtype == DType::Int8 {
-                    &self.matmul_i8
-                } else {
-                    &self.matmul_q8
+                let call = Bytes {
+                    stored: to_u32(stored_rows)?,
+                    rows,
+                    k: n,
+                    m,
+                    matrices: 0,
+                    repeat: 1,
+                    period,
+                    is_q8: dtype == DType::Q8_0,
                 };
-                self.step(
-                    &encoder,
-                    &self.quantize,
-                    &[&lhs_buffer, &quantized, &scales],
-                    &params,
-                    [stored_rows * blocks, 1, 1],
-                );
-                self.step(
-                    &encoder,
-                    kernel,
-                    &[&quantized, &scales, &rhs.buffer, &out_buffer],
-                    &params,
-                    [m, rows, 1],
-                );
+                let encoder = queue.encoder()?;
+                self.bytes(&encoder, &call, &[&lhs_buffer, &rhs.buffer], &out_buffer)?;
             }
         }
         queue.wait()?;
@@ -528,7 +327,7 @@ impl Device {
         encoder.setComputePipelineState(pipeline);
         for (index, buffer) in buffers.iter().enumerate() {
             // SAFETY: the buffer is bound at its index with no offset, and the
-            // kernel reads it with the type declared in `SOURCE`.
+            // kernel reads it with the type that it declares.
             unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), 0, index) };
         }
         // SAFETY: callers supply the struct that the kernel declares. The
