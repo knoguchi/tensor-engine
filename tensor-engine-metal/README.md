@@ -60,6 +60,13 @@ host memory. Floating-point sums can differ slightly from CPU results.
 Use `Float32` with `Float32`, `Int8` or `Q8_0` weights. Metal does not
 support `Float64` matrix products.
 
+## Matrix products
+
+`Float32` products use `MPSMatrixMultiplication` of Metal Performance
+Shaders, whose kernels Apple tunes for each GPU. Many small matrices, and a
+constant left operand that repeats for many rows, use a kernel of this crate.
+Products with `Int8` and `Q8_0` weights have their own kernels too.
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime

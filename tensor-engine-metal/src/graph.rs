@@ -1,4 +1,4 @@
-use super::{Device, Params, SharedBuffer, error};
+use super::{Device, SharedBuffer, error, product::Product};
 use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLResource};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
@@ -10,7 +10,7 @@ impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        Kernel::select(op).map(|_| 0)
+        (Kernel::select(op).is_some() || Product::select(op).is_some()).then_some(0)
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
@@ -44,8 +44,14 @@ impl tensor_engine_runtime::Device for Device {
                 "buffer belongs to another Metal device",
             ));
         }
-        let kernel = Kernel::bind(op, inputs.iter().map(|b| b.0.length()))?;
-        if let Kernel::Scalar(value) = kernel {
+        let product = Product::select(op);
+        let kernel = if product.is_some() {
+            check_lengths(op, inputs)?;
+            None
+        } else {
+            Some(Kernel::bind(op, inputs.iter().map(|b| b.0.length()))?)
+        };
+        if let Some(Kernel::Scalar(value)) = kernel {
             return self.buffer_with(&[value]).map(GraphBuffer);
         }
         let bytes = op.output.byte_size(op.rows)?;
@@ -54,54 +60,53 @@ impl tensor_engine_runtime::Device for Device {
             .queue
             .commandBuffer()
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command buffer"))?;
-        let encoder = command
-            .computeCommandEncoder()
-            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
-        match kernel {
-            Kernel::MatMul {
-                rows,
-                n,
-                m,
-                lhs_period,
-            } => {
-                let params = Params {
-                    rows,
-                    n,
-                    m,
-                    lhs_period,
-                    blocks: 0,
-                    stored_rows: 0,
-                };
-                self.step(
-                    &encoder,
-                    &self.matmul_f32,
-                    &[&inputs[0].0, &inputs[1].0, &out],
-                    &params,
-                    (m as usize, rows as usize),
-                );
-            }
-            Kernel::Elementwise {
-                op,
-                width,
-                lhs,
-                rhs,
-            } => {
-                let params = [
-                    op as u32, width, lhs.width, lhs.stride, rhs.width, rhs.stride,
-                ];
-                let b = inputs.get(1).copied().unwrap_or(inputs[0]);
-                self.step(
-                    &encoder,
-                    &self.elementwise,
-                    &[&inputs[0].0, &b.0, &out],
-                    &params,
-                    (bytes / 4, 1),
-                );
-            }
-            Kernel::Scalar(_) => unreachable!(),
+        if let Some(product) = &product {
+            self.product(&command, product, [&inputs[0].0, &inputs[1].0, &out])?;
         }
-        encoder.endEncoding();
+        if let Some(Kernel::Elementwise {
+            op,
+            width,
+            lhs,
+            rhs,
+        }) = kernel
+        {
+            let encoder = command
+                .computeCommandEncoder()
+                .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
+            let params = [
+                op as u32, width, lhs.width, lhs.stride, rhs.width, rhs.stride,
+            ];
+            let b = inputs.get(1).copied().unwrap_or(inputs[0]);
+            self.step(
+                &encoder,
+                &self.elementwise,
+                &[&inputs[0].0, &b.0, &out],
+                &params,
+                [bytes / 4, 1, 1],
+            );
+            encoder.endEncoding();
+        }
         Self::complete(&command)?;
         Ok(GraphBuffer(out))
     }
+}
+
+/// Every operand must be inside of its buffer.
+fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), TensorError> {
+    if inputs.len() != op.operands.len() {
+        return Err(error(
+            ErrorCode::InputMismatch,
+            "wrong device operand count",
+        ));
+    }
+    for (buffer, operand) in inputs.iter().zip(op.operands) {
+        let rows = if operand.is_constant { 1 } else { op.rows };
+        if buffer.0.length() < operand.offset + operand.descriptor.byte_size(rows)? {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "device operand is too short",
+            ));
+        }
+    }
+    Ok(())
 }
