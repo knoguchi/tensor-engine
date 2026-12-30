@@ -14,6 +14,13 @@ pub enum EpilogueMode {
     Fused,
 }
 
+impl EpilogueMode {
+    /// Default policy for an otherwise eligible projection with m output rows.
+    pub fn auto_fuses(m: usize, k: usize) -> bool {
+        m <= 8 || k <= 64
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Projection {
     inputs: [ValueId; 3],
@@ -127,7 +134,7 @@ impl Projection {
         // A small output grid and long dot products leave too few tiles
         // to compete with the regular cuBLAS path. See the black sweep.
         if mode == EpilogueMode::Separate
-            || (mode == EpilogueMode::Auto && m > 8 && k > 64)
+            || (mode == EpilogueMode::Auto && !EpilogueMode::auto_fuses(m, k))
             || k == 0
             || n == 0
             || m == 0

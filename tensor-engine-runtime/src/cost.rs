@@ -50,6 +50,25 @@ struct Sample {
     outputs: Vec<ValueId>,
     inputs: Vec<tensor_engine_core::TensorDescriptor>,
     costs: FusionCosts,
+    preferred_fused: Option<bool>,
+}
+
+/// Compare paired host-to-host trials, in (separate, fused) order.
+/// Switch only if at least three quarters of pairs save over 5%.
+/// Nine pairs minimum keeps a single outlier from deciding the result.
+fn prefer_fused(incumbent: bool, trials: &[(u64, u64)]) -> bool {
+    let wins = trials
+        .iter()
+        .filter(|&&(separate, fused)| {
+            let (old, new) = if incumbent {
+                (fused, separate)
+            } else {
+                (separate, fused)
+            };
+            new > 0 && u128::from(new) * 100 < u128::from(old) * 95
+        })
+        .count();
+    incumbent ^ (trials.len() >= 9 && wins >= trials.len() - trials.len() / 4)
 }
 
 impl Sample {
@@ -74,9 +93,41 @@ impl CostModel {
     /// Register a pair of GPU plans on a single-output graph. Replaces
     /// an earlier calibration with the same IR, descriptors and row count.
     pub fn fusion(&mut self, graph: &ResolvedGraph<'_>, rows: usize, costs: FusionCosts) {
+        self.register(graph, rows, costs, None);
+    }
+
+    /// As in [Self::fusion], with paired end-to-end GPU times in ns
+    /// (separate, fused), measured with alternating order. Keep the normal
+    /// GPU policy unless at least 75% of pairs beat it by more than 5%.
+    /// Supply at least nine pairs to permit a switch. The budget and CPU
+    /// comparison still use the resident costs and actual cache hits.
+    pub fn fusion_trials(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        rows: usize,
+        costs: FusionCosts,
+        incumbent_fused: bool,
+        trials: &[(u64, u64)],
+    ) {
+        self.register(
+            graph,
+            rows,
+            costs,
+            Some(prefer_fused(incumbent_fused, trials)),
+        );
+    }
+
+    fn register(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        rows: usize,
+        costs: FusionCosts,
+        preferred_fused: Option<bool>,
+    ) {
         let samples = self.fusions.entry(rows).or_default();
         if let Some(existing) = samples.iter_mut().find(|s| s.matches(graph)) {
             existing.costs = costs;
+            existing.preferred_fused = preferred_fused;
             return;
         }
         let ir = graph.graph();
@@ -92,6 +143,7 @@ impl CostModel {
                 .map(|&v| graph.descriptor(v).expect("resolved input").clone())
                 .collect(),
             costs,
+            preferred_fused,
         });
     }
 
@@ -108,12 +160,8 @@ impl CostModel {
         let [output] = graph.output_descriptors() else {
             return None;
         };
-        let costs = self
-            .fusions
-            .get(&rows)?
-            .iter()
-            .find(|s| s.matches(graph))?
-            .costs;
+        let sample = self.fusions.get(&rows)?.iter().find(|s| s.matches(graph))?;
+        let costs = sample.costs;
         let ir = graph.graph();
         if ir.cardinality(ir.outputs()[0]) == Cardinality::Shared {
             return None;
@@ -138,6 +186,14 @@ impl CostModel {
             ),
             (FusionChoice::Fused, costs.fused_ns, costs.fused_peak),
         ] {
+            // Ignore the preference when capacity rules out either plan.
+            if costs.separate_peak.max(costs.fused_peak) <= budget
+                && sample
+                    .preferred_fused
+                    .is_some_and(|f| f != (mode == FusionChoice::Fused))
+            {
+                continue;
+            }
             let time = u128::from(ns) + transfers;
             if peak <= budget && time < best {
                 best = time;
@@ -505,4 +561,17 @@ impl Cut {
             }
         }
     }
+}
+
+#[test]
+fn paired_fusion_requires_consistent_material_gains() {
+    assert!(!prefer_fused(false, &[(100, 70); 8]));
+    assert!(!prefer_fused(false, &[(100, 95); 12]));
+    assert!(prefer_fused(true, &[(96, 100); 12]));
+    let mut pairs = [(100, 94); 12];
+    pairs[..3].fill((1, u64::MAX));
+    assert!(prefer_fused(false, &pairs));
+    pairs[3] = (99, 100);
+    assert!(!prefer_fused(false, &pairs));
+    assert!(!prefer_fused(true, &[(1, u64::MAX); 9]));
 }

@@ -66,6 +66,16 @@ pub trait Device {
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
     /// Copy the whole allocation into an equally sized host buffer.
     fn download(&mut self, buffer: &Self::Buffer, data: &mut [u8]) -> Result<(), TensorError>;
+
+    /// Direct result download. Backends writing every byte can use
+    /// MutableBufferView::overwrite_bytes to avoid redundant initialization.
+    fn download_output(
+        &mut self,
+        buffer: &Self::Buffer,
+        data: &mut tensor_engine_core::MutableBufferView<'_>,
+    ) -> Result<(), TensorError> {
+        self.download(buffer, data.zeroed_bytes()?)
+    }
     /// Return a new dense buffer with the specified output shape and row count.
     /// Each input buffer is paired with the corresponding operand in `op`.
     fn compute(
@@ -777,8 +787,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 && !host.available(owner)
                 && plan.byte_len[owner.index()] == outputs[position].data.byte_len()
             {
-                // A device can leave bytes unwritten, so initialize them.
-                device.download(buffer, outputs[position].data.zeroed_bytes()?)?;
+                device.download_output(buffer, &mut outputs[position].data)?;
             } else {
                 host.ensure(owner, &plan, &mut pool, device, &placement)?;
             }
