@@ -1854,3 +1854,109 @@ fn tiled_matmul_handles_tails_workspace_and_host_intermediates() {
         }
     }
 }
+
+#[test]
+fn tile_costs_choose_the_resident_operand_and_respect_cpu_cost() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))"
+        .parse()
+        .unwrap();
+    let (m, k, n) = (7, 5, 11);
+    let x: Vec<_> = (1..=m * k).map(|v| v as f32).collect();
+    let w: Vec<_> = (1..=k * n).map(|v| v as f32).collect();
+    let mut weight = batch(&w, m, true);
+    weight.descriptor.shape = vec![k, n];
+    let args = [batch(&x, m, false), weight];
+    let resolved = graph
+        .resolve(&args.each_ref().map(|v| v.descriptor.clone()))
+        .unwrap();
+    let desc = resolved.output_descriptors()[0].clone();
+    let mut reference = vec![0f32; m * n];
+    execute(
+        &resolved,
+        &args,
+        &mut [TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows: m,
+            data: MutableBufferView::from_slice(&mut reference),
+        }],
+    )
+    .unwrap();
+    // At 44 bytes only 1x1 fits. A turn reuses the final operand.
+    for (cpu, force_host, budget, costly, expected) in [
+        (100000, false, 44, 0, Some(1 + m * n)),
+        (1, false, 44, 0, None),
+        (100000, true, 44, 0, None),
+        (1, false, 1000, 0, None),
+        // Four row and four column strips, including both tails.
+        (100000, false, 144, 40, Some(17)),
+        (100000, false, 144, 60, Some(17)),
+    ] {
+        let mut costs = CostModel::default();
+        costs.operation(Operation::MatMul, (m, k, n), cpu, 100);
+        for size in [4, 4 * m * k, 4 * k * n, 4 * m * n] {
+            costs.upload(size, 10);
+            costs.download(size, 10);
+        }
+        if costly != 0 {
+            for size in [20, 40, 60, 80, 100] {
+                costs.upload(size, if size == costly { 20 } else { 10 });
+            }
+        }
+        let mut mock = Mock {
+            matmul: true,
+            ..Mock::default()
+        };
+        let mut session = DeviceSession::new(&mut mock);
+        session.set_profiling(true);
+        session.set_matmul_tiling(true);
+        session.set_cost_model(Some(Arc::new(costs)));
+        if force_host {
+            session.set_host_inputs([1]);
+        }
+        let mut result = vec![f32::NAN; m * n];
+        session
+            .execute(
+                &resolved,
+                &args,
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: desc.clone(),
+                    rows: m,
+                    data: MutableBufferView::from_slice(&mut result),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert_eq!(result, reference);
+        assert_eq!(session.profile()[0].on_device, expected.is_some());
+        let uploads: Vec<_> = session
+            .device()
+            .events
+            .iter()
+            .filter_map(|e| {
+                if let Upload(v) = e {
+                    Some(v.len())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if costly != 0 {
+            // Reversing the relative price switches the operand retained
+            // across the inner loop. The third upload is the cheaper strip.
+            assert_eq!(uploads[2] * 4, 100 - costly);
+        }
+        if let Some(count) = expected {
+            assert_eq!(uploads.len(), count);
+        }
+        assert_eq!(
+            session.profile()[0].uploaded,
+            4 * uploads.iter().sum::<usize>()
+        );
+        assert_eq!(session.resources().peak_bytes, session.device().peak);
+        assert!(session.device().peak <= budget);
+    }
+}

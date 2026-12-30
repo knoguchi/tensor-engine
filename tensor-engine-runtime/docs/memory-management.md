@@ -164,24 +164,38 @@ Enable `session.set_matmul_tiling(true)` to try smaller device calls before
 falling back to CPU. The ordinary whole-operation path still runs first.
 This option supports a Float32 vector of length K per row and a shared
 Float32 matrix of shape K×N. It applies to host-output graphs, including
-intermediates. Explicit host placement, a cost-model CPU decision, resident
-execution and a reordered branch schedule take precedence.
+intermediates. Explicit host inputs, whole-graph CPU selection, resident
+execution and reordered branch schedules take precedence.
 
 A tile of R rows and C columns needs 4(RK + KC + RC) device bytes plus
 backend workspace. The planner uses the remaining budget after live buffers
-and checks every distinct edge shape before uploading anything. It samples
-successively smaller row counts and column widths, preferring fewer device
-calls, then fewer uploaded bytes, then fewer column panels. No tile splits
-the reduction dimension. Unsupported plans keep CPU execution.
+and checks every distinct edge shape before uploading anything. No tile
+splits the reduction dimension. Unsupported plans keep CPU execution.
 
-Execution uploads one weight panel at a time and reuses it across row
-tiles. When all input rows fit together, they stay resident across panels.
-Otherwise the input is uploaded again for each panel. Column splits require
-host packing and a staging buffer for the result. The assembled result is
-on the host, so a later device consumer needs a new upload. Device operation
-profiles include these tile uploads and downloads. Tiling is synchronous,
-does not cache panels across calls and can be expensive for very small
-budgets. It is disabled by default.
+Without calibration the planner prefers fewer device calls, then fewer
+repeated uploads, then fewer column panels. Attach a `CostModel` containing
+MatMul and both transfer directions to compare row and column traversal.
+The search starts from both axes and includes balanced edge tiles. It prices
+every tile shape and each copy, including smaller final strips. Execution
+reverses the inner traversal on alternate passes to reuse the last resident
+strip at each turn. Full-width tiles avoid packing weights and scattering
+outputs. They take precedence when they need no more submissions.
+
+Exact tile measurements take priority. Missing copy sizes use linear
+interpolation between samples, the smallest measured latency below the
+range and the rate at the largest measured size above it. Missing
+compute shapes use the minimum recorded MatMul latency plus the incremental
+cost per multiply-add from the largest measured product. These estimates
+apply only to tiles. When capacity forced a calibrated placement onto the
+CPU, the planner can use tiles if their predicted cost beats the measured
+CPU time. A CPU placement for a product that fits stays on the CPU.
+
+Column splits require host packing and a staging buffer for the result.
+The assembled result is on the host, so a later device consumer needs
+a new upload. Device profiles include tile uploads and downloads.
+Execution is synchronous and panels are released after the product.
+The model does not price packing or scattering explicitly. Very small
+budgets can still be expensive. Tiling is disabled by default.
 
 ### Cost-based placement
 
