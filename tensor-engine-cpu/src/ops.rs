@@ -467,6 +467,57 @@ pub fn slice(
 }
 
 /// Axis `i` of the output is axis `permutation[i]` of the input.
+/// Rows and columns that `transpose_matrix` moves at once.
+const TILE: usize = 16;
+
+/// Writes the element at `row + column * input_stride` to
+/// `row * output_stride + column`.
+fn transpose_matrix<T: Element>(
+    input: &[T],
+    input_stride: usize,
+    out: &mut [MaybeUninit<T>],
+    output_stride: usize,
+    rows: usize,
+    columns: usize,
+) {
+    // Lines this far apart compete for the same places in the cache, so a tile
+    // is copied before it is used.
+    let conflicts = (input_stride * size_of::<T>()).is_multiple_of(4096);
+    for top in (0..rows).step_by(TILE) {
+        let height = TILE.min(rows - top);
+        for left in (0..columns).step_by(TILE) {
+            let width = TILE.min(columns - left);
+            let (from, to) = (top + left * input_stride, top * output_stride + left);
+            if height < TILE || width < TILE {
+                for i in 0..height {
+                    let line = &mut out[to + i * output_stride..][..width];
+                    for (j, y) in line.iter_mut().enumerate() {
+                        y.write(input[from + i + j * input_stride]);
+                    }
+                }
+                continue;
+            }
+            let tile: [&[T; TILE]; TILE] = std::array::from_fn(|j| {
+                let line = &input[from + j * input_stride..];
+                line.first_chunk().unwrap()
+            });
+            let copied;
+            let tile = if conflicts {
+                copied = tile.map(|line| *line);
+                copied.each_ref()
+            } else {
+                tile
+            };
+            for i in 0..TILE {
+                let line = &mut out[to + i * output_stride..][..TILE];
+                for (y, column) in line.iter_mut().zip(&tile) {
+                    y.write(column[i]);
+                }
+            }
+        }
+    }
+}
+
 pub fn transpose(
     input: &TensorBatch<'_>,
     permutation: &[usize],
@@ -500,6 +551,24 @@ pub fn transpose(
             _ => (permuted[outer], strides[outer]),
         };
         let input = Rows::<T>::new(input)?;
+        // Single elements of matrices that are not small move as matrices of the last axis of the output and
+        // the axis whose elements are adjacent in the input.
+        let adjacent =
+            (0..outer).find(|&axis| strides[axis] == 1 && permuted[axis] >= TILE && len >= TILE);
+        if let (1, Some(axis)) = (block, adjacent) {
+            let output_strides = broadcast_strides(&permuted, permuted.len());
+            let mut others = permuted[..outer].to_vec();
+            let rows = std::mem::replace(&mut others[axis], 1);
+            return for_each_row(output, |row, out| {
+                let input = input.row(row);
+                let steps = [&strides[..outer], &output_strides[..outer]];
+                for_each_position(&others, steps, |[from, to]| {
+                    let (input, out) = (&input[from..], &mut out[to..]);
+                    transpose_matrix(input, stride, out, output_strides[axis], rows, len);
+                });
+                Ok(())
+            });
+        }
         for_each_row(output, |row, out| {
             let input = input.row(row);
             let mut parts = out.chunks_exact_mut(len * block);
@@ -574,11 +643,18 @@ pub fn gather(
         let indices = Rows::<u32>::new(indices)?;
         for_each_row(output, |row, out| {
             let (input, indices) = (input.row(row), indices.row(row));
-            let positions = out.chunks_exact_mut(inner).enumerate();
-            for (position, block) in positions {
-                let outer = position / indices.len();
-                let index = indices[position % indices.len()] as usize;
-                copy(&input[(outer * len + index) * inner..][..inner], block);
+            let outputs = out.chunks_exact_mut(indices.len() * inner);
+            for (input, out) in input.chunks_exact(len * inner).zip(outputs) {
+                if inner == 1 {
+                    // Single elements, for which `copy` is slow.
+                    for (y, &index) in out.iter_mut().zip(indices) {
+                        y.write(input[index as usize]);
+                    }
+                    continue;
+                }
+                for (block, &index) in out.chunks_exact_mut(inner).zip(indices) {
+                    copy(&input[index as usize * inner..][..inner], block);
+                }
             }
             Ok(())
         })
@@ -834,6 +910,86 @@ mod tests {
     use tensor_engine_core::{BufferView, MutableBufferView, TensorDescriptor};
 
     use super::*;
+
+    #[test]
+    fn transpose_and_gather_every_element() {
+        const ROWS: usize = 2;
+        let batch = |shape: &[usize], dtype| TensorDescriptor::new(dtype, shape);
+        for shape in [
+            [1, 16, 16],
+            [3, 16, 40],
+            [2, 33, 17],
+            [17, 5, 50],
+            [40, 1, 31],
+            [4, 3, 2],
+        ] {
+            let size = count(&shape);
+            let x: Vec<u32> = (0..(ROWS * size) as u32).collect();
+            let input = TensorBatch {
+                descriptor: batch(&shape, DType::UInt32),
+                data: BufferView::from_slice(&x),
+                rows: ROWS,
+                is_constant: false,
+            };
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let to = order.map(|axis| shape[axis]);
+                let mut y = vec![u32::MAX; x.len()];
+                let mut output = TensorBatchOutput {
+                    descriptor: batch(&to, DType::UInt32),
+                    data: MutableBufferView::from_slice(&mut y),
+                    rows: ROWS,
+                };
+                transpose(&input, &order, &mut output).unwrap();
+                for (i, &y) in y.iter().enumerate() {
+                    let at = [i % size / (to[1] * to[2]), i / to[2] % to[1], i % to[2]];
+                    let mut from = [0; 3];
+                    (0..3).for_each(|axis| from[order[axis]] = at[axis]);
+                    let expected = (from[0] * shape[1] + from[1]) * shape[2] + from[2];
+                    assert_eq!(
+                        y as usize,
+                        i / size * size + expected,
+                        "{shape:?} {order:?}"
+                    );
+                }
+            }
+            for axis in 0..3 {
+                let indices: Vec<u32> = (0..5).map(|i| (i * 7 % shape[axis]) as u32).collect();
+                let mut to = shape;
+                to[axis] = indices.len();
+                let mut y = vec![u32::MAX; ROWS * count(&to)];
+                let indices_batch = TensorBatch {
+                    descriptor: batch(&[indices.len()], DType::UInt32),
+                    data: BufferView::from_slice(&indices),
+                    rows: ROWS,
+                    is_constant: true,
+                };
+                let mut output = TensorBatchOutput {
+                    descriptor: batch(&to, DType::UInt32),
+                    data: MutableBufferView::from_slice(&mut y),
+                    rows: ROWS,
+                };
+                gather(&input, &indices_batch, axis, &mut output).unwrap();
+                for (i, &y) in y.iter().enumerate() {
+                    let row = i / count(&to);
+                    let mut at = [
+                        i % count(&to) / (to[1] * to[2]),
+                        i / to[2] % to[1],
+                        i % to[2],
+                    ];
+                    at[axis] = indices[at[axis]] as usize;
+                    let expected = (at[0] * shape[1] + at[1]) * shape[2] + at[2];
+                    assert_eq!(y as usize, row * size + expected, "{shape:?} along {axis}");
+                }
+            }
+        }
+    }
 
     /// Small integers, so that the order of the additions does not matter.
     #[test]
