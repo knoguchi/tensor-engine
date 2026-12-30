@@ -997,6 +997,7 @@ fn models_share_one_budget_and_validate_weights() {
     for (policy, hits, evictions) in [
         (EvictionPolicy::Lru, 1, 2),
         (EvictionPolicy::SecondChance, 2, 1),
+        (EvictionPolicy::WeightFrequency, 2, 1),
     ] {
         let mut pool = ModelCache::new(16, policy);
         let mut device = Mock::default();
@@ -1120,5 +1121,59 @@ fn weight_eviction_prices_only_useful_bytes_and_reloads_missing_slots() {
         pool.set_budget(1);
         assert_eq!(device.live.get(), 0);
         assert_eq!(pool.evictions(), 1);
+    }
+}
+
+#[test]
+fn frequency_is_per_weight_and_expires_after_four_calls() {
+    use tensor_engine_runtime::{EvictionPolicy, ModelCache};
+    let mut g = GraphBuilder::new();
+    let a = input(&mut g, Cardinality::Shared);
+    let b = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = g.binary(Add, x, a).unwrap();
+    let z = g.binary(Add, y, b).unwrap();
+    let graph = g.finish([z]).unwrap();
+    let desc = TensorDescriptor::new(DType::Float32, [1]);
+    let resolved = graph.resolve(&vec![desc.clone(); 3]).unwrap();
+    for idle in [0, 2, 3, 4] {
+        let mut device = Mock::default();
+        let mut pool = ModelCache::new(32, EvictionPolicy::WeightFrequency);
+        for revision in [1, 2] {
+            let right = [revision as f32];
+            let inputs = [
+                batch(&[10.], 1, true),
+                batch(&right, 1, true),
+                batch(&[1.], 1, false),
+            ];
+            let mut out = [0f32];
+            pool.with_session(&mut device, 1, 32, |s, budget| {
+                s.execute(
+                    &resolved,
+                    &inputs,
+                    &[Some([0; 16]), Some([revision; 16]), None],
+                    &mut [TensorBatchOutput {
+                        descriptor: desc.clone(),
+                        rows: 1,
+                        data: MutableBufferView::from_slice(&mut out),
+                    }],
+                    budget,
+                )
+            })
+            .unwrap();
+            assert_eq!(out, [11. + revision as f32]);
+        }
+        for _ in 0..idle {
+            pool.with_session(&mut device, 2, 0, |_, _| Ok(())).unwrap();
+        }
+        pool.set_budget(4);
+        assert_eq!(device.live.get(), 4);
+        pool.with_session(&mut device, 1, 4, |s, _| {
+            // Slot 0 has two uses until the first expires, then loses the slot tie.
+            assert_eq!(s.cached_input(0).is_some(), idle < 3);
+            assert_eq!(s.cached_input(1).is_some(), idle >= 3);
+            Ok(())
+        })
+        .unwrap();
     }
 }
