@@ -905,9 +905,11 @@ fn queued_graph_inputs_reuse_staging_across_sizes() {
     use tensor_engine_runtime::Device as Backend;
     let mut d = Device::new().unwrap();
     let mut pending = Vec::new();
-    for (i, n) in [2048, 1, 4096, 4097, 16384, 16383, 16385, 0, 31, 2048]
-        .into_iter()
-        .enumerate()
+    for (i, n) in [
+        2048, 1, 4096, 4097, 16384, 16383, 16385, 32767, 32768, 32769, 0, 31, 2048,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let mut data = vec![(i + 1) as i8; n];
         let buffer = d.enqueue_input(BufferView::from_slice(&data)).unwrap();

@@ -16,7 +16,7 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
 // Staging larger inputs can cost more than the upload wait it removes.
 // Pageable downloads benefit from draining producers over a wider range.
-const MAX_QUEUED_INPUT: usize = 16 << 10;
+const MAX_QUEUED_INPUT: usize = 32 << 10;
 const MAX_SCRATCH: usize = 16 << 20;
 
 #[derive(Default)]
