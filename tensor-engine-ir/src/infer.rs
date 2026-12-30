@@ -99,9 +99,13 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
         }
         Node::Unary { .. }
         | Node::ReduceSum { .. }
+        | Node::Reduce { .. }
+        | Node::Cumulative { .. }
         | Node::Softmax { .. }
         | Node::TopKValues { .. } => float(operands[0]),
-        Node::TopKIndices { .. } => float(operands[0]).map(|_| DType::UInt32),
+        Node::TopKIndices { .. } | Node::ToUInt32 { .. } => {
+            float(operands[0]).map(|_| DType::UInt32)
+        }
         Node::Slice { .. } | Node::Reshape { .. } | Node::Transpose { .. } => plain(operands[0]),
         Node::Dequantize { .. } => match operands[0] {
             DType::Int8 | DType::Q8_0 => Ok(DType::Float32),
@@ -157,15 +161,17 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
     match node {
         Node::Input { .. } | Node::Scalar { .. } => Ok(Vec::new()),
         Node::MatMul { .. } => infer_matmul_shape(operands[0], operands[1]),
-        Node::Unary { .. } | Node::Dequantize { .. } => Ok(operands[0].to_vec()),
+        Node::Unary { .. } | Node::Dequantize { .. } | Node::ToUInt32 { .. } => {
+            Ok(operands[0].to_vec())
+        }
         Node::Contains { .. } => Ok(operands[1].to_vec()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]).ok_or_else(mismatch),
-        Node::ReduceSum { axis, .. } => {
+        Node::ReduceSum { axis, .. } | Node::Reduce { axis, .. } => {
             let mut shape = operands[0].to_vec();
             *shape.get_mut(*axis).ok_or_else(mismatch)? = 1;
             Ok(shape)
         }
-        Node::Softmax { .. } => match operands[0] {
+        Node::Softmax { .. } | Node::Cumulative { .. } => match operands[0] {
             [] => Err(mismatch()),
             shape => Ok(shape.to_vec()),
         },

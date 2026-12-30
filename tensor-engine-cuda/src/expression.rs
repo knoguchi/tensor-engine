@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tensor_engine_core::{DType, ErrorCode, TensorError};
 use tensor_engine_ir::{BinaryOp, Extent, Graph, MAX_RANK, Node, ResolvedGraph, UnaryOp, ValueId};
+use tensor_engine_runtime::strided::{binary_code, unary_code};
 use tensor_engine_runtime::{DeviceOp, Fusion, Replacement};
 
 const LEAVES: usize = 8;
@@ -423,21 +424,12 @@ impl<'a> Builder<'a> {
                     return operand(input, to);
                 }
                 Node::Unary { op, input } => Step {
-                    op: match op {
-                        UnaryOp::Exp => 2,
-                        UnaryOp::Sqrt => 3,
-                        UnaryOp::Reciprocal => 4,
-                        _ => return Err(Unsupported),
-                    },
+                    op: unary_code(op).ok_or(Unsupported)?,
                     a: operand(input, to)?,
                     ..Default::default()
                 },
                 Node::Binary { op, lhs, rhs } => Step {
-                    op: match op {
-                        BinaryOp::Add => 0,
-                        BinaryOp::Mul => 1,
-                        _ => return Err(Unsupported),
-                    },
+                    op: binary_code(op).ok_or(Unsupported)?,
                     a: operand(lhs, to)?,
                     b: operand(rhs, to)?,
                     ..Default::default()

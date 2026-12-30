@@ -13,7 +13,7 @@ mod types;
 pub const MAX_RANK: usize = 8;
 
 pub use graph::{Graph, GraphBuilder, ValueId};
-pub use node::{BinaryOp, Dim, Extent, Node, UnaryOp};
+pub use node::{BinaryOp, CumulativeOp, Dim, Extent, Node, ReduceOp, UnaryOp};
 pub use partial::PartialShape;
 pub use program::{Limit, Loop, Program, Source};
 pub use resolve::ResolvedGraph;

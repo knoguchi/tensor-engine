@@ -208,6 +208,7 @@ macro_rules! unary {
 unary! {
     sqrt => sqrt;
     reciprocal => recip;
+    abs => abs;
 }
 
 pub fn exp(input: &TensorBatch<'_>, output: &mut TensorBatchOutput<'_>) -> Result<(), TensorError> {
@@ -225,34 +226,45 @@ pub fn exp(input: &TensorBatch<'_>, output: &mut TensorBatchOutput<'_>) -> Resul
     dispatch_float!(output.descriptor.dtype, run(input, output))
 }
 
-pub fn add(
-    lhs: &TensorBatch<'_>,
-    rhs: &TensorBatch<'_>,
-    output: &mut TensorBatchOutput<'_>,
-) -> Result<(), TensorError> {
-    fn run<T: Float>(
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<(), TensorError> {
-        elementwise::<T>(lhs, rhs, output, |x, y| x + y)
-    }
-    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+macro_rules! binary {
+    ($($(#[$doc:meta])* $name:ident => $apply:expr;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(
+            lhs: &TensorBatch<'_>,
+            rhs: &TensorBatch<'_>,
+            output: &mut TensorBatchOutput<'_>,
+        ) -> Result<(), TensorError> {
+            fn run<T: Float>(
+                lhs: &TensorBatch<'_>,
+                rhs: &TensorBatch<'_>,
+                output: &mut TensorBatchOutput<'_>,
+            ) -> Result<(), TensorError> {
+                elementwise::<T>(lhs, rhs, output, $apply)
+            }
+            dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+        }
+    )*};
 }
 
-pub fn mul(
-    lhs: &TensorBatch<'_>,
-    rhs: &TensorBatch<'_>,
-    output: &mut TensorBatchOutput<'_>,
-) -> Result<(), TensorError> {
-    fn run<T: Float>(
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<(), TensorError> {
-        elementwise::<T>(lhs, rhs, output, |x, y| x * y)
-    }
-    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+/// 1 or 0.
+fn truth<T: Float>(condition: bool) -> T {
+    T::from_f64(f64::from(u8::from(condition)))
+}
+
+binary! {
+    add => |x, y| x + y;
+    mul => |x, y| x * y;
+    /// The larger element. If one is NaN, the other one.
+    max => |x: T, y| x.larger(y);
+    /// The smaller element. If one is NaN, the other one.
+    min => |x: T, y| x.smaller(y);
+    /// 1 if the element on the left is less, and 0 otherwise.
+    less => |x, y| truth(x < y);
+    /// 1 if the elements are equal, and 0 otherwise.
+    equal => |x, y| truth(x == y);
+    /// The element on the left where the one on the right is not 0, and -0
+    /// elsewhere.
+    keep => |x, y| if y == T::default() { T::from_f64(-0.0) } else { x };
 }
 
 fn elementwise<T: Float>(
@@ -368,6 +380,106 @@ pub fn reduce_sum(
         })
     }
     dispatch_float!(output.descriptor.dtype, run(input, axis, output))
+}
+
+/// Combines the elements along `axis`. `identity` changes nothing.
+fn reduce<T: Float>(
+    input: &TensorBatch<'_>,
+    axis: usize,
+    output: &mut TensorBatchOutput<'_>,
+    identity: T,
+    combine: impl Fn(T, T) -> T + Copy,
+) -> Result<(), TensorError> {
+    assert_shape(output, &with_dim(&input.descriptor.shape, axis, 1));
+    let (_, len, inner) = split(&input.descriptor.shape, axis);
+    let input = Rows::<T>::new(input)?;
+    let mut lines = vec![identity; inner];
+    for_each_row(output, |row, out| {
+        let input = input.row(row);
+        for (outer, results) in out.chunks_exact_mut(inner).enumerate() {
+            let block = &input[outer * len * inner..][..len * inner];
+            if let [result] = results {
+                // Independent lanes, so that the loop vectorizes.
+                let mut lanes = [identity; 16];
+                let (chunks, rest) = block.as_chunks::<16>();
+                for chunk in chunks {
+                    for (lane, &x) in lanes.iter_mut().zip(chunk) {
+                        *lane = combine(*lane, x);
+                    }
+                }
+                let all = lanes.iter().chain(rest);
+                result.write(all.fold(identity, |a, &b| combine(a, b)));
+                continue;
+            }
+            lines.fill(identity);
+            for line in block.chunks_exact(inner) {
+                for (result, &x) in lines.iter_mut().zip(line) {
+                    *result = combine(*result, x);
+                }
+            }
+            for (result, &x) in results.iter_mut().zip(&lines) {
+                result.write(x);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// For each element, combines those up to it along the last axis.
+fn cumulative<T: Float>(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+    identity: T,
+    combine: impl Fn(T, T) -> T + Copy,
+) -> Result<(), TensorError> {
+    assert_shape(output, &input.descriptor.shape);
+    let len = last_dim(&input.descriptor.shape);
+    let input = Rows::<T>::new(input)?;
+    for_each_row(output, |row, out| {
+        for (xs, ys) in (input.row(row).chunks_exact(len)).zip(out.chunks_exact_mut(len)) {
+            let mut result = identity;
+            for (y, &x) in ys.iter_mut().zip(xs) {
+                result = combine(result, x);
+                y.write(result);
+            }
+        }
+        Ok(())
+    })
+}
+
+macro_rules! along_axis {
+    ($($(#[$doc:meta])* $name:ident($($axis:ident)?) => $function:ident, $identity:expr, $combine:expr;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(
+            input: &TensorBatch<'_>,
+            $($axis: usize,)?
+            output: &mut TensorBatchOutput<'_>,
+        ) -> Result<(), TensorError> {
+            fn run<T: Float>(
+                input: &TensorBatch<'_>,
+                $($axis: usize,)?
+                output: &mut TensorBatchOutput<'_>,
+            ) -> Result<(), TensorError> {
+                $function::<T>(input, $($axis,)? output, T::from_f64($identity), $combine)
+            }
+            dispatch_float!(output.descriptor.dtype, run(input, $($axis,)? output))
+        }
+    )*};
+}
+
+along_axis! {
+    /// The largest element along `axis`, or NaN if there is no number.
+    reduce_max(axis) => reduce, f64::NAN, |x, y| x.larger(y);
+    /// The smallest element along `axis`, or NaN if there is no number.
+    reduce_min(axis) => reduce, f64::NAN, |x, y| x.smaller(y);
+    /// The product of the elements along `axis`.
+    reduce_prod(axis) => reduce, 1.0, |x, y| x * y;
+    /// Sums of the elements up to each one along the last axis.
+    cumulative_sum() => cumulative, 0.0, |x, y| x + y;
+    /// The largest of the elements up to each one along the last axis.
+    cumulative_max() => cumulative, f64::NAN, |x, y| x.larger(y);
+    /// The smallest of the elements up to each one along the last axis.
+    cumulative_min() => cumulative, f64::NAN, |x, y| x.smaller(y);
 }
 
 /// Softmax along the last axis.
@@ -663,6 +775,28 @@ pub fn gather(
         DType::Q8_0 => run::<Q8Block>(input, indices, axis, output),
         other => dispatch!(other, run(input, indices, axis, output)),
     }
+}
+
+/// Numbers as `UInt32`, without the fraction. NaN and negative numbers become 0,
+/// and too large ones the largest `UInt32`.
+pub fn to_uint32(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Float>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &input.descriptor.shape);
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            for (y, &x) in out.iter_mut().zip(input.row(row)) {
+                y.write(x.to_u32());
+            }
+            Ok(())
+        })
+    }
+    dispatch_float!(input.descriptor.dtype, run(input, output))
 }
 
 /// The elements of an 8-bit tensor as `Float32`, row-major.

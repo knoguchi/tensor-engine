@@ -71,8 +71,9 @@ Other CPUs use portable Rust.
 
 ## Other operators
 
-The module `ops` has the rest: `add`, `mul`, `exp`, `sqrt`, `reciprocal`, `softmax`, `reduce_sum`, `concat`, `slice`,
-`transpose`, `gather`, `top_k_values`, `top_k_indices`, `contains`, `dequantize`, and `matmul_nd` for tensors with more
+The module `ops` has the rest: `add`, `mul`, `max`, `min`, `less`, `equal`, `keep`, `exp`, `sqrt`, `reciprocal`, `abs`, `softmax`,
+`reduce_sum`, `reduce_max`, `reduce_min`, `reduce_prod`, `cumulative_sum`, `cumulative_max`, `cumulative_min`, `concat`, `slice`,
+`transpose`, `gather`, `top_k_values`, `top_k_indices`, `contains`, `to_uint32`, `dequantize`, and `matmul_nd` for tensors with more
 dimensions. [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir) describes what they compute, and
 [`tensor-engine-runtime`](https://crates.io/crates/tensor-engine-runtime) runs whole graphs of them.
 

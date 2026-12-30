@@ -409,3 +409,70 @@ fn slices_of_slices() {
         assert_eq!(results[3], expect(&sums));
     }
 }
+
+/// Comparisons, reductions and cumulative operators, also of NaN and
+/// infinity, for lines that are shorter and longer than a vector.
+#[test]
+fn comparisons_reductions_and_cumulative_operators() {
+    const INF: f32 = f32::INFINITY;
+    const NAN: f32 = f32::NAN;
+    let compute = |body: &str, shapes: &[&[usize]], values: &[&[f32]]| {
+        let graph = match shapes.len() {
+            1 => format!("(graph (per_row x Float32) (output {body}))"),
+            _ => format!("(graph (per_row x Float32) (per_row y Float32) (output {body}))"),
+        };
+        let graph: Graph = graph.parse().unwrap();
+        // The text form has the operator.
+        let graph: Graph = graph.to_string().parse().unwrap();
+        let operands: Vec<_> = (shapes.iter().zip(values))
+            .map(|(shape, values)| operand::<f32>(shape, Data::F32(values.to_vec()), false))
+            .collect();
+        match run(&graph, &operands, 1).unwrap().remove(0) {
+            Data::F32(values) => values,
+            other => panic!("{body} gives {other:?}"),
+        }
+    };
+    let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+    let (x, y) = ([1.0, NAN, 3.0, -INF, -0.0], [2.0, 2.0, 0.0, NAN, 0.0]);
+    for (body, expected) in [
+        ("(max x y)", [2.0, 2.0, 3.0, -INF, 0.0]),
+        ("(min x y)", [1.0, 2.0, 0.0, -INF, 0.0]),
+        ("(less x y)", [1.0, 0.0, 0.0, 0.0, 0.0]),
+        ("(equal x y)", [0.0, 0.0, 0.0, 0.0, 1.0]),
+    ] {
+        assert_eq!(compute(body, &[&[5], &[5]], &[&x, &y]), expected, "{body}");
+    }
+    let kept = compute("(keep x y)", &[&[5], &[5]], &[&x, &y]);
+    assert_eq!(bits(&kept), bits(&[1.0, NAN, -0.0, -INF, -0.0]));
+    assert_eq!(compute("(abs x)", &[&[2]], &[&[-1.5, -INF]]), [1.5, INF]);
+
+    // Out of range numbers are clipped, so the last one gives the last position.
+    let positions = "(gather x (to_uint32 (min y 4.5)) 0)";
+    let (x, y) = ([10.0, 11.0, 12.0, 13.0, 14.0], [2.9, -3.0, NAN, 0.0, INF]);
+    let result = compute(positions, &[&[5], &[5]], &[&x, &y]);
+    assert_eq!(result, [12.0, 10.0, 14.0, 10.0, 14.0]);
+
+    let matrix = [1.0, -2.0, 3.0, 4.0, NAN, 0.5];
+    for (body, expected) in [
+        ("(reduce_max x 0)", &[4.0, -2.0, 3.0][..]),
+        ("(reduce_min x 1)", &[-2.0, 0.5]),
+        ("(reduce_prod (slice x 1 0 1) 0)", &[4.0]),
+        ("(cumulative_max x)", &[1.0, 1.0, 3.0, 4.0, 4.0, 4.0]),
+        ("(cumulative_min x)", &[1.0, -2.0, -2.0, 4.0, 4.0, 0.5]),
+        ("(cumulative_sum (slice x 0 0 1))", &[1.0, -1.0, 2.0]),
+    ] {
+        assert_eq!(compute(body, &[&[2, 3]], &[&matrix]), expected, "{body}");
+    }
+    for body in ["(reduce_max x 0)", "(reduce_min x 0)", "(cumulative_max x)"] {
+        let result = compute(body, &[&[20]], &[&[NAN; 20]]);
+        assert!(result.iter().all(|x| x.is_nan()), "{body}");
+    }
+    let long: Vec<f32> = (0..100).map(|i| (i * 37 % 101) as f32).collect();
+    assert_eq!(compute("(reduce_max x 0)", &[&[100]], &[&long]), [100.0]);
+    assert_eq!(compute("(reduce_min x 0)", &[&[100]], &[&long]), [0.0]);
+    let ones: Vec<f32> = (0..100)
+        .map(|i| if i % 10 == 3 { -2.0 } else { 1.0 })
+        .collect();
+    assert_eq!(compute("(reduce_prod x 0)", &[&[100]], &[&ones]), [1024.0]);
+}

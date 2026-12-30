@@ -394,8 +394,21 @@ __device__ __forceinline__ void locate(
     }
 }
 
-// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and
-// 6 converts Int8 to Float32.
+/// The operations with codes from 7, for `strided_map` and expressions.
+__device__ __forceinline__ float more_elementwise(unsigned int op, float x, float y)
+{
+    switch (op) {
+        case 7: return fmaxf(x, y);
+        case 8: return fminf(x, y);
+        case 9: return x < y ? 1.0f : 0.0f;
+        case 10: return x == y ? 1.0f : 0.0f;
+        case 11: return y == 0.0f ? -0.0f : x;
+        default: return fabsf(x);
+    }
+}
+
+// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, 6 converts
+// Int8 to Float32, and 13 Float32 to UInt32.
 extern "C" __global__ void strided_map(
     const float *a, const float *b, float *out, Strided s)
 {
@@ -411,6 +424,10 @@ extern "C" __global__ void strided_map(
         case 4: out[z] = 1.0f / a[x]; break;
         case 5: ((unsigned int *)out)[z] = ((const unsigned int *)a)[x]; break;
         case 6: out[z] = (float)((const signed char *)a)[x]; break;
+        case 12: out[z] = fabsf(a[x]); break;
+        // Saturates, and NaN becomes 0.
+        case 13: ((unsigned int *)out)[z] = __float2uint_rz(a[x]); break;
+        default: out[z] = more_elementwise(s.op, a[x], b[y]); break;
     }
 }
 
@@ -618,6 +635,74 @@ extern "C" __global__ void block_reduce_sum(
     const float sum = block_sum(len, parts, blockIdx.x % parts,
         [=](unsigned int j) { return x[(size_t)j * inner]; });
     if (threadIdx.x == 0) out[blockIdx.x] = sum;
+}
+
+/// The codes of `Call::Reduce` and `Call::Cumulative`.
+__device__ __forceinline__ float combine(unsigned int op, float a, float b)
+{
+    return op == 0 ? fmaxf(a, b) : op == 1 ? fminf(a, b) : op == 2 ? a * b : a + b;
+}
+
+/// Changes nothing in `combine`: of NaN and a number, the number is the result.
+__device__ __forceinline__ float neutral(unsigned int op)
+{
+    return op == 2 ? 1.0f : op == 3 ? 0.0f : NAN;
+}
+
+/// Combines along one axis, in one thread for each result.
+extern "C" __global__ void reduce_in_threads(
+    const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner, unsigned int op)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    x += (size_t)(i / inner) * len * inner + i % inner;
+    float value = neutral(op);
+    for (unsigned int j = 0; j < len; j++) value = combine(op, value, x[(size_t)j * inner]);
+    out[i] = value;
+}
+
+/// With a block of 256 threads for each result.
+extern "C" __global__ void reduce_in_blocks(
+    const float *x, float *out, unsigned int len, unsigned int inner, unsigned int op)
+{
+    __shared__ float shared[256];
+    const unsigned int i = blockIdx.x, t = threadIdx.x;
+    x += (size_t)(i / inner) * len * inner + i % inner;
+    float value = neutral(op);
+    for (unsigned int j = t; j < len; j += 256) value = combine(op, value, x[(size_t)j * inner]);
+    shared[t] = value;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) shared[t] = combine(op, shared[t], shared[t + half]);
+        __syncthreads();
+    }
+    if (t == 0) out[i] = shared[0];
+}
+
+/// With a block of 256 threads for each line, each of which has a part of it.
+extern "C" __global__ void cumulative(const float *x, float *out, unsigned int len, unsigned int op)
+{
+    __shared__ float shared[2][256];
+    const unsigned int t = threadIdx.x;
+    x += (size_t)blockIdx.x * len;
+    out += (size_t)blockIdx.x * len;
+    const unsigned int from = (unsigned long long)len * t / 256, to = (unsigned long long)len * (t + 1) / 256;
+    float value = neutral(op);
+    for (unsigned int i = from; i < to; i++) value = combine(op, value, x[i]);
+    shared[0][t] = value;
+    __syncthreads();
+    // Each step doubles the parts that a value covers.
+    unsigned int now = 0;
+    for (unsigned int step = 1; step < 256; step *= 2) {
+        shared[1 - now][t] = t < step ? shared[now][t] : combine(op, shared[now][t - step], shared[now][t]);
+        now = 1 - now;
+        __syncthreads();
+    }
+    value = t == 0 ? neutral(op) : shared[now][t - 1];
+    for (unsigned int i = from; i < to; i++) {
+        value = combine(op, value, x[i]);
+        out[i] = value;
+    }
 }
 
 /// One block for each line of `len` elements.
@@ -859,6 +944,37 @@ extern "C" __global__ void top_k(
     else out[(size_t)blockIdx.x * k + t] = top_result(x, keys[t], want_indices);
 }
 
+/// `MAX_SORTED` of tensor_engine_runtime::strided.
+#define MAX_SORTED 2048
+
+/// Sorts each line in a block of 256 threads, and writes the first `k` results.
+extern "C" __global__ void sort_lines(
+    const float *x, float *out, unsigned int len, unsigned int k, unsigned int want_indices)
+{
+    __shared__ unsigned long long keys[MAX_SORTED];
+    const unsigned int t = threadIdx.x;
+    x += (size_t)blockIdx.x * len;
+    out += (size_t)blockIdx.x * k;
+    unsigned int count = 512;
+    while (count < len) count *= 2;
+    for (unsigned int i = t; i < count; i += 256) keys[i] = i < len ? top_key(x[i], i) : 0;
+    __syncthreads();
+    for (unsigned int size = 2; size <= count; size *= 2) {
+        for (unsigned int step = size / 2; step > 0; step /= 2) {
+            for (unsigned int pair = t; pair < count / 2; pair += 256) {
+                const unsigned int i = pair / step * 2 * step + pair % step;
+                const unsigned long long a = keys[i], b = keys[i + step];
+                if ((a < b) == ((i / size) % 2 == 0)) {
+                    keys[i] = b;
+                    keys[i + step] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (unsigned int i = t; i < k; i += 256) out[i] = top_result(x, keys[i], want_indices);
+}
+
 /// Merges the parts of each line of `top_k`.
 extern "C" __global__ void top_k_join(
     const float *x, float *out, const unsigned long long *partial,
@@ -1030,6 +1146,8 @@ __device__ __forceinline__ float evaluate(const Expression &e, const long long *
             case 4: value = 1.0f / r[step.a]; break;
             case 5: value = load(e.leaf[step.a], at[step.a] + (long long)j * e.leaf[step.a].reduce_step); break;
             case 6: value = step.constant; break;
+            case 12: value = fabsf(r[step.a]); break;
+            default: value = more_elementwise(step.op, r[step.a], r[step.b]); break;
         }
         r[s] = value;
     }
@@ -1063,6 +1181,7 @@ extern "C" __global__ void expression_chain(Expression e)
             case 2: v = expf(lhs); break;
             case 3: v = sqrtf(lhs); break;
             case 4: v = 1.0f / lhs; break;
+            default: v = more_elementwise(op.op, lhs, rhs); break;
         }
     }
     ((float *)e.out)[out + (long long)i * e.row_step] = v;

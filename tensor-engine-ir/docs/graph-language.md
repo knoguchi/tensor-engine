@@ -72,18 +72,24 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | --- | --- |
 | `(scalar dtype number)` | A floating-point scalar of the given type. |
 | `(add a b)`, `(mul a b)` | Elementwise sum or product with broadcasting. Floating operands must match. One operand may be a numeric literal. |
-| `(exp x)`, `(sqrt x)`, `(reciprocal x)` | Elementwise exponential, square root or reciprocal of a floating tensor. |
+| `(max a b)`, `(min a b)` | Elementwise larger or smaller number, with the operands of `add`. If one is NaN, the other one. |
+| `(less a b)`, `(equal a b)` | Elementwise comparison, with the operands of `add`. One if it is true and zero otherwise, in the type of the operands. False for NaN. |
+| `(keep a b)` | `a` where `b` is not zero, and negative zero elsewhere, with the operands of `add`. Negative zero changes no sum, so `(add (keep a c) (keep b (equal c 0)))` selects `a` or `b` by the condition `c`, also if they are infinite or NaN. |
+| `(exp x)`, `(sqrt x)`, `(reciprocal x)`, `(abs x)` | Elementwise exponential, square root, reciprocal or absolute value of a floating tensor. |
 | `(matmul a b)` | Matrix product. See the shape rules below. |
 | `(reduce_sum x axis)` | Sum a floating tensor along an axis and keep that dimension at size one. |
+| `(reduce_max x axis)`, `(reduce_min x axis)`, `(reduce_prod x axis)` | Largest or smallest element, or product, along an axis of a floating tensor, which stays at size one. The first two ignore NaNs, unless there is no number. |
+| `(cumulative_sum x)`, `(cumulative_max x)`, `(cumulative_min x)` | For each element of a floating tensor, the sum, largest or smallest of those up to it along the last axis. NaNs are as in the reductions. |
 | `(softmax x)` | Normalize each slice along the last axis of a floating tensor. An all-negative-infinity slice yields NaNs. |
 | `(concat a b axis)` | Join two plain tensors of equal dtype. All other dimensions must match. |
 | `(slice x axis start length)` | Select the half-open range starting at `start` with the given length. The range must fit the axis. Both can be [sizes of inputs](#sizes-of-inputs). Plain types only. |
 | `(reshape x dim ...)` | Preserve element count and order. Each dimension is a size, `(size axis)` from the input, or one inferred `_`. Plain types only. |
 | `(transpose x axis ...)` | List every input axis once in output order. Plain types only. |
 | `(gather x indices axis)` | Replace the selected axis with the shape of the `UInt32` indices. Indices must be in range. |
-| `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. |
+| `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. With `k` equal to the length, a stable sort. |
 | `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
 | `(contains set x)` | For each `UInt32` element of `x`, one if `set` has it and zero otherwise, as `UInt32`. |
+| `(to_uint32 x)` | Floating numbers as `UInt32`, without the fraction. NaNs and negative numbers become zero, and too large numbers the largest `UInt32`. |
 | `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. |
 
 ## Shape rules

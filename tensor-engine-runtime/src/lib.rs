@@ -30,7 +30,9 @@ use tensor_engine_core::{
     TensorError,
 };
 use tensor_engine_cpu::{matmul, matmul_packed, ops};
-use tensor_engine_ir::{BinaryOp, Cardinality, Extent, Node, ResolvedGraph, UnaryOp, ValueId};
+use tensor_engine_ir::{
+    BinaryOp, Cardinality, CumulativeOp, Extent, Node, ReduceOp, ResolvedGraph, UnaryOp, ValueId,
+};
 
 /// Computes the graph outputs for every row.
 ///
@@ -296,6 +298,7 @@ impl<'a, 'd> State<'a, 'd> {
                     UnaryOp::Exp => ops::exp(&input, output),
                     UnaryOp::Sqrt => ops::sqrt(&input, output),
                     UnaryOp::Reciprocal => ops::reciprocal(&input, output),
+                    UnaryOp::Abs => ops::abs(&input, output),
                     _ => Err(internal(id, "has an unknown operator")),
                 }
             }
@@ -304,10 +307,33 @@ impl<'a, 'd> State<'a, 'd> {
                 match op {
                     BinaryOp::Add => ops::add(&lhs, &rhs, output),
                     BinaryOp::Mul => ops::mul(&lhs, &rhs, output),
+                    BinaryOp::Max => ops::max(&lhs, &rhs, output),
+                    BinaryOp::Min => ops::min(&lhs, &rhs, output),
+                    BinaryOp::Less => ops::less(&lhs, &rhs, output),
+                    BinaryOp::Equal => ops::equal(&lhs, &rhs, output),
+                    BinaryOp::Keep => ops::keep(&lhs, &rhs, output),
                     _ => Err(internal(id, "has an unknown operator")),
                 }
             }
             Node::ReduceSum { input, axis } => ops::reduce_sum(&get(input)?, axis, output),
+            Node::Reduce { op, input, axis } => {
+                let input = get(input)?;
+                match op {
+                    ReduceOp::Max => ops::reduce_max(&input, axis, output),
+                    ReduceOp::Min => ops::reduce_min(&input, axis, output),
+                    ReduceOp::Prod => ops::reduce_prod(&input, axis, output),
+                    _ => Err(internal(id, "has an unknown operator")),
+                }
+            }
+            Node::Cumulative { op, input } => {
+                let input = get(input)?;
+                match op {
+                    CumulativeOp::Sum => ops::cumulative_sum(&input, output),
+                    CumulativeOp::Max => ops::cumulative_max(&input, output),
+                    CumulativeOp::Min => ops::cumulative_min(&input, output),
+                    _ => Err(internal(id, "has an unknown operator")),
+                }
+            }
             Node::Softmax { input } => ops::softmax(&get(input)?, output),
             Node::Concat { lhs, rhs, axis } => ops::concat(&get(lhs)?, &get(rhs)?, axis, output),
             Node::Slice {
@@ -326,6 +352,7 @@ impl<'a, 'd> State<'a, 'd> {
                 axis,
             } => ops::gather(&get(input)?, &get(indices)?, axis, output),
             Node::Dequantize { input } => ops::dequantize(&get(input)?, output),
+            Node::ToUInt32 { input } => ops::to_uint32(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
             Node::Contains { set, input } => ops::contains(&get(set)?, &get(input)?, output),
