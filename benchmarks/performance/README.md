@@ -1722,6 +1722,14 @@ version with separate recorders. The [measurement metadata](history/graph-pr79/m
 identifies both revisions and the saved Nsight Systems archives. To collect
 another run use the same procedure as #78 with the new report script.
 
+## ClickHouse Granite inference
+
+The [Granite comparison](clickhouse_llm/README.md) covers the SQL path
+through `llm_generate_q8` and `tensor_run` at six prompt lengths. It records
+prefill and decode rates, query duration, explicit GPU transfers and the
+memory counters from #88. Run `python3 benchmarks/performance/clickhouse_llm/report.py`
+to check the saved results and export CSV.
+
 ## Concurrent ClickHouse tensor queries
 
 [PR #80](https://github.com/knoguchi/tensor-engine/pull/80) measures the
