@@ -1013,3 +1013,7 @@ fn device_graph_rejects_mismatched_rows() {
     // SAFETY: a null error pointer is allowed.
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[path = "model/device_io.rs"]
+mod device_io;
