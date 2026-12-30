@@ -5,7 +5,7 @@ use tensor_engine_ir::Cardinality;
 /// Selection policy for eligible Float32 MatMul + bias + activation chains.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum EpilogueMode {
-    /// Keep the ordinary product on shapes where cuBLAS is preferable.
+    /// Fuse up to eight output rows or an inner dimension up to 64.
     #[default]
     Auto,
     /// Preserve expression fusion but leave MatMul separate.
@@ -124,7 +124,10 @@ impl Projection {
         } else {
             rows
         })?;
+        // A small output grid and long dot products leave too few tiles
+        // to compete with the regular cuBLAS path. See the black sweep.
         if mode == EpilogueMode::Separate
+            || (mode == EpilogueMode::Auto && m > 8 && k > 64)
             || k == 0
             || n == 0
             || m == 0
@@ -161,6 +164,16 @@ impl Projection {
         } else {
             m
         };
+        if period == 0
+            || inputs[0].values().len() < period as usize * k as usize
+            || inputs[1].values().len() < k as usize * n as usize
+            || inputs[2].values().len() < n as usize
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "short CUDA projection input",
+            ));
+        }
         let (kernel, grid, block) = if m <= 8 {
             (
                 &device.expression.gemv_bias,

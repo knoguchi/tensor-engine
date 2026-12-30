@@ -114,7 +114,11 @@ pub fn epilogue(trace: bool) -> Result<(), TensorError> {
                     &resolved,
                     &cones,
                     &inputs,
-                    [Some(EpilogueMode::Separate), Some(EpilogueMode::Fused)],
+                    [
+                        Some(EpilogueMode::Separate),
+                        Some(EpilogueMode::Fused),
+                        Some(EpilogueMode::Auto),
+                    ],
                 )?;
             }
         }
@@ -123,7 +127,7 @@ pub fn epilogue(trace: bool) -> Result<(), TensorError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn measure(
+fn measure<const N: usize>(
     device: &mut Device,
     trace: bool,
     kind: &str,
@@ -131,7 +135,7 @@ fn measure(
     resolved: &tensor_engine_ir::ResolvedGraph<'_>,
     cones: &Cones,
     inputs: &[TensorBatch<'_>],
-    modes: [Option<EpilogueMode>; 2],
+    modes: [Option<EpilogueMode>; N],
 ) -> Result<(), TensorError> {
     let output = resolved.output_descriptors()[0].clone();
     let rows = inputs[0].rows;
@@ -152,10 +156,10 @@ fn measure(
             data: MutableBufferView::from_slice(&mut reference),
         }],
     )?;
-    let mut caches = [DeviceCache::default(), DeviceCache::default()];
-    let mut order = [0, 1];
+    let mut caches = std::array::from_fn::<_, N, _>(|_| DeviceCache::default());
+    let mut order = std::array::from_fn::<_, N, _>(|i| i);
     for trial in 0u32..if trace { 1 } else { 24 } {
-        order.reverse();
+        order.rotate_left(1);
         for fused in order {
             actual.fill(f32::NAN);
             let mut out = [TensorBatchOutput {

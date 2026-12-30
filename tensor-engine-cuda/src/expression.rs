@@ -644,6 +644,7 @@ impl<'a> Expressions<'a> {
             mode: EpilogueMode::Auto,
         }
     }
+    /// Override automatic selection for dense Float32 projections.
     pub fn with_epilogues(mut self, mode: EpilogueMode) -> Self {
         self.mode = mode;
         self
