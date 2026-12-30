@@ -50,9 +50,35 @@ pub(super) struct Contended {
 
 #[derive(Default)]
 struct Mix {
-    gpu: Option<u64>,
-    candidates: BTreeMap<Vec<usize>, u64>,
+    gpu: Option<MixCost>,
+    candidates: BTreeMap<Vec<usize>, MixCost>,
     choices: BTreeMap<SharingKey, Contended>,
+}
+
+struct MixCost {
+    batch: u64,
+    // Per workload, independent of the order of identical sessions.
+    latency: BTreeMap<SharingKey, (u64, u64)>,
+}
+
+impl MixCost {
+    fn adjusted(&self, control: &Self) -> Option<u64> {
+        if self.latency.len() != control.latency.len() {
+            return None;
+        }
+        let mut cost = u128::from(self.batch);
+        for (job, &(tail, slowest)) in &self.latency {
+            let &(p95, mean) = control.latency.get(job)?;
+            // Penalize only the worst relative slowdown. A long call can
+            // affect both metrics and should not be charged twice.
+            for (value, baseline) in [(tail, p95), (slowest, mean)] {
+                cost = cost.max(
+                    (u128::from(self.batch) * u128::from(value)).div_ceil(u128::from(baseline)),
+                );
+            }
+        }
+        Some(u64::try_from(cost).unwrap_or(u64::MAX))
+    }
 }
 
 // Keep the registration alive through both branches, including error paths.
@@ -83,6 +109,53 @@ impl CostModel {
     /// by calls per session for each independent warm run. Register an
     /// all-GPU control and at least one alternative per group.
     pub fn matmul_mixed_trials(&mut self, jobs: &[(MatmulWorkload, usize)], trials: &[u64]) {
+        self.register_mix(jobs, trials, BTreeMap::new());
+    }
+
+    /// Like matmul_mixed_trials, with one slice of warm call latencies
+    /// (ns) per session in jobs order. Use equal positive sample counts.
+    /// Supply latency data for the GPU control and every candidate.
+    pub fn matmul_fair_trials(
+        &mut self,
+        jobs: &[(MatmulWorkload, usize)],
+        trials: &[u64],
+        calls: &[&[u64]],
+    ) {
+        if calls.len() != jobs.len() || calls.is_empty() {
+            return;
+        }
+        let mut pooled = BTreeMap::<SharingKey, (Vec<u64>, u64)>::new();
+        for (&(key, _), &times) in jobs.iter().zip(calls) {
+            if times.is_empty() || times.len() != calls[0].len() || times.contains(&0) {
+                return;
+            }
+            let mean = times
+                .iter()
+                .map(|&v| u128::from(v))
+                .sum::<u128>()
+                .div_ceil(times.len() as u128) as u64;
+            let (samples, worst) = pooled.entry(key).or_default();
+            samples.extend_from_slice(times);
+            *worst = (*worst).max(mean);
+        }
+        let latency = pooled
+            .into_iter()
+            .map(|(k, (mut samples, worst))| {
+                // Nearest rank p95 is ceil(19*n/20), without a large product.
+                let index = samples.len() - samples.len() / 20 - 1;
+                let (_, tail, _) = samples.select_nth_unstable(index);
+                (k, (*tail, worst))
+            })
+            .collect();
+        self.register_mix(jobs, trials, latency);
+    }
+
+    fn register_mix(
+        &mut self,
+        jobs: &[(MatmulWorkload, usize)],
+        trials: &[u64],
+        latency: BTreeMap<SharingKey, (u64, u64)>,
+    ) {
         if jobs.len() < 2
             || trials.is_empty()
             || trials.contains(&0)
@@ -103,7 +176,10 @@ impl CostModel {
         }
         let mut samples = trials.to_vec();
         samples.sort_unstable();
-        let time = samples[samples.len() / 2];
+        let time = MixCost {
+            batch: samples[samples.len() / 2],
+            latency,
+        };
         let (keys, rows): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
         let mix = self.mixed.entry(keys.clone()).or_default();
         if rows.iter().all(|&r| r == 0) {
@@ -111,17 +187,26 @@ impl CostModel {
         } else {
             mix.candidates.insert(rows, time);
         }
-        let best = mix.candidates.iter().min_by_key(|(_, cost)| **cost);
+        mix.choices.clear();
+        let Some(control) = mix.gpu.as_ref() else {
+            return;
+        };
+        let gpu = control.batch;
+        let best = mix
+            .candidates
+            .iter()
+            .filter_map(|(split, sample)| Some((sample.adjusted(control)?, split)))
+            .min();
         // Publish a consistent joint winner for all participants. An
         // empty split map explicitly selects the GPU for this participant.
-        if let (Some(gpu), Some((split, cost))) = (mix.gpu, best) {
+        if let Some((cost, split)) = best {
             for (key, &rows) in keys.into_iter().zip(split) {
                 let mut choice = Contended {
                     gpu: Some(gpu),
                     ..Default::default()
                 };
-                if rows > 0 && *cost < gpu {
-                    choice.splits.insert(rows, *cost);
+                if rows > 0 && cost < gpu {
+                    choice.splits.insert(rows, cost);
                 }
                 mix.choices.insert(key, choice);
             }
@@ -1128,4 +1213,41 @@ fn mixed_trials_match_the_live_multiset_and_revert_on_exit() {
     }
     let _c = model.enter_tiles(c).unwrap();
     assert_eq!(model.contention(&a).unwrap().splits[&128], 70);
+}
+
+#[test]
+fn fair_splits_price_shape_tails_and_slowest_session_separately() {
+    let a = ((512, 1024, 1024), 2 << 20, true);
+    let b = ((2048, 1024, 1024), 2 << 20, true);
+    let mut model = CostModel::default();
+    let split = [(a, 128), (a, 128), (b, 0)];
+    let control = [(b, 0), (a, 0), (a, 0)];
+    let choice = |model: &CostModel| {
+        model.mixed[&vec![a, a, b]].choices[&a]
+            .splits
+            .get(&128)
+            .copied()
+    };
+    let short = [100; 20];
+    let long = [1000; 20];
+    let mut tail = short;
+    tail[0..3].fill(150);
+    // Three slow samples in 40 affect A's p95. Pooling with B hides them.
+    model.matmul_fair_trials(&split, &[80], &[&tail, &short, &long]);
+    model.matmul_fair_trials(&control, &[100], &[&long, &short, &short]);
+    assert_eq!(choice(&model), None);
+    // One outlier misses the pooled p95 but raises one session's mean.
+    let mut stalled = short;
+    stalled[0] = 1100;
+    model.matmul_fair_trials(&split, &[80], &[&stalled, &short, &long]);
+    assert_eq!(choice(&model), None);
+    // Both metrics up 10% incur one penalty. B has a different baseline.
+    model.matmul_fair_trials(&split, &[80], &[&[110; 20], &short, &long]);
+    assert_eq!(choice(&model), Some(88));
+    model.matmul_fair_trials(&split, &[1], &[&[0; 20], &short, &long]);
+    model.matmul_fair_trials(&split, &[1], &[&short, &short]);
+    model.matmul_fair_trials(&split, &[1], &[&[1], &short, &long]);
+    assert_eq!(choice(&model), Some(88));
+    model.matmul_mixed_trials(&split, &[1]);
+    assert!(model.mixed[&vec![a, a, b]].choices.is_empty());
 }

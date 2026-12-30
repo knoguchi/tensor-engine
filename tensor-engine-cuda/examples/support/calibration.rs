@@ -13,7 +13,7 @@ pub fn read(text: &str, probe: Option<usize>) -> CostModel {
             ),
             "start" => model.matmul_worker_start(number(1) as u64),
             "pack" => model.matmul_packing((number(1), number(2)), number(3) as u64),
-            "mix" => {
+            "mix" | "fair" => {
                 let mut jobs = Vec::new();
                 for i in [2, 7] {
                     jobs.extend(std::iter::repeat_n(
@@ -28,13 +28,18 @@ pub fn read(text: &str, probe: Option<usize>) -> CostModel {
                         number(1) / 2,
                     ));
                 }
-                model.matmul_mixed_trials(
-                    &jobs,
-                    &fields[12..]
-                        .iter()
-                        .map(|v| v.parse().unwrap())
-                        .collect::<Vec<_>>(),
-                );
+                let times = fields[12..]
+                    .iter()
+                    .map(|v| v.parse().unwrap())
+                    .collect::<Vec<u64>>();
+                if fields[0] == "fair" {
+                    let (batch, calls) = times.split_at(3);
+                    assert_eq!(calls.len(), 27 * jobs.len());
+                    let sessions = calls.chunks(27).collect::<Vec<_>>();
+                    model.matmul_fair_trials(&jobs, batch, &sessions);
+                } else {
+                    model.matmul_mixed_trials(&jobs, &times);
+                }
             }
             "load" => model.matmul_contention_trials(
                 (number(1), number(2), number(3)),
