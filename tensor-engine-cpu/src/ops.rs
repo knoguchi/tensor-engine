@@ -289,6 +289,24 @@ fn elementwise<T: Float>(
     })
 }
 
+/// Adds eight interleaved partial sums, which the compiler can vectorize.
+/// Rounding can differ from adding the elements in order.
+fn sum_slice<T: Float>(elements: &[T]) -> T {
+    let mut partial = [T::default(); 8];
+    let (chunks, rest) = elements.as_chunks::<8>();
+    for chunk in chunks {
+        for (sum, &x) in partial.iter_mut().zip(chunk) {
+            *sum += x;
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = partial;
+    let mut total = (a + e) + (b + f) + (c + g) + (d + h);
+    for &x in rest {
+        total += x;
+    }
+    total
+}
+
 /// Sums along `axis`, which keeps size 1.
 pub fn reduce_sum(
     input: &TensorBatch<'_>,
@@ -307,12 +325,28 @@ pub fn reduce_sum(
             let input = input.row(row);
             for (outer, sums) in out.chunks_exact_mut(inner).enumerate() {
                 let block = &input[outer * len * inner..][..len * inner];
-                for (i, sum) in sums.iter_mut().enumerate() {
-                    let mut total = T::default();
-                    for &x in block.iter().skip(i).step_by(inner) {
-                        total += x;
+                if let [sum] = sums {
+                    sum.write(sum_slice(block));
+                    continue;
+                }
+                // Short lines are faster one sum at a time.
+                if inner < 8 {
+                    for (i, sum) in sums.iter_mut().enumerate() {
+                        let mut total = T::default();
+                        for &x in block.iter().skip(i).step_by(inner) {
+                            total += x;
+                        }
+                        sum.write(total);
                     }
-                    sum.write(total);
+                    continue;
+                }
+                sums.fill(MaybeUninit::new(T::default()));
+                for line in block.chunks_exact(inner) {
+                    for (sum, &x) in sums.iter_mut().zip(line) {
+                        // SAFETY: `fill` initialized every element.
+                        let total = unsafe { sum.assume_init() };
+                        sum.write(total + x);
+                    }
                 }
             }
             Ok(())
@@ -750,5 +784,44 @@ pub fn matmul_nd(
         (DType::Float32, DType::Q8_0) => run::<f32, Q8Block>(lhs, rhs, selection, output),
         (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, selection, output),
         (_, other) => Err(unsupported(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tensor_engine_core::{BufferView, MutableBufferView, TensorDescriptor};
+
+    use super::*;
+
+    /// Small integers, so that the order of the additions does not matter.
+    #[test]
+    fn sums_of_every_loop() {
+        const ROWS: usize = 2;
+        for outer in [1, 3] {
+            for len in [0, 1, 7, 8, 9, 16, 23] {
+                for inner in [1, 2, 7, 8, 9, 17] {
+                    let size = outer * len * inner;
+                    let x: Vec<f32> = (0..ROWS * size).map(|i| (i % 101) as f32 - 40.0).collect();
+                    let mut expected = vec![0.0; ROWS * outer * inner];
+                    for (i, x) in x.iter().enumerate() {
+                        expected[i / (len * inner) * inner + i % inner] += x;
+                    }
+                    let mut y = vec![f32::NAN; expected.len()];
+                    let input = TensorBatch {
+                        descriptor: TensorDescriptor::new(DType::Float32, [outer, len, inner]),
+                        data: BufferView::from_slice(&x),
+                        rows: ROWS,
+                        is_constant: false,
+                    };
+                    let mut output = TensorBatchOutput {
+                        descriptor: TensorDescriptor::new(DType::Float32, [outer, 1, inner]),
+                        data: MutableBufferView::from_slice(&mut y),
+                        rows: ROWS,
+                    };
+                    reduce_sum(&input, 1, &mut output).unwrap();
+                    assert_eq!(y, expected, "{outer} x {len} x {inner}");
+                }
+            }
+        }
     }
 }
