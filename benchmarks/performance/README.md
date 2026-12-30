@@ -4305,3 +4305,62 @@ for i in 1 2 3; do
 done
 python3 benchmarks/performance/tiled_matmul.py "$out"
 ```
+
+## Cost-based tile selection
+
+Compare the stored #122 tiled runs with the calibrated planner on black
+(RTX 4070 Ti SUPER). The same 18 Float32 workloads use the saved #81
+MatMul and pageable transfer samples. The new run uses develop at
+`1def552` plus the planner changes. #123–125 landed between measurements.
+This historical comparison includes scheduler overhead and run-to-run
+variation. It measures the combined impact of candidate selection and
+reuse at traversal turns.
+
+In all four cases that previously uploaded inputs repeatedly, time fell
+15.81–24.72% and host-to-device bytes fell 34.26–48.08%. For 2048 rows,
+K=2048 and a 4 MiB budget, uploads fell from 88 to 54 MiB. Across the other
+14 cases transfer volumes were unchanged. The slowest relative change
+was 1.78% at 64 rows and 2 MiB. Downloads always matched the output size.
+Two cases used slightly more logical GPU memory within budget. Host
+packing buffers and driver pools are excluded from the GPU peak.
+
+Each pair shows #122 / calibrated, with unchanged counters printed once.
+Saved is the reduction in time. Each time is the median of three process
+medians, nine timed calls apiece after two warmups. The new runs omit the
+old CPU timing loop and compute a CPU reference outside timing. All 486
+timed results matched exactly. The first warmup records the bytes uploaded
+and downloaded by the runtime, including the final export for full products.
+
+| K×N | Rows | Budget MiB | Time ms | Saved | H2D MiB | D2H MiB | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 0.614 / 0.625 | -1.78% | 4.25 | 0.25 | 1.9973 |
+| 1024×1024 | 64 | 4.25 | 0.382 / 0.382 | 0.12% | 4.25 | 0.25 | 4.25 |
+| 1024×1024 | 64 | 4.5 | 0.357 / 0.358 | -0.26% | 4.25 | 0.25 | 4.5 |
+| 1024×1024 | 512 | 2 | 2.184 / 1.644 | 24.72% | 16 / 9.3398 | 2 | 1.9961 / 1.835 |
+| 1024×1024 | 512 | 6 | 0.712 / 0.706 | 0.80% | 6 | 2 | 6 |
+| 1024×1024 | 512 | 8 | 0.696 / 0.697 | -0.05% | 6 | 2 | 8 |
+| 1024×1024 | 2048 | 2 | 7.959 / 6.280 | 21.09% | 52 / 27 | 8 | 1.9961 / 1.9973 |
+| 1024×1024 | 2048 | 12 | 1.862 / 1.821 | 2.21% | 12 | 8 | 12 |
+| 1024×1024 | 2048 | 20 | 1.669 / 1.668 | 0.05% | 12 | 8 | 20 |
+| 2048×1024 | 64 | 4 | 1.117 / 1.118 | -0.13% | 8.5 | 0.25 | 3.9966 |
+| 2048×1024 | 64 | 8.375 | 0.670 / 0.680 | -1.53% | 8.5 | 0.25 | 8.375 |
+| 2048×1024 | 64 | 8.75 | 0.635 / 0.643 | -1.15% | 8.5 | 0.25 | 8.75 |
+| 2048×1024 | 512 | 4 | 3.212 / 2.704 | 15.81% | 28 / 18.4062 | 2 | 3.9951 / 3.8018 |
+| 2048×1024 | 512 | 11 | 1.150 / 1.144 | 0.52% | 12 | 2 | 11 |
+| 2048×1024 | 512 | 14 | 1.128 / 1.131 | -0.23% | 12 | 2 | 14 |
+| 2048×1024 | 2048 | 4 | 11.410 / 9.601 | 15.86% | 88 / 54 | 8 | 3.9951 / 3.9966 |
+| 2048×1024 | 2048 | 20 | 2.836 / 2.812 | 0.86% | 24 | 8 | 20 |
+| 2048×1024 | 2048 | 32 | 2.707 / 2.721 | -0.53% | 24 | 8 | 32 |
+
+Run `python3 benchmarks/performance/tile_cost.py` to check both archives.
+To collect only the calibrated runs on black, use the following commands.
+
+```bash
+out=$(mktemp -d)
+python3 benchmarks/performance/placement.py > "$out/costs.txt"
+cargo build --locked --release -p tensor-engine-cuda --example tiled_matmul
+for i in 1 2 3; do
+    target/release/examples/tiled_matmul "$out/costs.txt" > "$out/tiles$i.csv"
+done
+python3 benchmarks/performance/tile_cost.py "$out"
+```

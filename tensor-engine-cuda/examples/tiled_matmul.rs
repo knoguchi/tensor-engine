@@ -1,11 +1,33 @@
 //! Paired oversized products. Time host-output calls separately from profiling.
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), tensor_engine_core::TensorError> {
+    use std::sync::Arc;
     use std::time::Instant;
     use tensor_engine_core::{
         BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     };
     use tensor_engine_runtime::DeviceSession;
+    use tensor_engine_runtime::{CostModel, Operation};
+    // Optional #81 calibration from benchmarks/performance/placement.py.
+    let costs = std::env::args().nth(1).map(|path| {
+        let mut model = CostModel::default();
+        for line in std::fs::read_to_string(path).expect("calibration").lines() {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            let number = |i: usize| fields[i].parse::<usize>().unwrap();
+            match fields[0] {
+                "matmul" => model.operation(
+                    Operation::MatMul,
+                    (number(1), number(2), number(3)),
+                    number(4) as u64,
+                    number(5) as u64,
+                ),
+                "upload" => model.upload(number(1), number(2) as u64),
+                "download" => model.download(number(1), number(2) as u64),
+                _ => (),
+            }
+        }
+        Arc::new(model)
+    });
     let mut gpu = tensor_engine_cuda::Device::new()?;
     let graph: tensor_engine_ir::Graph =
         "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))".parse()?;
@@ -26,13 +48,28 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 data: BufferView::from_slice(&values[i]),
             });
             let mut session = DeviceSession::new(&mut gpu);
+            session.set_cost_model(costs.clone());
             let mut reference = vec![0f32; m * n];
             let mut result = reference.clone();
+            if costs.is_some() {
+                tensor_engine_runtime::execute(
+                    &resolved,
+                    &inputs,
+                    &mut [TensorBatchOutput {
+                        descriptor: resolved.output_descriptors()[0].clone(),
+                        rows: m,
+                        data: MutableBufferView::from_slice(&mut reference),
+                    }],
+                )?;
+            }
             let full = 4 * (m * k + k * n + m * n);
             for budget in [2 * k * n, 4 * k * n + 4 * (m / 2) * (k + n), full] {
                 let mut metrics = [(0, 0, 0); 2];
                 for trial in 0..11 {
                     for mode in [trial % 2, 1 - trial % 2] {
+                        if costs.is_some() && mode == 0 {
+                            continue;
+                        }
                         session.set_matmul_tiling(mode == 1);
                         session.set_profiling(trial == 0);
                         result.fill(f32::NAN);

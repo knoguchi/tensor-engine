@@ -13,8 +13,9 @@ comparison against the preceding behavior. Keep the existing graph and
 storage plan as the source of truth for aliases, consumers and exports.
 
 1. **Partition work.** #122 splits dense products along rows and columns.
-   Next, compare whole CPU, whole GPU and tiled execution including packing,
-   repeated uploads and workspace. Expose tile lifetimes to the branch
+   [Calibrated tile selection](../benchmarks/performance/README.md#cost-based-tile-selection)
+   compares execution and transfer costs in both traversal directions.
+   Next, measure host packing and expose tile lifetimes to the branch
    scheduler so eviction and overlap can be planned together. Test with
    weights larger than physical VRAM as well as smaller logical budgets.
 2. **Schedule computation and transfers.** Use the same tile dependencies
@@ -123,9 +124,9 @@ Graphs with `Float64` run on the CPU today even with a GPU, see
    transfer dependencies, then prefetch inputs with explicit completion
    events. Compare against the same placements in graph order.
 3. **Oversized tensors.** #122 covers dense Float32 products with shared
-   weights. Under the tightest budget a 16 MiB input was uploaded five
-   times. Compare retaining input tiles against repeated weight packing
-   and measure both transfer directions before choosing the loop order.
+   weights. At 2048 rows with a 2048×1024 matrix and 4 MiB budget,
+   calibrated traversal cut uploads from 88 to 54 MiB. Measure how much
+   of the remaining transfer time can overlap computation.
 4. **Multiple devices.** Define allocation ownership and scheduling across
    a device pool. For distributed attention compare partitioned and complete
    KV caches at the same precision. Test uneven and fully masked partitions,

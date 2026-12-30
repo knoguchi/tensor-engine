@@ -1058,15 +1058,34 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     && schedule.is_none()
                     && fused.is_none()
                     && selection.is_none()
-                    && !host_step(id, &reads)
+                    && !cpu
+                    && budget > 0
+                    && !reads.iter().any(host_only)
                     && let Node::MatMul { lhs, rhs } = *node
-                    && let Some(tiles) =
-                        super::tiles::Tiles::plan(device, &op, placement.remaining())
+                    // A whole-product CPU decision can only be reconsidered
+                    // when capacity ruled out the ordinary device product.
+                    && (!host_step(id, &reads) || device.workspace(&op).is_some_and(|w| {
+                        placement.room(&reads, plan.byte_len[id.index()], w).is_none()
+                    }))
+                    && let Some(tiles) = super::tiles::Tiles::plan(
+                        device,
+                        &op,
+                        placement.remaining(),
+                        self.costs.as_deref(),
+                    )
+                    && (!host_step(id, &reads)
+                        || tiles
+                            .ns
+                            .zip(self.costs.as_ref().and_then(|m| m.cpu_ns(&op)))
+                            .is_some_and(|(ns, cpu)| ns < u128::from(cpu)))
                 {
                     let x = host.operand(lhs, plan, rows)?;
                     let w = host.operand(rhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
-                    let run = |out: &mut [u8]| tiles.run(device, &op, x.data, w.data, out);
+                    let run = |out: &mut [u8]| {
+                        uploaded += tiles.run(device, &op, x.data, w.data, out)?;
+                        Ok(())
+                    };
                     if let Some(index) = plan.direct_output[id.index()] {
                         let mut run = run;
                         run(outputs[index].data.overwrite_bytes()?)?;
@@ -1075,7 +1094,6 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         host.results[id.index()] = Some(result);
                     }
                     placement.account_workspace(tiles.peak);
-                    uploaded += tiles.uploaded;
                     downloaded += bytes;
                     on_device = true;
                 } else {

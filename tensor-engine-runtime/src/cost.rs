@@ -26,6 +26,81 @@ pub struct CostModel {
     downloads: BTreeMap<usize, u64>,
 }
 
+/// Estimates for submatrices only. Whole-graph placement still requires
+/// exact samples. Interpolate within the measured transfer range and
+/// extend the largest sample at its average bandwidth.
+fn copy_ns(table: &BTreeMap<usize, u64>, bytes: usize) -> f64 {
+    let (&lo, &a) = match table.range(..=bytes).next_back() {
+        Some(point) => point,
+        None => return *table.first_key_value().unwrap().1 as f64,
+    };
+    if lo == bytes || lo == 0 {
+        return a as f64;
+    }
+    match table.range(bytes..).next() {
+        Some((&hi, &b)) => {
+            a as f64 + (b as f64 - a as f64) * (bytes - lo) as f64 / (hi - lo) as f64
+        }
+        None => a as f64 * bytes as f64 / lo as f64,
+    }
+}
+
+pub(super) struct TileCosts<'a> {
+    model: &'a CostModel,
+    launch: f64,
+    per_mac: f64,
+}
+
+impl CostModel {
+    pub(super) fn tile_costs(&self) -> Option<TileCosts<'_>> {
+        if self.uploads.is_empty() || self.downloads.is_empty() {
+            return None;
+        }
+        let mut launch = u64::MAX;
+        let mut largest = 0.;
+        let mut time = 0;
+        for (&(op, m, k, n), &(_, ns)) in &self.ops {
+            if op != Operation::MatMul || m == 0 || k == 0 || n == 0 {
+                continue;
+            }
+            launch = launch.min(ns);
+            let work = m as f64 * k as f64 * n as f64;
+            if work > largest {
+                largest = work;
+                time = ns;
+            }
+        }
+        if largest == 0. {
+            return None;
+        }
+        Some(TileCosts {
+            model: self,
+            launch: launch as f64,
+            per_mac: (time - launch) as f64 / largest,
+        })
+    }
+    pub(super) fn cpu_ns(&self, op: &DeviceOp<'_>) -> Option<u64> {
+        self.lookup(op).map(|t| t.0)
+    }
+}
+
+impl TileCosts<'_> {
+    pub fn upload(&self, bytes: usize) -> f64 {
+        copy_ns(&self.model.uploads, bytes)
+    }
+    pub fn product_and_export(&self, m: usize, k: usize, n: usize) -> f64 {
+        let compute = self
+            .model
+            .ops
+            .get(&(Operation::MatMul, m, k, n))
+            .map_or_else(
+                || self.launch + self.per_mac * m as f64 * k as f64 * n as f64,
+                |&(_, ns)| ns as f64,
+            );
+        compute + copy_ns(&self.model.downloads, 4 * m * n)
+    }
+}
+
 /// Whole-graph measurements for one exact graph and batch shape. GPU
 /// times include graph execution with resident inputs and device output.
 /// Peaks include all inputs, retained weights and live intermediates.

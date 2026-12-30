@@ -1,6 +1,6 @@
 //! Host-backed F32 matrix products. Keep K intact so tiles never need
 //! cross-device accumulation or partial sums.
-use crate::{Device, DeviceOp, Operand};
+use crate::{CostModel, Device, DeviceOp, Operand, cost::TileCosts};
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{BufferView, DType, TensorDescriptor, TensorError};
 use tensor_engine_ir::Node;
@@ -11,7 +11,8 @@ pub(super) struct Tiles {
     k: usize,
     n: usize,
     pub peak: usize,
-    pub uploaded: usize,
+    by_row: bool,
+    pub ns: Option<u128>,
 }
 
 // Rebuild the same operation with dense tile descriptors, including tails.
@@ -51,8 +52,39 @@ fn halves(size: usize) -> impl Iterator<Item = usize> {
     std::iter::successors(Some(size), |&x| (x > 1).then_some(x.div_ceil(2)))
 }
 
+// At most two distinct shapes per axis, independent of the number of tiles.
+fn parts(len: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
+    [(step, len / step), (len % step, 1)]
+        .into_iter()
+        .filter(|&(size, _)| size != 0)
+}
+
+struct StripCost {
+    once: f64,
+    repeated: f64,
+}
+
+fn strip_cost(cost: &TileCosts<'_>, len: usize, step: usize, k: usize, passes: usize) -> StripCost {
+    let price = |size| cost.upload(4 * k * size);
+    let once = parts(len, step)
+        .map(|(size, count)| price(size) * count as f64)
+        .sum::<f64>();
+    // Reverse direction after each pass. The next pass starts on the
+    // preceding pass's last tile, which is still resident.
+    let last = (len - 1) % step + 1;
+    let repeated = once * passes as f64
+        - price(last) * (passes / 2) as f64
+        - price(step) * ((passes - 1) / 2) as f64;
+    StripCost { once, repeated }
+}
+
 impl Tiles {
-    pub fn plan<D: Device>(device: &D, op: &DeviceOp<'_>, budget: usize) -> Option<Self> {
+    pub fn plan<D: Device>(
+        device: &D,
+        op: &DeviceOp<'_>,
+        budget: usize,
+        model: Option<&CostModel>,
+    ) -> Option<Self> {
         let [a, b] = op.operands else { return None };
         let ([k], [inner, n]) = (a.descriptor.shape.as_slice(), b.descriptor.shape.as_slice())
         else {
@@ -76,59 +108,120 @@ impl Tiles {
             return None;
         }
         let mut best = None;
-        // First minimize submissions, then repeated input traffic. Use the
-        // capacity bound for columns, shrinking further for backend workspace.
-        for rows in halves(m) {
-            let Some(room) = (budget / 4).checked_sub(rows * k) else {
-                continue;
-            };
-            let width = n.min(room / (k + rows));
-            if width == 0 {
-                continue;
+        let costs = model.and_then(CostModel::tile_costs);
+        let mut priced = None;
+        let mut contiguous = None;
+        let mut consider = |rows: usize, cols: usize| {
+            let mut peak = 0;
+            let mut compute = 0.;
+            for (r, rc) in parts(m, rows) {
+                for (c, cc) in parts(n, cols) {
+                    let bytes = 4 * (r * k + k * c + r * c);
+                    let Some(w) = product(op, r, k, c, |tile| device.workspace(tile)) else {
+                        return false;
+                    };
+                    if w > budget - bytes {
+                        return false;
+                    }
+                    peak = peak.max(bytes + w);
+                    if let Some(cost) = &costs {
+                        compute += cost.product_and_export(r, k, c) * (rc * cc) as f64;
+                    }
+                }
             }
-            for cols in halves(width) {
-                let mut peak = 0;
-                let fits = [rows, m % rows].into_iter().filter(|&r| r > 0).all(|r| {
-                    [cols, n % cols].into_iter().filter(|&c| c > 0).all(|c| {
-                        let bytes = 4 * (r * k + k * c + r * c);
-                        product(op, r, k, c, |tile| device.workspace(tile)).is_some_and(|w| {
-                            if w > budget - bytes {
-                                return false;
-                            }
-                            peak = peak.max(bytes + w);
-                            true
-                        })
-                    })
-                });
-                if !fits {
-                    continue;
+            let height = m.div_ceil(rows);
+            let panels = n.div_ceil(cols);
+            let calls = height * panels;
+            let base = Self {
+                rows,
+                cols,
+                k,
+                n,
+                peak,
+                by_row: false,
+                ns: None,
+            };
+            if let Some(cost) = &costs {
+                let x = strip_cost(cost, m, rows, k, panels);
+                let w = strip_cost(cost, n, cols, k, height);
+                for (by_row, transfer) in
+                    [(false, x.repeated + w.once), (true, x.once + w.repeated)]
+                {
+                    let ns = (compute + transfer).round() as u128;
+                    let score = (ns, calls, panels, by_row);
+                    let winner = if panels == 1 {
+                        &mut contiguous
+                    } else {
+                        &mut priced
+                    };
+                    if winner.as_ref().is_none_or(|(old, _)| score < *old) {
+                        *winner = Some((
+                            score,
+                            Self {
+                                by_row,
+                                ns: Some(ns),
+                                ..base
+                            },
+                        ));
+                    }
                 }
-                let panels = n.div_ceil(cols);
+            } else {
+                // Preserve the uncalibrated #122 shape selection.
                 let repeats = if rows == m { 1 } else { panels };
-                let Some(uploaded) = (4 * m * k)
-                    .checked_mul(repeats)
-                    .and_then(|x| x.checked_add(4 * k * n))
-                else {
-                    continue;
-                };
-                let score = (m.div_ceil(rows) * panels, uploaded, panels);
+                let score = (calls, (4 * m * k) as u128 * repeats as u128, panels);
                 if best.as_ref().is_none_or(|(old, _)| score < *old) {
-                    best = Some((
-                        score,
-                        Self {
-                            rows,
-                            cols,
-                            k,
-                            n,
-                            peak,
-                            uploaded,
-                        },
-                    ));
+                    best = Some((score, base));
                 }
+            }
+            true
+        };
+        // Explore both capacity frontiers. Balance ragged strips so a tiny
+        // last tile does not force another pass over the other matrix.
+        for transpose in [false, true] {
+            if transpose && costs.is_none() {
                 break;
             }
+            let (outer, inner) = if transpose { (n, m) } else { (m, n) };
+            for size in halves(outer) {
+                let Some(room) = (budget / 4).checked_sub(size * k) else {
+                    continue;
+                };
+                let width = inner.min(room / (k + size));
+                if width == 0 {
+                    continue;
+                }
+                for span in halves(width) {
+                    let (r, c) = if transpose {
+                        (span, size)
+                    } else {
+                        (size, span)
+                    };
+                    let fits = consider(r, c);
+                    if costs.is_some() {
+                        let balanced = (m.div_ceil(m.div_ceil(r)), n.div_ceil(n.div_ceil(c)));
+                        if balanced != (r, c) {
+                            consider(balanced.0, balanced.1);
+                        }
+                    }
+                    if fits {
+                        break;
+                    }
+                }
+            }
         }
-        best.map(|(_, plan)| plan)
+        // A full-width strip uploads each operand once, needs no packing
+        // or scatter, and can write directly into the caller's output.
+        // Do not trade that away for an estimated copy-size advantage
+        // unless the split actually reduces the number of submissions.
+        match (contiguous, priced) {
+            (Some((a, whole)), Some((b, split))) => Some(if a.1 <= b.1 || a.0 <= b.0 {
+                whole
+            } else {
+                split
+            }),
+            (Some((_, plan)), _) | (_, Some((_, plan))) => Some(plan),
+            _ => best.map(|(_, plan)| plan),
+        }
     }
 
     pub fn run<D: Device>(
@@ -138,7 +231,7 @@ impl Tiles {
         x: BufferView<'_>,
         w: BufferView<'_>,
         out: &mut [u8],
-    ) -> Result<(), TensorError> {
+    ) -> Result<usize, TensorError> {
         let (m, k, n) = (op.rows, self.k, self.n);
         let x = x.as_slice::<f32>()?;
         let w = w.as_slice::<f32>()?;
@@ -158,34 +251,49 @@ impl Tiles {
                 .map_err(failure)?;
         }
         let _staging = hold(Space::Host, packed.capacity() * 4 + tile.capacity());
-        let shared_x = if self.rows == m {
-            Some(device.upload(BufferView::from_slice(x))?)
+        let (height, width) = (m.div_ceil(self.rows), n.div_ceil(self.cols));
+        let (outer, inner) = if self.by_row {
+            (height, width)
         } else {
-            None
+            (width, height)
         };
-        for col in (0..n).step_by(self.cols) {
-            let c = self.cols.min(n - col);
-            let panel = if c == n {
-                w
-            } else {
-                packed.resize(k * c, 0f32);
-                tile.resize(self.rows * c * 4, 0u8);
-                for (dst, src) in packed.chunks_exact_mut(c).zip(w.chunks_exact(n)) {
-                    dst.copy_from_slice(&src[col..col + c]);
+        let mut input = None;
+        let mut weight = None;
+        let mut uploaded = 0;
+        let mut previous = None;
+        for i in 0..outer {
+            for j in 0..inner {
+                let index = if i % 2 == 0 { j } else { inner - 1 - j };
+                let (ri, ci) = if self.by_row { (i, index) } else { (index, i) };
+                let (row, col) = (ri * self.rows, ci * self.cols);
+                let (r, c) = (self.rows.min(m - row), self.cols.min(n - col));
+                // Drop the replaced allocation before uploading its successor.
+                // A turn replaces only the outer operand.
+                if previous.is_none_or(|(last, _)| last != row) {
+                    drop(input.take());
+                    input =
+                        Some(device.upload(BufferView::from_slice(&x[row * k..(row + r) * k]))?);
+                    uploaded += 4 * r * k;
                 }
-                &packed
-            };
-            let weight = device.upload(BufferView::from_slice(panel))?;
-            for row in (0..m).step_by(self.rows) {
-                let r = self.rows.min(m - row);
-                let part;
-                let input = if let Some(all) = &shared_x {
-                    all
-                } else {
-                    part = device.upload(BufferView::from_slice(&x[row * k..(row + r) * k]))?;
-                    &part
-                };
-                let y = product(op, r, k, c, |tile| device.compute(tile, &[input, &weight]))?;
+                if previous.is_none_or(|(_, last)| last != col) {
+                    drop(weight.take());
+                    let panel = if c == n {
+                        w
+                    } else {
+                        packed.resize(k * c, 0f32);
+                        tile.resize(self.rows * c * 4, 0u8);
+                        for (dst, src) in packed.chunks_exact_mut(c).zip(w.chunks_exact(n)) {
+                            dst.copy_from_slice(&src[col..col + c]);
+                        }
+                        &packed
+                    };
+                    weight = Some(device.upload(BufferView::from_slice(panel))?);
+                    uploaded += 4 * k * c;
+                }
+                previous = Some((row, col));
+                let y = product(op, r, k, c, |tile| {
+                    device.compute(tile, &[input.as_ref().unwrap(), weight.as_ref().unwrap()])
+                })?;
                 let dst = &mut out[row * n * 4..(row + r) * n * 4];
                 if c == n {
                     device.download(&y, dst)?;
@@ -197,6 +305,6 @@ impl Tiles {
                 }
             }
         }
-        Ok(())
+        Ok(uploaded)
     }
 }
