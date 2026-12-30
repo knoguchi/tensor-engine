@@ -276,6 +276,16 @@ The pool drops weights in that order until it frees enough memory. The
 surviving slots keep their model's position and undergo normal key and
 descriptor checks on reuse. This greedy rule can free more than required.
 
+Choose `EvictionPolicy::WeightFrequency` for repeated bursts. Each retained
+weight records one bit per successful `with_session` call over the last
+four calls to the pool. A first upload counts once. Multiple executions in
+the same callback cannot add extra hits. Only matching slots, content keys
+and descriptors carry history forward. Discarding a weight clears its
+history. Trimming visits the least frequent weights across all idle models
+first, then the least recent model, then the byte rule above within that
+group. This policy ignores the calibration table. A previously hot weight
+can displace a newer one until old accesses leave the window.
+
 Use `pool.bytes()` for retained logical device bytes between calls and
 `pool.evictions()` for the number of models fully evicted for capacity. Caller-owned resident
 outputs, backend caches and allocation overhead remain outside the pool.

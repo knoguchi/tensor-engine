@@ -1,4 +1,4 @@
-"""Validate and compare --weights with an optional --weight-bytes recording, one row per paired case."""
+"""Compare pricing sweeps or frequency eviction against saved byte pricing."""
 import csv
 import gzip
 import sys
@@ -8,34 +8,62 @@ from statistics import median
 
 MIB = 2**20
 groups = defaultdict(list)
-if len(sys.argv) not in (2, 3):
-    sys.exit("usage: weights.py weights.csv[.gz] [weight-bytes.csv[.gz]]")
-compare = len(sys.argv) == 3
-for index, path in enumerate(sys.argv[1:]):
+frequency = sys.argv[1:2] == ["--frequency"]
+paths = sys.argv[2:] if frequency else sys.argv[1:]
+if len(paths) not in ((2,) if frequency else (1, 2)):
+    sys.exit("usage: weights.py weights.csv[.gz] [weight-bytes.csv[.gz]]"
+             " or weights.py --frequency weight-bytes.csv.gz weight-frequency.csv.gz")
+compare = not frequency and len(paths) == 2
+original = {"cycle": "012012012012", "hot": "220212202122"}
+traces = dict(original)
+if frequency:
+    traces.update(burst="001200120012", shift="001200112011")
+for index, path in enumerate(paths):
     policies = ("WeightBytes",) if index else ("Lru", "WeightCost")
     with (gzip.open if path.endswith(".gz") else open)(path, "rt") as src:
         for row in csv.DictReader(src):
-            assert row["policy"] in policies
+            if frequency:
+                saved = row["trace"] in original and row["policy"] == "WeightBytes"
+                assert saved == (index == 0)
+            else:
+                assert row["policy"] in policies
             key = int(row["width"]), row["trace"], int(row["capacity_mib"]), row["policy"]
             groups[key].append(row)
 
 
 # #81 host-to-device medians in ns, keyed by weight size in MiB.
 UPLOAD = {1: 84829, 2: 147285, 4: 268782, 8: 549084}
-traces = {"cycle": "012012012012", "hot": "220212202122"}
+
 
 
 def replay(width, trace, capacity, policy):
     """Reconstruct weight uploads from the fixed graph, independent of wall time."""
     idle = OrderedDict()
     copies = []
-    for model in map(int, traces[trace]):
+    history = {}
+    for step, model in enumerate(map(int, traces[trace])):
         square = 4 * width * width // MIB
         other = 4 * width * (512 << model) // MIB
         slots = dict(enumerate((square, other, other)))
         cached = idle.pop(model, {})
         copies.extend(size for slot, size in slots.items() if slot not in cached)
         need = sum(slots.values()) + sum(sum(v.values()) for v in idle.values()) - capacity
+        if policy == "WeightFrequency" and need > 0:
+            # Independently replay the last four retained calls per slot.
+            for count in range(5):
+                for victim, old in list(idle.items()):
+                    candidates = [s for s in old if sum(t >= step - 4 for t in history[victim, s]) == count]
+                    for slot in sorted(candidates, key=lambda s: (max(0, old[s]-need), -old[s], s)):
+                        need -= old.pop(slot)
+                        if need <= 0:
+                            break
+                    if not old:
+                        del idle[victim]
+                    if need <= 0:
+                        break
+                if need <= 0:
+                    break
+            assert need <= 0
         while need > 0:
             victim, old = idle.popitem(last=False)
             if policy == "Lru" or sum(old.values()) <= need:
@@ -54,6 +82,8 @@ def replay(width, trace, capacity, policy):
             if old:
                 idle[victim] = old
                 idle.move_to_end(victim, last=False)
+        for slot in slots:
+            history[model, slot] = (history[model, slot] if slot in cached else []) + [step]
         idle[model] = slots
     return copies
 
@@ -88,12 +118,14 @@ if compare:
     print("| Width | Trace | MiB | Time ms | Granularity | Pricing | H2D MiB | Uploads | Peak MiB | Est. weight ms |")
     print("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 else:
-    print("| Width | Sequence | Weight MiB | Time ms | Time saved | H2D MiB | Peak MiB |")
+    label = "Observed time change (positive is faster)" if frequency else "Time saved"
+    print(f"| Width | Sequence | Weight MiB | Time ms | {label} | H2D MiB | Peak MiB |")
     print("| ---: | --- | ---: | ---: | ---: | ---: | ---: |")
 for width, sizes in [(512, (9, 10, 12, 14, 16, 17)), (1024, (20, 24, 28, 32, 36, 40))]:
-    for trace in ("cycle", "hot"):
+    for trace in traces:
         for capacity in sizes:
-            a, b = [summarize(width, trace, capacity, p) for p in ("Lru", "WeightCost")]
+            pair = ("WeightBytes", "WeightFrequency") if frequency else ("Lru", "WeightCost")
+            a, b = [summarize(width, trace, capacity, p) for p in pair]
             if compare:
                 x = summarize(width, trace, capacity, "WeightBytes")
                 print(f"| {width} | {trace} | {capacity} | {a[0]:.3f} / {x[0]:.3f} / {b[0]:.3f} "
