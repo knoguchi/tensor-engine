@@ -3356,3 +3356,138 @@ to extract the profiles and compare the sweeps.
 | join | 512×512 / 512 | 64 | 81.040 / 79.413 / 79.229 | 2.23% / 0.23% | 8 | 131072 / 131072 | 2496512 |
 | join | 512×512 / 512 | 512 | 303.294 / 306.687 / 307.528 | -1.40% / -0.27% | 8 | 1048576 / 1048576 | 5249024 |
 | join | 512×512 / 512 | 4096 | 1597.901 / 1646.705 / 1689.221 | -5.71% / -2.58% | 8 | 8388608 / 8388608 | 27269120 |
+
+## Medium CUDA graph downloads
+
+The 512-row 128×512 fork on black took 193.185 µs, saving 13.53% against
+#114 and 20.27% against #115. Its four kernels, 262,144 bytes uploaded,
+1,179,648 bytes downloaded and 1,739,520 logical device bytes stayed
+constant. CUDA now reuses a pinned host buffer for each 64 KiB through
+1 MiB download. It waits for DMA and copies the prefix into the caller's
+buffer. This adds one host copy and up to 1 MiB of pinned host storage
+per Device. Failed pinning falls back to the ordinary read. Cold
+allocation is outside the timed warm calls.
+
+### Where the 8.45% difference arose
+
+The saved sweep medians in µs were 219.602, 239.617 and 223.420 for
+#114 and 242.295, 223.116 and 243.773 for #115. Both sets contain
+faster and slower runs. All transfers in this case exceed the 16 KiB
+limit changed in #115. To locate the variation, we traced three full
+sweeps of **one #115 binary** on black (RTX 4070 Ti SUPER, CPU core 2).
+Nsight Systems recorded these medians for the 21 measured calls per
+sweep. The API return delay starts at completion of the first GPU
+download and ends when the host copy API returns. It overlaps the gap
+between the first download ending and the second starting.
+
+| Sweep | Traced wall µs | Kernel sum µs | First D2H µs | API return delay µs | Gap µs | Second D2H µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 245.287 | 22.880 | 63.454 | 80.158 | 84.254 | 6.687 |
+| 2 | 254.221 | 22.848 | 63.774 | 91.795 | 95.870 | 6.240 |
+| 3 | 234.742 | 22.880 | 60.479 | 75.670 | 79.710 | 6.336 |
+
+The slowest and fastest sweeps differ by 19.479 µs. The host delay
+after the 1 MiB transfer differs by 16.125 µs and the transfer itself
+by 3.295 µs. Independently aggregated medians are approximate components.
+This reproduces the magnitude and localizes the variation to the first
+pageable read. The historical timings lack driver traces, so they cannot
+establish the exact cause of each run or a causal regression from #115.
+
+In separate 1,000-call probes, untraced latency fell from 222.067 to
+192.432 µs. With tracing, the first DMA fell from 63.040 to 55.647 µs
+and the gap to the next DMA from 80.640 to 62.623 µs. The latter includes
+the new CPU copy. Pinned submission can return before DMA completes.
+The signed return delta in the [profiles](history/fork-graph/profiles.csv.gz)
+can therefore be negative. Only elapsed_ns comes from independent
+untraced probes. It is empty for the three traced full sweeps.
+
+### Scope and reproduction
+
+The [first](history/fork-graph/regions.csv.gz),
+[second](history/fork-graph/regions2.csv.gz) and
+[third](history/fork-graph/regions3.csv.gz) sweeps follow the
+[#113 protocol](#automatic-fusion-discovery-and-plan-reuse).
+Each version uses the median of three 21-call medians. Replaying
+the #114 and #115 archives verifies the same choices, kernel order,
+transfer bytes and logical device peak in every case. The
+[warm trace](history/fork-graph/kernels.csv) totals 272 launches,
+50,292,664 bytes H2D and 61,077,688 bytes D2H for one call per shape.
+The largest logical device peak was 27,269,120 bytes.
+
+Of 20 cases with at least one eligible output, 16 improved against
+#115. Median savings were 3.76% and the worst slowdown was 1.75%.
+Across all 50 cases, 42 improved over #114 (median 1.63%) and 36 over
+#115 (median 0.60%). The largest slowdown against #115 was 9.03% for
+the 64-row 512×128 join with a 32 KiB output outside the changed range.
+That case was 0.72% slower than #114.
+
+Run `python3 -B benchmarks/performance/fork_graph.py` for offline replay.
+For new data use the #113 commands above for the new binary, then the
+[isolated probe commands](#replay-and-comparison) with BEFORE built
+from #115 plus the example flag in this change. Replace `--probe-join`
+with `--probe-fork-512`. Drop 24 of 1,024 isolated calls. For the three
+diagnostic sweeps and extraction run the following with the same output
+directory.
+
+```bash
+for i in 1 2 3; do
+    nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/full$i" \
+        taskset -c 2 "$BEFORE" --auto-regions "$out/pairs.csv" > "$out/full$i.log" 2>&1
+done
+python3 -B benchmarks/performance/fork_graph.py "$out"
+```
+
+Positive savings indicate less time. Resource columns apply to all three versions.
+
+| Graph | K×N / M | Rows | µs #114 / #115 / #116 | Saved vs #114 / #115 | Launches | H2D / D2H bytes | Peak bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fork | 64×64 / 64 | 1 | 21.367 / 21.468 / 21.339 | 0.13% / 0.60% | 3 | 256 / 512 | 34304 |
+| fork | 64×64 / 64 | 8 | 22.164 / 22.248 / 22.065 | 0.45% / 0.82% | 3 | 2048 / 4096 | 39680 |
+| fork | 64×64 / 64 | 64 | 42.049 / 40.081 / 40.291 | 4.18% / -0.52% | 4 | 16384 / 32768 | 82688 |
+| fork | 64×64 / 64 | 512 | 78.341 / 78.729 / 78.207 | 0.17% / 0.66% | 3 | 131072 / 262144 | 426752 |
+| fork | 64×64 / 64 | 4096 | 394.414 / 406.726 / 343.133 | 13.00% / 15.64% | 3 | 1048576 / 2097152 | 3179264 |
+| fork | 128×512 / 64 | 1 | 22.468 / 22.653 / 22.239 | 1.02% / 1.83% | 3 | 512 / 2304 | 300544 |
+| fork | 128×512 / 64 | 8 | 30.283 / 26.043 / 26.462 | 12.62% / -1.61% | 3 | 4096 / 18432 | 320256 |
+| fork | 128×512 / 64 | 64 | 55.735 / 58.782 / 57.750 | -3.62% / 1.76% | 5 | 32768 / 147456 | 592640 |
+| fork | 128×512 / 64 | 512 | 223.420 / 242.295 / 193.185 | 13.53% / 20.27% | 4 | 262144 / 1179648 | 1739520 |
+| fork | 128×512 / 64 | 4096 | 1135.789 / 1153.390 / 1120.298 | 1.36% / 2.87% | 5 | 2097152 / 9437184 | 19172096 |
+| fork | 512×128 / 64 | 1 | 23.892 / 23.800 / 23.742 | 0.63% / 0.24% | 3 | 2048 / 768 | 400128 |
+| fork | 512×128 / 64 | 8 | 29.035 / 25.705 / 25.597 | 11.84% / 0.42% | 3 | 16384 / 6144 | 428800 |
+| fork | 512×128 / 64 | 64 | 63.364 / 63.576 / 62.880 | 0.76% / 1.09% | 5 | 131072 / 49152 | 658176 |
+| fork | 512×128 / 64 | 512 | 189.791 / 192.964 / 175.878 | 7.33% / 8.85% | 5 | 1048576 / 393216 | 2493184 |
+| fork | 512×128 / 64 | 4096 | 978.517 / 985.170 / 959.943 | 1.90% / 2.56% | 5 | 8388608 / 3145728 | 17173248 |
+| fork | 127×255 / 64 | 1 | 22.916 / 22.913 / 22.861 | 0.24% / 0.23% | 3 | 508 / 1276 | 165620 |
+| fork | 127×255 / 64 | 8 | 28.339 / 24.690 / 24.774 | 12.58% / -0.34% | 3 | 4064 / 10208 | 178108 |
+| fork | 127×255 / 64 | 64 | 53.742 / 53.917 / 54.232 | -0.91% / -0.58% | 5 | 32512 / 81664 | 326908 |
+| fork | 127×255 / 64 | 512 | 152.232 / 142.232 / 121.919 | 19.91% / 14.28% | 5 | 260096 / 653312 | 1468412 |
+| fork | 127×255 / 64 | 4096 | 761.018 / 764.452 / 742.502 | 2.43% / 2.87% | 5 | 2080768 / 5226496 | 10600444 |
+| fork | 512×512 / 64 | 1 | 23.974 / 24.094 / 23.867 | 0.45% / 0.94% | 3 | 2048 / 2304 | 1188352 |
+| fork | 512×512 / 64 | 8 | 33.606 / 29.430 / 29.363 | 12.63% / 0.23% | 3 | 16384 / 18432 | 1218816 |
+| fork | 512×512 / 64 | 64 | 79.271 / 79.222 / 80.604 | -1.68% / -1.74% | 5 | 131072 / 147456 | 1577216 |
+| fork | 512×512 / 64 | 512 | 306.478 / 306.770 / 289.067 | 5.68% / 5.77% | 5 | 1048576 / 1179648 | 4329728 |
+| fork | 512×512 / 64 | 4096 | 1675.684 / 1688.132 / 1671.257 | 0.26% / 1.00% | 5 | 8388608 / 9437184 | 26349824 |
+| join | 64×64 / 64 | 1 | 23.608 / 23.599 / 23.491 | 0.50% / 0.46% | 6 | 256 / 256 | 34304 |
+| join | 64×64 / 64 | 8 | 24.152 / 24.109 / 24.064 | 0.36% / 0.19% | 6 | 2048 / 2048 | 39680 |
+| join | 64×64 / 64 | 64 | 48.326 / 40.142 / 39.473 | 18.32% / 1.67% | 7 | 16384 / 16384 | 82688 |
+| join | 64×64 / 64 | 512 | 66.307 / 63.845 / 64.961 | 2.03% / -1.75% | 6 | 131072 / 131072 | 426752 |
+| join | 64×64 / 64 | 4096 | 271.739 / 269.871 / 250.857 | 7.68% / 7.05% | 6 | 1048576 / 1048576 | 3179264 |
+| join | 128×512 / 512 | 1 | 27.944 / 27.884 / 27.707 | 0.85% / 0.63% | 6 | 512 / 2048 | 535040 |
+| join | 128×512 / 512 | 8 | 32.360 / 31.947 / 32.446 | -0.27% / -1.56% | 6 | 4096 / 16384 | 578048 |
+| join | 128×512 / 512 | 64 | 67.631 / 65.952 / 66.147 | 2.19% / -0.30% | 8 | 32768 / 131072 | 922112 |
+| join | 128×512 / 512 | 512 | 229.098 / 230.839 / 208.720 | 8.89% / 9.58% | 8 | 262144 / 1048576 | 3674624 |
+| join | 128×512 / 512 | 4096 | 971.257 / 971.250 / 978.827 | -0.78% / -0.78% | 7 | 2097152 / 8388608 | 25694720 |
+| join | 512×128 / 128 | 1 | 26.513 / 26.474 / 26.452 | 0.23% / 0.08% | 6 | 2048 / 512 | 531456 |
+| join | 512×128 / 128 | 8 | 31.794 / 28.181 / 28.183 | 11.36% / -0.01% | 6 | 16384 / 4096 | 560128 |
+| join | 512×128 / 128 | 64 | 70.001 / 64.661 / 70.502 | -0.72% / -9.03% | 8 | 131072 / 32768 | 789504 |
+| join | 512×128 / 128 | 512 | 172.442 / 178.784 / 166.696 | 3.33% / 6.76% | 8 | 1048576 / 262144 | 2624512 |
+| join | 512×128 / 128 | 4096 | 847.701 / 846.689 / 858.337 | -1.25% / -1.38% | 8 | 8388608 / 2097152 | 17304576 |
+| join | 127×255 / 255 | 1 | 26.966 / 26.850 / 26.845 | 0.45% / 0.02% | 6 | 508 / 1020 | 264688 |
+| join | 127×255 / 255 | 8 | 30.691 / 28.815 / 28.975 | 5.59% / -0.56% | 6 | 4064 / 8160 | 286108 |
+| join | 127×255 / 255 | 64 | 53.217 / 51.384 / 51.173 | 3.84% / 0.41% | 8 | 32512 / 65280 | 457468 |
+| join | 127×255 / 255 | 512 | 160.528 / 152.756 / 120.087 | 25.19% / 21.39% | 8 | 260096 / 522240 | 1828348 |
+| join | 127×255 / 255 | 4096 | 633.490 / 628.975 / 611.420 | 3.48% / 2.79% | 7 | 2080768 / 4177920 | 12795388 |
+| join | 512×512 / 512 | 1 | 29.418 / 29.391 / 29.213 | 0.70% / 0.61% | 6 | 2048 / 2048 | 2109440 |
+| join | 512×512 / 512 | 8 | 43.894 / 36.889 / 36.705 | 16.38% / 0.50% | 6 | 16384 / 16384 | 2152448 |
+| join | 512×512 / 512 | 64 | 79.413 / 79.229 / 80.054 | -0.81% / -1.04% | 8 | 131072 / 131072 | 2496512 |
+| join | 512×512 / 512 | 512 | 306.687 / 307.528 / 293.228 | 4.39% / 4.65% | 8 | 1048576 / 1048576 | 5249024 |
+| join | 512×512 / 512 | 4096 | 1646.705 / 1689.221 / 1640.356 | 0.39% / 2.89% | 8 | 8388608 / 8388608 | 27269120 |

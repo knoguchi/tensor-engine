@@ -436,6 +436,14 @@ Larger inputs and failed pin allocations use blocking uploads. The
 host buffer is outside the GPU budget. CUDA drains producers before
 a download of at most 16 KiB and waits for the read before returning.
 
+CUDA device downloads of 64 KiB through 1 MiB reuse a separate 1 MiB
+pinned host buffer. The first eligible read allocates it. Each read
+waits for the device copy and then copies the initialized prefix to
+the caller. If pinning fails, the device uses ordinary downloads for
+its remaining lifetime. Together with upload staging this reserves
+at most 1,040 KiB of host payload per Device outside the GPU budget.
+Direct calls to `GraphBuffer::read` bypass device staging.
+
 With profiling disabled and a positive budget, the session calls
 `Device::finish` on success and error. A deferred failure invalidates
 the outputs and clears cached weights. A zero budget skips the queue.
