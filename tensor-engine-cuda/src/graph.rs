@@ -29,6 +29,35 @@ pub(super) enum Upload {
     },
 }
 
+const MAX_READBACK: usize = 1 << 20;
+
+#[derive(Default)]
+pub(super) struct Readback(Option<Option<PinnedHostSlice<u8>>>);
+
+impl Readback {
+    fn read(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
+        if !(65536..=MAX_READBACK).contains(&data.len()) {
+            return buffer.read(data);
+        }
+        let host = self.0.get_or_insert_with(|| {
+            let ctx = buffer.words.stream().context();
+            // SAFETY: initialize the whole buffer before reading any prefix.
+            let mut host = unsafe { ctx.alloc_pinned_with_flags(MAX_READBACK, 0) }.ok()?;
+            host.as_mut_slice().ok()?.fill(0);
+            Some(host)
+        });
+        let Some(host) = host else {
+            return buffer.read(data);
+        };
+        let staged = &mut host
+            .as_mut_slice()
+            .map_err(|e| driver_error("stage graph output", &e))?[..data.len()];
+        buffer.read(staged)?;
+        data.copy_from_slice(staged);
+        Ok(())
+    }
+}
+
 impl Upload {
     fn completed(&mut self) {
         if let Self::Pinned { pending, .. } = self {
@@ -495,7 +524,7 @@ impl tensor_engine_runtime::Device for Device {
         if data.len() <= SHORT_COPY {
             self.finish_graph_step()?;
         }
-        buffer.read(data)?;
+        self.graph_readback.read(buffer, data)?;
         self.graph_upload.completed();
         self.check_graph_status()
     }
