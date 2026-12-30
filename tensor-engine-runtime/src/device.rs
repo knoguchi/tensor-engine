@@ -898,59 +898,45 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 || decisions.as_ref().is_some_and(|d| !d[id.index()])
                 || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
         };
-        let order = if self.branch_overlap
+        let schedule = if self.branch_overlap
             && !cpu
             && budget > 0
             && self.profile.is_none()
             && resident.is_none()
             && placement.fits_all(0)
         {
-            let mut on_device = vec![false; plan.storage.len()];
-            let mut max_workspace = 0;
-            let mut mixed = [false; 2];
-            for (id, node) in ir.nodes() {
-                if !ir.is_required(id) || plan.skip[id.index()] {
-                    continue;
+            placement.branch_order(plan, |id, node| {
+                if host_step(id, &plan.reads(id, node)) {
+                    return Ok(None);
                 }
-                let workspace = if host_step(id, &plan.reads(id, node)) {
-                    None
-                } else if plan.fused.get(id.index()).is_some_and(Option::is_some) {
-                    Some(0)
+                if plan.fused.get(id.index()).is_some_and(Option::is_some) {
+                    return Ok(Some(0));
+                }
+                let (selection, converted) = selection_of(plan, node).unzip();
+                let values = selection
+                    .into_iter()
+                    .flatten()
+                    .chain(node.operands().filter(|_| selection.is_none()));
+                let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+                let op = operation(graph, id, &operands, rows)?;
+                Ok(if selection.is_some() {
+                    self.device.selected_workspace(&op)
                 } else {
-                    let (selection, converted) = selection_of(plan, node).unzip();
-                    let values = selection
-                        .into_iter()
-                        .flatten()
-                        .chain(node.operands().filter(|_| selection.is_none()));
-                    let operands = operands_of(graph, plan, inputs, values, converted.flatten());
-                    let op = operation(graph, id, &operands, rows)?;
-                    if selection.is_some() {
-                        self.device.selected_workspace(&op)
-                    } else {
-                        self.device.workspace(&op)
-                    }
-                };
-                max_workspace = max_workspace.max(workspace.unwrap_or(0));
-                on_device[id.index()] = workspace.is_some();
-                mixed[usize::from(workspace.is_some())] = true;
-            }
-            if mixed == [true, true] && placement.fits_all(max_workspace) {
-                placement.branch_order(plan, &on_device)
-            } else {
-                None
-            }
+                    self.device.workspace(&op)
+                })
+            })?
         } else {
             None
         };
         let device = &mut *self.device;
-        let steps = ir
-            .nodes()
-            .enumerate()
-            .map_while(|(position, original)| match &order {
-                Some(ids) => ids.get(position).map(|&id| (id, ir.node(id))),
-                None => Some(original),
-            });
-        for (position, (id, node)) in steps.enumerate() {
+        let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
+        for (position, original) in ir.nodes().enumerate() {
+            let (id, node) = if let Some(ids) = &mut scheduled {
+                let Some(&id) = ids.next() else { break };
+                (id, ir.node(id))
+            } else {
+                original
+            };
             if !ir.is_required(id) || plan.skip[id.index()] {
                 continue;
             }
@@ -975,7 +961,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             };
             let operands = operands_of(graph, plan, inputs, bindings(), converted.flatten());
             let op = operation(graph, id, &operands, rows)?;
-            let victims = if host_step(id, &reads) {
+            let victims = if let Some(schedule) = &schedule {
+                schedule.workspace[id.index()]
+            } else if host_step(id, &reads) {
                 None
             } else if fused.is_some() {
                 Some(0)
