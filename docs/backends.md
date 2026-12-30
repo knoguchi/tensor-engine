@@ -75,6 +75,12 @@ disable only product fusion or `EpilogueMode::Fused` to request it for
 all supported shapes. Budget and host restrictions still apply. See the
 [CUDA measurements](../benchmarks/performance/README.md#cuda-matmul-epilogues).
 
+With [whole-graph calibration](../tensor-engine-runtime/docs/memory-management.md#cost-based-fusion),
+the measured preference takes precedence over the epilogue mode. For a
+projection output, the separate plan keeps bias and activation in a single
+expression after MatMul. For an expression graph the separate plan disables
+expression fusion. See the [comparison](../benchmarks/performance/README.md#cost-based-fusion).
+
 ### Selected matrix products on CUDA
 
 For a rank-three shared Float32 bank, CUDA can multiply a vector by each

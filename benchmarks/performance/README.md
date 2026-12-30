@@ -2384,3 +2384,145 @@ For the 17 GiB case, the median sum across 272 tiles was 1,318 ms on CPU,
 1,330 ms on CUDA, 1,382 ms with one CPU row and 2,047 ms with two CPU
 rows. Each CUDA placement still had to upload 17 GiB of weights. With
 only three input rows the GPU had little work per transferred byte.
+
+## Cost-based fusion
+
+On black the largest savings came from avoiding CUDA altogether for small
+batches. All 42 CPU choices beat the historical CUDA policy. Of the 38
+remaining cases, ten changed the GPU kernel count. Six of those ten ran
+faster. The other 28 kept the same GPU policy, so differences there include
+host overhead and variation between runs.
+
+| Saved policy | Faster | Median time saved across cases | CPU / separate / fused | Total launches | Largest logical peak in bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| #94 expressions enabled | 29/30 | 62.39% | 22 / 2 / 6 | 30 → 12 | 33,558,528 → 33,558,528 |
+| #106 automatic epilogue | 38/50 | 3.38% | 20 / 16 / 14 | 74 → 46 | 17,827,840 → 17,827,840 |
+
+The 512-row map on 3×17 illustrates the placement decision. Resident
+fused execution took 7.459 µs, but the input upload and output download
+added 35.852 µs. CPU calibration took 31.593 µs. The measured session
+therefore ran on CPU and took 32.401 µs against 36.171 µs in #94.
+
+The largest slowdown was 8.54% for 512 rows of 128×512 sigmoid. Fusion
+saved one launch and 786,432 bytes. Its estimated resident advantage of
+9.542 µs was small relative to 213.690 µs of estimated transfers.
+These historical comparisons do not isolate causes of timing differences.
+The two unfused sums increased peak bytes and launches. A tighter budget
+can exclude that alternative.
+
+### Measurement and reproduction
+
+Use the same graphs, data and 128 MiB budget as the two historical sweeps.
+The [calibration](history/fusion-cost/calibration.csv) uses two warmups
+and medians of 11 calls for CPU, resident CUDA variants and blocking
+copies. Upload times follow input order. For duplicate sizes the varying
+input supplies the price. The separate projection keeps the #94 expression
+kernel after MatMul. A separate expression uses ordinary operators.
+
+Prime the shared weights once with the default CUDA policy to match the
+historical warm cache. Exclude that call and three warmups. Each of the
+[21 timed calls](history/fusion-cost/cost.csv.gz) per case includes
+selection, planning, transfers and synchronization. Check every result
+against CPU with tolerance 1e-5 times max(1, absolute reference).
+A separate Nsight Systems run records [kernel names](history/fusion-cost/kernels.csv).
+In that file 0 marks the prime and 1 the measured CUDA call. CPU calls
+have no kernel or download. Count one measured call per shape. Peaks
+include retained device weights even on CPU and exclude allocator pools.
+The report shows the historical result first. Positive savings mean less time.
+
+Run `python3 -B benchmarks/performance/fusion_cost.py` for the saved report.
+To collect new samples, run the following commands on the target host.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+out=$(mktemp -d)
+bin=target/release/examples/budget
+taskset -c 2 "$bin" --fusion-cost-calibrate > "$out/calibration.csv"
+taskset -c 2 "$bin" --fusion-cost "$out/calibration.csv" > "$out/cost.csv"
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/kernels" \
+    taskset -c 2 "$bin" --fusion-cost-trace "$out/calibration.csv" > "$out/trace.log" 2>&1
+python3 -B benchmarks/performance/fusion_cost.py "$out"
+```
+
+| Graph | Shape | Rows | Plan | Median µs | Time saved | Launches | Peak bytes |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| map | 3x17 | 1 | Cpu | 21.690 / 1.623 | 92.52% | 1 / 0 | 476 / 68 |
+| map | 3x17 | 8 | Cpu | 21.997 / 2.209 | 89.96% | 1 / 0 | 3332 / 68 |
+| map | 3x17 | 64 | Cpu | 25.887 / 5.668 | 78.10% | 1 / 0 | 26180 / 68 |
+| map | 3x17 | 512 | Cpu | 36.171 / 32.401 | 10.42% | 1 / 0 | 208964 / 68 |
+| map | 3x17 | 4096 | Fused | 237.860 / 212.647 | 10.60% | 1 / 1 | 1671236 / 1671236 |
+| sum | 3x17 | 1 | Cpu | 21.554 / 1.463 | 93.21% | 1 / 0 | 284 / 68 |
+| sum | 3x17 | 8 | Cpu | 21.743 / 2.010 | 90.76% | 1 / 0 | 1796 / 68 |
+| sum | 3x17 | 64 | Cpu | 22.463 / 4.835 | 78.48% | 1 / 0 | 13892 / 68 |
+| sum | 3x17 | 512 | Cpu | 29.895 / 26.907 | 9.99% | 1 / 0 | 110660 / 68 |
+| sum | 3x17 | 4096 | Separate | 94.118 / 96.955 | -3.01% | 1 / 3 | 884804 / 1671236 |
+| map | 1024 | 1 | Cpu | 22.361 / 2.075 | 90.72% | 1 / 0 | 12288 / 4096 |
+| map | 1024 | 8 | Cpu | 23.807 / 5.308 | 77.70% | 1 / 0 | 69632 / 4096 |
+| map | 1024 | 64 | Cpu | 72.427 / 30.085 | 58.46% | 1 / 0 | 528384 / 4096 |
+| map | 1024 | 512 | Fused | 439.245 / 416.737 | 5.12% | 1 / 1 | 4198400 / 4198400 |
+| map | 1024 | 4096 | Fused | 3103.526 / 3055.217 | 1.56% | 1 / 1 | 33558528 / 33558528 |
+| sum | 1024 | 1 | Cpu | 21.855 / 1.679 | 92.32% | 1 / 0 | 8196 / 4096 |
+| sum | 1024 | 8 | Cpu | 23.831 / 3.637 | 84.74% | 1 / 0 | 36896 / 4096 |
+| sum | 1024 | 64 | Cpu | 38.997 / 14.268 | 63.41% | 1 / 0 | 266496 / 4096 |
+| sum | 1024 | 512 | Separate | 173.963 / 173.433 | 0.30% | 1 / 3 | 2103296 / 4198400 |
+| sum | 1024 | 4096 | Fused | 1617.594 / 1098.977 | 32.06% | 1 / 1 | 16797696 / 16797696 |
+| map | 8x128 | 1 | Cpu | 22.312 / 2.096 | 90.61% | 1 / 0 | 8704 / 512 |
+| map | 8x128 | 8 | Cpu | 29.612 / 5.398 | 81.77% | 1 / 0 | 66048 / 512 |
+| map | 8x128 | 64 | Cpu | 69.562 / 31.113 | 55.27% | 1 / 0 | 524800 / 512 |
+| map | 8x128 | 512 | Cpu | 431.643 / 281.631 | 34.75% | 1 / 0 | 4194816 / 512 |
+| map | 8x128 | 4096 | Fused | 3224.139 / 3043.857 | 5.59% | 1 / 1 | 33554944 / 33554944 |
+| sum | 8x128 | 1 | Cpu | 20.956 / 1.730 | 91.74% | 1 / 0 | 4640 / 512 |
+| sum | 8x128 | 8 | Cpu | 24.655 / 3.747 | 84.80% | 1 / 0 | 33536 / 512 |
+| sum | 8x128 | 64 | Cpu | 39.349 / 15.198 | 61.38% | 1 / 0 | 264704 / 512 |
+| sum | 8x128 | 512 | Cpu | 177.201 / 152.510 | 13.93% | 1 / 0 | 2114048 / 512 |
+| sum | 8x128 | 4096 | Fused | 1583.209 / 1133.452 | 28.41% | 1 / 1 | 16908800 / 16908800 |
+| sigmoid | 64x64 | 1 | Cpu | 13.975 / 3.053 | 78.15% | 1 / 0 | 17152 / 16640 |
+| sigmoid | 64x64 | 8 | Cpu | 14.531 / 4.769 | 67.18% | 1 / 0 | 20736 / 16640 |
+| sigmoid | 64x64 | 64 | Cpu | 27.471 / 11.758 | 57.20% | 1 / 0 | 49408 / 16640 |
+| sigmoid | 64x64 | 512 | Fused | 47.583 / 49.980 | -5.04% | 1 / 1 | 278784 / 278784 |
+| sigmoid | 64x64 | 4096 | Fused | 258.206 / 254.629 | 1.39% | 1 / 1 | 2113792 / 2113792 |
+| silu | 64x64 | 1 | Cpu | 13.753 / 3.958 | 71.22% | 1 / 0 | 17152 / 16640 |
+| silu | 64x64 | 8 | Cpu | 14.119 / 4.556 | 67.73% | 1 / 0 | 20736 / 16640 |
+| silu | 64x64 | 64 | Cpu | 25.847 / 13.119 | 49.24% | 1 / 0 | 49408 / 16640 |
+| silu | 64x64 | 512 | Fused | 47.206 / 49.845 | -5.59% | 1 / 1 | 278784 / 278784 |
+| silu | 64x64 | 4096 | Fused | 257.274 / 254.272 | 1.17% | 1 / 1 | 2113792 / 2113792 |
+| sigmoid | 128x512 | 1 | Cpu | 21.645 / 5.398 | 75.06% | 1 / 0 | 266752 / 264192 |
+| sigmoid | 128x512 | 8 | Cpu | 24.751 / 20.552 | 16.96% | 1 / 0 | 284672 / 264192 |
+| sigmoid | 128x512 | 64 | Separate | 45.041 / 47.448 | -5.34% | 2 / 2 | 526336 / 526336 |
+| sigmoid | 128x512 | 512 | Fused | 206.602 / 224.240 | -8.54% | 2 / 1 | 2361344 / 1574912 |
+| sigmoid | 128x512 | 4096 | Fused | 990.556 / 969.490 | 2.13% | 2 / 1 | 17041408 / 10749952 |
+| silu | 128x512 | 1 | Cpu | 21.965 / 5.272 | 76.00% | 1 / 0 | 266752 / 264192 |
+| silu | 128x512 | 8 | Cpu | 24.923 / 21.153 | 15.13% | 1 / 0 | 284672 / 264192 |
+| silu | 128x512 | 64 | Separate | 44.749 / 45.537 | -1.76% | 2 / 2 | 526336 / 526336 |
+| silu | 128x512 | 512 | Fused | 204.375 / 198.566 | 2.84% | 2 / 1 | 2361344 / 1574912 |
+| silu | 128x512 | 4096 | Fused | 992.728 / 974.879 | 1.80% | 2 / 1 | 17041408 / 10749952 |
+| sigmoid | 512x128 | 1 | Cpu | 21.618 / 4.783 | 77.87% | 1 / 0 | 265216 / 262656 |
+| sigmoid | 512x128 | 8 | Cpu | 23.579 / 20.457 | 13.24% | 1 / 0 | 283136 / 262656 |
+| sigmoid | 512x128 | 64 | Separate | 49.700 / 48.848 | 1.71% | 2 / 2 | 426496 / 426496 |
+| sigmoid | 512x128 | 512 | Separate | 162.064 / 155.666 | 3.95% | 2 / 2 | 1573376 / 1573376 |
+| sigmoid | 512x128 | 4096 | Separate | 815.149 / 809.232 | 0.73% | 2 / 2 | 10748416 / 10748416 |
+| silu | 512x128 | 1 | Cpu | 21.612 / 6.526 | 69.80% | 1 / 0 | 265216 / 262656 |
+| silu | 512x128 | 8 | Cpu | 23.431 / 21.032 | 10.24% | 1 / 0 | 283136 / 262656 |
+| silu | 512x128 | 64 | Separate | 47.824 / 49.344 | -3.18% | 2 / 2 | 426496 / 426496 |
+| silu | 512x128 | 512 | Separate | 156.295 / 155.700 | 0.38% | 2 / 2 | 1573376 / 1573376 |
+| silu | 512x128 | 4096 | Separate | 839.554 / 809.611 | 3.57% | 2 / 2 | 10748416 / 10748416 |
+| sigmoid | 512x512 | 1 | Cpu | 22.175 / 9.002 | 59.40% | 1 / 0 | 1054720 / 1050624 |
+| sigmoid | 512x512 | 8 | Fused | 25.968 / 25.910 | 0.22% | 1 / 1 | 1083392 / 1083392 |
+| sigmoid | 512x512 | 64 | Separate | 60.801 / 51.977 | 14.51% | 2 / 2 | 1312768 / 1312768 |
+| sigmoid | 512x512 | 512 | Separate | 277.285 / 280.125 | -1.02% | 2 / 2 | 3147776 / 3147776 |
+| sigmoid | 512x512 | 4096 | Separate | 1460.349 / 1451.513 | 0.61% | 2 / 2 | 17827840 / 17827840 |
+| silu | 512x512 | 1 | Cpu | 22.097 / 9.711 | 56.05% | 1 / 0 | 1054720 / 1050624 |
+| silu | 512x512 | 8 | Fused | 26.081 / 25.966 | 0.44% | 1 / 1 | 1083392 / 1083392 |
+| silu | 512x512 | 64 | Separate | 54.730 / 59.111 | -8.00% | 2 / 2 | 1312768 / 1312768 |
+| silu | 512x512 | 512 | Separate | 277.973 / 279.142 | -0.42% | 2 / 2 | 3147776 / 3147776 |
+| silu | 512x512 | 4096 | Separate | 1468.553 / 1454.562 | 0.95% | 2 / 2 | 17827840 / 17827840 |
+| sigmoid | 127x255 | 1 | Cpu | 21.382 / 4.204 | 80.34% | 1 / 0 | 132088 / 130560 |
+| sigmoid | 127x255 | 8 | Cpu | 23.652 / 13.225 | 44.09% | 1 / 0 | 142784 / 130560 |
+| sigmoid | 127x255 | 64 | Separate | 39.465 / 41.959 | -6.32% | 2 / 2 | 261120 / 261120 |
+| sigmoid | 127x255 | 512 | Fused | 126.022 / 127.968 | -1.54% | 2 / 1 | 1175040 / 912896 |
+| sigmoid | 127x255 | 4096 | Fused | 602.270 / 582.988 | 3.20% | 2 / 1 | 8486400 / 6389248 |
+| silu | 127x255 | 1 | Cpu | 21.395 / 4.626 | 78.38% | 1 / 0 | 132088 / 130560 |
+| silu | 127x255 | 8 | Cpu | 23.748 / 13.773 | 42.00% | 1 / 0 | 142784 / 130560 |
+| silu | 127x255 | 64 | Separate | 40.038 / 37.756 | 5.70% | 2 / 2 | 261120 / 261120 |
+| silu | 127x255 | 512 | Fused | 126.524 / 128.193 | -1.32% | 2 / 1 | 1175040 / 912896 |
+| silu | 127x255 | 4096 | Fused | 606.211 / 582.918 | 3.84% | 2 / 1 | 8486400 / 6389248 |

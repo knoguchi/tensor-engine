@@ -196,8 +196,34 @@ The calibrated subset covers dense Float32 row vectors with Add, Mul,
 Exp, last-axis Sum, Softmax and a shared matrix right operand for MatMul.
 Missing operation shapes or required transfer sizes cause the entire call
 to use the existing policy. Resident-output calls, forced host inputs,
-selected products, slice views and fused replacements also keep their
-existing placement behavior.
+selected products and slice views keep their existing placement behavior.
+The cut does not price replacements. A separate calibration can select a
+whole graph before the cut runs.
+
+### Cost-based fusion
+
+Register `CostModel::fusion(&resolved, rows, costs)` and install both the
+model and a `Fusion` implementation on the session. Measure `FusionCosts`
+for the same device and implementation using the exact IR, input descriptors
+and row count. Supply CPU wall time and the two device times in nanoseconds.
+Use resident inputs and outputs for device times, including planning and
+synchronization. Measure both logical peak byte counts including retained
+weights. A new sample for the same signature replaces the previous one.
+
+For a per-row result on the host, the runtime adds one download and each
+required upload to both device alternatives. A shared input with a matching
+slot, descriptor and content key has no upload charge. Discard alternatives
+over budget. CPU wins ties, followed by separate kernels. The two GPU
+variants have identical host transfers, so transfers affect CPU placement
+while resident execution time and capacity determine the GPU variant.
+The choice optimizes this call, without predicting future cache hits.
+
+`DeviceSession::fusion_choice()` reports the preference before kernel and
+memory checks. The backend implements the two variants via
+`Fusion::select_priced`. The default compares ordinary operators with the
+installed replacements. Multiple outputs, forced host inputs, resident
+results, missing transfer sizes and unknown graph shapes retain the usual
+policy. Calibrate again after changes to hardware, drivers or kernels.
 
 ## Keep weights across calls
 
