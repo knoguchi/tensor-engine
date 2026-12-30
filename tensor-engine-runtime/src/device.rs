@@ -160,6 +160,21 @@ impl<B> Default for DeviceCache<B> {
 }
 
 impl<B> DeviceCache<B> {
+    pub(super) fn slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.weights.iter().map(|(&slot, w)| {
+            (
+                slot,
+                w.descriptor.byte_size(1).expect("validated shared input"),
+            )
+        })
+    }
+
+    pub(super) fn discard(&mut self, slot: usize) {
+        if let Some(old) = self.weights.remove(&slot) {
+            self.bytes -= old.descriptor.byte_size(1).expect("validated shared input");
+        }
+    }
+
     /// Logical bytes held on the device.
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -238,9 +253,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     pub fn set_host_inputs(&mut self, inputs: impl IntoIterator<Item = usize>) {
         self.host_inputs = inputs.into_iter().collect();
         for index in &self.host_inputs {
-            if let Some(old) = self.cache.weights.remove(index) {
-                self.cache.bytes -= old.descriptor.byte_size(1).expect("validated shared input");
-            }
+            self.cache.discard(*index);
         }
     }
 

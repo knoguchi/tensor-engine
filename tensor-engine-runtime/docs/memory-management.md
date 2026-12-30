@@ -253,7 +253,7 @@ Give each model a stable numeric ID. Continue to supply content keys for each
 weight. Call `pool.with_session(device, id, working_set, |session, available|
 session.execute(graph, inputs, keys, outputs, available))`. Estimate the
 working set including this model's weights, activations and workspace.
-The pool evicts whole idle models until the estimate fits or none remain.
+The pool reclaims idle weights until the estimate fits or none remain.
 It caps session placement at the remaining budget. An underestimate can
 cause CPU fallback, while an overestimate can evict useful models.
 
@@ -264,8 +264,20 @@ it to the back once and clears its protection. A new cold model starts
 unprotected. `DeviceResources::matched_weight_bytes` counts validated
 inputs before placement, even if a later step drops them.
 
+For unequal model sizes, select `EvictionPolicy::WeightCost`. Populate a
+`CostModel` with `upload(bytes, ns)` from the target host and device, then
+call `pool.set_reload_costs(Some(Arc::new(costs)))`. This table prices
+eviction independently of graph placement. The pool visits idle models in
+LRU order. When the oldest model exceeds the remaining shortfall, it ranks
+its weights once by ascending upload time divided by the smaller of weight
+size and shortfall. Larger weights win ties, then lower input slots.
+If any size lacks a measurement, every candidate uses bytes as its cost.
+The pool drops weights in that order until it frees enough memory. The
+surviving slots keep their model's position and undergo normal key and
+descriptor checks on reuse. This greedy rule can free more than required.
+
 Use `pool.bytes()` for retained logical device bytes between calls and
-`pool.evictions()` for cumulative capacity evictions. Caller-owned resident
+`pool.evictions()` for the number of models fully evicted for capacity. Caller-owned resident
 outputs, backend caches and allocation overhead remain outside the pool.
 Lowering the limit with `set_budget` immediately trims idle models.
 Call `release(id)` when a model retires. A failed callback discards the

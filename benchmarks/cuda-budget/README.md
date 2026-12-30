@@ -200,3 +200,72 @@ taskset -c 2 target/release/examples/budget --models > target/models.csv
 python3 benchmarks/cuda-budget/models.py target/models.csv
 python3 benchmarks/cuda-budget/models.py benchmarks/cuda-budget/models.csv.gz
 ```
+
+## Weight eviction
+
+On black, keeping part of the oldest model cut upload volume and median
+elapsed time in 16 of 24 paired cases. The largest saving came when three
+models totaling 17 MiB took turns with 16 MiB of weight capacity. Whole
+model LRU missed on every call. WeightCost reused 42 MiB across the 12
+requests and saved 55.1% of elapsed time. Its logical peak increased by
+2 MiB. In the eight cases with equal upload volume, time saved ranged
+from −1.9% to +0.8%. The peak increased by up to 4 MiB across the sweep,
+always within budget. These results compare two eviction strategies and
+do not isolate the effect of calibration alone.
+
+The [benchmark](../../tensor-engine-cuda/examples/budget/models/weights.rs)
+runs three serial Float32 matrix products on 32 rows. The matrices have
+shapes W×W, W×H and H×W. Models 0, 1 and 2 use H of 512, 1024 and 2048.
+Their weights occupy 3, 5 and 9 MiB at W=512 or 8, 12 and 20 MiB at W=1024.
+Cycle requests 012012012012 and hot requests 220212202122. The budget adds
+0.3125 or 0.375 MiB respectively by width for the largest activation pair.
+Downloads total 0.75 or 1.5 MiB respectively for every sequence.
+Peak includes idle weights plus the active session's logical high water
+mark. CUDA context and allocator overhead are excluded.
+
+Both policies visit models in LRU order. WeightCost can stop partway
+through a model, dropping weights with the lowest upload cost per useful
+byte first. Upload costs use the [#81 calibration](../performance/placement.py)
+for 1, 2, 4 and 8 MiB. Operation placement is identical. The CPU reference
+checks every output outside the timer. The timer sums synchronous calls
+including eviction, uploads, computation, export and cache updates.
+Each sequence starts cold. After one warm-up sweep, 11 sweeps rotate
+capacity order and alternate policy order. The [528 samples](weights.csv.gz)
+were recorded at `8248022` on an RTX 4070 Ti SUPER with driver 595.112.07.
+
+Each pair below reports whole-model LRU first and WeightCost second.
+Times are medians per 12 requests.
+
+| Width | Sequence | Weight MiB | Time ms | Time saved | H2D MiB | Peak MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 512 | cycle | 9 | 8.733 / 8.664 | 0.8% | 68.75 / 68.75 | 9.3125 / 9.3125 |
+| 512 | cycle | 10 | 8.637 / 8.691 | -0.6% | 68.75 / 68.75 | 9.3125 / 10.3125 |
+| 512 | cycle | 12 | 8.553 / 8.154 | 4.7% | 68.75 / 65.75 | 12.125 / 12.3125 |
+| 512 | cycle | 14 | 8.524 / 6.965 | 18.3% | 68.75 / 53.75 | 14.3125 / 14.3125 |
+| 512 | cycle | 16 | 8.515 / 3.822 | 55.1% | 68.75 / 26.75 | 14.3125 / 16.3125 |
+| 512 | cycle | 17 | 2.740 / 2.792 | -1.9% | 17.75 / 17.75 | 17.3125 / 17.3125 |
+| 512 | hot | 9 | 7.347 / 6.307 | 14.2% | 61.75 / 51.75 | 9.3125 / 9.3125 |
+| 512 | hot | 10 | 7.371 / 5.453 | 26.0% | 61.75 / 43.75 | 9.3125 / 10.3125 |
+| 512 | hot | 12 | 5.732 / 4.820 | 15.9% | 43.75 / 35.75 | 12.3125 / 12.3125 |
+| 512 | hot | 14 | 3.711 / 3.650 | 1.6% | 25.75 / 24.75 | 14.3125 / 14.3125 |
+| 512 | hot | 16 | 3.769 / 3.060 | 18.8% | 25.75 / 19.75 | 14.3125 / 16.3125 |
+| 512 | hot | 17 | 2.915 / 2.909 | 0.2% | 17.75 / 17.75 | 17.3125 / 17.3125 |
+| 1024 | cycle | 20 | 18.141 / 18.225 | -0.5% | 161.5 / 161.5 | 20.375 / 20.375 |
+| 1024 | cycle | 24 | 17.704 / 17.611 | 0.5% | 161.5 / 161.5 | 20.375 / 24.375 |
+| 1024 | cycle | 28 | 18.128 / 15.542 | 14.3% | 161.5 / 137.5 | 28.1875 / 28.375 |
+| 1024 | cycle | 32 | 19.847 / 14.464 | 27.1% | 161.5 / 125.5 | 32.375 / 32.375 |
+| 1024 | cycle | 36 | 20.305 / 9.828 | 51.6% | 161.5 / 77.5 | 32.375 / 36.375 |
+| 1024 | cycle | 40 | 5.847 / 5.879 | -0.5% | 41.5 / 41.5 | 40.375 / 40.375 |
+| 1024 | hot | 20 | 15.673 / 12.396 | 20.9% | 141.5 / 109.5 | 20.375 / 20.375 |
+| 1024 | hot | 24 | 15.403 / 11.105 | 27.9% | 141.5 / 93.5 | 20.375 / 24.375 |
+| 1024 | hot | 28 | 11.757 / 8.962 | 23.8% | 101.5 / 69.5 | 28.375 / 28.375 |
+| 1024 | hot | 32 | 8.635 / 7.626 | 11.7% | 61.5 / 57.5 | 32.375 / 32.375 |
+| 1024 | hot | 36 | 8.750 / 6.804 | 22.2% | 61.5 / 49.5 | 32.375 / 36.375 |
+| 1024 | hot | 40 | 5.968 / 5.935 | 0.6% | 41.5 / 41.5 | 40.375 / 40.375 |
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+taskset -c 2 target/release/examples/budget --weights > target/weights.csv
+python3 benchmarks/cuda-budget/weights.py target/weights.csv
+python3 benchmarks/cuda-budget/weights.py benchmarks/cuda-budget/weights.csv.gz
+```

@@ -6,10 +6,10 @@ mod sweep;
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), tensor_engine_core::TensorError> {
-    if std::env::args().nth(1).as_deref() == Some("--models") {
-        models::run()
-    } else {
-        sweep::run()
+    match std::env::args().nth(1).as_deref() {
+        Some("--models") => models::run(),
+        Some("--weights") => models::run_weights(),
+        _ => sweep::run(),
     }
 }
 

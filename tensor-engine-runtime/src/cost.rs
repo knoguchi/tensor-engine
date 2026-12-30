@@ -41,6 +41,10 @@ impl CostModel {
     pub fn upload(&mut self, bytes: usize, ns: u64) {
         self.uploads.insert(bytes, ns);
     }
+    pub(super) fn upload_ns(&self, bytes: usize) -> Option<u64> {
+        self.uploads.get(&bytes).copied()
+    }
+
     /// Blocking device-to-host copy, including any transfer fence.
     pub fn download(&mut self, bytes: usize, ns: u64) {
         self.downloads.insert(bytes, ns);

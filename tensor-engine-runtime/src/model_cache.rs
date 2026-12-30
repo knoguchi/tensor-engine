@@ -1,6 +1,6 @@
 //! Divide one device budget among successive calls to different models.
-use super::{Device, DeviceCache, DeviceSession};
-use std::collections::VecDeque;
+use super::{CostModel, Device, DeviceCache, DeviceSession};
+use std::{collections::VecDeque, sync::Arc};
 use tensor_engine_core::TensorError;
 
 /// How to reclaim idle models' immutable device inputs.
@@ -12,6 +12,9 @@ pub enum EvictionPolicy {
     /// A model whose cached inputs matched on its last call may skip
     /// eviction once. The next pass can evict it unless it was reused.
     SecondChance,
+    /// Visit models in LRU order, dropping only the weights needed from
+    /// the last victim. Use set_reload_costs to supply upload measurements.
+    WeightCost,
 }
 
 struct Entry<B> {
@@ -29,6 +32,7 @@ pub struct ModelCache<B> {
     budget: usize,
     bytes: usize,
     evictions: u64,
+    costs: Option<Arc<CostModel>>,
 }
 
 impl<B> ModelCache<B> {
@@ -39,7 +43,15 @@ impl<B> ModelCache<B> {
             budget,
             bytes: 0,
             evictions: 0,
+            costs: None,
         }
+    }
+
+    /// Set the upload times used by WeightCost. If any candidate size is
+    /// unknown, compare byte counts for the entire candidate set.
+    /// This does not change operation placement inside the session.
+    pub fn set_reload_costs(&mut self, costs: Option<Arc<CostModel>>) {
+        self.costs = costs;
     }
 
     /// Logical bytes of all idle models' retained inputs.
@@ -47,7 +59,7 @@ impl<B> ModelCache<B> {
         self.bytes
     }
 
-    /// Cumulative whole-model evictions due to capacity, excluding releases.
+    /// Models fully evicted for capacity. Partial trims and releases do not count.
     pub fn evictions(&self) -> u64 {
         self.evictions
     }
@@ -67,7 +79,17 @@ impl<B> ModelCache<B> {
     fn trim(&mut self, limit: usize) {
         while self.bytes > limit {
             let mut entry = self.queue.pop_front().expect("nonempty cache");
-            if entry.protected {
+            let deficit = self.bytes - limit;
+            if self.policy == EvictionPolicy::WeightCost && entry.cache.bytes() > deficit {
+                let before = entry.cache.bytes();
+                trim_weights(&mut entry.cache, deficit, self.costs.as_deref());
+                self.bytes -= before - entry.cache.bytes();
+                if entry.cache.bytes() > 0 {
+                    self.queue.push_front(entry);
+                    break;
+                }
+                self.evictions = self.evictions.saturating_add(1);
+            } else if entry.protected {
                 entry.protected = false;
                 self.queue.push_back(entry);
             } else {
@@ -116,5 +138,36 @@ impl<B> ModelCache<B> {
             });
         }
         Ok(result)
+    }
+}
+
+// Rank once per partial trim. Cap useful bytes at the initial shortfall:
+// a single huge weight should not win just because it overshoots the target.
+// Cross multiplication avoids rounding the nanoseconds per useful byte.
+fn trim_weights<B>(cache: &mut DeviceCache<B>, deficit: usize, costs: Option<&CostModel>) {
+    let mut items: Vec<_> = cache
+        .slots()
+        .filter(|&(_, bytes)| bytes > 0)
+        .map(|(slot, bytes)| (slot, bytes, costs.and_then(|c| c.upload_ns(bytes))))
+        .collect();
+    let calibrated = items.iter().all(|item| item.2.is_some());
+    let price = |bytes: usize, ns: Option<u64>| {
+        if calibrated {
+            u128::from(ns.unwrap())
+        } else {
+            bytes as u128
+        }
+    };
+    items.sort_unstable_by(|&(i, a, x), &(j, b, y)| {
+        let left = price(a, x) * b.min(deficit) as u128;
+        let right = price(b, y) * a.min(deficit) as u128;
+        left.cmp(&right).then(b.cmp(&a)).then(i.cmp(&j))
+    });
+    let target = cache.bytes() - deficit;
+    for (slot, _, _) in items {
+        cache.discard(slot);
+        if cache.bytes() <= target {
+            break;
+        }
     }
 }
