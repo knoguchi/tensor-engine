@@ -241,9 +241,21 @@ fn every_operator_matches_the_cpu() {
             (&[4, 2, 3, 16][..], &[4, 1, 16, 9][..]),
             (&[3, 16], &[5, 16, 2]),
             (&[5, 1, 16], &[16, 2]),
+            // cuBLAS: one matrix, one on a side, a batch, and several calls.
+            (&[65, 33], &[33, 70]),
+            (&[1, 300], &[300, 1]),
+            (&[3, 40, 65], &[65, 70]),
+            (&[40, 65], &[3, 65, 70]),
+            (&[3, 40, 65], &[3, 65, 70]),
+            (&[2, 1, 3, 256, 128], &[1, 2, 3, 128, 192]),
+            // Several calls would be slower.
+            (&[2, 1, 40, 65], &[1, 3, 65, 70]),
         ] {
             check(device, two, rows, &[x(a), x(b)]);
         }
+        let sliced = "(graph (per_row x Float32) (per_row y Float32)
+            (output (matmul (slice x 0 1 2) (slice y 0 2 2))))";
+        check(device, sliced, rows, &[x(&[4, 40, 65]), x(&[5, 65, 70])]);
 
         let gather = |axis: usize, kind: &str| {
             format!("(graph {kind} (per_row i UInt32) (output (gather x i {axis})))")
