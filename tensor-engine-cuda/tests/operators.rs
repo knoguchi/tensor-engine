@@ -841,3 +841,20 @@ fn queued_graph_inputs_reuse_staging_across_sizes() {
     }
     d.finish().unwrap();
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn graph_readback_reuses_prefixes_and_preserves_output_bounds() {
+    use tensor_engine_runtime::Device as Backend;
+    let mut device = Device::new().unwrap();
+    for n in [65535, 65536, 1048576, 131073, 1048577, 65537] {
+        let data: Vec<u8> = (0..n).map(|i| (i ^ n) as u8).collect();
+        let input: Vec<i8> = data.iter().map(|&x| x as i8).collect();
+        let buffer = Backend::upload(&mut device, BufferView::from_slice(&input)).unwrap();
+        let mut out = vec![0xaa; n + 2];
+        device.download(&buffer, &mut out[1..=n]).unwrap();
+        assert_eq!(&out[1..=n], data);
+        assert_eq!((out[0], out[n + 1]), (0xaa, 0xaa));
+        assert!(device.download(&buffer, &mut out[..n - 1]).is_err());
+    }
+}

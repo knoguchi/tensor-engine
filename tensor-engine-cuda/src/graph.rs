@@ -29,6 +29,49 @@ pub(super) enum Upload {
     },
 }
 
+// Amortize the host copy over medium reads and bound pinned memory per device.
+const MIN_READBACK: usize = 64 << 10;
+const MAX_READBACK: usize = 1 << 20;
+
+#[derive(Default)]
+pub(super) enum Readback {
+    #[default]
+    Unused,
+    Pageable,
+    Pinned(PinnedHostSlice<u8>),
+}
+
+impl Readback {
+    fn read(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
+        if !(MIN_READBACK..=MAX_READBACK).contains(&data.len()) {
+            return buffer.read(data);
+        }
+        if matches!(self, Self::Unused) {
+            let ctx = buffer.words.stream().context();
+            // SAFETY: initialize the entire allocation before using any prefix.
+            *self = match unsafe { ctx.alloc_pinned_with_flags(MAX_READBACK, 0) } {
+                Ok(mut host) => {
+                    host.as_mut_slice()
+                        .map_err(|e| driver_error("initialize graph readback", &e))?
+                        .fill(0);
+                    Self::Pinned(host)
+                }
+                Err(_) => Self::Pageable,
+            };
+        }
+        let Self::Pinned(host) = self else {
+            return buffer.read(data);
+        };
+        // GraphBuffer::read waits for completion before the CPU uses or reuses the slice.
+        let staged = &mut host
+            .as_mut_slice()
+            .map_err(|e| driver_error("stage graph output", &e))?[..data.len()];
+        buffer.read(staged)?;
+        data.copy_from_slice(staged);
+        Ok(())
+    }
+}
+
 impl Upload {
     fn completed(&mut self) {
         if let Self::Pinned { pending, .. } = self {
@@ -495,7 +538,7 @@ impl tensor_engine_runtime::Device for Device {
         if data.len() <= SHORT_COPY {
             self.finish_graph_step()?;
         }
-        buffer.read(data)?;
+        self.graph_readback.read(buffer, data)?;
         self.graph_upload.completed();
         self.check_graph_status()
     }
