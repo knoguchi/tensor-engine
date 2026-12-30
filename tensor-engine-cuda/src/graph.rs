@@ -17,7 +17,6 @@ pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
 // Staging larger inputs can cost more than the upload wait it removes.
 // Pageable downloads benefit from draining producers over a wider range.
 const MAX_QUEUED_INPUT: usize = 16 << 10;
-const MAX_DRAINED_READ: usize = 32 << 10;
 const MAX_SCRATCH: usize = 16 << 20;
 
 #[derive(Default)]
@@ -540,7 +539,7 @@ impl tensor_engine_runtime::Device for Device {
         }
         // A small pageable read behind queued kernels can spend longer
         // waiting in the copy API than draining the stream first.
-        if data.len() <= MAX_DRAINED_READ {
+        if data.len() < MIN_READBACK {
             self.finish_graph_step()?;
         }
         self.graph_readback.read(buffer, data)?;
