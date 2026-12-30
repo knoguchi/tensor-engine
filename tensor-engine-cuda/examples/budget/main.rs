@@ -9,6 +9,8 @@ mod sweep;
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), tensor_engine_core::TensorError> {
     match std::env::args().nth(1).as_deref() {
+        Some("--epilogue") => fusion::epilogue(false),
+        Some("--epilogue-trace") => fusion::epilogue(true),
         Some("--fusion") => fusion::run(false),
         Some("--fusion-trace") => fusion::run(true),
         Some("--models") => models::run(),

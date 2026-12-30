@@ -246,11 +246,20 @@ extern "C" __global__ void elementwise_f32(
     }
 }
 
+// Codes match expression/epilogue.rs. Keep the same operation order as
+// sigmoid(z) = reciprocal(1 + exp(-z)) and SiLU(z) = z * sigmoid(z).
+__device__ __forceinline__ float activate_bias(float z, unsigned activation) {
+    if (activation == 2) return z * z;
+    float sigmoid = 1.f / (1.f + expf(-z));
+    return activation == 1 ? z * sigmoid : sigmoid;
+}
+
 // Split the dot product across eight warps. A warp reads adjacent
 // columns, including when a single token uses the entire vocabulary.
 template <typename T>
 __device__ __forceinline__ void vector_product(
-    const float *x, const T *w, float *out, unsigned int k, unsigned int n)
+    const float *x, const T *w, float *out, unsigned int k, unsigned int n,
+    const float *bias = nullptr, unsigned activation = 0)
 {
     const unsigned int col = blockIdx.x * 32 + threadIdx.x;
     float sum = 0.0f;
@@ -276,7 +285,61 @@ __device__ __forceinline__ void vector_product(
     if (threadIdx.y == 0 && col < n) {
         #pragma unroll
         for (int i = 1; i < 8; ++i) sum += sums[i][threadIdx.x];
-        out[col] = sum;
+        out[col] = bias ? activate_bias(sum + bias[col], activation) : sum;
+    }
+}
+
+extern "C" __global__ void gemv_bias(
+    const float *x, const float *w, const float *bias, float *out,
+    unsigned m, unsigned k, unsigned n, unsigned period, unsigned activation)
+{
+    const unsigned row = blockIdx.y;
+    vector_product(x + (size_t)(row % period) * k, w, out + (size_t)row * n,
+                   k, n, bias, activation);
+}
+
+// A 64x64 output tile. Each thread owns a 4x4 patch with adjacent lanes
+// writing adjacent columns. Read each input tile once across the block.
+extern "C" __global__ void gemm_bias(
+    const float *x, const float *w, const float *bias, float *out,
+    unsigned m, unsigned k, unsigned n, unsigned period, unsigned activation)
+{
+    __shared__ float a[64][17], b[16][64];
+    const unsigned tx = threadIdx.x, ty = threadIdx.y;
+    const unsigned row = blockIdx.y * 64, col = blockIdx.x * 64;
+    float sums[4][4] = {};
+    for (unsigned base = 0; base < k; base += 16) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned r = row + ty + 16*i;
+            unsigned c = col + tx + 16*i;
+            a[ty + 16*i][tx] = r < m && base + tx < k
+                ? x[(size_t)(r % period) * k + base + tx] : 0.f;
+            b[ty][tx + 16*i] = c < n && base + ty < k
+                ? w[(size_t)(base + ty) * n + c] : 0.f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned t = 0; t < 16; ++t) {
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j)
+                    sums[i][j] = fmaf(a[ty + 16*i][t], b[t][tx + 16*j], sums[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned c = col + tx + 16*j;
+        if (c >= n) continue;
+        const float offset = bias[c];
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned r = row + ty + 16*i;
+            if (r < m) out[(size_t)r * n + c] = activate_bias(sums[i][j] + offset, activation);
+        }
     }
 }
 

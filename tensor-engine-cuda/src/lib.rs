@@ -37,7 +37,7 @@ mod product;
 mod q81;
 pub use q81::Q81Gemm;
 mod strided;
-pub use expression::{Cones, Expressions};
+pub use expression::{Cones, EpilogueMode, Expressions};
 pub use graph::GraphBuffer;
 
 use std::collections::HashMap;
