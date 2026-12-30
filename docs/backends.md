@@ -58,6 +58,23 @@ the last-token vocabulary projection uses GEMV even during prefill.
 See the [Granite comparison](../benchmarks/granite/README.md#dense-cuda-products)
 for measured operation counts and throughput.
 
+### MatMul epilogues on CUDA
+
+CUDA `Expressions` recognizes `z = XW + b` followed by sigmoid, SiLU or
+`z * z` using the existing graph operators. Sigmoid is expressed as
+`reciprocal(1 + exp(-1 * z))` and SiLU as `z * sigmoid(z)`. Use a dense
+Float32 vector or matrix for X, a shared K×N Float32 matrix for W and
+a shared length-N Float32 vector for b. A product or biased value with
+other readers stays available to those readers.
+
+The default `EpilogueMode::Auto` fuses up to eight output rows across
+the batch or an inner dimension K up to 64. Larger products otherwise
+keep the ordinary product and expression kernels. Use
+`Expressions::new(&cones).with_epilogues(EpilogueMode::Separate)` to
+disable only product fusion or `EpilogueMode::Fused` to request it for
+all supported shapes. Budget and host restrictions still apply. See the
+[CUDA measurements](../benchmarks/performance/README.md#cuda-matmul-epilogues).
+
 ### Selected matrix products on CUDA
 
 For a rank-three shared Float32 bank, CUDA can multiply a vector by each

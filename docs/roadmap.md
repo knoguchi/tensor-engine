@@ -7,9 +7,8 @@ CPU. The [backend guide](backends.md) lists supported operations and types.
 
 ## Progress against the original review
 
-The review proposed 19 items. At #93, seven were implemented, five had a
-prototype or partial coverage, and seven were open. Multi-row expressions
-in #94 move one item from open to implemented. Counts give every item
+Of the 19 items in the review, nine are implemented, five have a prototype
+or partial coverage and five remain open. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
 
@@ -21,7 +20,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | CPU, GPU, transfer and synchronization costs | S | Implemented | #81 [Calibration](../benchmarks/performance/README.md#operator-costs-for-device-placement) |
 | Cost-based device placement | S | Implemented | #82, #85 [Opt-in placement for calibrated shapes](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement) |
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
-| General MatMul epilogues | A | Open | Fuse compatible bias and activation operations into the product |
+| General MatMul epilogues | A | Implemented | [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Schedule prefetch for arbitrary dependencies |
 | Concurrent CPU and GPU scheduling | S | Open | Run independent graph branches concurrently |
 | Products exceeding GPU capacity | S | Partial | #20 streams column tiles in the [test harness](../benchmarks/performance/README.md#test-matrix). Automate tiling in the runtime |
@@ -37,8 +36,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 
 ## Next milestones
 
-1. **Fusion.** Add general MatMul epilogues. Measure fused and unfused
-   operations with the same inputs. Price planning, transfers and kernels
+1. **Fusion.** Extend the shape rule with costs for planning, transfers and kernels
    before selecting fusion, especially for small batches. The current cost
    model skips graphs containing replacements.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent

@@ -26,7 +26,7 @@ def extract(folder):
     with (folder / "trace.log").open() as log, (folder / "kernels.csv").open("w") as out:
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow(["graph", "shape", "rows", "fused", "output_bytes", "kernels"])
-        for row in csv.DictReader(line for line in log if line.startswith(("graph,", "sum,", "map,"))):
+        for row in csv.DictReader(line for line in log if line.startswith(("graph,", "sum,", "map,", "silu,", "sigmoid,"))):
             names = []
             for _, name, size in events:
                 if name is None:
