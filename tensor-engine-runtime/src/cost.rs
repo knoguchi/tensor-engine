@@ -1,6 +1,7 @@
 //! Placement of recorded operations by minimum s-t cut.
 use crate::{Device, DeviceOp, Operand, Plan, placement::Placement};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tensor_engine_core::{DType, TensorBatch};
 use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
 
@@ -21,6 +22,8 @@ type SharingKey = ((usize, usize, usize), usize, bool);
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
+    active_tiles: AtomicUsize,
+    contended: BTreeMap<SharingKey, BTreeMap<usize, Contended>>,
     regions: BTreeMap<usize, Vec<Regions>>,
     pub(super) worker_start_ns: u64,
     pub(super) packing: BTreeMap<(usize, usize), u64>,
@@ -31,6 +34,95 @@ pub struct CostModel {
     ops: BTreeMap<(Operation, usize, usize, usize), (u64, u64)>,
     uploads: BTreeMap<usize, u64>,
     downloads: BTreeMap<usize, u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Contended {
+    pub gpu: Option<u64>,
+    pub splits: BTreeMap<usize, u64>,
+}
+
+// Keep the registration alive through both branches, including error paths.
+pub(super) struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl CostModel {
+    pub(super) fn enter_tiles(&self) -> Option<InFlight<'_>> {
+        if self.contended.is_empty() {
+            return None;
+        }
+        self.active_tiles.fetch_add(1, Ordering::Relaxed);
+        Some(InFlight(&self.active_tiles))
+    }
+
+    pub(super) fn contention(&self, key: &SharingKey) -> Option<&Contended> {
+        let levels = self.contended.get(key)?;
+        let active = self.active_tiles.load(Ordering::Relaxed);
+        levels
+            .range(..=active)
+            .rev()
+            .map(|(_, v)| v)
+            .find(|v| v.gpu.is_some() && !v.splits.is_empty())
+    }
+
+    /// Register warm (start, end) intervals on one ns clock for equally busy
+    /// concurrent sessions, with equal calls per session. Use zero CPU rows for the tiled GPU control.
+    /// Share this model across sessions on one device to track active calls.
+    pub fn matmul_contention_trials(
+        &mut self,
+        shape: (usize, usize, usize),
+        budget: usize,
+        pipeline: bool,
+        sessions: usize,
+        cpu_rows: usize,
+        trials: &[(u64, u64)],
+    ) {
+        if sessions < 2
+            || cpu_rows >= shape.0
+            || trials.is_empty()
+            || !trials.len().is_multiple_of(sessions)
+            || trials.iter().any(|(start, end)| end <= start)
+        {
+            return;
+        }
+        let mut times: Vec<_> = trials.iter().map(|&(a, b)| b - a).collect();
+        times.sort_unstable();
+        // Require separation from the fast quartile of the GPU control.
+        // A split must also pay for the slowest session draining the batch.
+        let time = if cpu_rows == 0 {
+            times[times.len() / 4]
+        } else {
+            let begin = trials.iter().map(|t| t.0).min().unwrap();
+            let end = trials.iter().map(|t| t.1).max().unwrap();
+            let per_session = (trials.len() / sessions) as u64;
+            times[times.len() * 3 / 4].max((end - begin).div_ceil(per_session))
+        };
+        let level = self
+            .contended
+            .entry((shape, budget, pipeline))
+            .or_default()
+            .entry(sessions)
+            .or_default();
+        if cpu_rows == 0 {
+            level.gpu = Some(time);
+        } else {
+            level.splits.insert(cpu_rows, time);
+        }
+    }
+}
+
+fn upper_quartile(trials: &[u64]) -> Option<u64> {
+    if trials.is_empty() || trials.contains(&0) {
+        return None;
+    }
+    let mut times = trials.to_vec();
+    times.sort_unstable();
+    Some(times[times.len() * 3 / 4])
 }
 
 /// Paired wall times for an entire host-backed Float32 product at one
@@ -73,15 +165,16 @@ impl CostModel {
         cpu_rows: usize,
         trials: &[u64],
     ) {
-        if trials.is_empty() || cpu_rows == 0 || cpu_rows >= shape.0 || trials.contains(&0) {
+        if cpu_rows == 0 || cpu_rows >= shape.0 {
             return;
         }
-        let mut times = trials.to_vec();
-        times.sort_unstable();
+        let Some(time) = upper_quartile(trials) else {
+            return;
+        };
         self.joined
             .entry((shape, budget, pipeline))
             .or_default()
-            .insert(cpu_rows, times[times.len() * 3 / 4]);
+            .insert(cpu_rows, time);
     }
 
     /// Enable automatic row sharing for (M,K,N), available bytes and
@@ -865,4 +958,45 @@ fn placement_requires_consistent_savings_after_uploads() {
     trials[3] = [100, 95, 80];
     assert_eq!(upload_limit(&trials, 1), 0);
     assert_eq!(upload_limit(&[[101, 95, 0]; 9], 1), 1);
+}
+
+#[test]
+fn concurrent_trials_follow_active_scopes_and_skip_incomplete_levels() {
+    let mut model = CostModel::default();
+    assert!(model.enter_tiles().is_none());
+    let key = ((32, 8, 5), 480, false);
+    for (sessions, rows, time) in [
+        (2, 0, 100),
+        (2, 8, 80),
+        (3, 0, 150),
+        (4, 0, 200),
+        (4, 16, 130),
+    ] {
+        model.matmul_contention_trials(key.0, key.1, key.2, sessions, rows, &[(0, time); 4]);
+    }
+    model.matmul_contention_trials(key.0, key.1, key.2, 3, 8, &[(1, 1); 3]);
+    model.matmul_contention_trials(key.0, key.1, key.2, 3, 32, &[(0, 1); 3]);
+    model.matmul_contention_trials(
+        key.0,
+        key.1,
+        key.2,
+        2,
+        12,
+        &[(0, 50), (0, 50), (50, 100), (150, 200)],
+    );
+    let _first = model.enter_tiles().unwrap();
+    assert!(model.contention(&key).is_none());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _second = model.enter_tiles().unwrap();
+            assert_eq!(model.contention(&key).unwrap().gpu, Some(100));
+            assert_eq!(model.contention(&key).unwrap().splits[&12], 100);
+            let _third = model.enter_tiles().unwrap();
+            assert_eq!(model.contention(&key).unwrap().splits[&8], 80);
+            let _fourth = model.enter_tiles().unwrap();
+            assert_eq!(model.contention(&key).unwrap().splits[&16], 130);
+            assert!(model.contention(&(key.0, key.1, true)).is_none());
+        });
+    });
+    assert!(model.contention(&key).is_none());
 }

@@ -4703,3 +4703,112 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
     -o "$out/phase" "$bin" "$out/share.txt" --pipeline --keyed --phases --trace
 python3 -B benchmarks/performance/matmul_setup.py "$out"
 ```
+
+## Concurrent tiled MatMul
+
+On black (i7-14700KF, RTX 4070 Ti SUPER), compare the #131 planner
+with a shared cost model that prices contention. Each client runs a
+separate CUDA device handle and session on the same GPU, with its own
+immutable weights, worker and per-session budget. All clients in a case
+run the same shape. The control uses the same executable with no load
+samples. The #131 archive lacks concurrent runs, so the control was
+measured here. Both use the saved single-session calibration.
+
+Training sweeps GPU-only and 64, 128, 256 and, for the larger products,
+512 CPU rows at each concurrent load. The archived pilot uses one batch of
+nine calls per client after two warmups. The calibration script can
+pool multiple batches, excluding idle gaps between runs. The split must beat the GPU lower
+quartile using both its upper-quartile latency and elapsed batch time
+per call per session. The runtime applies worker and packing costs
+before choosing. Clients can observe different active counts as they
+start or finish. No session count hint is passed to the planner.
+
+### Preliminary results under uncontrolled load
+
+Other work was reported on black during follow-up testing. The overlap
+with these runs is unknown. Treat all timing differences as provisional.
+At eight sessions, 512×2048×1024 and 4 MiB per client, CPU share rose
+from zero to 24% and payload fell from 20.41 to 12.59 MiB per call.
+Throughput rose 18.22%. At two sessions, 2048×2048×1024 and 20 MiB,
+throughput fell 14.45% and p95 rose from 5.79 to 9.40 ms. Even identical
+GPU-only decisions showed large timing differences. Repeat calibration
+and paired evaluation on an idle system before drawing conclusions.
+The interrupted follow-up sweep is excluded.
+
+### Reading the measurements
+
+Pairs show control / contention-aware results. A single value is
+unchanged. Each of three separate evaluation processes per mode runs
+two warmups and nine back-to-back calls per session after a barrier.
+Throughput is the median of total calls divided by time from first start
+to last completion. Latency percentiles pool the timed calls. CPU share
+is mean CPU rows divided by M. The GPU computes the remaining rows.
+DMA is mean upload plus download payload per call. GPU peak is maximum
+logical device usage per session. Panels are maximum retained host
+panel capacity per session. Neither is a process-wide allocator peak.
+Kernel active is the union of CUDA kernel intervals over the first to
+last GPU activity in a separate Nsight Systems run of five calls per
+session including warmups. It measures time coverage, not SM occupancy.
+The replay checks aggregate transfer bytes against both traces.
+
+| Sessions | M×K×N | MiB | Calls/s | Change | p50 ms | p95 ms | CPU % | DMA MiB | GPU peak MiB | Panels MiB | Kernel active % |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512×1024×1024 | 2 | 819.0 / 816.8 | -0.27% | 1.22 / 1.22 | 1.40 / 1.30 | 0.0 | 11.34 | 1.8350 | 0.00 | 5.3 / 5.3 |
+| 1 | 512×1024×1024 | 6 | 1367.4 / 1352.3 | -1.10% | 0.74 / 0.73 | 0.76 / 1.12 | 0.0 | 8.00 | 6.0000 | 0.00 | 7.5 / 7.5 |
+| 1 | 512×2048×1024 | 4 | 503.3 / 506.1 | +0.56% | 1.99 / 1.97 | 2.20 / 2.03 | 0.0 | 20.41 | 3.8018 | 0.00 | 23.7 / 17.4 |
+| 1 | 512×2048×1024 | 11 | 893.7 / 910.9 | +1.93% | 1.11 / 1.10 | 1.15 / 1.69 | 0.0 | 14.00 | 11.0000 | 0.00 | 9.4 / 9.2 |
+| 1 | 2048×1024×1024 | 2 | 262.4 / 258.9 | -1.34% | 3.81 / 3.85 | 4.11 / 3.95 | 12.5 | 31.12 | 1.9976 | 4.00 | 27.3 / 27.6 |
+| 1 | 2048×1024×1024 | 12 | 578.1 / 568.7 | -1.62% | 1.75 / 1.75 | 1.84 / 1.80 | 0.0 | 20.00 | 12.0000 | 0.00 | 10.7 / 8.4 |
+| 1 | 2048×2048×1024 | 4 | 141.8 / 143.5 | +1.19% | 7.05 / 7.03 | 7.50 / 10.37 | 12.5 | 57.00 | 3.9966 | 8.00 | 27.9 / 26.0 |
+| 1 | 2048×2048×1024 | 20 | 353.8 / 354.2 | +0.11% | 2.82 / 2.84 | 3.58 / 2.98 | 0.0 | 32.00 | 20.0000 | 0.00 | 11.2 / 12.6 |
+| 2 | 512×1024×1024 | 2 | 964.8 / 1137.8 | +17.93% | 1.67 / 1.65 | 3.32 / 1.78 | 0.0 | 11.34 | 1.8350 | 0.00 | 27.2 / 33.7 |
+| 2 | 512×1024×1024 | 6 | 1495.3 / 1408.6 | -5.80% | 1.34 / 1.34 | 2.04 / 1.97 | 0.0 | 8.00 | 6.0000 | 0.00 | 8.8 / 8.0 |
+| 2 | 512×2048×1024 | 4 | 632.3 / 653.1 | +3.30% | 3.15 / 3.03 | 3.43 / 6.38 | 0.0 | 20.41 | 3.8018 | 0.00 | 27.3 / 34.4 |
+| 2 | 512×2048×1024 | 11 | 941.1 / 918.2 | -2.44% | 2.09 / 2.10 | 2.88 / 2.74 | 0.0 | 14.00 | 11.0000 | 0.00 | 6.7 / 10.7 |
+| 2 | 2048×1024×1024 | 2 | 354.6 / 355.8 | +0.31% | 5.52 / 5.64 | 7.04 / 6.18 | 12.5 | 31.12 | 1.9976 | 4.00 | 38.2 / 41.7 |
+| 2 | 2048×1024×1024 | 12 | 651.0 / 659.3 | +1.26% | 3.06 / 3.01 | 3.38 / 4.35 | 0.0 | 20.00 | 12.0000 | 0.00 | 11.0 / 11.5 |
+| 2 | 2048×2048×1024 | 4 | 202.9 / 205.0 | +1.06% | 9.71 / 9.66 | 10.73 / 20.14 | 12.5 | 57.00 | 3.9966 | 8.00 | 35.2 / 38.8 |
+| 2 | 2048×2048×1024 | 20 | 433.1 / 370.5 | -14.45% | 4.57 / 5.05 | 5.79 / 9.40 | 0.0 / 2.7 | 32.00 / 31.35 | 20.0000 / 19.9531 | 0.00 / 8.00 | 13.7 / 13.8 |
+| 4 | 512×1024×1024 | 2 | 1207.2 / 1192.9 | -1.19% | 3.25 / 3.31 | 3.67 / 4.29 | 0.0 | 11.34 | 1.8350 | 0.00 | 30.5 / 40.0 |
+| 4 | 512×1024×1024 | 6 | 1493.8 / 1468.7 | -1.68% | 2.56 / 2.69 | 3.49 / 4.13 | 0.0 | 8.00 | 6.0000 | 0.00 | 7.4 / 9.4 |
+| 4 | 512×2048×1024 | 4 | 642.7 / 741.5 | +15.38% | 6.17 / 4.70 | 6.66 / 7.42 | 0.0 / 22.1 | 20.41 / 12.97 | 3.8018 / 3.9951 | 0.00 / 8.00 | 29.2 / 42.4 |
+| 4 | 512×2048×1024 | 11 | 910.5 / 919.5 | +0.99% | 4.12 / 4.15 | 5.35 / 6.18 | 0.0 | 14.00 | 11.0000 | 0.00 | 9.4 / 11.2 |
+| 4 | 2048×1024×1024 | 2 | 387.8 / 388.8 | +0.26% | 10.31 / 10.35 | 10.97 / 11.17 | 12.5 | 31.12 | 1.9976 | 4.00 | 37.6 / 51.3 |
+| 4 | 2048×1024×1024 | 12 | 644.1 / 633.9 | -1.59% | 6.00 / 6.20 | 7.33 / 8.77 | 0.0 | 20.00 | 12.0000 | 0.00 | 9.7 / 11.4 |
+| 4 | 2048×2048×1024 | 4 | 212.4 / 214.6 | +1.03% | 18.40 / 17.55 | 21.27 / 23.55 | 12.5 / 23.7 | 57.00 / 48.63 | 3.9966 | 8.00 | 34.7 / 45.8 |
+| 4 | 2048×2048×1024 | 20 | 438.8 / 419.6 | -4.38% | 8.89 / 8.85 | 11.97 / 12.34 | 0.0 / 0.5 | 32.00 / 31.87 | 20.0000 | 0.00 / 8.00 | 13.2 / 13.3 |
+| 8 | 512×1024×1024 | 2 | 1128.3 / 1320.2 | +17.00% | 6.96 / 5.70 | 8.06 / 8.06 | 0.0 / 19.2 | 11.34 / 8.00 | 1.8350 / 1.9995 | 0.00 / 4.00 | 32.1 / 31.8 |
+| 8 | 512×1024×1024 | 6 | 1367.1 / 1376.5 | +0.69% | 5.54 / 5.56 | 7.97 / 8.45 | 0.0 | 8.00 | 6.0000 | 0.00 | 7.6 / 7.4 |
+| 8 | 512×2048×1024 | 4 | 620.5 / 733.6 | +18.22% | 12.74 / 10.19 | 14.96 / 12.90 | 0.0 / 24.0 | 20.41 / 12.59 | 3.8018 / 3.9951 | 0.00 / 8.00 | 30.2 / 40.4 |
+| 8 | 512×2048×1024 | 11 | 828.2 / 818.0 | -1.23% | 9.18 / 9.07 | 14.59 / 13.85 | 0.0 | 14.00 | 11.0000 | 0.00 | 10.7 / 11.7 |
+| 8 | 2048×1024×1024 | 2 | 380.5 / 388.7 | +2.16% | 20.29 / 20.25 | 23.95 / 22.45 | 12.5 | 31.12 | 1.9976 | 4.00 | 48.3 / 50.7 |
+| 8 | 2048×1024×1024 | 12 | 629.1 / 588.9 | -6.38% | 12.32 / 12.72 | 17.36 / 19.12 | 0.0 | 20.00 | 12.0000 | 0.00 | 11.4 / 10.3 |
+| 8 | 2048×2048×1024 | 4 | 202.5 / 206.6 | +2.03% | 39.13 / 38.54 | 45.03 / 41.54 | 12.5 / 2.0 | 57.00 / 60.91 | 3.9966 | 8.00 | 42.8 / 47.1 |
+| 8 | 2048×2048×1024 | 20 | 407.4 / 416.6 | +2.26% | 18.91 / 18.74 | 27.36 / 25.60 | 0.0 / 0.1 | 32.00 / 31.97 | 20.0000 | 0.00 / 8.00 | 13.5 / 12.5 |
+
+Replay the saved comparison with
+`python3 -B benchmarks/performance/concurrent_matmul.py`.
+The archive includes per-call intervals, split decisions, directional
+bytes, logical peaks, training samples and extracted GPU events.
+Reproduce from the repository root on black as follows.
+
+```sh
+out=$(mktemp -d)
+perf=benchmarks/performance
+cargo build --locked --release -p tensor-engine-cuda --example concurrent_matmul
+bin=target/release/examples/concurrent_matmul
+python3 -B "$perf/share_calibration.py" "$perf/history/reused-worker" > "$out/base.txt"
+python3 -B "$perf/setup_calibration.py" "$perf/history/matmul-setup/setup.csv" >> "$out/base.txt"
+"$bin" "$out/base.txt" --train > "$out/train.csv"
+cp "$out/base.txt" "$out/final.txt"
+python3 -B "$perf/contention_calibration.py" "$out"/train*.csv >> "$out/final.txt"
+for mode in base final; do
+    for i in 1 2 3; do
+        "$bin" "$out/$mode.txt" > "$out/$mode$i.csv"
+    done
+    nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+        -o "$out/$mode" "$bin" "$out/$mode.txt" --trace > "$out/$mode.log" 2>&1
+    grep -E '^(sessions|[1248],)' "$out/$mode.log" > "$out/$mode-trace.csv"
+done
+python3 -B "$perf/concurrent_matmul.py" "$out"
+```
