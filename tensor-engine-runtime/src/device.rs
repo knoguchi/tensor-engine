@@ -479,6 +479,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 && old.key == key
                 && old.descriptor == inputs[index].descriptor
             {
+                placement.stats.matched_weight_bytes += plan.byte_len[id.index()];
                 placement.insert_kept(id, old.buffer);
             }
         }
