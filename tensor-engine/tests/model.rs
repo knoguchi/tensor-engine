@@ -766,6 +766,7 @@ fn memory_of_a_loop_includes_its_states() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn device_memory_is_reported() {
+    let _selection = CUDA_SELECTION.lock().unwrap();
     // SAFETY: the error is null, which is allowed.
     let select = |index| assert_eq!(unsafe { te_gpu_set_device(index, null_mut()) }, 0);
     select(0);
