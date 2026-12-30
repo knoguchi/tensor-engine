@@ -8,6 +8,10 @@ use tensor_engine_core::{
 use tensor_engine_cpu::matmul as cpu_matmul;
 use tensor_engine_cuda::Device;
 
+// Capture needs exclusive use of the primary context. Other tests can
+// still use the default stream concurrently with each other.
+static CONTEXT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// Unit roundoff of `f32`.
 const U: f64 = 1.0 / (1u64 << 24) as f64;
 
@@ -111,6 +115,7 @@ fn check_against_cpu(
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn matches_cpu_for_vectors_and_matrices() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     for rows in [1, 2, 13, 40] {
         for n in [1, 7, 32, 100] {
@@ -127,6 +132,7 @@ fn matches_cpu_for_vectors_and_matrices() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn exact_for_small_integers() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     let lhs_data = [1.0f32, 2.0, 3.0, 4.0];
     let rhs_data = [1.0f32, 0.0, 1.0, 0.0, 1.0, 1.0];
@@ -161,6 +167,7 @@ fn exact_for_small_integers() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn one_device_matrix_serves_many_calls() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     let rhs_data = values(12, 9);
     let rhs = TensorBatch {
@@ -208,6 +215,7 @@ fn one_device_matrix_serves_many_calls() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn rejects_invalid_uploads_and_calls() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     let data = [1.0f32; 6];
     let rhs = |dtype, shape: &[usize], is_constant| TensorBatch {
@@ -363,6 +371,7 @@ fn check_f64_against_cpu(
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn float64_matches_cpu_for_vectors_and_matrices() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     for rows in [1, 2, 13, 40] {
         for n in [1, 7, 32, 100] {
@@ -379,6 +388,7 @@ fn float64_matches_cpu_for_vectors_and_matrices() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn float64_rejects_mixed_types() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     let rhs_data = [1.0f64; 6];
     let matrix = device
@@ -597,6 +607,7 @@ fn check_8bit_against_cpu(
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn int8_matches_cpu() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     // Complete K groups, partially populated blocks, and repeated LHS rows.
     for (rows, n, m) in [(8, 32, 32), (17, 96, 160), (32, 128, 128), (19, 1024, 64)] {
@@ -620,6 +631,7 @@ fn int8_matches_cpu() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn q8_matches_cpu() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     for rows in [1, 2, 13, 40] {
         for n in [32, 64, 96] {
@@ -637,6 +649,7 @@ fn q8_matches_cpu() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
 fn nan_in_a_group_gives_nan_for_the_row() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     let weights = Weights::Int8(int8_weights(32, 2, 3));
     let Weights::Int8(ref w) = weights else {
@@ -676,6 +689,7 @@ fn nan_in_a_group_gives_nan_for_the_row() {
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn q81_dense_tiles_tails_and_reuse() {
+    let _context = CONTEXT.read().unwrap();
     let device = Device::new().unwrap();
     assert!(device.q81_gemm().select(1, 33, 32).is_none());
     assert!(device.q81_gemm().select(65535 * 32 + 1, 32, 1).is_none());
@@ -764,6 +778,7 @@ fn q81_dense_tiles_tails_and_reuse() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_q81_preserves_order_and_rejects_invalid_routes() {
+    let _context = CONTEXT.read().unwrap();
     use tensor_engine_cuda::GroupLayout;
     let gpu = Device::new().unwrap();
     let (groups, k, n) = (4, 64, 192);
@@ -814,6 +829,7 @@ fn grouped_q81_preserves_order_and_rejects_invalid_routes() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_q81_device_feeds_graph_reduction() {
+    let _context = CONTEXT.read().unwrap();
     use tensor_engine_ir::Graph;
     use tensor_engine_runtime::{Device as Runtime, DeviceOp, Operand};
     let mut gpu = Device::new().unwrap();
@@ -874,6 +890,7 @@ fn grouped_q81_device_feeds_graph_reduction() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_q81_graph_inputs_and_deferred_errors() {
+    let _context = CONTEXT.read().unwrap();
     use tensor_engine_runtime::Device as Runtime;
     let mut gpu = Device::new().unwrap();
     let mut other = Device::new().unwrap();
@@ -932,6 +949,7 @@ fn grouped_q81_graph_inputs_and_deferred_errors() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_q81_chain_checks_widths_and_preserves_routes() {
+    let _context = CONTEXT.read().unwrap();
     use tensor_engine_runtime::Device as Runtime;
     let mut gpu = Device::new().unwrap();
     let bank = |k, n| {
@@ -991,6 +1009,7 @@ fn grouped_q81_chain_checks_widths_and_preserves_routes() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_q81_chain_sum_reduces_all_descendants() {
+    let _context = CONTEXT.read().unwrap();
     use tensor_engine_runtime::Device as Runtime;
     let mut gpu = Device::new().unwrap();
     let blocks = q8_weights(64, 2 * 64, 11);
@@ -1052,6 +1071,7 @@ fn grouped_q81_chain_sum_reduces_all_descendants() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_workspace_reuses_storage_without_reusing_values() {
+    let _context = CONTEXT.read().unwrap();
     use tensor_engine_runtime::Device as Runtime;
     let mut gpu = Device::new().unwrap();
     let blocks = q8_weights(64, 2 * 64, 11);
@@ -1121,6 +1141,7 @@ fn grouped_workspace_reuses_storage_without_reusing_values() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_graph_replays_updated_input_and_routes() {
+    let _context = CONTEXT.write().unwrap();
     use tensor_engine_runtime::Device as Runtime;
     let mut gpu = Device::new().unwrap();
     let blocks = q8_weights(64, 2 * 64, 11);
@@ -1197,6 +1218,7 @@ fn grouped_graph_replays_updated_input_and_routes() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_graph_cache_keys_refresh_and_eviction() {
+    let _context = CONTEXT.write().unwrap();
     use tensor_engine_cuda::GroupedGraphCache;
     let mut gpu = Device::new().unwrap();
     let blocks = q8_weights(64, 2 * 64, 11);
@@ -1283,6 +1305,7 @@ fn grouped_graph_cache_keys_refresh_and_eviction() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_cache_shares_scratch_across_growth_and_recovers_from_failure() {
+    let _context = CONTEXT.write().unwrap();
     use tensor_engine_cuda::GroupedGraphCache;
     use tensor_engine_runtime::Device as Runtime;
     let mut gpu = Device::new().unwrap();
@@ -1341,6 +1364,7 @@ fn grouped_cache_shares_scratch_across_growth_and_recovers_from_failure() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_cache_reserves_each_scratch_maximum_before_capture() {
+    let _context = CONTEXT.write().unwrap();
     use tensor_engine_cuda::{GroupLayout, GroupedGraphCache};
     let mut gpu = Device::new().unwrap();
     let blocks = q8_weights(64, 2 * 64, 11);
@@ -1406,6 +1430,7 @@ fn grouped_cache_reserves_each_scratch_maximum_before_capture() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_cache_budget_boundary_eviction_and_rejection() {
+    let _context = CONTEXT.write().unwrap();
     use tensor_engine_cuda::GroupedGraphCache;
     let mut gpu = Device::new().unwrap();
     let blocks = q8_weights(64, 2 * 64, 11);
@@ -1487,6 +1512,7 @@ fn grouped_cache_budget_boundary_eviction_and_rejection() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_shared_io_prefixes_and_refresh() {
+    let _context = CONTEXT.write().unwrap();
     use cudarc::driver::DeviceSlice;
     use tensor_engine_cuda::SharedGroupedGraphCache as Cache;
     let mut gpu = Device::new().unwrap();
@@ -1553,6 +1579,7 @@ fn grouped_shared_io_prefixes_and_refresh() {
 #[test]
 #[ignore = "requires CUDA"]
 fn grouped_pipeline_overlaps_fresh_batches_and_drains_errors() {
+    let _context = CONTEXT.write().unwrap();
     use tensor_engine_cuda::{GroupedBatch, GroupedPipeline, SharedGroupedGraphCache};
     let mut gpu = Device::new().unwrap();
     let blocks = q8_weights(64, 2 * 64, 11);
