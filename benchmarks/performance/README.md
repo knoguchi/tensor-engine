@@ -4602,3 +4602,104 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
     -o "$out/reuse" "$bin" "$out/share.txt" --pipeline --keyed --trace
 python3 -B benchmarks/performance/reused_worker.py "$out"
 ```
+
+## Planning for worker startup and packing
+
+On black, fresh processes measured median worker construction at 40.594 µs
+and median CPU packing at 1.855 and 3.057 ms for K=1024 and K=2048.
+The model reuses #130's warm calibration. Startup delays both branches.
+Packing competes with GPU work on the first call and disappears on a hit.
+
+- For 2048 rows at 2 MiB, the first CPU block fell from 256 to 64 rows.
+  Median time fell 56.92%, with 2.906 MiB more total traffic. The three
+  #130 first calls ranged from 6.083 to 12.477 ms, versus 5.044 to
+  5.425 ms here. The size of the gain is uncertain.
+- At 4 MiB with twice the inner dimension, the first CPU block fell
+  from 256 to 128 rows. Median time fell 15.48% with 1.625 MiB more traffic.
+  Both products resumed 256 CPU rows on the next call. Repeated elapsed
+  times changed by less than 1% and kernel coverage fell in both cases.
+- Startup outweighed the projected benefit of eight rows at 12 and 20 MiB.
+  These cases stayed on the GPU throughout. The largest steady slowdown
+  (2.86%) was at 512 rows and 2 MiB, with no CPU work in either version.
+
+Pairs show saved #130 / current measurements. Single values are unchanged.
+CPU share is by rows, with the remainder on GPU. GPU peak is logical
+device memory and panels are retained CPU capacity. Kernel active is the
+fraction of the GPU event interval covered by kernels, not SM occupancy.
+The first call is profiled on a fresh session in each of three processes.
+It includes setup and may share CUDA context state with earlier shapes.
+Repeated times are the median of three process medians over calls 3–11.
+Call 2 records the new split. All 594 calls matched the CPU reference.
+Nsight Systems coverage uses call 1 and the median of calls 3–4 from a
+separate trace. The replay checks transfers against both traces.
+
+### First call
+
+| K×N | M | Budget MiB | Time ms | Saved | CPU % | H2D MiB | D2H MiB | GPU peak MiB | Panels MiB | Kernel active % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 28.768 / 28.046 | 2.51% | 0 | 4.25 | 0.25 | 1.9973 | 0 | 0.35 / 0.35 |
+| 1024×1024 | 64 | 4.25 | 2.450 / 2.401 | 2.02% | 0 | 4.25 | 0.25 | 4.25 | 0 | 1.36 / 1.38 |
+| 1024×1024 | 64 | 4.5 | 1.043 / 1.012 | 3.00% | 0 | 4.25 | 0.25 | 4.5 | 0 | 1.56 / 1.58 |
+| 1024×1024 | 512 | 2 | 1.259 / 1.285 | -2.11% | 0 | 9.3398 | 2 | 1.835 | 0 | 27.71 / 22.24 |
+| 1024×1024 | 512 | 6 | 0.750 / 0.752 | -0.28% | 0 | 6 | 2 | 6 | 0 | 9.88 / 9.58 |
+| 1024×1024 | 512 | 8 | 0.742 / 0.745 | -0.40% | 0 | 6 | 2 | 8 | 0 | 8.13 / 7.73 |
+| 1024×1024 | 2048 | 2 | 12.364 / 5.326 | 56.92% | 12.5 / 3.125 | 24.125 / 26.2812 | 7 / 7.75 | 1.9976 / 1.9996 | 4 | 32.05 / 28.93 |
+| 1024×1024 | 2048 | 12 | 3.155 / 3.150 | 0.16% | 0.3906 / 0 | 11.9688 / 12 | 7.9688 / 8 | 11.9688 / 12 | 0 | 11.94 / 11.14 |
+| 1024×1024 | 2048 | 20 | 1.876 / 1.859 | 0.90% | 0 | 12 | 8 | 20 | 0 | 6.85 / 6.65 |
+| 2048×1024 | 64 | 4 | 0.884 / 0.897 | -1.38% | 0 | 8.5 | 0.25 | 3.9966 | 0 | 19.30 / 17.68 |
+| 2048×1024 | 64 | 8.375 | 0.686 / 0.672 | 2.01% | 0 | 8.5 | 0.25 | 8.375 | 0 | 10.43 / 9.98 |
+| 2048×1024 | 64 | 8.75 | 0.688 / 0.679 | 1.35% | 0 | 8.5 | 0.25 | 8.75 | 0 | 4.02 / 3.76 |
+| 2048×1024 | 512 | 4 | 2.461 / 2.445 | 0.67% | 0 | 18.4062 | 2 | 3.8018 | 0 | 25.96 / 23.06 |
+| 2048×1024 | 512 | 11 | 1.133 / 1.137 | -0.38% | 0 | 12 | 2 | 11 | 0 | 11.28 / 10.77 |
+| 2048×1024 | 512 | 14 | 1.161 / 1.146 | 1.35% | 0 | 12 | 2 | 14 | 0 | 9.81 / 9.29 |
+| 2048×1024 | 2048 | 4 | 10.200 / 8.622 | 15.48% | 12.5 / 6.25 | 50 / 51.125 | 7 / 7.5 | 3.9966 / 3.9975 | 8 | 30.31 / 32.62 |
+| 2048×1024 | 2048 | 20 | 5.703 / 5.690 | 0.23% | 0.3906 / 0 | 23.9375 / 24 | 7.9688 / 8 | 19.9531 / 20 | 0 | 14.36 / 13.90 |
+| 2048×1024 | 2048 | 32 | 2.768 / 2.781 | -0.45% | 0 | 24 | 8 | 32 | 0 | 10.65 / 9.95 |
+
+### Repeated calls
+
+| K×N | M | Budget MiB | Time ms | Saved | CPU % | H2D MiB | D2H MiB | GPU peak MiB | Panels MiB | Kernel active % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 0.461 / 0.468 | -1.70% | 0 | 4.25 | 0.25 | 1.9973 | 0 | 19.56 / 18.27 |
+| 1024×1024 | 64 | 4.25 | 0.374 / 0.374 | 0.11% | 0 | 4.25 | 0.25 | 4.25 | 0 | 10.36 / 10.07 |
+| 1024×1024 | 64 | 4.5 | 0.360 / 0.358 | 0.71% | 0 | 4.25 | 0.25 | 4.5 | 0 | 4.72 / 4.41 |
+| 1024×1024 | 512 | 2 | 1.197 / 1.232 | -2.86% | 0 | 9.3398 | 2 | 1.835 | 0 | 28.40 / 26.64 |
+| 1024×1024 | 512 | 6 | 0.729 / 0.732 | -0.40% | 0 | 6 | 2 | 6 | 0 | 10.01 / 9.80 |
+| 1024×1024 | 512 | 8 | 0.697 / 0.699 | -0.31% | 0 | 6 | 2 | 8 | 0 | 8.77 / 8.47 |
+| 1024×1024 | 2048 | 2 | 3.841 / 3.819 | 0.58% | 12.5 | 24.125 | 7 | 1.9976 | 4 | 33.78 / 31.21 |
+| 1024×1024 | 2048 | 12 | 1.863 / 1.845 | 0.97% | 0.3906 / 0 | 11.9688 / 12 | 7.9688 / 8 | 11.9688 / 12 | 0 | 12.13 / 11.24 |
+| 1024×1024 | 2048 | 20 | 1.674 / 1.668 | 0.36% | 0 | 12 | 8 | 20 | 0 | 9.06 / 8.76 |
+| 2048×1024 | 64 | 4 | 0.837 / 0.819 | 2.11% | 0 | 8.5 | 0.25 | 3.9966 | 0 | 20.35 / 19.37 |
+| 2048×1024 | 64 | 8.375 | 0.653 / 0.648 | 0.80% | 0 | 8.5 | 0.25 | 8.375 | 0 | 10.72 / 10.18 |
+| 2048×1024 | 64 | 8.75 | 0.648 / 0.638 | 1.59% | 0 | 8.5 | 0.25 | 8.75 | 0 | 4.28 / 4.06 |
+| 2048×1024 | 512 | 4 | 1.961 / 1.957 | 0.20% | 0 | 18.4062 | 2 | 3.8018 | 0 | 27.50 / 25.76 |
+| 2048×1024 | 512 | 11 | 1.111 / 1.111 | 0.02% | 0 | 12 | 2 | 11 | 0 | 10.87 / 11.19 |
+| 2048×1024 | 512 | 14 | 1.132 / 1.135 | -0.23% | 0 | 12 | 2 | 14 | 0 | 9.80 / 9.59 |
+| 2048×1024 | 2048 | 4 | 7.242 / 7.208 | 0.46% | 12.5 | 50 | 7 | 3.9966 | 8 | 31.26 / 30.26 |
+| 2048×1024 | 2048 | 20 | 2.872 / 2.900 | -0.97% | 0.3906 / 0 | 23.9375 / 24 | 7.9688 / 8 | 19.9531 / 20 | 0 | 14.27 / 13.75 |
+| 2048×1024 | 2048 | 32 | 2.724 / 2.725 | -0.03% | 0 | 24 | 8 | 32 | 0 | 10.90 / 9.30 |
+
+Replay the archived measurements with
+`python3 -B benchmarks/performance/matmul_setup.py`. To collect a new
+comparison using the same warm calibration, run from the repository root.
+
+```sh
+out=$(mktemp -d)
+cargo build --locked --release -p tensor-engine-runtime -p tensor-engine-cuda --example tiled_matmul --example reused_worker
+worker=target/release/examples/reused_worker
+bin=target/release/examples/tiled_matmul
+echo k,n,start_ns,pack_ns > "$out/setup.csv"
+for i in $(seq 31); do
+    for k in 1024 2048; do
+        "$worker" --setup "$k" >> "$out/setup.csv"
+    done
+done
+python3 -B benchmarks/performance/share_calibration.py benchmarks/performance/history/reused-worker > "$out/share.txt"
+python3 -B benchmarks/performance/setup_calibration.py "$out/setup.csv" >> "$out/share.txt"
+for i in 1 2 3; do
+    "$bin" "$out/share.txt" --pipeline --keyed --phases > "$out/tiles$i.csv"
+done
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+    -o "$out/phase" "$bin" "$out/share.txt" --pipeline --keyed --phases --trace
+python3 -B benchmarks/performance/matmul_setup.py "$out"
+```

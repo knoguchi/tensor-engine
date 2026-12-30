@@ -22,6 +22,8 @@ type SharingKey = ((usize, usize, usize), usize, bool);
 #[derive(Default)]
 pub struct CostModel {
     regions: BTreeMap<usize, Vec<Regions>>,
+    pub(super) worker_start_ns: u64,
+    pub(super) packing: BTreeMap<(usize, usize), u64>,
     pub(super) worker_blocks: BTreeMap<(usize, usize, usize), u64>,
     pub(super) joined: BTreeMap<SharingKey, BTreeMap<usize, u64>>,
     pub(super) sharing: BTreeMap<SharingKey, MatmulSharing>,
@@ -37,13 +39,24 @@ pub struct CostModel {
 pub struct MatmulSharing {
     pub cpu_ns: u64,
     pub device_ns: u64,
-    /// Cost of starting and joining a scoped worker.
+    /// Cost of dispatching and waiting for an empty task.
     pub worker_ns: u64,
 }
 
 impl CostModel {
-    /// Time a partial CPU MatMul inside a scoped worker, including packing
-    /// and thread creation. Use a conservative percentile for noisy hosts.
+    /// Synchronous creation of a session worker, excluding dispatch.
+    /// When using setup costs, supply warm block and concurrent timings.
+    pub fn matmul_worker_start(&mut self, ns: u64) {
+        self.worker_start_ns = ns;
+    }
+
+    /// CPU time to prepare a missing Float32 panel for a (K,N) weight.
+    pub fn matmul_packing(&mut self, shape: (usize, usize), ns: u64) {
+        self.packing.insert(shape, ns);
+    }
+
+    /// Time a partial CPU MatMul including task dispatch. Exclude any setup
+    /// already registered separately. Use a conservative percentile for noisy hosts.
     pub fn matmul_worker(&mut self, shape: (usize, usize, usize), wall_ns: u64) {
         let (m, k, n) = shape;
         self.worker_blocks.insert((k, n, m), wall_ns);

@@ -30,7 +30,23 @@ pub(crate) struct Worker {
     pub stats: WorkerStats,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Readiness {
+    pub started: bool,
+    pub packed: bool,
+}
+
 impl Worker {
+    pub fn readiness(&self, id: Option<WeightId>, shape: &[usize]) -> Readiness {
+        Readiness {
+            started: self.pool.is_some(),
+            packed: self
+                .cache
+                .as_ref()
+                .is_some_and(|c| Some(c.id) == id && c.shape == shape),
+        }
+    }
+
     pub fn run<T>(
         &mut self,
         id: Option<WeightId>,

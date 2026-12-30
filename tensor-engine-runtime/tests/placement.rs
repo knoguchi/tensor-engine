@@ -2135,3 +2135,82 @@ fn matmul_worker_reuses_only_identical_keyed_weights() {
     session.clear();
     assert_eq!(session.worker_stats(), Default::default());
 }
+
+#[test]
+fn matmul_setup_costs_follow_session_and_weight_identity() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, MatmulSharing, Operation};
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))"
+        .parse()
+        .unwrap();
+    let (m, k, n) = (32, 8, 5);
+    let budget = 480;
+    let x = vec![1.; m * k];
+    let w = vec![2.; k * n];
+    let mut weight = batch(&w, m, true);
+    weight.descriptor.shape = vec![k, n];
+    let args = [batch(&x, m, false), weight];
+    let packed = tensor_engine_cpu::PackedMatrix::new(&args[1]).is_some();
+    let resolved = graph
+        .resolve(&args.each_ref().map(|v| v.descriptor.clone()))
+        .unwrap();
+    let mut mock = Mock {
+        matmul: true,
+        ..Mock::default()
+    };
+    let mut session = DeviceSession::new(&mut mock);
+    session.set_matmul_tiling(true);
+    session.set_profiling(true);
+    let model = |start, validated| {
+        let mut costs = CostModel::default();
+        costs.operation(Operation::MatMul, (1, k, 1), 100, 10);
+        costs.upload(4, 1);
+        costs.download(4, 1);
+        costs.matmul_sharing(
+            (m, k, n),
+            budget,
+            false,
+            MatmulSharing {
+                cpu_ns: 5000,
+                device_ns: 3000,
+                worker_ns: 5,
+            },
+        );
+        costs.matmul_worker_start(start);
+        costs.matmul_packing((k, n), 1600);
+        costs.matmul_worker((16, k, n), 1300);
+        costs.matmul_worker((12, k, n), 800);
+        if validated {
+            costs.matmul_sharing_trials((m, k, n), budget, false, 16, &[1500]);
+            costs.matmul_sharing_trials((m, k, n), budget, false, 12, &[2500]);
+        }
+        std::sync::Arc::new(costs)
+    };
+    // At 12 rows packing fits inside the concurrent time. At 16 it
+    // extends that time to 2900 ns. Startup is paid before both lanes.
+    for (start, validated, key, expected) in [
+        (3000, false, Some(1), 0),
+        (500, true, Some(1), 0),
+        (100, true, Some(1), 12),
+        (500, true, Some(1), if packed { 16 } else { 12 }),
+        (500, true, Some(2), 12),
+        (500, true, None, 12),
+    ] {
+        session.set_cost_model(Some(model(start, validated)));
+        let mut result = vec![f32::NAN; m * n];
+        session
+            .execute(
+                &resolved,
+                &args,
+                &[None, key.map(|v| [v; 16])],
+                &mut [TensorBatchOutput {
+                    descriptor: resolved.output_descriptors()[0].clone(),
+                    rows: m,
+                    data: MutableBufferView::from_slice(&mut result),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert_eq!(session.profile()[0].shared_cpu_rows, expected);
+        assert!(result.iter().all(|&v| v == 16.));
+    }
+}

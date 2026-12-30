@@ -28,6 +28,8 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         number(4) as u64,
                         number(5) as u64,
                     ),
+                    "start" => model.matmul_worker_start(number(1) as u64),
+                    "pack" => model.matmul_packing((number(1), number(2)), number(3) as u64),
                     "joined" => model.matmul_sharing_trials(
                         (number(1), number(2), number(3)),
                         number(4),
@@ -58,6 +60,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             }
             Arc::new(model)
         });
+    let phases = std::env::args().any(|s| s == "--phases");
     let keyed = std::env::args().any(|s| s == "--keyed");
     let pipeline = std::env::args().any(|s| s == "--pipeline");
     let trace = std::env::args().any(|s| s == "--trace");
@@ -118,7 +121,8 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                             continue;
                         }
                         session.set_matmul_tiling(mode == 1);
-                        session.set_profiling(trial == 0);
+                        let profile = trial == 0 || (phases && trial == 1);
+                        session.set_profiling(profile);
                         result.fill(f32::NAN);
                         let mut out = [TensorBatchOutput {
                             descriptor: resolved.output_descriptors()[0].clone(),
@@ -130,8 +134,10 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         let ns = start.elapsed().as_nanos();
                         let peak = session.resources().peak_bytes;
                         assert!(peak <= budget);
-                        if trial == 0 {
-                            cold[mode] = ns;
+                        if profile {
+                            if trial == 0 {
+                                cold[mode] = ns;
+                            }
                             if mode == 0 && budget < full {
                                 reference.copy_from_slice(&result);
                             }
@@ -154,7 +160,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                             assert!((a - b).abs() <= 1e-5 * b.abs().max(1.));
                             error = error.max((a - b).abs());
                         }
-                        if trial >= 2 {
+                        if phases || trial >= 2 {
                             let (expected, up, down, cpu_rows) = metrics[mode];
                             assert_eq!(peak, expected);
                             let s = session.worker_stats();
