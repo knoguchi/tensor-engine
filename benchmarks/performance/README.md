@@ -2046,6 +2046,46 @@ for n in 16 128; do sweep "$mode" "$n" common; done
 Run `python3 -B benchmarks/performance/pressure.py "$out"` from the
 checkout containing this report after collecting both sets.
 
+## Caller-owned CUDA graph buffers
+
+[Saved measurements on black](history/device-io-pr87/metadata.json) cover
+`te_model_execute_on_device` with two Float32 inputs, one output and 512
+columns. Each time is the median of 31 batches of ten calls after ten warmups,
+in µs per call including caller-stream synchronization. Setup, validation
+and host transfers are outside the timer. A separate Nsight Systems capture
+counts explicit device-to-device (D2D) copies for one warm call per case.
+Kernel reads and writes still use device memory.
+
+| Rows | Add before | Add after | Add → Softmax before | Add → Softmax after | D2D bytes before | D2D bytes after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 13.994 | 6.822 | 17.160 | 9.157 | 6,144 | 0 |
+| 128 | 14.456 | 7.138 | 17.941 | 9.856 | 786,432 | 0 |
+| 1024 | 21.018 | 9.719 | 30.237 | 18.233 | 6,291,456 | 0 |
+| 4096 | 51.836 | 18.212 | 99.944 | 46.076 | 25,165,824 | 0 |
+
+Both graphs eliminated three D2D copies per call. The [first implementation](history/device-io-pr87/uncached.csv)
+also eliminated the copies, but took 636.436 µs for Add → Softmax at 4096
+rows. In a separate profile, `cuMemAllocAsync` averaged 564 µs near the end
+of that loop. Retaining one private intermediate matching the output size
+(up to 16 MiB) removed the repeated allocation. Views, duplicate outputs and
+unaligned buffers may still need copies. These timings apply to the two
+benchmarked graphs. They exclude ClickHouse and model inference.
+
+Run `python3 benchmarks/performance/device_io.py` to compare the saved trials.
+To reproduce, build the test executable in each checkout listed in the
+metadata. Use an empty directory for each run. Set `P` to the absolute path
+of the executable printed by Cargo and `report` to the absolute path of
+`device_io.py` from the checkout containing the report.
+
+```sh
+cargo test --release --locked -p tensor-engine --features cuda --test model --no-run
+TE_IO_BENCH=time taskset -c 2 "$P" device_io_sweep --ignored --nocapture >timing.log
+TE_IO_BENCH=trace nsys profile --trace=cuda --sample=none --cpuctxsw=none \
+  --capture-range=cudaProfilerApi --capture-range-end=repeat:8 --export=sqlite \
+  -o trace "$P" device_io_sweep --ignored --nocapture
+python3 "$report" --collect . >samples.csv
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

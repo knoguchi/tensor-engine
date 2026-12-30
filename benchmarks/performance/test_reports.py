@@ -3,6 +3,7 @@ import json
 import costs
 import placement_report
 import pressure
+import device_io
 from pathlib import Path
 import unittest
 from contextlib import redirect_stdout
@@ -34,6 +35,14 @@ from run import cases, read_samples
 
 
 class Reports(unittest.TestCase):
+    def test_device_graph_io(self):
+        for name in ("before", "uncached", "after"):
+            data = device_io.read(device_io.HISTORY / f"{name}.csv")
+            for (_, rows), (_, calls, size) in data.items():
+                self.assertEqual(calls, 3 if name == "before" else 0)
+                self.assertEqual(size, calls * rows * 512 * 4)
+
+
     def test_pressure(self):
         cases = list(pressure.compare())
         self.assertEqual(len(cases), 318)

@@ -673,8 +673,8 @@ impl Fusion<Device> for Expressions<'_> {
         let program = programs
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?;
+        let out = device.graph_output(op)?;
         let stream = &device.stream;
-        let out = GraphBuffer::uninit(stream, op.output.byte_size(1)?)?;
         let address = |buffer: &GraphBuffer| buffer.values().device_ptr(stream).0;
         for part in &program.parts {
             let mut expression = part.expression;
