@@ -22,9 +22,9 @@ measures keyed shared inputs across batches. The
 [competing models experiment](../benchmarks/cuda-budget/README.md#competing-models)
 found that second chance helps a stable hot model but can delay adaptation
 when demand shifts. [Weight eviction](../benchmarks/cuda-budget/README.md#weight-eviction)
-reduced transfers under pressure with unequal model sizes. Next, separate
-the effect of partial retention from the choice of upload cost by comparing
-measured prices against byte estimates on the same requests.
+reduced transfers under pressure with unequal model sizes. The [pricing comparison](../benchmarks/cuda-budget/README.md#weight-pricing)
+found that byte estimates captured most of the benefit. Next, test whether
+recent reuse can improve victim selection when model popularity shifts.
 
 ## Test model-specific optimizations
 

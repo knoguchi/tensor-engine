@@ -8,7 +8,8 @@ mod sweep;
 fn main() -> Result<(), tensor_engine_core::TensorError> {
     match std::env::args().nth(1).as_deref() {
         Some("--models") => models::run(),
-        Some("--weights") => models::run_weights(),
+        Some("--weights") => models::run_weights(false),
+        Some("--weight-bytes") => models::run_weights(true),
         _ => sweep::run(),
     }
 }

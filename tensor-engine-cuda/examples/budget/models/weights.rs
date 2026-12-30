@@ -18,7 +18,7 @@ fn result(data: &mut [f32]) -> TensorBatchOutput<'_> {
     }
 }
 
-pub fn run() -> Result<(), TensorError> {
+pub fn run(bytes_only: bool) -> Result<(), TensorError> {
     // Upload medians from benchmarks/performance/placement.py (#81).
     let mut costs = CostModel::default();
     for (mib, ns) in [(1, 84829), (2, 147285), (4, 268782), (8, 549084)] {
@@ -83,17 +83,26 @@ pub fn run() -> Result<(), TensorError> {
         }
         let io = 4 * ROWS * (width + 2048);
         let mut actual = vec![0.; ROWS * width];
-        let mut policies = [EvictionPolicy::Lru, EvictionPolicy::WeightCost];
+        let mut policies = if bytes_only {
+            vec![(EvictionPolicy::WeightCost, "WeightBytes")]
+        } else {
+            vec![
+                (EvictionPolicy::Lru, "Lru"),
+                (EvictionPolicy::WeightCost, "WeightCost"),
+            ]
+        };
         for trial in 0..=11 {
             sizes.rotate_left(1);
             policies.reverse();
             for capacity in sizes {
                 let budget = capacity * MIB + io;
                 for (name, trace) in LOADS {
-                    for policy in policies {
+                    for &(policy, label) in &policies {
                         meter.reset();
                         let mut pool = ModelCache::new(budget, policy);
-                        pool.set_reload_costs(Some(costs.clone()));
+                        if !bytes_only {
+                            pool.set_reload_costs(Some(costs.clone()));
+                        }
                         let (mut elapsed, mut peak, mut matched, mut error) = (0, 0, 0, 0f32);
                         for id in trace {
                             let (resolved, inputs, reference, weights) = &models[id];
@@ -131,7 +140,7 @@ pub fn run() -> Result<(), TensorError> {
                         );
                         if trial > 0 {
                             println!(
-                                "{width},{name},{policy:?},{capacity},{budget},{trial},{},{},{},{peak},{matched},{elapsed},{error}",
+                                "{width},{name},{label},{capacity},{budget},{trial},{},{},{},{peak},{matched},{elapsed},{error}",
                                 meter.up, meter.down, meter.uploads
                             );
                         }
