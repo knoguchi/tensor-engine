@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tensor_engine_core::{
     BufferView, DType, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
-use tensor_engine_ir::{Cardinality, Graph, Loop, MAX_RANK, Program, ResolvedGraph, ValueId};
+use tensor_engine_ir::{
+    Cardinality, Graph, Loop, MAX_RANK, PartialShape, Program, ResolvedGraph, ShapeConstraint,
+    ValueId,
+};
 use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
@@ -18,6 +21,9 @@ use crate::{
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub const TE_MAX_RANK: usize = MAX_RANK;
+
+/// A dimension that is not known, see [`te_model_output_shapes`].
+pub const TE_UNKNOWN_DIM: u64 = u64::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +135,44 @@ impl te_model {
         Ok(bound.collect())
     }
 
+    fn output_shapes(
+        &self,
+        mut inputs: Vec<(DType, PartialShape)>,
+    ) -> Result<Vec<PartialShape>, TensorError> {
+        for (index, (dtype, _)) in inputs.iter().enumerate() {
+            // SAFETY: the model is valid.
+            let declared = unsafe { te_model_input_dtype(self, index as u64) };
+            if index < self.bound_input_count() && declared != *dtype as u32 {
+                return Err(TensorError::new(
+                    ErrorCode::InputMismatch,
+                    format!("input {index} is {dtype:?}"),
+                ));
+            }
+        }
+        if inputs.len() != self.bound_input_count() {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                format!(
+                    "model has {} inputs, got {}",
+                    self.bound_input_count(),
+                    inputs.len()
+                ),
+            ));
+        }
+        // `bind` counts the states of a loop too, which have no shape of their own.
+        let states = self.input_count() - inputs.len();
+        inputs.extend((0..states).map(|_| (DType::Float32, Vec::new())));
+        let shared = |_: usize, batch: &TensorBatch<'static>| {
+            let shape = batch.descriptor.shape.iter().copied().map(Some).collect();
+            (batch.descriptor.dtype, shape)
+        };
+        let mut shapes: Vec<_> = (self.bind(shared, inputs)?.into_iter())
+            .map(|(_, shape)| shape)
+            .collect();
+        shapes.truncate(shapes.len() - states);
+        Program::output_shapes_of(&self.graph, self.repeat.as_ref(), &shapes)
+    }
+
     pub(crate) fn resolve(
         &self,
         inputs: Vec<TensorDescriptor>,
@@ -170,10 +214,7 @@ pub unsafe extern "C" fn te_model_load(
                 array(shared_inputs, shared_count, "shared_inputs")?,
             )
         };
-        let text = str::from_utf8(text).map_err(|error| {
-            TensorError::new(ErrorCode::InvalidGraph, format!("graph text: {error}"))
-        })?;
-        let Program { graph, repeat } = text.parse()?;
+        let Program { graph, repeat } = parse(text)?;
 
         let declared: Vec<_> = graph
             .inputs()
@@ -368,22 +409,173 @@ pub unsafe extern "C" fn te_model_resolve(
                 })
             })
             .collect::<Result<Vec<_>, TensorError>>()?;
-        if result_count != values.len() as u64 {
-            return Err(TensorError::new(
-                ErrorCode::OutputMismatch,
-                format!("model has {} outputs, not {result_count}", values.len()),
-            ));
-        }
-        if results.is_null() {
-            return Err(null("results"));
-        }
-        // SAFETY: not null, and guaranteed by the caller to have space for
-        // `result_count` values, which is the length of `values`.
-        unsafe { results.copy_from_nonoverlapping(values.as_ptr(), values.len()) };
-        Ok(())
+        // SAFETY: guaranteed by the caller.
+        unsafe { write_results(&values, results, result_count) }
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
+}
+
+/// Determines the ranks of the outputs before the shapes of all inputs are known,
+/// also for a graph with a loop.
+///
+/// A dimension of `inputs` can be `TE_UNKNOWN_DIM`. So is a dimension of a result that
+/// depends on it, or on the number of steps of a loop. `byte_len` is always 0.
+///
+/// # Safety
+///
+/// As for [`te_model_resolve`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_output_shapes(
+    model: *const te_model,
+    inputs: *const te_descriptor,
+    input_count: u64,
+    results: *mut te_model_result,
+    result_count: u64,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        // SAFETY: guaranteed by the caller.
+        let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
+        // SAFETY: guaranteed by the caller.
+        let inputs = unsafe { array(inputs, input_count, "inputs")? }
+            .iter()
+            // SAFETY: guaranteed by the caller.
+            .map(|input| unsafe { partial_descriptor(input) })
+            .collect::<Result<Vec<_>, _>>()?;
+        let shapes = model.output_shapes(inputs)?;
+        let values: Vec<_> = (model.outputs().into_iter().zip(shapes))
+            .map(|(id, shape)| {
+                let mut to = [0; TE_MAX_RANK];
+                for (to, dim) in to.iter_mut().zip(&shape) {
+                    *to = dim.map_or(TE_UNKNOWN_DIM, |dim| dim as u64);
+                }
+                te_model_result {
+                    dtype: dtype(model, Some(&id)),
+                    rank: shape.len() as u32,
+                    shape: to,
+                    byte_len: 0,
+                }
+            })
+            .collect();
+        // SAFETY: guaranteed by the caller.
+        unsafe { write_results(&values, results, result_count) }
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Reads the types of the shared inputs that a graph declares, to bind data
+/// that comes without a shape.
+///
+/// Writes their number to `count`. `results` may be null to get only that, and
+/// otherwise has space for `result_count` values, which must be the number.
+/// Fails if a shared input is declared without a shape.
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for its type for the whole call:
+///
+/// - `graph` points to `graph_len` readable bytes.
+/// - `results` points to `result_count` writable values, `count` and `error` to
+///   writable memory, possibly uninitialized, that nothing else accesses
+///   during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_graph_shared_inputs(
+    graph: *const c_char,
+    graph_len: u64,
+    results: *mut te_model_result,
+    result_count: u64,
+    count: *mut u64,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        if count.is_null() {
+            return Err(null("count"));
+        }
+        // SAFETY: guaranteed by the caller.
+        let text = unsafe { array(graph.cast::<u8>(), graph_len, "graph")? };
+        let Program { graph, .. } = parse(text)?;
+        let values = (graph.inputs().iter())
+            .filter(|&&id| graph.cardinality(id) == Cardinality::Shared)
+            .enumerate()
+            .map(|(index, &id)| {
+                let ty = graph.value_type(id);
+                let ShapeConstraint::Fixed(dims) = &ty.shape else {
+                    return Err(TensorError::new(
+                        ErrorCode::InvalidGraph,
+                        format!("shared input {index} is declared without a shape"),
+                    ));
+                };
+                let mut shape = [0; TE_MAX_RANK];
+                for (to, &dim) in shape.iter_mut().zip(dims) {
+                    *to = dim as u64;
+                }
+                let descriptor = TensorDescriptor::new(ty.dtype, dims.clone());
+                descriptor.check_blocks()?;
+                Ok(te_model_result {
+                    dtype: ty.dtype as u32,
+                    rank: dims.len() as u32,
+                    shape,
+                    byte_len: descriptor.byte_size(1)? as u64,
+                })
+            })
+            .collect::<Result<Vec<_>, TensorError>>()?;
+        // SAFETY: not null, and guaranteed by the caller.
+        unsafe { count.write(values.len() as u64) };
+        if results.is_null() {
+            return Ok(());
+        }
+        // SAFETY: guaranteed by the caller.
+        unsafe { write_results(&values, results, result_count) }
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// # Safety
+///
+/// `raw.shape` must be null or point to `raw.rank` readable values.
+unsafe fn partial_descriptor(raw: &te_descriptor) -> Result<(DType, PartialShape), TensorError> {
+    // SAFETY: guaranteed by the caller.
+    let shape = unsafe { array(raw.shape, raw.rank.into(), "shape")? };
+    let shape = (shape.iter())
+        .map(|&dim| match dim {
+            TE_UNKNOWN_DIM => Ok(None),
+            _ => size(dim).map(Some),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((DType::try_from(raw.dtype)?, shape))
+}
+
+fn parse(text: &[u8]) -> Result<Program, TensorError> {
+    let text = str::from_utf8(text).map_err(|error| {
+        TensorError::new(ErrorCode::InvalidGraph, format!("graph text: {error}"))
+    })?;
+    text.parse()
+}
+
+/// # Safety
+///
+/// `results` must be null or point to `result_count` writable values.
+unsafe fn write_results(
+    values: &[te_model_result],
+    results: *mut te_model_result,
+    result_count: u64,
+) -> Result<(), TensorError> {
+    if result_count != values.len() as u64 {
+        return Err(TensorError::new(
+            ErrorCode::OutputMismatch,
+            format!("there are {} results, not {result_count}", values.len()),
+        ));
+    }
+    if results.is_null() {
+        return Err(null("results"));
+    }
+    // SAFETY: not null, and guaranteed by the caller to have space for
+    // `result_count` values, which is the length of `values`.
+    unsafe { results.copy_from_nonoverlapping(values.as_ptr(), values.len()) };
+    Ok(())
 }
 
 /// Computes the outputs for every row.

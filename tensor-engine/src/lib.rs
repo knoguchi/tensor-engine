@@ -8,9 +8,10 @@ mod model;
 mod tensor;
 
 pub use model::{
-    TE_MAX_RANK, te_model, te_model_execute, te_model_has_loop, te_model_input_count,
-    te_model_input_dtype, te_model_load, te_model_output_count, te_model_output_dtype,
-    te_model_release, te_model_resolve, te_model_result, te_shared,
+    TE_MAX_RANK, TE_UNKNOWN_DIM, te_graph_shared_inputs, te_model, te_model_execute,
+    te_model_has_loop, te_model_input_count, te_model_input_dtype, te_model_load,
+    te_model_output_count, te_model_output_dtype, te_model_output_shapes, te_model_release,
+    te_model_resolve, te_model_result, te_shared,
 };
 
 pub use tensor::{

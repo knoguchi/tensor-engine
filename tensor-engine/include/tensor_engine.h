@@ -273,6 +273,44 @@ int32_t te_model_resolve(const te_model *model,
                          uint64_t result_count,
                          te_error *error);
 
+/* A dimension in te_model_output_shapes that is not known. */
+#define TE_UNKNOWN_DIM UINT64_MAX
+
+/*
+ * Determines the ranks of the outputs before the shapes of all inputs are
+ * known, also for a graph with a loop.
+ *
+ * A dimension of `inputs` can be TE_UNKNOWN_DIM. So is a dimension of a result
+ * that depends on it, or on the number of steps of a loop. `byte_len` of the
+ * results is 0. Writes `result_count` results, which must be the number of
+ * outputs. Fails if the rank of a state changes from step to step.
+ *
+ * Returns TE_OK, or another code on failure. `results` is then unwritten.
+ */
+int32_t te_model_output_shapes(const te_model *model,
+                               const te_descriptor *inputs,
+                               uint64_t input_count,
+                               te_model_result *results,
+                               uint64_t result_count,
+                               te_error *error);
+
+/*
+ * Reads the types of the shared inputs that a graph declares, to bind data that
+ * comes without a shape to te_model_load.
+ *
+ * Writes their number to `count`. `results` may be NULL to get only that.
+ * Otherwise it has space for `result_count` values, which must be that number.
+ * Fails if a shared input is declared without a shape.
+ *
+ * Returns TE_OK, or another code on failure. `results` is then unwritten.
+ */
+int32_t te_graph_shared_inputs(const char *graph,
+                               uint64_t graph_len,
+                               te_model_result *results,
+                               uint64_t result_count,
+                               uint64_t *count,
+                               te_error *error);
+
 /*
  * Computes the outputs for every row.
  *
