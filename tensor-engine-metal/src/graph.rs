@@ -1,17 +1,21 @@
 use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
 use objc2_metal::{MTLBuffer, MTLResource};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
-use tensor_engine_runtime::{DeviceOp, dense::Kernel};
+use tensor_engine_runtime::{DeviceOp, dense::Kernel, strided::Call};
 
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        (Kernel::select(op).is_some() || Product::select(op).is_some()).then_some(0)
+        if Kernel::select(op).is_some() || Product::select(op).is_some() {
+            return Some(0);
+        }
+        let call = Call::select(op).filter(|call| self.operators.support(call))?;
+        Some(call.workspace())
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
-        self.graph_buffer_with(data.as_slice::<f32>()?)
+        self.graph_buffer_with(data.as_slice::<i8>()?)
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
@@ -63,6 +67,16 @@ impl tensor_engine_runtime::Device for Device {
             let out = self.graph_buffer(op.output.byte_size(op.rows)?)?;
             self.queued(|device, queue| {
                 device.product(queue, &product, [buffers[0], buffers[1], &out.buffer])
+            })?;
+            return Ok(out);
+        }
+        if Kernel::select(op).is_none()
+            && let Some(call) = Call::select(op).filter(|call| self.operators.support(call))
+        {
+            check_lengths(op, inputs)?;
+            let out = self.graph_buffer(op.output.byte_size(op.rows)?)?;
+            self.queued(|device, queue| {
+                device.operator(&queue.encoder()?, op, &call, &buffers, &out)
             })?;
             return Ok(out);
         }
@@ -119,7 +133,17 @@ impl Device {
         }
         let result = self.pending.borrow_mut().wait();
         self.pool.finished();
-        result
+        // SAFETY: the GPU has finished all operations. The buffer has one
+        // number, and only the GPU and this function use it.
+        let is_invalid = unsafe { self.invalid_index.contents().cast::<u32>().replace(0) } != 0;
+        result?;
+        if is_invalid {
+            return Err(error(
+                ErrorCode::IndexOutOfRange,
+                "index is out of range on the device",
+            ));
+        }
+        Ok(())
     }
 
     /// Encodes one operation.
@@ -134,7 +158,7 @@ impl Device {
     }
 
     /// For the result of an operation.
-    fn graph_buffer(&self, len: usize) -> Result<GraphBuffer, TensorError> {
+    pub(super) fn graph_buffer(&self, len: usize) -> Result<GraphBuffer, TensorError> {
         let buffer = match self.pool.take(len, false) {
             Some(buffer) => buffer,
             None => self.empty_buffer(len)?,
@@ -142,7 +166,7 @@ impl Device {
         Ok(self.graph_value(buffer, len))
     }
 
-    fn graph_buffer_with(&self, values: &[f32]) -> Result<GraphBuffer, TensorError> {
+    fn graph_buffer_with<T: Copy>(&self, values: &[T]) -> Result<GraphBuffer, TensorError> {
         let len = size_of_val(values);
         let buffer = match self.pool.take(len, !self.pending.borrow().is_idle()) {
             Some(buffer) => {

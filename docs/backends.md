@@ -36,14 +36,10 @@ products with a constant right matrix, and the elementwise operators
 `add`, `mul`, `exp`, `sqrt` and `reciprocal`. An elementwise input may
 repeat a contiguous suffix of the output shape, such as a bias vector.
 
-Metal also accepts `Float32` products of two per-row matrices, batches of
-matrices and views with an offset. CUDA has
-[kernels for the other operators](#any-operator-on-cuda) too.
-
-For example, the classifier can keep the product on the GPU for the bias
-addition. On Metal, the CPU needs the scores for softmax, so the runtime copies
-them back, and empty tensors, nonzero view offsets and other broadcasts also
-use the CPU.
+Both also have kernels for the other operators, on
+[CUDA](#any-operator-on-cuda) and on [Metal](#any-operator-on-metal). For
+example, the classifier keeps the scores on the GPU for the bias addition and
+for softmax.
 
 When memory runs low, the runtime can evict a live tensor and upload it
 again on demand. If an operation cannot fit, the CPU runs it. A failed
@@ -127,6 +123,12 @@ checks replacement storage and schedules any remaining operations.
 A fully resident Granite session can reuse a
 [CUDA Graph for single-token decode](../tensor-engine-llm/README.md#cuda-graphs-for-decode).
 The portable IR and serialized model stay unchanged.
+
+## Any operator on Metal
+
+Metal has the same kernels as [CUDA](#any-operator-on-cuda), except for graph
+products with `Int8` and Q8_0 matrices, which use the CPU. Expressions are not
+fused.
 
 ## C and C++ callers
 

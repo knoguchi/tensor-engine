@@ -1,0 +1,362 @@
+//! Launches the kernels that `strided::Call` selects, except products.
+use super::{Device, Encoder, GraphBuffer, Pipeline, SharedBuffer};
+use objc2_metal::MTLComputePipelineState;
+use tensor_engine_core::TensorError;
+use tensor_engine_runtime::DeviceOp;
+use tensor_engine_runtime::strided::{Call, elements};
+
+/// Threads of a threadgroup. The kernels of `top_k` rely on it.
+const THREADS: usize = 256;
+
+pub(super) struct Operators {
+    map: Pipeline,
+    gather_32: Pipeline,
+    gather_8: Pipeline,
+    sum_threads: Pipeline,
+    sum_simds: Pipeline,
+    sum_groups: Pipeline,
+    softmax_simds: Pipeline,
+    softmax_groups: Pipeline,
+    softmax_parts: Pipeline,
+    softmax_join: Pipeline,
+    top_ranks: Pipeline,
+    top_1: Pipeline,
+    top_threads: Pipeline,
+    top_groups: Pipeline,
+    top_parts: Pipeline,
+    top_join: Pipeline,
+}
+
+impl Operators {
+    pub fn new(
+        pipeline: impl Fn(&str) -> Result<Pipeline, TensorError>,
+    ) -> Result<Self, TensorError> {
+        Ok(Self {
+            map: pipeline("strided_map")?,
+            gather_32: pipeline("gather_32")?,
+            gather_8: pipeline("gather_8")?,
+            sum_threads: pipeline("sum_threads")?,
+            sum_simds: pipeline("sum_simds")?,
+            sum_groups: pipeline("sum_groups")?,
+            softmax_simds: pipeline("softmax_simds")?,
+            softmax_groups: pipeline("softmax_groups")?,
+            softmax_parts: pipeline("softmax_parts")?,
+            softmax_join: pipeline("softmax_join")?,
+            top_ranks: pipeline("top_ranks")?,
+            top_1: pipeline("top_1")?,
+            top_threads: pipeline("top_threads")?,
+            top_groups: pipeline("top_groups")?,
+            top_parts: pipeline("top_parts")?,
+            top_join: pipeline("top_join")?,
+        })
+    }
+
+    /// Whether the device can run `call`.
+    pub fn support(&self, call: &Call) -> bool {
+        let fits = |pipelines: &[&Pipeline]| {
+            pipelines
+                .iter()
+                .all(|pipeline| pipeline.maxTotalThreadsPerThreadgroup() >= THREADS)
+        };
+        match call {
+            Call::Map(..) | Call::Gather { .. } => true,
+            Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
+            Call::Softmax { .. } => fits(&[
+                &self.softmax_simds,
+                &self.softmax_groups,
+                &self.softmax_parts,
+                &self.softmax_join,
+            ]),
+            Call::TopK { .. } => fits(&[
+                &self.top_1,
+                &self.top_groups,
+                &self.top_parts,
+                &self.top_join,
+            ]),
+            Call::MatMul { .. } | Call::Bytes(_) => false,
+        }
+    }
+}
+
+/// `Gather` of the kernels.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Gather {
+    outer: u32,
+    len: u32,
+    inner: u32,
+    selected: u32,
+    x_step: u32,
+    index_step: u32,
+}
+
+/// `Lines` of the kernels.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Lines {
+    count: u32,
+    len: u32,
+    inner: u32,
+    parts: u32,
+    k: u32,
+    indices: u32,
+}
+
+impl Device {
+    /// Encodes `call`, for which `Operators::support` is true. The operands
+    /// must be inside of the buffers.
+    pub(super) fn operator(
+        &self,
+        encoder: &Encoder,
+        op: &DeviceOp<'_>,
+        call: &Call,
+        inputs: &[&SharedBuffer],
+        out: &GraphBuffer,
+    ) -> Result<(), TensorError> {
+        let kernels = &self.operators;
+        let out = &out.buffer;
+        let count = elements(op.output, op.rows);
+        let simds = |pipeline: &Pipeline, lines: u32| {
+            (lines as usize).div_ceil(THREADS / pipeline.threadExecutionWidth())
+        };
+        match *call {
+            Call::Map(first, second) => {
+                let y = inputs.get(1).unwrap_or(&inputs[0]);
+                let second = second.map(|space| (space, *y));
+                for (space, x) in [(first, inputs[0])].into_iter().chain(second) {
+                    if space.count > 0 {
+                        self.step(
+                            encoder,
+                            &kernels.map,
+                            &[x, y, out],
+                            &space,
+                            [space.count as usize, 1, 1],
+                        );
+                    }
+                }
+            }
+            Call::Gather {
+                outer,
+                len,
+                inner,
+                selected,
+                input_step,
+                index_step,
+                bytes,
+            } => {
+                let pipeline = if bytes {
+                    &kernels.gather_8
+                } else {
+                    &kernels.gather_32
+                };
+                let params = Gather {
+                    outer,
+                    len,
+                    inner,
+                    selected,
+                    x_step: input_step,
+                    index_step,
+                };
+                self.step(
+                    encoder,
+                    pipeline,
+                    &[inputs[0], inputs[1], out, &self.invalid_index],
+                    &params,
+                    [count, 1, 1],
+                );
+            }
+            Call::ReduceSum { len, inner } => {
+                let params = Lines {
+                    count: count as u32,
+                    len,
+                    inner,
+                    parts: 1,
+                    k: 0,
+                    indices: 0,
+                };
+                self.sums(encoder, params, inputs[0], out)?;
+            }
+            Call::Softmax { lines, len } => {
+                // As measured. Many threadgroups keep all cores busy to the end.
+                let parts = if lines < 1024 && len >= 8192 {
+                    (2048 / lines).min(len / 4096)
+                } else {
+                    1
+                };
+                let params = Lines {
+                    count: lines,
+                    len,
+                    inner: 1,
+                    parts,
+                    k: 0,
+                    indices: 0,
+                };
+                if len <= 512 {
+                    let pipeline = &kernels.softmax_simds;
+                    self.groups(
+                        encoder,
+                        pipeline,
+                        &[inputs[0], out],
+                        &params,
+                        simds(pipeline, lines),
+                    );
+                } else if parts == 1 {
+                    self.groups(
+                        encoder,
+                        &kernels.softmax_groups,
+                        &[inputs[0], out],
+                        &params,
+                        lines as usize,
+                    );
+                } else {
+                    let groups = (lines * parts) as usize;
+                    let partial = self.graph_buffer(groups * 8)?;
+                    self.groups(
+                        encoder,
+                        &kernels.softmax_parts,
+                        &[inputs[0], &partial.buffer],
+                        &params,
+                        groups,
+                    );
+                    self.groups(
+                        encoder,
+                        &kernels.softmax_join,
+                        &[inputs[0], &partial.buffer, out],
+                        &params,
+                        groups,
+                    );
+                }
+            }
+            Call::TopK {
+                lines,
+                len,
+                k,
+                indices,
+            } => {
+                let parts = (128 / lines).min(len / 4096).max(1);
+                let params = Lines {
+                    count: lines,
+                    len,
+                    inner: 1,
+                    parts,
+                    k,
+                    indices: indices.into(),
+                };
+                let buffers = [inputs[0], out];
+                if k == 1 && parts == 1 {
+                    self.groups(
+                        encoder,
+                        &kernels.top_1,
+                        &buffers,
+                        &params,
+                        simds(&kernels.top_1, lines),
+                    );
+                } else if lines >= 2048 && (len <= 256 || k <= 16 && len <= 4096) {
+                    self.step(
+                        encoder,
+                        &kernels.top_threads,
+                        &buffers,
+                        &params,
+                        [lines as usize, 1, 1],
+                    );
+                } else if len <= 128 {
+                    self.step(
+                        encoder,
+                        &kernels.top_ranks,
+                        &buffers,
+                        &params,
+                        [lines as usize * len as usize, 1, 1],
+                    );
+                } else if parts == 1 {
+                    self.groups(
+                        encoder,
+                        &kernels.top_groups,
+                        &buffers,
+                        &params,
+                        lines as usize,
+                    );
+                } else {
+                    let groups = (lines * parts) as usize;
+                    let partial = self.graph_buffer(groups * k as usize * 8)?;
+                    self.groups(
+                        encoder,
+                        &kernels.top_parts,
+                        &[inputs[0], &partial.buffer],
+                        &params,
+                        groups,
+                    );
+                    self.groups(
+                        encoder,
+                        &kernels.top_join,
+                        &[inputs[0], &partial.buffer, out],
+                        &params,
+                        lines as usize,
+                    );
+                }
+            }
+            Call::MatMul { .. } | Call::Bytes(_) => unreachable!("not an operator"),
+        }
+        Ok(())
+    }
+
+    fn sums(
+        &self,
+        encoder: &Encoder,
+        params: Lines,
+        x: &SharedBuffer,
+        out: &SharedBuffer,
+    ) -> Result<(), TensorError> {
+        let kernels = &self.operators;
+        let Lines { count, len, .. } = params;
+        let simds = |count: u32| {
+            (count as usize).div_ceil(THREADS / kernels.sum_simds.threadExecutionWidth())
+        };
+        // As measured. For few elements, threads that read adjacent ones win.
+        if len <= 32 {
+            self.step(
+                encoder,
+                &kernels.sum_threads,
+                &[x, out],
+                &params,
+                [count as usize, 1, 1],
+            );
+        } else if len <= 256 || count >= 2048 {
+            self.groups(
+                encoder,
+                &kernels.sum_simds,
+                &[x, out],
+                &params,
+                simds(count),
+            );
+        } else {
+            let parts = (128 / count.max(1)).min(len.div_ceil(2048)).max(1);
+            let params = Lines { parts, ..params };
+            let groups = (count * parts) as usize;
+            if parts == 1 {
+                self.groups(encoder, &kernels.sum_groups, &[x, out], &params, groups);
+                return Ok(());
+            }
+            let partial = self.graph_buffer(groups * 4)?;
+            self.groups(
+                encoder,
+                &kernels.sum_groups,
+                &[x, &partial.buffer],
+                &params,
+                groups,
+            );
+            let join = Lines {
+                len: parts,
+                inner: 1,
+                ..params
+            };
+            self.groups(
+                encoder,
+                &kernels.sum_simds,
+                &[&partial.buffer, out],
+                &join,
+                simds(count),
+            );
+        }
+        Ok(())
+    }
+}

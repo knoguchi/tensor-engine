@@ -1,0 +1,414 @@
+// Operators of graphs. Compiled without fast math, for NaN and infinity.
+
+// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and
+// 6 converts Int8 to Float32.
+kernel void strided_map(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant Strided &s [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    const ulong3 at = locate(s, i);
+    switch (s.op) {
+        case 0: out[at.z] = a[at.x] + b[at.y]; break;
+        case 1: out[at.z] = a[at.x] * b[at.y]; break;
+        case 2: out[at.z] = exp(a[at.x]); break;
+        case 3: out[at.z] = sqrt(a[at.x]); break;
+        case 4: out[at.z] = 1.0f / a[at.x]; break;
+        case 5: ((device uint *)out)[at.z] = ((device const uint *)a)[at.x]; break;
+        case 6: out[at.z] = float(((device const char *)a)[at.x]); break;
+    }
+}
+
+struct Gather {
+    uint outer, len, inner, selected, x_step, index_step;
+};
+
+template <typename T>
+kernel void gather(
+    device const T *x [[buffer(0)]],
+    device const uint *indices [[buffer(1)]],
+    device T *out [[buffer(2)]],
+    device atomic_uint &invalid [[buffer(3)]],
+    constant Gather &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    const uint position = i / p.inner, group = position / p.selected;
+    const uint row = group / p.outer;
+    const uint index = indices[ulong(row) * p.index_step + position % p.selected];
+    if (index >= p.len) {
+        atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        return;
+    }
+    out[i] = x[ulong(row) * p.x_step + (ulong(group % p.outer) * p.len + index) * p.inner + i % p.inner];
+}
+
+template [[host_name("gather_32")]] kernel void gather<uint>(
+    device const uint *, device const uint *, device uint *, device atomic_uint &, constant Gather &, uint);
+template [[host_name("gather_8")]] kernel void gather<uchar>(
+    device const uchar *, device const uint *, device uchar *, device atomic_uint &, constant Gather &, uint);
+
+/// Arguments of the kernels below. `count` is the number of lines or results.
+/// Several threadgroups compute one if `parts` is not 1.
+struct Lines {
+    uint count, len, inner, parts, k, indices;
+};
+
+/// Part `part` of `0..len`.
+inline uint2 part_of(uint len, uint parts, uint part)
+{
+    return uint2(ulong(len) * part / parts, ulong(len) * (part + 1) / parts);
+}
+
+#define THREAD \
+    uint group [[threadgroup_position_in_grid]], \
+    uint thread_index [[thread_index_in_threadgroup]], \
+    uint threads [[threads_per_threadgroup]], \
+    uint simd [[simdgroup_index_in_threadgroup]], \
+    uint simds [[simdgroups_per_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], \
+    uint lanes [[threads_per_simdgroup]]
+
+/// The most SIMD groups in a threadgroup of 256 threads.
+#define SIMDS 64
+
+/// The sum of `value` in all threads of the threadgroup.
+inline float group_sum(float value, threadgroup float *shared, uint simd, uint simds, uint lane)
+{
+    value = simd_sum(value);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) shared[simd] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    value = 0.0f;
+    for (uint i = 0; i < simds; i++) value += shared[i];
+    return value;
+}
+
+inline float group_max(float value, threadgroup float *shared, uint simd, uint simds, uint lane)
+{
+    value = simd_max(value);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) shared[simd] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    value = -INFINITY;
+    for (uint i = 0; i < simds; i++) value = fmax(value, shared[i]);
+    return value;
+}
+
+/// Adds along one axis in order, in one thread for each result.
+kernel void sum_threads(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+    float sum = 0.0f;
+    for (uint j = 0; j < p.len; j++) sum += x[ulong(j) * p.inner];
+    out[i] = sum;
+}
+
+/// With a SIMD group for each result.
+kernel void sum_simds(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    THREAD)
+{
+    const uint i = group * simds + simd;
+    if (i >= p.count) return;
+    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+    float sum = 0.0f;
+    for (uint j = lane; j < p.len; j += lanes) sum += x[ulong(j) * p.inner];
+    sum = simd_sum(sum);
+    if (lane == 0) out[i] = sum;
+}
+
+/// With `parts` threadgroups for each result. Each writes its own sum.
+kernel void sum_groups(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    THREAD)
+{
+    threadgroup float shared[SIMDS];
+    const uint i = group / p.parts;
+    const uint2 range = part_of(p.len, p.parts, group % p.parts);
+    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+    float sum = 0.0f;
+    for (uint j = range.x + thread_index; j < range.y; j += threads) sum += x[ulong(j) * p.inner];
+    sum = group_sum(sum, shared, simd, simds, lane);
+    if (thread_index == 0) out[group] = sum;
+}
+
+/// With a SIMD group for each line.
+kernel void softmax_simds(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    THREAD)
+{
+    const uint line = group * simds + simd;
+    if (line >= p.count) return;
+    x += ulong(line) * p.len;
+    out += ulong(line) * p.len;
+    float largest = -INFINITY, sum = 0.0f;
+    for (uint i = lane; i < p.len; i += lanes) largest = fmax(largest, x[i]);
+    largest = simd_max(largest);
+    for (uint i = lane; i < p.len; i += lanes) sum += exp(x[i] - largest);
+    sum = simd_sum(sum);
+    for (uint i = lane; i < p.len; i += lanes) out[i] = exp(x[i] - largest) / sum;
+}
+
+/// With a threadgroup for each line.
+kernel void softmax_groups(
+    device const float *x [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    THREAD)
+{
+    threadgroup float shared[SIMDS];
+    x += ulong(group) * p.len;
+    out += ulong(group) * p.len;
+    float largest = -INFINITY, sum = 0.0f;
+    for (uint i = thread_index; i < p.len; i += threads) largest = fmax(largest, x[i]);
+    largest = group_max(largest, shared, simd, simds, lane);
+    for (uint i = thread_index; i < p.len; i += threads) sum += exp(x[i] - largest);
+    sum = group_sum(sum, shared, simd, simds, lane);
+    for (uint i = thread_index; i < p.len; i += threads) out[i] = exp(x[i] - largest) / sum;
+}
+
+/// The first step with `parts` threadgroups for each line. Each writes its
+/// largest element, and the sum of the exponentials relative to it.
+kernel void softmax_parts(
+    device const float *x [[buffer(0)]],
+    device float2 *partial [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    THREAD)
+{
+    threadgroup float shared[SIMDS];
+    x += ulong(group / p.parts) * p.len;
+    const uint2 range = part_of(p.len, p.parts, group % p.parts);
+    float largest = -INFINITY, sum = 0.0f;
+    for (uint i = range.x + thread_index; i < range.y; i += threads) largest = fmax(largest, x[i]);
+    largest = group_max(largest, shared, simd, simds, lane);
+    // Another part may have a finite element.
+    const float base = largest == -INFINITY ? 0.0f : largest;
+    for (uint i = range.x + thread_index; i < range.y; i += threads) sum += exp(x[i] - base);
+    sum = group_sum(sum, shared, simd, simds, lane);
+    if (thread_index == 0) partial[group] = float2(largest, sum);
+}
+
+/// The second step, with the same threadgroups.
+kernel void softmax_join(
+    device const float *x [[buffer(0)]],
+    device const float2 *partial [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant Lines &p [[buffer(3)]],
+    THREAD)
+{
+    const uint line = group / p.parts;
+    x += ulong(line) * p.len;
+    out += ulong(line) * p.len;
+    partial += ulong(line) * p.parts;
+    const uint2 range = part_of(p.len, p.parts, group % p.parts);
+    float largest = -INFINITY, sum = 0.0f;
+    for (uint i = lane; i < p.parts; i += lanes) largest = fmax(largest, partial[i].x);
+    largest = simd_max(largest);
+    for (uint i = lane; i < p.parts; i += lanes) sum += exp(partial[i].x - largest) * partial[i].y;
+    sum = simd_sum(sum);
+    for (uint i = range.x + thread_index; i < range.y; i += threads) out[i] = exp(x[i] - largest) / sum;
+}
+
+/// Element `i` as a number that is larger for the elements that `top_k` puts
+/// first: the larger ones, then those at a lower position. NaN comes last.
+/// Never 0.
+inline ulong top_key(float x, uint i)
+{
+    const uint bits = as_type<uint>(x), size = bits & 0x7fffffffu;
+    const uint order = size > 0x7f800000u ? 0
+        : size == 0 ? 0x80000000u // -0 equals 0
+        : bits >> 31 ? ~bits : bits | 0x80000000u;
+    return ulong(order) << 32 | ulong(~i);
+}
+
+inline uint top_result(device const float *x, ulong key, uint want_indices)
+{
+    const uint i = ~uint(key);
+    return want_indices ? i : as_type<uint>(x[i]);
+}
+
+/// The largest key of the SIMD group.
+inline ulong simd_top(ulong key)
+{
+    const uint high = simd_max(uint(key >> 32));
+    return ulong(high) << 32 | simd_max(uint(key >> 32) == high ? uint(key) : 0u);
+}
+
+/// For short lines. A thread for each element counts those that come before it.
+kernel void top_ranks(
+    device const float *x [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint t [[thread_position_in_grid]])
+{
+    const uint line = t / p.len, i = t % p.len;
+    x += ulong(line) * p.len;
+    const ulong key = top_key(x[i], i);
+    uint rank = 0;
+    for (uint j = 0; j < p.len && rank < p.k; j++) rank += top_key(x[j], j) > key;
+    if (rank < p.k) out[ulong(line) * p.k + rank] = top_result(x, key, p.indices);
+}
+
+/// For k = 1, with a SIMD group for each line.
+kernel void top_1(
+    device const float *x [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    THREAD)
+{
+    const uint line = group * simds + simd;
+    if (line >= p.count) return;
+    x += ulong(line) * p.len;
+    ulong best = 0;
+    for (uint i = lane; i < p.len; i += lanes) best = max(best, top_key(x[i], i));
+    best = simd_top(best);
+    if (lane == 0) out[line] = top_result(x, best, p.indices);
+}
+
+/// The most results of a line, `MAX_K` of tensor_engine_runtime::strided.
+#define MAX_K 64
+
+/// With one thread for each line, which keeps the first keys in order.
+kernel void top_threads(
+    device const float *x [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint line [[thread_position_in_grid]])
+{
+    ulong keys[MAX_K] = {};
+    x += ulong(line) * p.len;
+    const uint last = p.k - 1;
+    for (uint i = 0; i < p.len; i++) {
+        const ulong key = top_key(x[i], i);
+        if (key < keys[last]) continue;
+        uint at = last;
+        for (; at > 0 && keys[at - 1] < key; at--) keys[at] = keys[at - 1];
+        keys[at] = key;
+    }
+    for (uint i = 0; i < p.k; i++) out[ulong(line) * p.k + i] = top_result(x, keys[i], p.indices);
+}
+
+constant uint CANDIDATES = 512;
+
+/// Sorts `count` keys, a power of two up to twice the 256 threads, largest
+/// first.
+inline void sort_keys(threadgroup ulong *keys, uint count, uint t)
+{
+    for (uint size = 2; size <= count; size *= 2) {
+        for (uint step = size / 2; step > 0; step /= 2) {
+            if (t < count / 2) {
+                const uint i = t / step * 2 * step + t % step;
+                const ulong a = keys[i], b = keys[i + step];
+                if ((a < b) == ((i / size) % 2 == 0)) {
+                    keys[i] = b;
+                    keys[i + step] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+/// Leaves the first `k` of the keys `from..to`, in order, in `keys`. Needs 256
+/// threads.
+template <typename Key>
+inline void select_top(
+    threadgroup ulong *keys, threadgroup atomic_uint &found, uint2 range, uint k, uint t, Key key)
+{
+    // At least k keys are not below the k-th of the largest keys of each
+    // thread, and usually few more.
+    ulong best = 0;
+    for (uint i = range.x + t; i < range.y; i += 256) best = max(best, key(i));
+    keys[t] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sort_keys(keys, 256, t);
+    for (;;) {
+        const ulong least = keys[k - 1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        keys[t] = keys[t + 256] = 0;
+        if (t == 0) atomic_store_explicit(&found, 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = range.x + t; i < range.y; i += 256) {
+            const ulong candidate = key(i);
+            if (candidate < least) continue;
+            const uint slot = atomic_fetch_add_explicit(&found, 1, memory_order_relaxed);
+            if (slot < CANDIDATES) keys[slot] = candidate;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint count = atomic_load_explicit(&found, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sort_keys(keys, count <= 256 ? 256 : CANDIDATES, t);
+        // If some did not fit, the k-th of those that did is a higher limit.
+        if (count <= CANDIDATES) return;
+    }
+}
+
+struct ElementKeys {
+    device const float *x;
+    ulong operator()(uint i) const { return top_key(x[i], i); }
+};
+
+struct StoredKeys {
+    device const ulong *keys;
+    ulong operator()(uint i) const { return keys[i]; }
+};
+
+/// One threadgroup of 256 threads for each line.
+kernel void top_groups(
+    device const float *x [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup ulong keys[CANDIDATES];
+    threadgroup atomic_uint found;
+    x += ulong(group) * p.len;
+    select_top(keys, found, uint2(0, p.len), p.k, t, ElementKeys{x});
+    if (t < p.k) out[ulong(group) * p.k + t] = top_result(x, keys[t], p.indices);
+}
+
+/// With `parts` threadgroups for each line. Each writes the first `k` keys of
+/// its part.
+kernel void top_parts(
+    device const float *x [[buffer(0)]],
+    device ulong *partial [[buffer(1)]],
+    constant Lines &p [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup ulong keys[CANDIDATES];
+    threadgroup atomic_uint found;
+    x += ulong(group / p.parts) * p.len;
+    select_top(keys, found, part_of(p.len, p.parts, group % p.parts), p.k, t, ElementKeys{x});
+    if (t < p.k) partial[ulong(group) * p.k + t] = keys[t];
+}
+
+/// Merges the parts of each line.
+kernel void top_join(
+    device const float *x [[buffer(0)]],
+    device const ulong *partial [[buffer(1)]],
+    device uint *out [[buffer(2)]],
+    constant Lines &p [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup ulong keys[CANDIDATES];
+    threadgroup atomic_uint found;
+    x += ulong(group) * p.len;
+    partial += ulong(group) * p.parts * p.k;
+    select_top(keys, found, uint2(0, p.parts * p.k), p.k, t, StoredKeys{partial});
+    if (t < p.k) out[ulong(group) * p.k + t] = top_result(x, keys[t], p.indices);
+}

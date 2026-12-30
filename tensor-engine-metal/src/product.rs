@@ -210,7 +210,7 @@ impl Device {
         self.step(
             &encoder,
             &self.product_elements,
-            &buffers.map(|b| &**b),
+            &buffers,
             product,
             [m, rows, count],
         );

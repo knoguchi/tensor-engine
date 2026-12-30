@@ -46,8 +46,8 @@ fn check(device: &mut Device, body: &str, rows: usize, shapes: [&[usize]; 2], sh
         .execute(&resolved, &inputs, &[], &mut output(&mut actual), 1 << 30)
         .unwrap();
     let name = format!("{body} of {shapes:?}, {rows} rows, shared {shared:?}");
-    let products = session.profile().iter().filter(|op| op.on_device).count();
-    assert_eq!(products, 1, "{name}");
+    let is_on_device = session.profile().iter().all(|op| op.on_device);
+    assert!(is_on_device, "{name}");
     let largest = expected.iter().fold(1f32, |a, &b| a.max(b.abs()));
     for (i, (x, y)) in expected.iter().zip(&actual).enumerate() {
         assert!((x - y).abs() <= 1e-5 * largest, "{name} at {i}: {x} {y}");
