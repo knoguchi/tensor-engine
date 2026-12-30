@@ -225,6 +225,27 @@ installed replacements. Multiple outputs, forced host inputs, resident
 results, missing transfer sizes and unknown graph shapes retain the usual
 policy. Calibrate again after changes to hardware, drivers or kernels.
 
+#### Paired GPU calibration
+
+Use `CostModel::fusion_trials` in place of `fusion` to add a default GPU
+choice and pairs of end-to-end times in nanoseconds. Record each pair in
+(separate, fused) order, alternating which runs first. Keep the cache state,
+input shapes and host memory type representative of the caller. Use fresh
+trials when those conditions change. Registration reduces the pairs to
+one preference per signature. Inference does no trial runs.
+
+When both GPU plans fit, switch from the supplied default only with at
+least nine pairs and more than 5% savings in at least three quarters of
+them. These thresholds are a conservative policy, not a confidence interval.
+A single feasible device plan bypasses that preference. Compare the chosen
+plan plus current transfers against CPU as before. Calls on CPU with an
+unchanged cache can skip GPU placement when profiling and pool frequency
+tracking are off.
+
+CUDA can overwrite a typed, initialized output slice directly. The default
+device path still clears output bytes. CUDA also clears raw or possibly
+uninitialized views before obtaining a byte slice.
+
 ## Keep weights across calls
 
 Use one `DeviceSession` per device to reuse immutable shared inputs.

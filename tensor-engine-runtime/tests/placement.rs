@@ -1289,4 +1289,31 @@ fn calibrated_fusion_prices_transfers_cache_and_budget() {
     run(&model, 2, 16, Some(Separate));
     run(&model, 2, 12, Some(Fused));
     run(&model, 2, 11, Some(Cpu));
+    let mut model = Arc::try_unwrap(model).ok().unwrap();
+    model.fusion_trials(&resolved, 1, costs, false, &[(100, 96); 20]);
+    let model = Arc::new(model);
+    run(&model, 2, 16, Some(Separate)); // Median alone would pick fused.
+    run(&model, 2, 12, Some(Fused)); // Capacity overrides the preference.
+    s.set_profiling(false);
+    s.set_cost_model(Some(model));
+    for (key, kept) in [(2, 4), (3, 0)] {
+        let mut data = [0f32];
+        s.execute(
+            &resolved,
+            &inputs,
+            &[None, Some([key; 16])],
+            &mut [TensorBatchOutput {
+                descriptor: types[0].clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(&mut data),
+            }],
+            11,
+        )
+        .unwrap();
+        assert_eq!(s.fusion_choice(), Some(Cpu));
+        assert_eq!(data, [7.]);
+        assert_eq!(s.resources().matched_weight_bytes, kept);
+        assert_eq!(s.resources().peak_bytes, kept);
+        assert_eq!(s.cached_bytes(), kept);
+    }
 }

@@ -66,6 +66,16 @@ pub trait Device {
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
     /// Copy the whole allocation into an equally sized host buffer.
     fn download(&mut self, buffer: &Self::Buffer, data: &mut [u8]) -> Result<(), TensorError>;
+
+    /// Direct result download. Backends writing every byte can use
+    /// MutableBufferView::overwrite_bytes to avoid redundant initialization.
+    fn download_output(
+        &mut self,
+        buffer: &Self::Buffer,
+        data: &mut tensor_engine_core::MutableBufferView<'_>,
+    ) -> Result<(), TensorError> {
+        self.download(buffer, data.zeroed_bytes()?)
+    }
     /// Return a new dense buffer with the specified output shape and row count.
     /// Each input buffer is paired with the corresponding operand in `op`.
     fn compute(
@@ -522,6 +532,25 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             });
         }
         let cpu = self.choice == Some(FusionChoice::Cpu);
+        // For a calibrated host call, avoid building GPU liveness and eviction
+        // state if the cache can pass through unchanged. Keep the regular path
+        // for stale entries, pool frequency accounting and per-op profiling.
+        if cpu
+            && self.profile.is_none()
+            && self.age.is_none()
+            && self.cache.weights.iter().all(|(&i, w)| {
+                ir.inputs().get(i).is_some_and(|&v| {
+                    ir.is_required(v)
+                        && ir.cardinality(v) == Cardinality::Shared
+                        && cache_keys.get(i) == Some(&Some(w.key))
+                        && w.descriptor == inputs[i].descriptor
+                })
+            })
+        {
+            self.resources.peak_bytes = self.cache.bytes;
+            self.resources.matched_weight_bytes = self.cache.bytes;
+            return super::execute(graph, inputs, outputs);
+        }
         let mut plan = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
         if resident.is_some() {
             // The results stay where they are computed.
@@ -777,8 +806,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 && !host.available(owner)
                 && plan.byte_len[owner.index()] == outputs[position].data.byte_len()
             {
-                // A device can leave bytes unwritten, so initialize them.
-                device.download(buffer, outputs[position].data.zeroed_bytes()?)?;
+                device.download_output(buffer, &mut outputs[position].data)?;
             } else {
                 host.ensure(owner, &plan, &mut pool, device, &placement)?;
             }

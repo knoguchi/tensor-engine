@@ -274,7 +274,7 @@ pub fn priced(sweep: Sweep) -> Result<(), TensorError> {
         "{}",
         match sweep {
             Sweep::Calibrate =>
-                "graph,shape,rows,cpu_ns,separate_ns,fused_ns,separate_peak,fused_peak,download_ns,uploads_ns",
+                "graph,shape,rows,cpu_ns,separate_ns,fused_ns,separate_peak,fused_peak,download_ns,uploads_ns,incumbent_fused,pairs_ns",
             Sweep::Cost =>
                 "graph,shape,rows,choice,trial,elapsed_ns,peak_bytes,output_bytes,max_error",
             Sweep::CostTrace => "graph,shape,rows,fused,output_bytes",
@@ -352,17 +352,41 @@ fn calibrate(
         })?;
     }
     let mut host = vec![0; bytes];
-    let download = median(|| {
-        host.fill(0);
-        Backend::download(device, &output[0], &mut host)
-    })?;
+    let download = median(|| Backend::download(device, &output[0], &mut host))?;
+    drop(output);
+    drop(resident);
+    // Alternate the order and retain separate caches. Pair full calls to
+    // sample transfer noise without charging the timed policy for calibration.
+    let mut caches = [DeviceCache::default(), DeviceCache::default()];
+    let mut pairs = Vec::new();
+    for trial in 0..24 {
+        let mut pair = [0; 2];
+        for i in [trial % 2, 1 - trial % 2] {
+            let mut session = DeviceSession::with_cache(device, std::mem::take(&mut caches[i]));
+            if let Some(mode) = modes[i] {
+                session.set_fusion(Expressions::new(cones).with_epilogues(mode));
+            }
+            // Touch the destination before the clock, as in the correctness sweep.
+            out[0].data.zeroed_bytes()?;
+            let start = Instant::now();
+            session.execute(g, inputs, &keys, out, 128 << 20)?;
+            pair[i] = start.elapsed().as_nanos();
+            caches[i] = session.into_cache();
+        }
+        if trial >= 4 {
+            pairs.push(format!("{}:{}", pair[0], pair[1]));
+        }
+    }
+    let incumbent = modes[0].is_none()
+        || EpilogueMode::auto_fuses(inputs[0].rows, inputs[0].descriptor.shape[0]);
     println!(
-        "{label},{cpu},{},{},{},{},{download},{}",
+        "{label},{cpu},{},{},{},{},{download},{},{incumbent},{}",
         times[0],
         times[1],
         peaks[0],
         peaks[1],
-        uploads.join(":")
+        uploads.join(":"),
+        pairs.join("|")
     );
     Ok(())
 }
@@ -383,23 +407,33 @@ fn read_model(
     let mut fields = data.split(',');
     let mut next = || fields.next().unwrap().parse::<u64>().unwrap();
     let mut model = CostModel::default();
-    model.fusion(
-        g,
-        inputs[0].rows,
-        FusionCosts {
-            cpu_ns: next(),
-            separate_ns: next(),
-            fused_ns: next(),
-            separate_peak: next() as usize,
-            fused_peak: next() as usize,
-        },
-    );
+    let costs = FusionCosts {
+        cpu_ns: next(),
+        separate_ns: next(),
+        fused_ns: next(),
+        separate_peak: next() as usize,
+        fused_peak: next() as usize,
+    };
     model.download(bytes, next());
     // Repeated byte sizes use the measurement of the varying input.
     let uploads = fields.next().unwrap().split(':').collect::<Vec<_>>();
     assert_eq!(uploads.len(), inputs.len());
     for (input, value) in inputs.iter().zip(uploads).rev() {
         model.upload(input.data.byte_len(), value.parse().unwrap());
+    }
+    if let Some(default) = fields.next() {
+        let pairs = fields
+            .next()
+            .unwrap()
+            .split('|')
+            .map(|v| {
+                let (s, f) = v.split_once(':').unwrap();
+                (s.parse().unwrap(), f.parse().unwrap())
+            })
+            .collect::<Vec<_>>();
+        model.fusion_trials(g, inputs[0].rows, costs, default.parse().unwrap(), &pairs);
+    } else {
+        model.fusion(g, inputs[0].rows, costs);
     }
     model
 }

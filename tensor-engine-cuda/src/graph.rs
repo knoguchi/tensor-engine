@@ -402,6 +402,14 @@ impl tensor_engine_runtime::Device for Device {
         Ok(buffer)
     }
 
+    fn download_output(
+        &mut self,
+        buffer: &GraphBuffer,
+        data: &mut tensor_engine_core::MutableBufferView<'_>,
+    ) -> Result<(), TensorError> {
+        self.download(buffer, data.overwrite_bytes()?)
+    }
+
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
         if !buffer.is_on(self) {
             return Err(error(
