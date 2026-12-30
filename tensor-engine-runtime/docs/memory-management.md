@@ -432,7 +432,7 @@ the buffer earlier. Ordinary uploads and downloads complete before returning.
 
 For varying inputs outside profiling, the session can call
 `Device::enqueue_input`. The caller may immediately reuse the source.
-The default calls `upload`. CUDA stages nonempty inputs up to 16 KiB in
+The default calls `upload`. CUDA stages nonempty inputs up to 32 KiB in
 one lazily allocated pinned host buffer per device and queues the copy
 on the compute stream. Reuse and destruction wait for pending copies.
 Larger inputs and failed pin allocations use blocking uploads. The
@@ -440,11 +440,14 @@ host buffer is outside the GPU budget. CUDA drains producers before
 a download smaller than 64 KiB and waits for the read before returning.
 
 CUDA device downloads of 64 KiB through 1 MiB reuse a separate 1 MiB
-pinned host buffer. The first eligible read allocates it. Each read
-waits for the device copy and then copies the initialized prefix to
-the caller. If pinning fails, the device uses ordinary downloads for
+pinned host buffer. The first eligible read allocates it. Reads below
+512 KiB wait for a single device copy. Larger reads in this range use
+256 KiB chunks of the same allocation. After the first chunk completes,
+the CPU copies each completed chunk to the caller while the next transfer
+writes to a disjoint region. The caller receives the final chunk before
+the read returns. If pinning fails, the device uses ordinary downloads for
 its remaining lifetime. Together with upload staging this reserves
-at most 1,040 KiB of host payload per Device outside the GPU budget.
+at most 1,056 KiB of host payload per Device outside the GPU budget.
 Direct calls to `GraphBuffer::read` bypass device staging.
 
 With profiling disabled and a positive budget, the session calls

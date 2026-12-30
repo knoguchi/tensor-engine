@@ -16,7 +16,7 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
 // Staging larger inputs can cost more than the upload wait it removes.
 // Pageable downloads benefit from draining producers over a wider range.
-const MAX_QUEUED_INPUT: usize = 16 << 10;
+const MAX_QUEUED_INPUT: usize = 32 << 10;
 const MAX_SCRATCH: usize = 16 << 20;
 
 #[derive(Default)]
@@ -33,6 +33,7 @@ pub(super) enum Upload {
 // Amortize the host copy over medium reads and bound pinned memory per device.
 const MIN_READBACK: usize = 64 << 10;
 const MAX_READBACK: usize = 1 << 20;
+const READ_CHUNK: usize = 256 << 10;
 
 #[derive(Default)]
 pub(super) enum Readback {
@@ -63,12 +64,48 @@ impl Readback {
         let Self::Pinned(host) = self else {
             return buffer.read(data);
         };
-        // GraphBuffer::read waits for completion before the CPU uses or reuses the slice.
         let staged = &mut host
             .as_mut_slice()
             .map_err(|e| driver_error("stage graph output", &e))?[..data.len()];
-        buffer.read(staged)?;
-        data.copy_from_slice(staged);
+        if data.len() < 2 * READ_CHUNK {
+            buffer.read(staged)?;
+            data.copy_from_slice(staged);
+            return Ok(());
+        }
+        if data.len() != buffer.bytes {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid CUDA graph download",
+            ));
+        }
+        // SAFETY: as in GraphBuffer::read, only expose initialized logical bytes.
+        let bytes = unsafe { buffer.words.transmute::<u8>(data.len()) }
+            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
+        let stream = buffer.words.stream();
+        let mut previous: Option<(&[u8], &mut [u8])> = None;
+        // Disjoint staging regions let the CPU consume the completed chunk
+        // while the next DMA runs. Always fence before exposing its bytes.
+        for (i, (dst, host)) in data
+            .chunks_mut(READ_CHUNK)
+            .zip(staged.chunks_mut(READ_CHUNK))
+            .enumerate()
+        {
+            let start = i * READ_CHUNK;
+            let src = bytes.slice(start..start + host.len());
+            stream
+                .memcpy_dtoh(&src, host)
+                .map_err(|e| driver_error("queue graph readback", &e))?;
+            if let Some((ready, out)) = previous {
+                out.copy_from_slice(ready);
+            }
+            stream
+                .synchronize()
+                .map_err(|e| driver_error("wait for graph readback", &e))?;
+            previous = Some((host, dst));
+        }
+        if let Some((ready, out)) = previous {
+            out.copy_from_slice(ready);
+        }
         Ok(())
     }
 }

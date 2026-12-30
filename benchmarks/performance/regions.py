@@ -34,12 +34,20 @@ def extract(folder):
         for r in csv.DictReader(s for s in log if s.startswith(("graph,", "fork,", "join,"))):
             kind, k, n, m, rows, _ = key(r)
             names, uploads, downloads = [], [], []
-            while len(downloads) < (2 if kind == "fork" else 1):
+            # A logical result can be downloaded in multiple DMA chunks.
+            remaining = [4*rows*n] + ([4*rows*m] if kind == "fork" else [])
+            while remaining:
                 _, direction, name, size = next(events)
                 if not direction:
                     names.append(name)
-                elif direction in (1, 2):
-                    (uploads if direction == 1 else downloads).append(size)
+                elif direction == 1:
+                    uploads.append(size)
+                elif direction == 2:
+                    assert 0 < size <= remaining[0]
+                    downloads.append(size)
+                    remaining[0] -= size
+                    if not remaining[0]:
+                        remaining.pop(0)
                 else:
                     raise ValueError(f"unexpected copy kind {direction}")
             assert sum(downloads) == 4*rows*(n+m if kind == "fork" else n)
