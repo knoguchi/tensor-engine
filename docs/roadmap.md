@@ -21,8 +21,10 @@ The [weight residency benchmark](../benchmarks/cuda-budget/README.md#weight-resi
 measures keyed shared inputs across batches. The
 [competing models experiment](../benchmarks/cuda-budget/README.md#competing-models)
 found that second chance helps a stable hot model but can delay adaptation
-when demand shifts. Next, vary model sizes and compare whole-model eviction
-with retaining individual weights based on their reload cost.
+when demand shifts. [Weight eviction](../benchmarks/cuda-budget/README.md#weight-eviction)
+reduced transfers under pressure with unequal model sizes. Next, separate
+the effect of partial retention from the choice of upload cost by comparing
+measured prices against byte estimates on the same requests.
 
 ## Test model-specific optimizations
 
