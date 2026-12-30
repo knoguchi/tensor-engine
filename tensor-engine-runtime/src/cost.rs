@@ -1,6 +1,7 @@
 //! Placement of recorded operations by minimum s-t cut.
 use crate::{Device, DeviceOp, Operand, Plan, placement::Placement};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tensor_engine_core::{DType, TensorBatch};
 use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
@@ -16,13 +17,18 @@ pub enum Operation {
     MatMul,
 }
 
-type SharingKey = ((usize, usize, usize), usize, bool);
+/// Tiled product identity for mixed-session calibration. Fields are
+/// (M,K,N), available device bytes and pipeline mode.
+pub type MatmulWorkload = ((usize, usize, usize), usize, bool);
+type SharingKey = MatmulWorkload;
 
 /// Machine-specific median wall costs in nanoseconds. Keep one table per
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
     active_tiles: AtomicUsize,
+    active_mix: Mutex<Vec<SharingKey>>,
+    mixed: BTreeMap<Vec<SharingKey>, Mix>,
     contended: BTreeMap<SharingKey, BTreeMap<usize, Contended>>,
     regions: BTreeMap<usize, Vec<Regions>>,
     pub(super) worker_start_ns: u64,
@@ -42,27 +48,112 @@ pub(super) struct Contended {
     pub splits: BTreeMap<usize, u64>,
 }
 
+#[derive(Default)]
+struct Mix {
+    gpu: Option<u64>,
+    candidates: BTreeMap<Vec<usize>, u64>,
+    choices: BTreeMap<SharingKey, Contended>,
+}
+
 // Keep the registration alive through both branches, including error paths.
-pub(super) struct InFlight<'a>(&'a AtomicUsize);
+pub(super) enum InFlight<'a> {
+    Count(&'a AtomicUsize),
+    Mixed(&'a Mutex<Vec<SharingKey>>, SharingKey),
+}
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        match self {
+            Self::Count(count) => {
+                count.fetch_sub(1, Ordering::Relaxed);
+            }
+            Self::Mixed(active, key) => {
+                let mut active = active.lock().unwrap();
+                let i = active.binary_search(key).unwrap();
+                active.remove(i);
+            }
+        }
     }
 }
 
 impl CostModel {
-    pub(super) fn enter_tiles(&self) -> Option<InFlight<'_>> {
+    /// Register a joint split for a group of concurrent products. Include
+    /// one entry per session, paired with its CPU row count. Repeated
+    /// workloads must use the same split. Supply elapsed batch ns divided
+    /// by calls per session for each independent warm run. Register an
+    /// all-GPU control and at least one alternative per group.
+    pub fn matmul_mixed_trials(&mut self, jobs: &[(MatmulWorkload, usize)], trials: &[u64]) {
+        if jobs.len() < 2
+            || trials.is_empty()
+            || trials.contains(&0)
+            || jobs
+                .iter()
+                .any(|&(((m, k, n), _, _), rows)| rows >= m || k == 0 || n == 0)
+        {
+            return;
+        }
+        let mut jobs = jobs.to_vec();
+        jobs.sort_unstable();
+        if jobs.first().unwrap().0 == jobs.last().unwrap().0
+            || jobs
+                .windows(2)
+                .any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+        {
+            return;
+        }
+        let mut samples = trials.to_vec();
+        samples.sort_unstable();
+        let time = samples[samples.len() / 2];
+        let (keys, rows): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
+        let mix = self.mixed.entry(keys.clone()).or_default();
+        if rows.iter().all(|&r| r == 0) {
+            mix.gpu = Some(time);
+        } else {
+            mix.candidates.insert(rows, time);
+        }
+        let best = mix.candidates.iter().min_by_key(|(_, cost)| **cost);
+        // Publish a consistent joint winner for all participants. An
+        // empty split map explicitly selects the GPU for this participant.
+        if let (Some(gpu), Some((split, cost))) = (mix.gpu, best) {
+            for (key, &rows) in keys.into_iter().zip(split) {
+                let mut choice = Contended {
+                    gpu: Some(gpu),
+                    ..Default::default()
+                };
+                if rows > 0 && *cost < gpu {
+                    choice.splits.insert(rows, *cost);
+                }
+                mix.choices.insert(key, choice);
+            }
+        }
+    }
+
+    pub(super) fn enter_tiles(&self, key: SharingKey) -> Option<InFlight<'_>> {
+        if !self.mixed.is_empty() {
+            let mut active = self.active_mix.lock().unwrap();
+            let i = active.partition_point(|item| *item < key);
+            active.insert(i, key);
+            return Some(InFlight::Mixed(&self.active_mix, key));
+        }
         if self.contended.is_empty() {
             return None;
         }
         self.active_tiles.fetch_add(1, Ordering::Relaxed);
-        Some(InFlight(&self.active_tiles))
+        Some(InFlight::Count(&self.active_tiles))
     }
 
     pub(super) fn contention(&self, key: &SharingKey) -> Option<&Contended> {
+        let active = if self.mixed.is_empty() {
+            self.active_tiles.load(Ordering::Relaxed)
+        } else {
+            let jobs = self.active_mix.lock().unwrap();
+            if let Some(choice) = self.mixed.get(&*jobs).and_then(|m| m.choices.get(key)) {
+                return Some(choice);
+            }
+            jobs.len()
+        };
         let levels = self.contended.get(key)?;
-        let active = self.active_tiles.load(Ordering::Relaxed);
+
         levels
             .range(..=active)
             .rev()
@@ -963,8 +1054,8 @@ fn placement_requires_consistent_savings_after_uploads() {
 #[test]
 fn concurrent_trials_follow_active_scopes_and_skip_incomplete_levels() {
     let mut model = CostModel::default();
-    assert!(model.enter_tiles().is_none());
     let key = ((32, 8, 5), 480, false);
+    assert!(model.enter_tiles(key).is_none());
     for (sessions, rows, time) in [
         (2, 0, 100),
         (2, 8, 80),
@@ -984,19 +1075,57 @@ fn concurrent_trials_follow_active_scopes_and_skip_incomplete_levels() {
         12,
         &[(0, 50), (0, 50), (50, 100), (150, 200)],
     );
-    let _first = model.enter_tiles().unwrap();
+    let _first = model.enter_tiles(key).unwrap();
     assert!(model.contention(&key).is_none());
     std::thread::scope(|s| {
         s.spawn(|| {
-            let _second = model.enter_tiles().unwrap();
+            let _second = model.enter_tiles(key).unwrap();
             assert_eq!(model.contention(&key).unwrap().gpu, Some(100));
             assert_eq!(model.contention(&key).unwrap().splits[&12], 100);
-            let _third = model.enter_tiles().unwrap();
+            let _third = model.enter_tiles(key).unwrap();
             assert_eq!(model.contention(&key).unwrap().splits[&8], 80);
-            let _fourth = model.enter_tiles().unwrap();
+            let _fourth = model.enter_tiles(key).unwrap();
             assert_eq!(model.contention(&key).unwrap().splits[&16], 130);
             assert!(model.contention(&(key.0, key.1, true)).is_none());
         });
     });
     assert!(model.contention(&key).is_none());
+}
+
+#[test]
+fn mixed_trials_match_the_live_multiset_and_revert_on_exit() {
+    let a = ((512, 1024, 1024), 2 << 20, true);
+    let b = ((2048, 1024, 1024), 2 << 20, true);
+    let c = ((512, 2048, 1024), 4 << 20, true);
+    let mut model = CostModel::default();
+    model.matmul_contention_trials(a.0, a.1, true, 2, 0, &[(0, 100); 2]);
+    model.matmul_contention_trials(a.0, a.1, true, 2, 64, &[(0, 80); 2]);
+    model.matmul_mixed_trials(&[(a, 0), (b, 0)], &[150]);
+    model.matmul_mixed_trials(&[(b, 256), (a, 0)], &[90, 100, 400]);
+    model.matmul_mixed_trials(&[(a, 128), (b, 0)], &[110]);
+    model.matmul_mixed_trials(&[(a, 128), (c, 0)], &[70]);
+    model.matmul_mixed_trials(&[(a, 0), (c, 0)], &[90]);
+    model.matmul_mixed_trials(&[(a, 0), (a, 0), (b, 0)], &[190]);
+    model.matmul_mixed_trials(&[(a, 128), (a, 64), (b, 0)], &[50]);
+    model.matmul_mixed_trials(&[(a, 512), (b, 0)], &[1]);
+    // Updating a measured candidate replaces its earlier, faster sample.
+    model.matmul_mixed_trials(&[(a, 64), (c, 0)], &[50]);
+    model.matmul_mixed_trials(&[(c, 0), (a, 64)], &[120]);
+    let _a = model.enter_tiles(a).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _b = model.enter_tiles(b).unwrap();
+            assert!(model.contention(&a).unwrap().splits.is_empty());
+            assert_eq!(model.contention(&b).unwrap().splits[&256], 100);
+            let _extra = model.enter_tiles(a).unwrap();
+            assert_eq!(model.contention(&a).unwrap().splits[&64], 80);
+        });
+    });
+    assert!(model.contention(&a).is_none());
+    for other in [(c.0, c.1, false), (c.0, 1, true), a] {
+        let _guard = model.enter_tiles(other).unwrap();
+        assert_eq!(model.contention(&a).unwrap().splits[&64], 80);
+    }
+    let _c = model.enter_tiles(c).unwrap();
+    assert_eq!(model.contention(&a).unwrap().splits[&128], 70);
 }

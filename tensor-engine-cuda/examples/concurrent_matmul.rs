@@ -93,14 +93,41 @@ fn main() {
         assert_eq!(result, reference);
         samples
     }
+    fn pin(
+        costs: &mut tensor_engine_runtime::CostModel,
+        shape: (usize, usize, usize),
+        budget: usize,
+        probe: usize,
+    ) {
+        // Pin a candidate for calibration only. A one-row
+        // losing trial disables sharing for the GPU control.
+        costs.matmul_sharing(
+            shape,
+            budget,
+            true,
+            MatmulSharing {
+                cpu_ns: u64::MAX,
+                device_ns: u64::MAX,
+                worker_ns: 0,
+            },
+        );
+        costs.matmul_sharing_trials(
+            shape,
+            budget,
+            true,
+            probe.max(1),
+            &[if probe == 0 { u64::MAX } else { 1 }],
+        );
+    }
     let text = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+    let mixed = std::env::args().any(|s| s == "--mixed");
     let train = std::env::args().any(|s| s == "--train");
     let text = if train {
         text.lines()
             .filter(|line| {
                 !matches!(
                     line.split_whitespace().next(),
-                    Some("joined" | "pack" | "start" | "load")
+                    Some("joined" | "pack" | "start" | "load" | "mix")
                 )
             })
             .collect::<Vec<_>>()
@@ -124,6 +151,83 @@ fn main() {
     let trace = std::env::args().any(|s| s == "--trace");
     let count = if trace { 5 } else { 11 };
     let epoch = Instant::now();
+    if mixed {
+        println!(
+            "sessions,pair,room,probe,m,k,n,budget,session,trial,start,end,cpu,h2d,d2h,peak,panels"
+        );
+        for width in [2, 4, 8] {
+            for (pair, shapes) in [
+                [(512, 2048), (2048, 2048)],
+                [(512, 1024), (512, 2048)],
+                [(512, 1024), (2048, 2048)],
+                [(512, 2048), (2048, 1024)],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for room in [0, 1] {
+                    let jobs = shapes.map(|(m, k)| {
+                        let n = 1024;
+                        let budget = if room == 0 {
+                            2 * k * n
+                        } else {
+                            4 * k * n + 2 * m * (k + n)
+                        };
+                        ((m, k, n), budget)
+                    });
+                    for probe in 0..if train { 4 } else { 1 } {
+                        let mut model = calibration::read(&text, None);
+                        if train {
+                            for (i, &(shape, budget)) in jobs.iter().enumerate() {
+                                let rows = if probe & (1 << i) == 0 {
+                                    0
+                                } else {
+                                    shape.0.min(1024) / 4
+                                };
+                                pin(&mut model, shape, budget, rows);
+                            }
+                        }
+                        let model = Arc::new(model);
+                        let barrier = Barrier::new(width);
+                        let barrier = &barrier;
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = (0..width)
+                                .map(|id| {
+                                    let model = model.clone();
+                                    let (shape, budget) = jobs[id % 2];
+                                    scope.spawn(move || {
+                                        run(model, barrier, epoch, id, count, shape, budget)
+                                    })
+                                })
+                                .collect();
+                            for (id, h) in handles.into_iter().enumerate() {
+                                let ((m, k, n), budget) = jobs[id % 2];
+                                for (trial, (start, end, cpu, up, down, peak, panels)) in
+                                    h.join().unwrap().into_iter().enumerate()
+                                {
+                                    assert!(peak <= budget && down == 4 * (m - cpu) * n);
+                                    if train {
+                                        assert_eq!(
+                                            cpu,
+                                            if probe & (1 << (id % 2)) == 0 {
+                                                0
+                                            } else {
+                                                m.min(1024) / 4
+                                            }
+                                        );
+                                    }
+                                    println!(
+                                        "{width},{pair},{room},{probe},{m},{k},{n},{budget},{id},{trial},{start},{end},{cpu},{up},{down},{peak},{panels}"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        return;
+    }
     println!("sessions,m,k,n,budget,probe,session,trial,start,end,cpu,h2d,d2h,peak,panels");
     for width in [1, 2, 4, 8] {
         if train && width == 1 {
@@ -149,25 +253,7 @@ fn main() {
                     for &probe in probes {
                         let mut costs = calibration::read(&text, None);
                         if train {
-                            // Pin a candidate for calibration only. A one-row
-                            // losing trial disables sharing for the GPU control.
-                            costs.matmul_sharing(
-                                (m, k, n),
-                                budget,
-                                true,
-                                MatmulSharing {
-                                    cpu_ns: u64::MAX,
-                                    device_ns: u64::MAX,
-                                    worker_ns: 0,
-                                },
-                            );
-                            costs.matmul_sharing_trials(
-                                (m, k, n),
-                                budget,
-                                true,
-                                probe.max(1),
-                                &[if probe == 0 { u64::MAX } else { 1 }],
-                            );
+                            pin(&mut costs, (m, k, n), budget, probe);
                         }
                         let costs = Arc::new(costs);
                         let barrier = Barrier::new(width);

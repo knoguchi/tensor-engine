@@ -13,6 +13,29 @@ pub fn read(text: &str, probe: Option<usize>) -> CostModel {
             ),
             "start" => model.matmul_worker_start(number(1) as u64),
             "pack" => model.matmul_packing((number(1), number(2)), number(3) as u64),
+            "mix" => {
+                let mut jobs = Vec::new();
+                for i in [2, 7] {
+                    jobs.extend(std::iter::repeat_n(
+                        (
+                            (
+                                (number(i), number(i + 1), number(i + 2)),
+                                number(i + 3),
+                                true,
+                            ),
+                            number(i + 4),
+                        ),
+                        number(1) / 2,
+                    ));
+                }
+                model.matmul_mixed_trials(
+                    &jobs,
+                    &fields[12..]
+                        .iter()
+                        .map(|v| v.parse().unwrap())
+                        .collect::<Vec<_>>(),
+                );
+            }
             "load" => model.matmul_contention_trials(
                 (number(1), number(2), number(3)),
                 number(4),

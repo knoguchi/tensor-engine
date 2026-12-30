@@ -1117,7 +1117,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         Node::Input { index } => weight_key(rhs).map(|key| (index, key)),
                         _ => None,
                     };
-                    let _in_flight = self.costs.as_ref().and_then(|m| m.enter_tiles());
+                    let _in_flight = self.costs.as_ref().and_then(|m| {
+                        m.enter_tiles((tiles.shape(), placement.remaining(), self.tile_pipeline))
+                    });
                     let tiles = self
                         .costs
                         .as_deref()
