@@ -569,6 +569,13 @@ pub fn slice(
         let input = Rows::<T>::new(input)?;
         for_each_row(output, |row, out| {
             let input = input.row(row);
+            if len == 1 {
+                // One channel of an image. A call for every element is slow.
+                for (y, &x) in out.iter_mut().zip(input[start..].iter().step_by(stride)) {
+                    y.write(x);
+                }
+                return Ok(());
+            }
             for (outer, block) in out.chunks_exact_mut(len).enumerate() {
                 copy(&input[(outer * stride + start) * inner..][..len], block);
             }
