@@ -13,18 +13,8 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 // Without the I/O allocations keeping the CUDA pool warm, synchronization
 // can release all of its backing pages on every call.
 pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
+const SHORT_COPY: usize = 4096;
 const MAX_SCRATCH: usize = 16 << 20;
-
-// Pageable D2H can block the submitting thread even for a tiny result.
-// Bound pinned host storage per device and avoid retrying failed allocations.
-const SMALL_DOWNLOAD: usize = 64 << 10;
-#[derive(Default)]
-pub(super) enum Download {
-    #[default]
-    Unused,
-    Pageable,
-    Pinned(cudarc::driver::PinnedHostSlice<u8>),
-}
 
 enum Storage {
     Owned,
@@ -417,6 +407,43 @@ impl tensor_engine_runtime::Device for Device {
         Ok(buffer)
     }
 
+    fn enqueue_input(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
+        let bytes = data.as_slice::<i8>()?;
+        if bytes.is_empty() || bytes.len() > SHORT_COPY {
+            return self.upload(data);
+        }
+        if self
+            .graph_upload
+            .as_ref()
+            .is_none_or(|host| host.len() != bytes.len())
+        {
+            // SAFETY: the full allocation is initialized before submission.
+            self.graph_upload = unsafe {
+                self.stream
+                    .context()
+                    .alloc_pinned_with_flags(bytes.len(), 0)
+            }
+            .ok();
+        }
+        let Some(host) = &mut self.graph_upload else {
+            return self.upload(data);
+        };
+        host.as_mut_slice()
+            .map_err(|e| driver_error("stage graph input", &e))?
+            .copy_from_slice(bytes);
+        let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
+        // SAFETY: GraphBuffer rounds up to a whole number of words.
+        let mut dst = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
+            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
+        // Passing the pinned owner records an event. Its next mutable borrow
+        // and its destructor wait for this upload before touching the bytes.
+        self.stream
+            .memcpy_htod(host, &mut dst)
+            .map_err(|e| driver_error("queue graph input", &e))?;
+        drop(dst);
+        Ok(buffer)
+    }
+
     fn download_output(
         &mut self,
         buffer: &GraphBuffer,
@@ -432,36 +459,10 @@ impl tensor_engine_runtime::Device for Device {
                 "invalid CUDA graph download",
             ));
         }
-        if data.is_empty() {
-            buffer.read(data)?;
-            return self.finish_graph_step();
-        }
-        if data.len() <= SMALL_DOWNLOAD {
-            if matches!(self.graph_download, Download::Unused) {
-                // SAFETY: initialize the entire host allocation before use.
-                self.graph_download = match unsafe {
-                    self.stream
-                        .context()
-                        .alloc_pinned_with_flags::<u8>(SMALL_DOWNLOAD, 0)
-                } {
-                    Ok(mut host) => {
-                        host.as_mut_slice()
-                            .map_err(|e| driver_error("initialize graph download", &e))?
-                            .fill(0);
-                        Download::Pinned(host)
-                    }
-                    Err(_) => Download::Pageable,
-                };
-            }
-            if let Download::Pinned(host) = &mut self.graph_download {
-                let staged = &mut host
-                    .as_mut_slice()
-                    .map_err(|e| driver_error("stage graph download", &e))?[..data.len()];
-                // read synchronizes the stream before the CPU accesses these bytes.
-                buffer.read(staged)?;
-                data.copy_from_slice(staged);
-                return self.check_graph_status();
-            }
+        // A small pageable read behind queued kernels can spend longer
+        // waiting in the copy API than draining the stream first.
+        if data.len() <= SHORT_COPY {
+            self.finish_graph_step()?;
         }
         buffer.read(data)?;
         self.check_graph_status()

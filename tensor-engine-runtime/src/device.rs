@@ -64,6 +64,12 @@ pub trait Device {
     }
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
+    /// Queue a varying input for ordered consumers. The caller can reuse
+    /// its bytes immediately. Deferred backends must own any staging memory
+    /// through completion. The default performs the normal blocking upload.
+    fn enqueue_input(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError> {
+        self.upload(data)
+    }
     /// Copy the whole allocation into an equally sized host buffer.
     fn download(&mut self, buffer: &Self::Buffer, data: &mut [u8]) -> Result<(), TensorError>;
 
@@ -86,7 +92,7 @@ pub trait Device {
 
     /// Submit a computation in order. Backends that defer work must keep all
     /// allocations valid through their last queued use, even after drop.
-    /// Downloads must wait for producers. Host transfers remain synchronous.
+    /// Downloads must wait for producers, including queued input copies.
     fn enqueue(
         &mut self,
         op: &DeviceOp<'_>,
@@ -931,7 +937,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     if placement.get(owner).is_none() {
                         let data = host.operand(owner, plan, rows)?.data;
                         uploaded += data.byte_len();
-                        let buffer = Arc::new(device.upload(data)?);
+                        let buffer = Arc::new(
+                            if self.profile.is_none()
+                                && matches!(ir.node(owner),Node::Input{index} if !inputs[*index].is_constant)
+                            {
+                                device.enqueue_input(data)?
+                            } else {
+                                device.upload(data)?
+                            },
+                        );
                         match weight_key(owner) {
                             Some(_) => placement.insert_kept(owner, buffer),
                             None => placement.insert(owner, buffer),
