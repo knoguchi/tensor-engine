@@ -39,8 +39,10 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 1. **Fusion.** [Measured whole-graph selection](../benchmarks/performance/README.md#cost-based-fusion)
    now compares CPU, separate CUDA kernels and fused CUDA kernels for
    calibrated single-output graphs. The largest gains came from avoiding
-   transfers on small inputs. Next, measure uncertainty near the crossover,
-   then price individual regions in branched and multi-output graphs.
+   transfers on small inputs. [Paired trials](../benchmarks/performance/README.md#fusion-under-measurement-variability)
+   now check that switching GPU plans gives a consistent gain. Next,
+   measure CPU crossover stability and price individual regions in
+   branched and multi-output graphs.
    Include shared transfers and live intermediates in those decisions.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent
    branches. Schedule CPU and device work concurrently, prefetch tensors
