@@ -269,3 +269,77 @@ taskset -c 2 target/release/examples/budget --weights > target/weights.csv
 python3 benchmarks/cuda-budget/weights.py target/weights.csv
 python3 benchmarks/cuda-budget/weights.py benchmarks/cuda-budget/weights.csv.gz
 ```
+
+## Weight pricing
+
+Keeping part of an idle model accounts for most of the savings in the
+[weight eviction sweep](#weight-eviction). With one sequence per case,
+whole-model LRU uploaded 1,996 MiB in 894 calls. Weight eviction priced
+by bytes uploaded 1,613 MiB in 797 calls (19.2% fewer bytes). Substituting
+measured prices increased that to 1,621 MiB in 804 calls. Both weight
+policies reached identical logical peaks in all 24 cases. Neither changes
+the result downloads. Use the byte fallback as a starting point for this
+workload. No runtime default changed.
+
+Only the [byte samples](weight-bytes.csv.gz) were collected for #92
+on black at `9a2e577` with the same GPU, driver, inputs, CPU affinity,
+capacity rotation and trial count. The [other two series](weights.csv.gz)
+come from #91. The new run uses WeightCost without a cost table. The
+[report](weights.py) replays cache decisions, checks total upload counts
+and bytes against each of the 792 samples, and estimates weight upload
+time by summing #81 medians. Estimates exclude input batches and compute.
+
+Measured pricing changed upload counts or bytes in four cases, all at
+width 1024. For an 8 MiB shortfall, the byte rule breaks a tie in favor
+of one 8 MiB weight. The calibrated rule prefers two 4 MiB weights
+(537,564 ns combined versus 549,084 ns). What gets requested later matters.
+For cycle at 28 MiB calibration saved 12 MiB, but at 32 MiB it added
+12 MiB. On hot it added two uploads at 20 MiB without changing bytes,
+and added 8 MiB at 24 MiB. The local price cannot predict future reuse.
+
+Wall times come from separate runs. Even in the 20 cases with equal
+transfer counts and bytes, the measured pricing time savings ranged from
+−3.8% to +14.9%. At full residency (width 1024, 40 MiB) neither policy
+evicts anything, yet the difference exceeded 11%. The timing columns
+describe observed differences and cannot establish a calibration speedup.
+
+Triples show LRU / byte pricing / measured pricing. Capacity excludes
+activations. Granularity is the time saved from LRU to bytes, pricing
+from bytes to measured costs. Each time is the median for 12 requests.
+
+| Width | Trace | MiB | Time ms | Granularity | Pricing | H2D MiB | Uploads | Peak MiB | Est. weight ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | cycle | 9 | 8.733 / 8.470 / 8.664 | +3.0% | -2.3% | 68.75 / 68.75 / 68.75 | 48 / 48 / 48 | 9.3125 / 9.3125 / 9.3125 | 5.025 / 5.025 / 5.025 |
+| 512 | cycle | 10 | 8.637 / 8.382 / 8.691 | +3.0% | -3.7% | 68.75 / 68.75 / 68.75 | 48 / 48 / 48 | 9.3125 / 10.3125 / 10.3125 | 5.025 / 5.025 / 5.025 |
+| 512 | cycle | 12 | 8.553 / 8.061 / 8.154 | +5.8% | -1.2% | 68.75 / 65.75 / 65.75 | 48 / 45 / 45 | 12.125 / 12.3125 / 12.3125 | 5.025 / 4.771 / 4.771 |
+| 512 | cycle | 14 | 8.524 / 6.710 / 6.965 | +21.3% | -3.8% | 68.75 / 53.75 / 53.75 | 48 / 42 / 42 | 14.3125 / 14.3125 / 14.3125 | 5.025 / 3.964 / 3.964 |
+| 512 | cycle | 16 | 8.515 / 3.879 / 3.822 | +54.4% | +1.5% | 68.75 / 26.75 / 26.75 | 48 / 30 / 30 | 14.3125 / 16.3125 / 16.3125 | 5.025 / 2.020 / 2.020 |
+| 512 | cycle | 17 | 2.740 / 2.742 / 2.792 | -0.1% | -1.8% | 17.75 / 17.75 / 17.75 | 21 / 21 / 21 | 17.3125 / 17.3125 / 17.3125 | 1.256 / 1.256 / 1.256 |
+| 512 | hot | 9 | 7.347 / 6.252 / 6.307 | +14.9% | -0.9% | 61.75 / 51.75 / 51.75 | 39 / 35 / 35 | 9.3125 / 9.3125 / 9.3125 | 4.380 / 3.673 / 3.673 |
+| 512 | hot | 10 | 7.371 / 5.406 / 5.453 | +26.7% | -0.9% | 61.75 / 43.75 / 43.75 | 39 / 33 / 33 | 9.3125 / 10.3125 / 10.3125 | 4.380 / 3.135 / 3.135 |
+| 512 | hot | 12 | 5.732 / 4.829 / 4.820 | +15.7% | +0.2% | 43.75 / 35.75 / 35.75 | 33 / 31 / 31 | 12.3125 / 12.3125 / 12.3125 | 3.135 / 2.597 / 2.597 |
+| 512 | hot | 14 | 3.711 / 3.635 / 3.650 | +2.0% | -0.4% | 25.75 / 24.75 / 24.75 | 27 / 26 / 26 | 14.3125 / 14.3125 / 14.3125 | 1.890 / 1.805 / 1.805 |
+| 512 | hot | 16 | 3.769 / 3.061 / 3.060 | +18.8% | +0.0% | 25.75 / 19.75 / 19.75 | 27 / 23 / 23 | 14.3125 / 16.3125 / 16.3125 | 1.890 / 1.426 / 1.426 |
+| 512 | hot | 17 | 2.915 / 2.850 / 2.909 | +2.2% | -2.1% | 17.75 / 17.75 / 17.75 | 21 / 21 / 21 | 17.3125 / 17.3125 / 17.3125 | 1.256 / 1.256 / 1.256 |
+| 1024 | cycle | 20 | 18.141 / 20.459 / 18.225 | -12.8% | +10.9% | 161.5 / 161.5 / 161.5 | 48 / 48 / 48 | 20.375 / 20.375 / 20.375 | 10.947 / 10.947 / 10.947 |
+| 1024 | cycle | 24 | 17.704 / 18.832 / 17.611 | -6.4% | +6.5% | 161.5 / 161.5 / 161.5 | 48 / 48 / 48 | 20.375 / 24.375 / 24.375 | 10.947 / 10.947 / 10.947 |
+| 1024 | cycle | 28 | 18.128 / 18.319 / 15.542 | -1.1% | +15.2% | 161.5 / 149.5 / 137.5 | 48 / 45 / 45 | 28.1875 / 28.375 / 28.375 | 10.947 / 10.140 / 9.299 |
+| 1024 | cycle | 32 | 19.847 / 14.550 / 14.464 | +26.7% | +0.6% | 161.5 / 113.5 / 125.5 | 48 / 39 / 42 | 32.375 / 32.375 / 32.375 | 10.947 / 7.687 / 8.493 |
+| 1024 | cycle | 36 | 20.305 / 10.437 / 9.828 | +48.6% | +5.8% | 161.5 / 77.5 / 77.5 | 48 / 30 / 30 | 32.375 / 36.375 / 36.375 | 10.947 / 5.156 / 5.156 |
+| 1024 | cycle | 40 | 5.847 / 6.635 / 5.879 | -13.5% | +11.4% | 41.5 / 41.5 / 41.5 | 21 / 21 / 21 | 40.375 / 40.375 / 40.375 | 2.737 / 2.737 / 2.737 |
+| 1024 | hot | 20 | 15.673 / 13.727 / 12.396 | +12.4% | +9.7% | 141.5 / 109.5 / 109.5 | 39 / 33 / 35 | 20.375 / 20.375 / 20.375 | 9.574 / 7.401 / 7.378 |
+| 1024 | hot | 24 | 15.403 / 10.884 / 11.105 | +29.3% | -2.0% | 141.5 / 85.5 / 93.5 | 39 / 31 / 33 | 20.375 / 24.375 / 24.375 | 9.574 / 5.742 / 6.280 |
+| 1024 | hot | 28 | 11.757 / 10.531 / 8.962 | +10.4% | +14.9% | 101.5 / 69.5 / 69.5 | 33 / 29 / 29 | 28.375 / 28.375 / 28.375 | 6.840 / 4.644 / 4.644 |
+| 1024 | hot | 32 | 8.635 / 8.647 / 7.626 | -0.1% | +11.8% | 61.5 / 57.5 / 57.5 | 27 / 26 / 26 | 32.375 / 32.375 / 32.375 | 4.106 / 3.838 / 3.838 |
+| 1024 | hot | 36 | 8.750 / 7.602 / 6.804 | +13.1% | +10.5% | 61.5 / 49.5 / 49.5 | 27 / 23 / 23 | 32.375 / 36.375 / 36.375 | 4.106 / 3.274 / 3.274 |
+| 1024 | hot | 40 | 5.968 / 6.721 / 5.935 | -12.6% | +11.7% | 41.5 / 41.5 / 41.5 | 21 / 21 / 21 | 40.375 / 40.375 / 40.375 | 2.737 / 2.737 / 2.737 |
+
+To reuse #91 and collect only the additional series, run the following.
+For a fully offline comparison replace `target/weight-bytes.csv` in the
+last command with `benchmarks/cuda-budget/weight-bytes.csv.gz`.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+taskset -c 2 target/release/examples/budget --weight-bytes > target/weight-bytes.csv
+python3 benchmarks/cuda-budget/weights.py benchmarks/cuda-budget/weights.csv.gz target/weight-bytes.csv
+```
