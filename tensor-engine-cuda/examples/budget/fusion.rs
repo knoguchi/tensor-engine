@@ -9,9 +9,11 @@ use tensor_engine_cuda::{Cones, Device, EpilogueMode, Expressions};
 use tensor_engine_ir::Graph;
 use tensor_engine_runtime::{DeviceCache, DeviceSession, execute};
 
-pub fn run(trace: bool) -> Result<(), TensorError> {
+pub fn run(sweep: Sweep) -> Result<(), TensorError> {
     let mut device = Device::new()?;
-    println!("graph,shape,rows,fused,trial,elapsed_ns,peak_bytes,output_bytes,max_error");
+    if matches!(sweep, Sweep::Trace | Sweep::Time) {
+        println!("graph,shape,rows,fused,trial,elapsed_ns,peak_bytes,output_bytes,max_error");
+    }
     for shape in [vec![3, 17], vec![1024], vec![8, 128]] {
         let width = *shape.last().unwrap();
         let name = shape
@@ -54,7 +56,7 @@ pub fn run(trace: bool) -> Result<(), TensorError> {
                 ];
                 measure(
                     &mut device,
-                    trace,
+                    sweep,
                     kind,
                     &name,
                     &resolved,
@@ -68,9 +70,11 @@ pub fn run(trace: bool) -> Result<(), TensorError> {
     Ok(())
 }
 
-pub fn epilogue(trace: bool) -> Result<(), TensorError> {
+pub fn epilogue(sweep: Sweep) -> Result<(), TensorError> {
     let mut device = Device::new()?;
-    println!("graph,shape,rows,fused,trial,elapsed_ns,peak_bytes,output_bytes,max_error");
+    if matches!(sweep, Sweep::Trace | Sweep::Time) {
+        println!("graph,shape,rows,fused,trial,elapsed_ns,peak_bytes,output_bytes,max_error");
+    }
     for (k, n) in [(64, 64), (128, 512), (512, 128), (512, 512), (127, 255)] {
         let name = format!("{k}x{n}");
         let types = [
@@ -108,7 +112,7 @@ pub fn epilogue(trace: bool) -> Result<(), TensorError> {
                 });
                 measure(
                     &mut device,
-                    trace,
+                    sweep,
                     kind,
                     &name,
                     &resolved,
@@ -129,7 +133,7 @@ pub fn epilogue(trace: bool) -> Result<(), TensorError> {
 #[allow(clippy::too_many_arguments)]
 fn measure<const N: usize>(
     device: &mut Device,
-    trace: bool,
+    sweep: Sweep,
     kind: &str,
     name: &str,
     resolved: &tensor_engine_ir::ResolvedGraph<'_>,
@@ -156,6 +160,61 @@ fn measure<const N: usize>(
             data: MutableBufferView::from_slice(&mut reference),
         }],
     )?;
+    let trace = matches!(sweep, Sweep::Trace | Sweep::CostTrace);
+    let label = format!("{kind},{name},{rows}");
+    let mut out = [TensorBatchOutput {
+        descriptor: output.clone(),
+        rows,
+        data: MutableBufferView::from_slice(&mut actual),
+    }];
+    if matches!(sweep, Sweep::Calibrate) {
+        return calibrate(
+            device, resolved, inputs, cones, &modes, &mut out, &label, bytes,
+        );
+    }
+    if matches!(sweep, Sweep::Cost | Sweep::CostTrace) {
+        let model = read_model(&label, resolved, inputs, bytes);
+        let mut session = DeviceSession::new(device);
+        session.set_fusion(Expressions::new(cones));
+        session.execute(resolved, inputs, &keys, &mut out, 128 << 20)?;
+        if trace {
+            println!("{label},0,{bytes}");
+        }
+        session.set_cost_model(Some(Arc::new(model)));
+        for trial in 0u32..if trace { 1 } else { 24 } {
+            actual.fill(f32::NAN);
+            let mut out = [TensorBatchOutput {
+                descriptor: output.clone(),
+                rows,
+                data: MutableBufferView::from_slice(&mut actual),
+            }];
+            let start = Instant::now();
+            session.execute(resolved, inputs, &keys, &mut out, 128 << 20)?;
+            let elapsed = start.elapsed().as_nanos();
+            let choice = session.fusion_choice().expect("complete calibration");
+            let peak = session.resources().peak_bytes;
+            let mut error = 0f32;
+            for (&a, &b) in actual.iter().zip(&reference) {
+                let delta = (a - b).abs();
+                assert!(
+                    delta <= 1e-5 * b.abs().max(1.),
+                    "{label} {choice:?}: {a} vs {b}"
+                );
+                error = error.max(delta);
+            }
+            if trace {
+                if choice != FusionChoice::Cpu {
+                    println!("{label},1,{bytes}");
+                }
+            } else if trial >= 3 {
+                println!(
+                    "{label},{choice:?},{},{elapsed},{peak},{bytes},{error}",
+                    trial - 2
+                );
+            }
+        }
+        return Ok(());
+    }
     let mut caches = std::array::from_fn::<_, N, _>(|_| DeviceCache::default());
     let mut order = std::array::from_fn::<_, N, _>(|i| i);
     for trial in 0u32..if trace { 1 } else { 24 } {
@@ -195,4 +254,139 @@ fn measure<const N: usize>(
         }
     }
     Ok(())
+}
+
+use std::sync::Arc;
+use tensor_engine_ir::ResolvedGraph;
+use tensor_engine_runtime::{CostModel, Device as Backend, FusionChoice, FusionCosts};
+
+#[derive(Clone, Copy)]
+pub enum Sweep {
+    Time,
+    Trace,
+    Calibrate,
+    Cost,
+    CostTrace,
+}
+
+pub fn priced(sweep: Sweep) -> Result<(), TensorError> {
+    println!(
+        "{}",
+        match sweep {
+            Sweep::Calibrate =>
+                "graph,shape,rows,cpu_ns,separate_ns,fused_ns,separate_peak,fused_peak,download_ns,uploads_ns",
+            Sweep::Cost =>
+                "graph,shape,rows,choice,trial,elapsed_ns,peak_bytes,output_bytes,max_error",
+            Sweep::CostTrace => "graph,shape,rows,fused,output_bytes",
+            _ => unreachable!(),
+        }
+    );
+    run(sweep)?;
+    epilogue(sweep)
+}
+
+fn median(mut f: impl FnMut() -> Result<(), TensorError>) -> Result<u64, TensorError> {
+    f()?;
+    f()?;
+    let mut samples = [0; 11];
+    for v in &mut samples {
+        let start = Instant::now();
+        f()?;
+        *v = start.elapsed().as_nanos() as u64;
+    }
+    samples.sort_unstable();
+    Ok(samples[5])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate(
+    device: &mut Device,
+    g: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    cones: &Cones,
+    modes: &[Option<EpilogueMode>],
+    out: &mut [TensorBatchOutput<'_>],
+    label: &str,
+    bytes: usize,
+) -> Result<(), TensorError> {
+    let cpu = median(|| execute(g, inputs, out))?;
+    let mut resident = Vec::new();
+    let mut uploads = Vec::new();
+    for input in inputs {
+        let mut buffer = None;
+        uploads.push(
+            median(|| {
+                buffer = Some(Arc::new(Backend::upload(device, input.data)?));
+                Ok(())
+            })?
+            .to_string(),
+        );
+        resident.push(buffer);
+    }
+    let mut times = [0; 2];
+    let mut peaks = [0; 2];
+    let mut output = Vec::new();
+    for i in 0..2 {
+        let mut session = DeviceSession::new(device);
+        if let Some(mode) = modes[i] {
+            session.set_fusion(Expressions::new(cones).with_epilogues(mode));
+        }
+        times[i] = median(|| {
+            output = session.execute_batch_resident(
+                g,
+                inputs,
+                &resident,
+                &[],
+                inputs[0].rows,
+                128 << 20,
+            )?;
+            Ok(())
+        })?;
+        peaks[i] = session.resources().peak_bytes;
+    }
+    let mut host = vec![0; bytes];
+    let download = median(|| Backend::download(device, &output[0], &mut host))?;
+    println!(
+        "{label},{cpu},{},{},{},{},{download},{}",
+        times[0],
+        times[1],
+        peaks[0],
+        peaks[1],
+        uploads.join(":")
+    );
+    Ok(())
+}
+
+fn read_model(
+    label: &str,
+    g: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    bytes: usize,
+) -> CostModel {
+    let file =
+        std::fs::read_to_string(std::env::args().nth(2).expect("calibration CSV path")).unwrap();
+    let prefix = format!("{label},");
+    let data = file
+        .lines()
+        .find_map(|s| s.strip_prefix(&prefix))
+        .expect("missing calibration");
+    let mut fields = data.split(',');
+    let mut next = || fields.next().unwrap().parse::<u64>().unwrap();
+    let mut model = CostModel::default();
+    model.fusion(
+        g,
+        inputs[0].rows,
+        FusionCosts {
+            cpu_ns: next(),
+            separate_ns: next(),
+            fused_ns: next(),
+            separate_peak: next() as usize,
+            fused_peak: next() as usize,
+        },
+    );
+    model.download(bytes, next());
+    for (input, value) in inputs.iter().zip(fields.next().unwrap().split(':')) {
+        model.upload(input.data.byte_len(), value.parse().unwrap());
+    }
+    model
 }

@@ -11,7 +11,7 @@ mod plan;
 mod scratch;
 
 pub use buffer::{Allocation, BufferPlan};
-pub use cost::{CostModel, Operation};
+pub use cost::{CostModel, FusionChoice, FusionCosts, Operation};
 pub use device::{
     Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
     execute_on, rows_per_batch,
