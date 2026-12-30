@@ -7,6 +7,7 @@ mod descriptor;
 mod dtype;
 mod error;
 mod matmul;
+pub mod memory;
 
 pub use accelerator::MatmulAccelerator;
 pub use batch::{TensorBatch, TensorBatchOutput};

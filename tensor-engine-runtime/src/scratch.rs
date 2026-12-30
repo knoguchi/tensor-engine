@@ -1,3 +1,4 @@
+use tensor_engine_core::memory::{Held, Space, hold};
 use tensor_engine_core::{BufferView, ErrorCode, MutableBufferView, TensorError};
 
 /// Fully initialized memory that holds an intermediate result.
@@ -6,13 +7,14 @@ pub(crate) struct Scratch {
     /// alignment that suits every dtype.
     memory: Vec<u64>,
     byte_len: usize,
+    held: Held,
 }
 
 /// Memory of results that are not needed any more. New results reuse it:
 /// memory from the operating system would have to be cleared every time.
 #[derive(Default)]
 pub(crate) struct Pool {
-    free: Vec<Vec<u64>>,
+    free: Vec<(Vec<u64>, Held)>,
     /// Capacity of `free`, in elements.
     len: usize,
 }
@@ -25,20 +27,24 @@ impl Pool {
         let capacity = scratch.memory.capacity();
         if capacity > 0 && capacity <= Self::MAX_LEN - self.len {
             self.len += capacity;
-            self.free.push(scratch.memory);
+            self.free.push((scratch.memory, scratch.held));
         }
     }
 
     /// The smallest free memory with room for `len` elements. Memory that is
     /// much larger is left for larger results.
-    fn take(&mut self, len: usize) -> Option<Vec<u64>> {
+    fn take(&mut self, len: usize) -> Option<(Vec<u64>, Held)> {
         let sizes = len..=len.saturating_mul(2);
-        let (index, _) = (self.free.iter().map(Vec::capacity).enumerate())
-            .filter(|(_, capacity)| sizes.contains(capacity))
-            .min_by_key(|&(_, capacity)| capacity)?;
-        let memory = self.free.swap_remove(index);
+        let (index, _) = (self
+            .free
+            .iter()
+            .map(|(memory, _)| memory.capacity())
+            .enumerate())
+        .filter(|(_, capacity)| sizes.contains(capacity))
+        .min_by_key(|&(_, capacity)| capacity)?;
+        let (memory, held) = self.free.swap_remove(index);
         self.len -= memory.capacity();
-        Some(memory)
+        Some((memory, held))
     }
 }
 
@@ -54,24 +60,32 @@ impl Scratch {
         byte_len: usize,
         write: impl FnOnce(MutableBufferView<'_>) -> Result<(), TensorError>,
     ) -> Result<Self, TensorError> {
-        let mut memory = Self::allocate(pool, byte_len)?;
+        let (mut memory, held) = Self::allocate(pool, byte_len)?;
         // SAFETY: the reserved capacity covers `byte_len` bytes in one
         // allocation, which fits in `isize`. `memory` is not touched while
         // the view exists.
         write(unsafe { MutableBufferView::from_raw_parts(memory.as_mut_ptr().cast(), byte_len) })?;
-        Ok(Self { memory, byte_len })
+        Ok(Self {
+            memory,
+            byte_len,
+            held,
+        })
     }
 
-    fn allocate(pool: &mut Pool, byte_len: usize) -> Result<Vec<u64>, TensorError> {
+    fn allocate(pool: &mut Pool, byte_len: usize) -> Result<(Vec<u64>, Held), TensorError> {
         let len = byte_len.div_ceil(size_of::<u64>());
-        let mut memory = pool.take(len).unwrap_or_default();
+        if let Some(kept) = pool.take(len) {
+            return Ok(kept);
+        }
+        let mut memory = Vec::new();
         memory.try_reserve_exact(len).map_err(|error| {
             TensorError::new(
                 ErrorCode::ResourceExhausted,
                 format!("cannot allocate {byte_len} bytes: {error}"),
             )
         })?;
-        Ok(memory)
+        let held = hold(Space::Host, memory.capacity() * size_of::<u64>());
+        Ok((memory, held))
     }
 
     /// A safe external device implementation can leave bytes unwritten.
@@ -81,13 +95,17 @@ impl Scratch {
         byte_len: usize,
         copy: impl FnOnce(&mut [u8]) -> Result<(), TensorError>,
     ) -> Result<Self, TensorError> {
-        let mut memory = Self::allocate(pool, byte_len)?;
+        let (mut memory, held) = Self::allocate(pool, byte_len)?;
         memory.resize(byte_len.div_ceil(size_of::<u64>()), 0);
         // SAFETY: the initialized u64s cover the slice, all bit patterns are
         // valid and no other view is used while the callback runs.
         copy(unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), byte_len) })?;
         memory.clear();
-        Ok(Self { memory, byte_len })
+        Ok(Self {
+            memory,
+            byte_len,
+            held,
+        })
     }
 
     pub(crate) fn view(&self) -> BufferView<'_> {

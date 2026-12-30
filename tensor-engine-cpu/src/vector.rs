@@ -13,6 +13,8 @@
 use std::any::Any;
 use std::mem::MaybeUninit;
 
+use tensor_engine_core::memory::{Space, hold};
+
 /// Rows of the largest tile that is used for the last rows.
 const MAX_REST_ROWS: usize = 6;
 /// The number of rows from which on copying `b` pays off.
@@ -164,6 +166,7 @@ macro_rules! kernel {
                     return;
                 }
 
+                let _held = hold(Space::Host, part.capacity() * size_of::<Panel>());
                 for first in (0..m).step_by(panels * WIDTH) {
                     let end = m.min(first + panels * WIDTH);
                     let packed = match all {
