@@ -371,6 +371,10 @@ impl tensor_engine_runtime::Device for Device {
             .or_else(|| Call::select(op).map(|call| call.workspace()))
     }
 
+    fn converts_matrices(&self) -> bool {
+        true
+    }
+
     fn last_kernel(&self) -> Option<&'static str> {
         self.graph_kernel
     }

@@ -861,6 +861,7 @@ fn grouped_q81_device_feeds_graph_reduction() {
             descriptor: &input,
             offset: 0,
             is_constant: false,
+            is_converted: false,
         }],
         output: resolved.descriptor(id).unwrap(),
         rows: 2,

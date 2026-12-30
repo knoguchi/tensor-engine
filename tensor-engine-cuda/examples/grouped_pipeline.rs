@@ -37,6 +37,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 descriptor: &input,
                 offset: 0,
                 is_constant: false,
+                is_converted: false,
             }],
             output: resolved.descriptor(id).unwrap(),
             rows,

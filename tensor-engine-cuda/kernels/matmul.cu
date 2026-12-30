@@ -248,8 +248,9 @@ extern "C" __global__ void elementwise_f32(
 
 // Split the dot product across eight warps. A warp reads adjacent
 // columns, including when a single token uses the entire vocabulary.
+template <typename T>
 __device__ __forceinline__ void vector_product(
-    const float *x, const float *w, float *out, unsigned int k, unsigned int n)
+    const float *x, const T *w, float *out, unsigned int k, unsigned int n)
 {
     const unsigned int col = blockIdx.x * 32 + threadIdx.x;
     float sum = 0.0f;
@@ -261,13 +262,13 @@ __device__ __forceinline__ void vector_product(
             float weights[8];
             #pragma unroll
             for (unsigned j = 0; j < 8; ++j)
-                weights[j] = w[(i + j*8) * n + col];
+                weights[j] = (float)w[(i + j*8) * n + col];
             #pragma unroll
             for (unsigned j = 0; j < 8; ++j)
                 sum = fmaf(x[i + j*8], weights[j], sum);
         }
         for (; i < k; i += 8)
-            sum = fmaf(x[i], w[i * n + col], sum);
+            sum = fmaf(x[i], (float)w[i * n + col], sum);
     }
     __shared__ float sums[8][32];
     sums[threadIdx.y][threadIdx.x] = sum;
@@ -351,8 +352,9 @@ extern "C" __global__ void strided_map(
 }
 
 /// Products of the matrices that `s` visits, `[rows, k] x [k, m]` each.
-extern "C" __global__ void strided_matmul(
-    const float *a, const float *b, float *out, Strided s,
+template <typename T>
+__device__ __forceinline__ void multiply_strided(
+    const float *a, const T *b, float *out, const Strided &s,
     unsigned int rows, unsigned int k, unsigned int m)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -362,8 +364,78 @@ extern "C" __global__ void strided_matmul(
     x += (size_t)(i / m % rows) * k;
     y += i % m;
     float sum = 0.0f;
-    for (unsigned int j = 0; j < k; j++) sum = fmaf(a[x + j], b[y + (size_t)j * m], sum);
+    for (unsigned int j = 0; j < k; j++) sum = fmaf(a[x + j], (float)b[y + (size_t)j * m], sum);
     out[i] = sum;
+}
+
+extern "C" __global__ void strided_matmul(
+    const float *a, const float *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    multiply_strided(a, b, out, s, rows, k, m);
+}
+
+// The products with Int8 matrices convert the elements of `b`, and do not
+// round those of `a`.
+extern "C" __global__ void strided_matmul_8(
+    const float *a, const signed char *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    multiply_strided(a, b, out, s, rows, k, m);
+}
+
+/// For one row. A block computes 32 columns of the matrix `blockIdx.y`.
+extern "C" __global__ void strided_gemv_8(
+    const float *a, const signed char *b, float *out, Strided s,
+    unsigned int k, unsigned int m)
+{
+    size_t x, y, z;
+    locate(s, blockIdx.y, x, y, z);
+    vector_product(a + x, b + y, out + (size_t)blockIdx.y * m, k, m);
+}
+
+#define TILE_ROWS 64
+#define TILE_DEPTH 32
+
+/// For several rows. A block of 8 warps computes 64 rows and 32 columns of the
+/// matrix `blockIdx.z`, so that it converts an element of `b` once for all of
+/// these rows.
+extern "C" __global__ void tiled_matmul_8(
+    const float *a, const signed char *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    __shared__ float left[TILE_ROWS][TILE_DEPTH], right[TILE_DEPTH][32];
+    const unsigned int lane = threadIdx.x, warp = threadIdx.y;
+    const unsigned int top = blockIdx.y * TILE_ROWS, col = blockIdx.x * 32 + lane;
+    const unsigned int height = min(rows - top, (unsigned int)TILE_ROWS);
+    size_t x, y, z;
+    locate(s, blockIdx.z, x, y, z);
+    a += x + (size_t)top * k;
+    b += y;
+    float sums[TILE_ROWS / 8] = {};
+    for (unsigned int first = 0; first < k; first += TILE_DEPTH) {
+        // Elements outside of the operands are zero or belong to no output.
+        for (unsigned int i = warp; i < TILE_DEPTH; i += 8)
+            right[i][lane] = first + i < k && col < m ? (float)b[(size_t)(first + i) * m + col] : 0.0f;
+        for (unsigned int i = warp; i < height; i += 8)
+            left[i][lane] = first + lane < k ? a[(size_t)i * k + first + lane] : 0.0f;
+        __syncthreads();
+        const unsigned int depth = min(k - first, (unsigned int)TILE_DEPTH);
+        if (warp * (TILE_ROWS / 8) < height) {
+            for (unsigned int i = 0; i < depth; i++) {
+                const float weight = right[i][lane];
+                #pragma unroll
+                for (unsigned int j = 0; j < TILE_ROWS / 8; j++)
+                    sums[j] = fmaf(left[warp * (TILE_ROWS / 8) + j][i], weight, sums[j]);
+            }
+        }
+        __syncthreads();
+    }
+    out += ((size_t)blockIdx.z * rows + top) * m + col;
+    for (unsigned int j = 0; j < TILE_ROWS / 8; j++) {
+        const unsigned int row = warp * (TILE_ROWS / 8) + j;
+        if (row < height && col < m) out[(size_t)row * m] = sums[j];
+    }
 }
 
 template <typename T>

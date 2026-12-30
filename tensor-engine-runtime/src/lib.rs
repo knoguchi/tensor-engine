@@ -100,7 +100,7 @@ fn run(
     }
 
     let ir = graph.graph();
-    let plan = Plan::new(graph, rows, inputs)?;
+    let plan = Plan::new(graph, rows, inputs, true)?;
     let mut pool = Pool::default();
     let mut state = State::new(graph, inputs, cache_keys, accelerator, packed, rows);
     for (id, node) in ir.nodes() {
@@ -254,6 +254,9 @@ impl<'a, 'd> State<'a, 'd> {
                 if let Some((matrices, indices)) = plan.selection(rhs_id) {
                     let selection = get(indices)?;
                     return ops::matmul_nd(&get(lhs)?, &get(matrices)?, Some(&selection), output);
+                }
+                if let Some(matrix) = plan.converted(rhs_id) {
+                    return ops::matmul_converted(&get(lhs)?, &get(matrix)?, output);
                 }
                 let (lhs, rhs) = (get(lhs)?, get(rhs_id)?);
                 if lhs.descriptor.rank() <= 2 && rhs.descriptor.rank() == 2 {

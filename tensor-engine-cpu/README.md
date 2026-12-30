@@ -57,7 +57,8 @@ fn main() -> Result<(), TensorError> {
 | `Float64` | `Float64` | `Float64` |
 
 With an 8-bit matrix, `matmul` rounds the left operand to 8 bits too, with a scale for every 32 elements, and multiplies
-integers.
+integers. `ops::matmul_converted` multiplies by the elements of an `Int8` matrix as `Float32`, and rounds nothing to 8
+bits.
 
 `matmul` detects the instructions of the CPU at run time and uses the best ones. Each call uses one thread.
 

@@ -21,6 +21,9 @@ const MAX_K: usize = 64;
 pub(super) struct Functions {
     map: CudaFunction,
     matmul: CudaFunction,
+    matmul_8: CudaFunction,
+    gemv_8: CudaFunction,
+    tiled_matmul_8: CudaFunction,
     gather_32: CudaFunction,
     gather_8: CudaFunction,
     reduce_sum: CudaFunction,
@@ -40,6 +43,9 @@ impl Functions {
         Ok(Self {
             map: function("strided_map")?,
             matmul: function("strided_matmul")?,
+            matmul_8: function("strided_matmul_8")?,
+            gemv_8: function("strided_gemv_8")?,
+            tiled_matmul_8: function("tiled_matmul_8")?,
             gather_32: function("gather_32")?,
             gather_8: function("gather_8")?,
             reduce_sum: function("reduce_sum")?,
@@ -79,6 +85,8 @@ pub(super) enum Call {
         rows: u32,
         k: u32,
         m: u32,
+        /// The matrix on the right is `Int8`. Its elements are converted.
+        bytes: bool,
     },
     Gather {
         outer: u32,
@@ -274,7 +282,9 @@ impl Call {
                     return None;
                 }
                 let (a, b) = (&lhs.descriptor.shape, &rhs.descriptor.shape);
-                if let DType::Int8 | DType::Q8_0 = dtype(1) {
+                if let DType::Int8 | DType::Q8_0 = dtype(1)
+                    && !rhs.is_converted
+                {
                     if a.len() > 2 || b.len() != 2 || !rhs.is_constant || !whole(0) || !whole(1) {
                         return None;
                     }
@@ -295,9 +305,23 @@ impl Call {
                 // A vector is a matrix of one row.
                 let row = [1, a.last().copied().unwrap_or(0)];
                 let a = if a.len() == 1 { &row[..] } else { &a[..] };
-                if dtype(1) != DType::Float32 || a.len() < 2 || b.len() < 2 || b.contains(&0) {
+                let bytes = rhs.is_converted && dtype(1) == DType::Int8;
+                if (dtype(1) != DType::Float32 && !bytes)
+                    || a.len() < 2
+                    || b.len() < 2
+                    || b.contains(&0)
+                {
                     return None;
                 }
+                // The rows of a batch are rows of one matrix, if all of them
+                // use the same matrix on the right.
+                let mut a = a.to_vec();
+                let mut batches = op.rows;
+                if bytes && a.len() == 2 && b.len() == 2 && rhs.is_constant && !lhs.is_constant {
+                    a[0] *= batches;
+                    batches = 1;
+                }
+                let a = &a[..];
                 let batch = &shape[..rank.saturating_sub(2)];
                 let [rows, k] = a[a.len() - 2..] else {
                     return None;
@@ -311,7 +335,7 @@ impl Call {
                     all
                 };
                 let batch = Space {
-                    dims: with_rows(op.rows, batch),
+                    dims: with_rows(batches, batch),
                     steps: [
                         of_matrices(lhs, a),
                         of_matrices(rhs, b),
@@ -325,6 +349,7 @@ impl Call {
                     rows: rows as u32,
                     k: k as u32,
                     m: m as u32,
+                    bytes,
                 })
             }
             (Node::Binary { op: code, .. }, [a, b]) if op.output.dtype == DType::Float32 => {
@@ -605,8 +630,39 @@ impl Device {
                     launched(unsafe { launch.launch(threads(space.count)) })?;
                 }
             }
-            Call::MatMul { batch, rows, k, m } => {
-                let mut launch = stream.launch_builder(&functions.matmul);
+            Call::MatMul {
+                batch,
+                rows,
+                k,
+                m,
+                bytes,
+            } => {
+                let blocks = (m.div_ceil(32), rows.div_ceil(64), batch.count);
+                let in_blocks = |grid_dim| LaunchConfig {
+                    grid_dim,
+                    block_dim: (32, 8, 1),
+                    shared_mem_bytes: 0,
+                };
+                if bytes && rows == 1 && batch.count <= MAX_GRID {
+                    let mut launch = stream.launch_builder(&functions.gemv_8);
+                    launch
+                        .arg(inputs[0].values())
+                        .arg(inputs[1].values())
+                        .arg(out.values_mut())
+                        .arg(&batch)
+                        .arg(&k)
+                        .arg(&m);
+                    // SAFETY: as below. A block for 32 columns of each matrix.
+                    launched(unsafe { launch.launch(in_blocks((blocks.0, blocks.2, 1))) })?;
+                    return Ok(());
+                }
+                let is_tiled = bytes && blocks.1 <= MAX_GRID && blocks.2 <= MAX_GRID;
+                let (function, config) = match bytes {
+                    true if is_tiled => (&functions.tiled_matmul_8, in_blocks(blocks)),
+                    true => (&functions.matmul_8, threads(count)),
+                    false => (&functions.matmul, threads(count)),
+                };
+                let mut launch = stream.launch_builder(function);
                 launch
                     .arg(inputs[0].values())
                     .arg(inputs[1].values())
@@ -616,7 +672,7 @@ impl Device {
                     .arg(&k)
                     .arg(&m);
                 // SAFETY: as above, for the matrices of the space.
-                launched(unsafe { launch.launch(threads(count)) })?;
+                launched(unsafe { launch.launch(config) })?;
             }
             Call::Gather {
                 outer,
