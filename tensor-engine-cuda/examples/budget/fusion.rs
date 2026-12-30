@@ -366,6 +366,8 @@ fn calibrate(
             if let Some(mode) = modes[i] {
                 session.set_fusion(Expressions::new(cones).with_epilogues(mode));
             }
+            // Touch the destination before the clock, as in the correctness sweep.
+            out[0].data.zeroed_bytes()?;
             let start = Instant::now();
             session.execute(g, inputs, &keys, out, 128 << 20)?;
             pair[i] = start.elapsed().as_nanos();

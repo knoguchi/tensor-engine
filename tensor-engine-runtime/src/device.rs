@@ -532,6 +532,25 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             });
         }
         let cpu = self.choice == Some(FusionChoice::Cpu);
+        // For a calibrated host call, avoid building GPU liveness and eviction
+        // state if the cache can pass through unchanged. Keep the regular path
+        // for stale entries, pool frequency accounting and per-op profiling.
+        if cpu
+            && self.profile.is_none()
+            && self.age.is_none()
+            && self.cache.weights.iter().all(|(&i, w)| {
+                ir.inputs().get(i).is_some_and(|&v| {
+                    ir.is_required(v)
+                        && ir.cardinality(v) == Cardinality::Shared
+                        && cache_keys.get(i) == Some(&Some(w.key))
+                        && w.descriptor == inputs[i].descriptor
+                })
+            })
+        {
+            self.resources.peak_bytes = self.cache.bytes;
+            self.resources.matched_weight_bytes = self.cache.bytes;
+            return super::execute(graph, inputs, outputs);
+        }
         let mut plan = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
         if resident.is_some() {
             // The results stay where they are computed.
