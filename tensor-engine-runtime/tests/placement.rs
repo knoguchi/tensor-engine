@@ -601,6 +601,8 @@ fn retained_weights_yield_to_workspace_and_release_on_failure() {
             .unwrap();
         assert_eq!(live.get(), retained);
         assert_eq!(session.cached_bytes(), retained);
+        assert_eq!(session.resources().peak_bytes, budget);
+        assert_eq!(session.resources().spill_bytes, 0);
         peak = peak.max(budget);
         assert_eq!(session.device().peak, peak);
     }
@@ -931,4 +933,53 @@ fn cost_model_charges_a_shared_upload_only_once_for_two_branches() {
             Download(vec![6.])
         ]
     );
+}
+
+#[test]
+fn pressure_prices_spills_and_reloads_before_submission() {
+    use tensor_engine_core::memory;
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let b = g.binary(Add, y, y).unwrap();
+    let c = g.binary(Add, b, b).unwrap();
+    let d = g.binary(Add, a, a).unwrap();
+    let sum = g.binary(Add, c, d).unwrap();
+    let graph = g.finish([sum]).unwrap();
+    let inputs = [batch(&[1.], 1, false), batch(&[3.], 1, false)];
+    let desc = inputs[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    let mut data = [0f32];
+    // An independent two-op chain costs 12 on device vs 16 on CPU.
+    // Keeping both chains on device at 8 bytes adds a 10 ns round trip.
+    for (cpu, budget, ops, spill, reload) in [(100, 8, 4, 8, 4), (8, 8, 3, 4, 0), (8, 12, 5, 0, 0)]
+    {
+        let mut costs = CostModel::default();
+        costs.operation(Operation::Add, (1, 1, 1), cpu, 1);
+        costs.upload(4, 5);
+        costs.download(4, 5);
+        session.set_cost_model(Some(costs.into()));
+        let mut outputs = [TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut data),
+        }];
+        let before = session.device().queued;
+        memory::reset_peaks();
+        session
+            .execute(&resolved, &inputs, &[], &mut outputs, budget)
+            .unwrap();
+        assert_eq!(data, [16.]);
+        let stats = session.resources();
+        // The plan simulates placements, which use no memory.
+        assert_eq!(memory::peak(memory::Space::Device), stats.peak_bytes);
+        assert_eq!(stats.peak_bytes, budget);
+        assert_eq!(stats.spill_bytes, spill);
+        assert_eq!(stats.reload_bytes, reload);
+        assert_eq!(session.device().queued - before, ops);
+    }
 }

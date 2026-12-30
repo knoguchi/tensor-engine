@@ -334,10 +334,10 @@ fn use_errors_have_the_specified_codes() {
 
 /// Executes the valid model on one row and returns its two outputs.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
+fn execute_values(model: &Model) -> ([f32; 3], [u32; 1]) {
     let x = [1.0f32, 0.0];
-    let mut sums = [MaybeUninit::<f32>::uninit(); 6];
-    let mut largest = [MaybeUninit::<u32>::uninit(); 2];
+    let mut sums = [f32::NAN; 3];
+    let mut largest = [u32::MAX; 1];
     let input = te_batch {
         descriptor: descriptor(1, &[2]),
         data: x.as_ptr().cast(),
@@ -350,13 +350,13 @@ fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
         te_batch_output {
             descriptor: descriptor(1, &[3]),
             data: sums.as_mut_ptr().cast(),
-            byte_len: 12,
+            byte_len: size_of_val(&sums) as u64,
             rows: 1,
         },
         te_batch_output {
             descriptor: descriptor(3, &[1]),
             data: largest.as_mut_ptr().cast(),
-            byte_len: 4,
+            byte_len: size_of_val(&largest) as u64,
             rows: 1,
         },
     ];
@@ -364,10 +364,6 @@ fn execute_values(model: &Model) -> ([f32; 6], [u32; 2]) {
     let code =
         with_error(|e| unsafe { te_model_execute(model.0, &input, 1, outputs.as_ptr(), 2, e) });
     assert_eq!(code, 0);
-    // SAFETY: the call succeeded, so the outputs are initialized.
-    let sums = sums.map(|x| unsafe { x.assume_init() });
-    // SAFETY: as above.
-    let largest = largest.map(|x| unsafe { x.assume_init() });
     (sums, largest)
 }
 
@@ -1036,4 +1032,77 @@ fn graphs_in_device_memory_give_the_cpu_results() {
     let vector =
         "(graph (per_row a Float32) (per_row m Float32) (let* ((y (matmul a m))) (output y)))";
     compare_in_device_memory(vector, &[], &[&[3], &[3, 5]], &[5], 777);
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn device_graph_rejects_mismatched_rows() {
+    use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
+    use tensor_engine_core::ErrorCode;
+
+    let model = load(
+        b"(graph (per_row x Float32) (per_row y Float32)
+            (let* ((a (add x y)) (b (mul x y))) (output a b)))",
+        &[],
+    )
+    .unwrap();
+    // SAFETY: a null error pointer is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let data = stream.alloc_zeros::<f32>(2).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(4).unwrap();
+    let (x, _read) = data.device_ptr(&stream);
+    let (a, _write) = out.device_ptr_mut(&stream);
+    let constant = 1.0f32;
+    let input = |rows| te_batch {
+        descriptor: descriptor(1, &[1]),
+        data: x as *const c_void,
+        byte_len: 4 * rows,
+        rows,
+        is_constant: 0,
+        cache_key: null(),
+    };
+    let output = |address: u64, rows| te_batch_output {
+        descriptor: descriptor(1, &[1]),
+        data: address as *mut c_void,
+        byte_len: 4 * rows,
+        rows,
+    };
+    for (first, second, rows, other) in [
+        (input(1), input(2), 2, 2),
+        (input(2), input(1), 2, 2),
+        (input(2), input(2), 1, 1),
+        (input(2), input(2), 2, 1),
+        (input(1), input(1), 0, 0),
+        (input(0), input(0), 1, 1),
+        (
+            input(2),
+            te_batch {
+                is_constant: 1,
+                data: (&constant as *const f32).cast(),
+                ..input(1)
+            },
+            2,
+            2,
+        ),
+    ] {
+        let inputs = [first, second];
+        let outputs = [output(a, rows), output(a + 8, other)];
+        // SAFETY: all buffers cover their declared rows and the outputs are disjoint.
+        let code = with_error(|e| unsafe {
+            te_model_execute_on_device(
+                model.0,
+                inputs.as_ptr(),
+                2,
+                outputs.as_ptr(),
+                2,
+                stream.cu_stream().cast(),
+                e,
+            )
+        });
+        assert_eq!(code, ErrorCode::RowCountMismatch as i32);
+    }
+    // SAFETY: a null error pointer is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }

@@ -16,6 +16,7 @@ pub use device::{
     execute_on, rows_per_batch,
 };
 pub use packed::PackedInputs;
+pub use placement::DeviceResources;
 use plan::Plan;
 pub use plan::StoragePlan;
 use scratch::{Pool, Scratch};

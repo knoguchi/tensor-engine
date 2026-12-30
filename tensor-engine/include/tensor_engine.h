@@ -356,6 +356,8 @@ int32_t te_model_execute(const te_model *model,
  * Like te_model_execute, but `data` of the outputs, and of the inputs that are
  * not constant, is an address in the memory of the selected device, and these
  * values do not go through host memory. Constant inputs are in host memory.
+ * All inputs (including constants) and outputs must have the same logical
+ * row count. A mismatch returns TE_ROW_COUNT_MISMATCH before GPU work.
  *
  * The inputs are read after the work queued on `cu_stream`, a CUstream of the
  * primary context of the device, and the outputs are ready for the work queued

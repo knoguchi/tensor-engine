@@ -190,6 +190,7 @@ pub struct DeviceSession<'d, D: Device> {
     cache: DeviceCache<D::Buffer>,
     profile: Option<Vec<OpProfile>>,
     costs: Option<Arc<super::CostModel>>,
+    resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
 }
 
@@ -207,6 +208,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             cache,
             profile: None,
             costs: None,
+            resources: Default::default(),
             host_inputs: Default::default(),
         }
     }
@@ -248,6 +250,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
 
     pub fn profile(&self) -> &[OpProfile] {
         self.profile.as_deref().unwrap_or_default()
+    }
+
+    /// Logical peak and pressure transfers for the last successful call.
+    /// Reset on an empty call or error.
+    pub fn resources(&self) -> super::DeviceResources {
+        self.resources
     }
 
     /// Inspect backend statistics without replacing the device.
@@ -379,6 +387,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         budget: usize,
         run: impl FnOnce(&mut Self) -> Result<(), TensorError>,
     ) -> Result<(), TensorError> {
+        self.resources = Default::default();
         let result = run(self);
         // Also drain after a failed submission. Keep the first error and
         // invalidate cached weights on a deferred execution failure.
@@ -388,6 +397,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             result
         };
         if result.is_err() {
+            self.resources = Default::default();
             if let Some(profile) = &mut self.profile {
                 profile.clear();
             }
@@ -493,10 +503,10 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let decisions = self
             .costs
             .as_ref()
-            .filter(|_| resident.is_none() && self.host_inputs.is_empty())
+            .filter(|_| budget > 0 && resident.is_none() && self.host_inputs.is_empty())
             .and_then(|model| {
-                model.place(graph, &plan, inputs, self.device, budget, |v| {
-                    (host.available(v), placement.get(v).is_some())
+                model.place(graph, &plan, inputs, self.device, &placement, |v| {
+                    weight_key(v).is_some()
                 })
             });
         let device = &mut *self.device;
@@ -524,7 +534,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             };
             let operands = operands_of(graph, &plan, inputs, bindings());
             let op = operation(graph, id, &operands, rows)?;
-            let workspace = if budget == 0
+            let victims = if budget == 0
                 || decisions.as_ref().is_some_and(|d| !d[id.index()])
                 || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
             {
@@ -535,17 +545,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 device.selected_workspace(&op)
             } else {
                 device.workspace(&op)
-            };
-            let victims = workspace.and_then(|workspace| {
-                placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
-                    host.available(owner)
-                })
+            }
+            .and_then(|workspace| {
+                placement
+                    .victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
+                        host.available(owner)
+                    })
+                    .map(|victims| (victims, workspace))
             });
             let on_device = victims.is_some();
-            if let Some(victims) = victims {
+            if let Some((victims, workspace)) = victims {
                 for owner in victims {
-                    downloaded += host.ensure(owner, &plan, &mut pool, device, &placement)?;
-                    placement.remove(owner);
+                    let spill = host.ensure(owner, &plan, &mut pool, device, &placement)?;
+                    downloaded += spill;
+                    placement.evict(owner, spill);
                 }
                 for &owner in &reads {
                     if placement.get(owner).is_none() {
@@ -565,10 +578,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             .expect("resident operand")
                     })
                     .collect();
-                let held = hold(
-                    Space::Device,
-                    plan.byte_len[id.index()] + workspace.unwrap_or(0),
-                );
+                let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
                 let result = if fused.is_some() {
                     let fusion = self.fusion.as_ref().unwrap();
                     if self.profile.is_some() {
@@ -583,6 +593,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 };
                 drop(held);
                 placement.insert(id, Arc::new(result));
+                placement.account_workspace(workspace);
             } else if device_only {
                 return Err(TensorError::new(
                     ErrorCode::ResourceExhausted,
@@ -677,6 +688,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 );
             }
         }
+        self.resources = placement.stats;
         Ok(())
     }
 }
