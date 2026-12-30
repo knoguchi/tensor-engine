@@ -33,6 +33,7 @@
 # Performance
 
 - [Evaluation plan](../benchmarks/performance/README.md)
+- [Granite inference in ClickHouse](../benchmarks/performance/clickhouse_llm/README.md)
 - [CUDA memory budget](../benchmarks/cuda-budget/README.md)
 - [Runtime optimization](../benchmarks/scaling/README.md)
 

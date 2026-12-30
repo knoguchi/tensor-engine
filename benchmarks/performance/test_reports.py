@@ -10,6 +10,7 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 
 from clickhouse import report as clickhouse_report
+from clickhouse_llm import report as granite_report
 from compare import compare, load, summarize
 from grouped import summary
 from graph_buffers import compare as buffer_report
@@ -35,6 +36,21 @@ from run import cases, read_samples
 
 
 class Reports(unittest.TestCase):
+    def test_clickhouse_granite_io(self):
+        comparison = list(granite_report.compare())
+        self.assertEqual(len(comparison), 12)
+        for old, new in zip(comparison[::2], comparison[1::2]):
+            self.assertEqual(old["tokens"], new["tokens"])
+            for key in ("weights", "prefill_gpu", "decode_gpu", "host"):
+                self.assertEqual(old[key], new[key])
+                self.assertGreater(old[key], 0)
+            self.assertEqual(old["device_calls"] + new["device_calls"], 0)
+        old, new = (granite_report.traffic(granite_report.ROOT / v)
+                    for v in granite_report.VARIANTS)
+        self.assertEqual(old, new)
+        self.assertTrue(all(r["d2d"] == 0 and min(r["h2d"], r["d2h"]) > 0
+                            for r in old.values()))
+
     def test_device_graph_io(self):
         for name in ("before", "uncached", "after"):
             data = device_io.read(device_io.HISTORY / f"{name}.csv")

@@ -1,0 +1,18 @@
+{
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "clickhouse_version": "27.1.1.1",
+  "clickhouse_objects": "fixed-array-gpu build_gpu, built with the memory counters committed as b78e337ff127da9e694e8d626821dcfd011b94e3",
+  "clickhouse_llm": "a9213076420805126ea1e7f3ffd07c72ae6affc7 with local scripts/ask and fixed-array data",
+  "function_llm_generate_q8_sql_sha256": "16717352c2ddf9411c649aafaed49b563a705a85f8b18e2710ac00c80e729634",
+  "granite_q8_graph_cityHash64_hex": "0C84E21F01B12693",
+  "before": "330e5a0a3b11fd72105a05fc314957f28ee229ce",
+  "after": "before plus the production CUDA and gpu.rs changes from 2f1dd45..1ceaf54 as in prepare.sh",
+  "prompt": "A user message containing ' hello' repeated (tokens - 53) times followed by 東京の歴史を教えて, using llm_apply_template",
+  "warmup": "One 53-token prompt with a four-token generation per server",
+  "timing": "Three paired server sweeps, each producing 32 tokens (one prefill, 31 decode calls). The warmup and profiling calls are excluded.",
+  "traffic": "CUDA 13 CUPTI activity timestamps matched against CLOCK_MONOTONIC model calls for separate runs producing five tokens per prompt. The trace trial -1 is warmup.",
+  "units": "Binary storage units. Per-call memory counters are bytes. Query duration is milliseconds. API durations and offsets are nanoseconds.",
+  "token_digest": "SHA-256 of json.dumps(token_ids).encode() with Python defaults"
+}
