@@ -323,29 +323,39 @@ fn calibrate(
         );
         resident.push(buffer);
     }
+    // Keep shared weights live through the epilogue, just as in the timed calls.
+    let keys = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x.is_constant.then_some([i as u8; 16]))
+        .collect::<Vec<_>>();
     let mut times = [0; 2];
     let mut peaks = [0; 2];
     let mut output = Vec::new();
     for i in 0..2 {
-        let mut session = DeviceSession::new(device);
-        if let Some(mode) = modes[i] {
-            session.set_fusion(Expressions::new(cones).with_epilogues(mode));
-        }
         times[i] = median(|| {
+            output.clear();
+            let mut session = DeviceSession::new(device);
+            if let Some(mode) = modes[i] {
+                session.set_fusion(Expressions::new(cones).with_epilogues(mode));
+            }
             output = session.execute_batch_resident(
                 g,
                 inputs,
                 &resident,
-                &[],
+                &keys,
                 inputs[0].rows,
                 128 << 20,
             )?;
+            peaks[i] = session.resources().peak_bytes;
             Ok(())
         })?;
-        peaks[i] = session.resources().peak_bytes;
     }
     let mut host = vec![0; bytes];
-    let download = median(|| Backend::download(device, &output[0], &mut host))?;
+    let download = median(|| {
+        host.fill(0);
+        Backend::download(device, &output[0], &mut host)
+    })?;
     println!(
         "{label},{cpu},{},{},{},{},{download},{}",
         times[0],
@@ -385,7 +395,10 @@ fn read_model(
         },
     );
     model.download(bytes, next());
-    for (input, value) in inputs.iter().zip(fields.next().unwrap().split(':')) {
+    // Repeated byte sizes use the measurement of the varying input.
+    let uploads = fields.next().unwrap().split(':').collect::<Vec<_>>();
+    assert_eq!(uploads.len(), inputs.len());
+    for (input, value) in inputs.iter().zip(uploads).rev() {
         model.upload(input.data.byte_len(), value.parse().unwrap());
     }
     model
