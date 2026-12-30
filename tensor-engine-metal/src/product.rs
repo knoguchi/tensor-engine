@@ -1,15 +1,13 @@
 //! Products of `Float32` matrices, shared by direct and graph execution.
 //! Metal Performance Shaders computes them with kernels that Apple tunes for
 //! each GPU.
-use super::{Device, SharedBuffer, error};
+use super::{Device, SharedBuffer, queue::Queue};
 use objc2::AnyThread;
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
+use objc2::rc::{Retained, autoreleasepool};
 use objc2_metal_performance_shaders::{
     MPSDataType, MPSMatrix, MPSMatrixDescriptor, MPSMatrixMultiplication,
 };
-use tensor_engine_core::{ErrorCode, TensorError};
+use tensor_engine_core::TensorError;
 use tensor_engine_runtime::strided::{Call, Strided};
 use tensor_engine_runtime::{DeviceOp, dense};
 
@@ -152,7 +150,7 @@ impl Device {
     /// Encodes `product`, whose operands must be inside of the buffers.
     pub(super) fn product(
         &self,
-        command: &ProtocolObject<dyn MTLCommandBuffer>,
+        queue: &mut Queue,
         product: &Product,
         buffers: [&SharedBuffer; 3],
     ) -> Result<(), TensorError> {
@@ -161,52 +159,54 @@ impl Device {
         } = *product;
         let [rows, k, m, count] = [rows, k, m, batch.count].map(|size| size as usize);
         if let Some(calls) = Calls::new(product) {
-            let shapes = [(rows, k), (k, m), (rows, m)];
-            // SAFETY: the device of this command, and sizes above 0.
-            let kernel = unsafe {
-                MPSMatrixMultiplication::initWithDevice_resultRows_resultColumns_interiorColumns(
-                    MPSMatrixMultiplication::alloc(),
-                    &self.device,
-                    rows,
-                    m,
-                    k,
-                )
-            };
-            let descriptors: [_; 3] = std::array::from_fn(|i| {
-                let (rows, columns) = shapes[i];
-                let bytes = (calls.steps[i].max(rows * columns)) * F32;
-                // SAFETY: dense rows and matrices of `Float32`.
-                unsafe {
-                    MPSMatrixDescriptor::matrixDescriptorWithRows_columns_matrices_rowBytes_matrixBytes_dataType(
+            // Metal Performance Shaders creates temporary objects.
+            return autoreleasepool(|_| {
+                let command = queue.command()?;
+                let shapes = [(rows, k), (k, m), (rows, m)];
+                // SAFETY: the device of this command, and sizes above 0.
+                let kernel = unsafe {
+                    MPSMatrixMultiplication::initWithDevice_resultRows_resultColumns_interiorColumns(
+                        MPSMatrixMultiplication::alloc(),
+                        &self.device,
+                        rows,
+                        m,
+                        k,
+                    )
+                };
+                let descriptors: [_; 3] = std::array::from_fn(|i| {
+                    let (rows, columns) = shapes[i];
+                    let bytes = (calls.steps[i].max(rows * columns)) * F32;
+                    // SAFETY: dense rows and matrices of `Float32`.
+                    unsafe {
+                        MPSMatrixDescriptor::matrixDescriptorWithRows_columns_matrices_rowBytes_matrixBytes_dataType(
                         rows, columns, calls.count, columns * F32, bytes, MPSDataType::Float32,
                     )
-                }
-            });
-            for starts in &calls.starts {
-                let [a, b, out]: [Retained<MPSMatrix>; 3] = std::array::from_fn(|i| {
-                    // SAFETY: the caller checked that the matrices are inside.
-                    unsafe {
-                        MPSMatrix::initWithBuffer_offset_descriptor(
-                            MPSMatrix::alloc(),
-                            buffers[i],
-                            starts[i] * F32,
-                            &descriptors[i],
-                        )
                     }
                 });
-                // SAFETY: the shapes fit the kernel. The result is a separate
-                // allocation.
-                unsafe {
-                    kernel.encodeToCommandBuffer_leftMatrix_rightMatrix_resultMatrix(
-                        command, &a, &b, &out,
-                    );
+                for starts in &calls.starts {
+                    let [a, b, out]: [Retained<MPSMatrix>; 3] = std::array::from_fn(|i| {
+                        // SAFETY: the caller checked that the matrices are inside.
+                        unsafe {
+                            MPSMatrix::initWithBuffer_offset_descriptor(
+                                MPSMatrix::alloc(),
+                                buffers[i],
+                                starts[i] * F32,
+                                &descriptors[i],
+                            )
+                        }
+                    });
+                    // SAFETY: the shapes fit the kernel. The result is a separate
+                    // allocation.
+                    unsafe {
+                        kernel.encodeToCommandBuffer_leftMatrix_rightMatrix_resultMatrix(
+                            &command, &a, &b, &out,
+                        );
+                    }
                 }
-            }
-            return Ok(());
+                Ok(())
+            });
         }
-        let encoder = command
-            .computeCommandEncoder()
-            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
+        let encoder = queue.encoder()?;
         self.step(
             &encoder,
             &self.product_elements,
@@ -214,7 +214,6 @@ impl Device {
             product,
             [m, rows, count],
         );
-        encoder.endEncoding();
         Ok(())
     }
 }

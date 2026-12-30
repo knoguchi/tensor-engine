@@ -18,10 +18,12 @@
 
 mod graph;
 mod product;
+mod queue;
 
-pub use graph::GraphBuffer;
+pub use queue::GraphBuffer;
 
 use product::Product;
+use queue::{Pool, Queue};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, size_of_val};
@@ -31,9 +33,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCopyAllDevices,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use tensor_engine_core::{
     DType, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
@@ -233,7 +235,14 @@ pub struct Device {
     matmul_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Buffers reused by every call, grown when a call needs more room.
     scratch: Scratch,
+    /// Operations of graphs.
+    pending: RefCell<Queue>,
+    pool: Pool,
+    /// When unused memory of the pool was released.
+    trimmed: u64,
 }
+
+type Encoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
@@ -292,8 +301,11 @@ impl Device {
             matmul_i8: pipeline("matmul_i8")?,
             matmul_q8: pipeline("matmul_q8")?,
             device,
+            pending: RefCell::new(Queue::new(queue.clone())),
             queue,
             scratch: Scratch::default(),
+            pool: Pool::default(),
+            trimmed: 0,
         })
     }
 
@@ -391,21 +403,16 @@ impl Device {
         let lhs_buffer = self.staged(&self.scratch.lhs, lhs_values)?;
         let out_buffer = self.reusable(&self.scratch.out, out_elements * size_of::<f32>())?;
 
-        let command = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command buffer"))?;
+        let mut queue = Queue::new(self.queue.clone());
         // `infer_matmul` has checked that the operand types are supported.
         match rhs.descriptor.dtype {
             DType::Float32 => self.product(
-                &command,
+                &mut queue,
                 &Product::new(params.rows, params.n, params.m, params.lhs_period),
                 [&lhs_buffer, &rhs.buffer, &out_buffer],
             )?,
             dtype => {
-                let encoder = command
-                    .computeCommandEncoder()
-                    .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
+                let encoder = queue.encoder()?;
                 // The left rows are rounded to 8 bits first, then multiplied.
                 let quantized = self.reusable(&self.scratch.quantized, stored_rows * n)?;
                 let scales = self.reusable(
@@ -431,10 +438,9 @@ impl Device {
                     &params,
                     [m, rows, 1],
                 );
-                encoder.endEncoding();
             }
         }
-        Self::complete(&command)?;
+        queue.wait()?;
 
         // SAFETY: the command has completed, so the GPU no longer writes the
         // buffer, and it holds `out_elements` floats as the kernel wrote them.
@@ -447,23 +453,6 @@ impl Device {
         for (slot, &value) in destination.iter_mut().zip(computed) {
             slot.write(value);
         }
-        Ok(())
-    }
-
-    fn complete(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), TensorError> {
-        command.commit();
-        command.waitUntilCompleted();
-        if command.status() != MTLCommandBufferStatus::Completed {
-            let detail = command
-                .error()
-                .map(|e| ns_error_text(&e))
-                .unwrap_or_default();
-            return Err(error(
-                ErrorCode::Internal,
-                format!("GPU command failed: {detail}"),
-            ));
-        }
-
         Ok(())
     }
 
@@ -581,6 +570,20 @@ impl Device {
             )
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))
     }
+}
+
+fn check_completed(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), TensorError> {
+    if command.status() == MTLCommandBufferStatus::Completed {
+        return Ok(());
+    }
+    let detail = command
+        .error()
+        .map(|e| ns_error_text(&e))
+        .unwrap_or_default();
+    Err(error(
+        ErrorCode::Internal,
+        format!("GPU command failed: {detail}"),
+    ))
 }
 
 fn to_u32(value: usize) -> Result<u32, TensorError> {

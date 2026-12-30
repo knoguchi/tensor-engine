@@ -73,6 +73,11 @@ Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
 manages separate buffers for each call. See the [backend guide](https://knoguchi.github.io/tensor-engine/docs/backends.html)
 for supported graph operations and hardware tests.
 
+The operations of a graph wait in a queue on the GPU, and the CPU waits only
+when it needs a result. With a profile, it waits for every operation. The
+device keeps released buffers for the next graph, and frees those that it did
+not use.
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

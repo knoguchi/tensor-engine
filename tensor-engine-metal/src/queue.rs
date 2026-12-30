@@ -1,0 +1,178 @@
+//! Operations that wait for the GPU, and the memory that they reuse.
+use super::{Encoder, SharedBuffer, check_completed, error};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tensor_engine_core::{ErrorCode, TensorError};
+
+type Command = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+/// The GPU gets the operations in groups of this size, so that it can start
+/// while the CPU encodes the next ones.
+const GROUP: usize = 8;
+
+/// Encoded operations. Command buffers keep the buffers they use, and Metal
+/// orders the commands that use the same buffer.
+pub(super) struct Queue {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    command: Option<Command>,
+    encoder: Option<Encoder>,
+    /// Operations in `command`.
+    encoded: usize,
+    committed: Vec<Command>,
+}
+
+impl Queue {
+    pub fn new(queue: Retained<ProtocolObject<dyn MTLCommandQueue>>) -> Self {
+        Self {
+            queue,
+            command: None,
+            encoder: None,
+            encoded: 0,
+            committed: Vec::new(),
+        }
+    }
+
+    /// For kernels of this crate. Each sees the results of earlier ones.
+    pub fn encoder(&mut self) -> Result<Encoder, TensorError> {
+        if self.encoder.is_none() {
+            let encoder = self
+                .command()?
+                .computeCommandEncoder()
+                .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
+            self.encoder = Some(encoder);
+        }
+        Ok(self.encoder.clone().expect("open encoder"))
+    }
+
+    /// For kernels that create their own encoder.
+    pub fn command(&mut self) -> Result<Command, TensorError> {
+        self.end_encoding();
+        if self.command.is_none() {
+            let command = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command buffer"))?;
+            self.command = Some(command);
+        }
+        Ok(self.command.clone().expect("open command buffer"))
+    }
+
+    /// Call after each operation.
+    pub fn submit(&mut self) {
+        self.encoded += 1;
+        if self.encoded >= GROUP {
+            self.commit();
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.command.is_none() && self.committed.is_empty()
+    }
+
+    /// Waits for all operations, and returns the first error.
+    pub fn wait(&mut self) -> Result<(), TensorError> {
+        self.commit();
+        let mut result = Ok(());
+        for command in self.committed.drain(..) {
+            command.waitUntilCompleted();
+            result = result.and(check_completed(&command));
+        }
+        result
+    }
+
+    fn commit(&mut self) {
+        self.end_encoding();
+        self.encoded = 0;
+        if let Some(command) = self.command.take() {
+            command.commit();
+            self.committed.push(command);
+        }
+    }
+
+    fn end_encoding(&mut self) {
+        if let Some(encoder) = self.encoder.take() {
+            encoder.endEncoding();
+        }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Metal stops the process if an open encoder is released.
+        self.end_encoding();
+    }
+}
+
+struct Free {
+    buffer: SharedBuffer,
+    /// `Memory::finished` when it was released.
+    released: u64,
+}
+
+/// Released buffers. New ones cost page faults on their first use.
+#[derive(Default)]
+struct Memory {
+    free: Vec<Free>,
+    /// How many times the queue has become empty.
+    finished: u64,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Pool(Arc<Mutex<Memory>>);
+
+impl Pool {
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The smallest free buffer that fits and wastes at most a quarter. The
+    /// GPU may still use it for earlier operations, unless `for_host`.
+    pub fn take(&self, bytes: usize, for_host: bool) -> Option<SharedBuffer> {
+        let mut memory = self.memory();
+        let finished = memory.finished;
+        let fits = bytes..=bytes.saturating_add(bytes / 4);
+        let (index, _) = memory
+            .free
+            .iter()
+            .enumerate()
+            .filter(|(_, free)| !for_host || free.released < finished)
+            .map(|(index, free)| (index, free.buffer.length()))
+            .filter(|(_, length)| fits.contains(length))
+            .min_by_key(|&(_, length)| length)?;
+        Some(memory.free.swap_remove(index).buffer)
+    }
+
+    /// The GPU has finished all operations.
+    pub fn finished(&self) {
+        self.memory().finished += 1;
+    }
+
+    /// Releases the buffers that no operation has used since the last call.
+    /// `since` is `Memory::finished` at that time.
+    pub fn trim(&self, since: &mut u64) {
+        let mut memory = self.memory();
+        memory.free.retain(|free| free.released >= *since);
+        *since = memory.finished;
+    }
+}
+
+/// A Metal allocation owned by the runtime for one graph value.
+pub struct GraphBuffer {
+    pub(super) buffer: SharedBuffer,
+    /// Bytes of the value. The allocation can be longer.
+    pub(super) len: usize,
+    pub(super) pool: Pool,
+}
+
+impl Drop for GraphBuffer {
+    fn drop(&mut self) {
+        let mut memory = self.pool.memory();
+        let released = memory.finished;
+        memory.free.push(Free {
+            buffer: self.buffer.clone(),
+            released,
+        });
+    }
+}
