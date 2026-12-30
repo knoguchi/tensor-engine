@@ -688,7 +688,16 @@ pub unsafe extern "C" fn te_model_execute_on_device(
         let rows = size(outputs.first().map_or(0, |output| output.rows))?;
         let inputs = batches
             .iter()
-            .map(|batch| {
+            .enumerate()
+            .map(|(index, batch)| {
+                // The GPU executor replaces rows with the chunk size before
+                // runtime validation. Check the caller's counts here.
+                if size(batch.rows)? != rows {
+                    return Err(TensorError::new(
+                        ErrorCode::RowCountMismatch,
+                        format!("input {index} has {} rows, output has {rows}", batch.rows),
+                    ));
+                }
                 if batch.is_constant != 0 {
                     // SAFETY: guaranteed by the caller.
                     return Ok((unsafe { input(batch)? }, None));
