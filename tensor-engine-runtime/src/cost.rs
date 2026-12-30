@@ -51,6 +51,27 @@ struct Sample {
     inputs: Vec<tensor_engine_core::TensorDescriptor>,
     costs: FusionCosts,
     preferred_fused: Option<bool>,
+    upload_limits: Option<[u64; 2]>,
+}
+
+// An extra upload must cost strictly less than this many ns for at least
+// three quarters of the warm calls to remain >5% faster than CPU.
+fn upload_limit(trials: &[[u64; 3]], gpu: usize) -> u64 {
+    if trials.len() < 9 {
+        return 0;
+    }
+    let mut limits: Vec<_> = trials
+        .iter()
+        .map(|t| {
+            if t[gpu] == 0 {
+                return 0;
+            }
+            let boundary = (u128::from(t[0]) * 95).div_ceil(100) as u64;
+            boundary.saturating_sub(t[gpu])
+        })
+        .collect();
+    limits.sort_unstable();
+    limits[limits.len() / 4]
 }
 
 /// Compare paired host-to-host trials, in (separate, fused) order.
@@ -93,7 +114,7 @@ impl CostModel {
     /// Register a pair of GPU plans on a single-output graph. Replaces
     /// an earlier calibration with the same IR, descriptors and row count.
     pub fn fusion(&mut self, graph: &ResolvedGraph<'_>, rows: usize, costs: FusionCosts) {
-        self.register(graph, rows, costs, None);
+        self.register(graph, rows, costs, None, None);
     }
 
     /// As in [Self::fusion], with paired end-to-end GPU times in ns
@@ -114,6 +135,31 @@ impl CostModel {
             rows,
             costs,
             Some(prefer_fused(incumbent_fused, trials)),
+            None,
+        );
+    }
+
+    /// Register interleaved [CPU, separate GPU, fused GPU] calls in ns.
+    /// GPU calls include varying inputs and host output, with shared inputs
+    /// cached. The same 75% / 5% guard as [Self::fusion_trials] applies
+    /// to switching GPU variants, then to using the selected GPU over CPU.
+    /// Fewer than nine observations retain CPU. A missing shared input
+    /// adds its upload price at execution time.
+    pub fn placement_trials(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        rows: usize,
+        costs: FusionCosts,
+        incumbent_fused: bool,
+        trials: &[[u64; 3]],
+    ) {
+        let pairs: Vec<_> = trials.iter().map(|t| (t[1], t[2])).collect();
+        self.register(
+            graph,
+            rows,
+            costs,
+            Some(prefer_fused(incumbent_fused, &pairs)),
+            Some([upload_limit(trials, 1), upload_limit(trials, 2)]),
         );
     }
 
@@ -123,11 +169,13 @@ impl CostModel {
         rows: usize,
         costs: FusionCosts,
         preferred_fused: Option<bool>,
+        upload_limits: Option<[u64; 2]>,
     ) {
         let samples = self.fusions.entry(rows).or_default();
         if let Some(existing) = samples.iter_mut().find(|s| s.matches(graph)) {
             existing.costs = costs;
             existing.preferred_fused = preferred_fused;
+            existing.upload_limits = upload_limits;
             return;
         }
         let ir = graph.graph();
@@ -144,6 +192,7 @@ impl CostModel {
                 .collect(),
             costs,
             preferred_fused,
+            upload_limits,
         });
     }
 
@@ -166,13 +215,21 @@ impl CostModel {
         if ir.cardinality(ir.outputs()[0]) == Cardinality::Shared {
             return None;
         }
-        let mut transfers = u128::from(*self.downloads.get(&output.byte_size(rows).ok()?)?);
+        let measured_io = sample.upload_limits.is_some();
+        let mut transfers = if measured_io {
+            0
+        } else {
+            u128::from(*self.downloads.get(&output.byte_size(rows).ok()?)?)
+        };
         for (i, (&v, input)) in ir.inputs().iter().zip(inputs).enumerate() {
             let shared = ir.cardinality(v) == Cardinality::Shared;
             if input.is_constant != shared {
                 return None;
             }
-            if ir.is_required(v) && !(shared && cached(i)) {
+            if !ir.is_required(v) || (measured_io && !shared) {
+                continue;
+            }
+            if !(shared && cached(i)) {
                 transfers += u128::from(self.upload_ns(input.data.byte_len())?);
             }
         }
@@ -192,6 +249,14 @@ impl CostModel {
                     .preferred_fused
                     .is_some_and(|f| f != (mode == FusionChoice::Fused))
             {
+                continue;
+            }
+            if let Some(limits) = sample.upload_limits {
+                if peak <= budget
+                    && transfers < u128::from(limits[usize::from(mode == FusionChoice::Fused)])
+                {
+                    return Some(mode);
+                }
                 continue;
             }
             let time = u128::from(ns) + transfers;
@@ -574,4 +639,16 @@ fn paired_fusion_requires_consistent_material_gains() {
     pairs[3] = (99, 100);
     assert!(!prefer_fused(false, &pairs));
     assert!(!prefer_fused(true, &[(1, u64::MAX); 9]));
+}
+
+#[test]
+fn placement_requires_consistent_savings_after_uploads() {
+    let mut trials = [[100, 90, 95]; 12];
+    assert_eq!(upload_limit(&trials[..8], 1), 0);
+    assert_eq!(upload_limit(&trials, 2), 0);
+    trials[..3].fill([100, u64::MAX, 0]);
+    assert_eq!(upload_limit(&trials, 1), 5);
+    trials[3] = [100, 95, 80];
+    assert_eq!(upload_limit(&trials, 1), 0);
+    assert_eq!(upload_limit(&[[101, 95, 0]; 9], 1), 1);
 }

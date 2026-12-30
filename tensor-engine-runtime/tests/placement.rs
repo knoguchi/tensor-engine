@@ -1294,6 +1294,16 @@ fn calibrated_fusion_prices_transfers_cache_and_budget() {
     let model = Arc::new(model);
     run(&model, 2, 16, Some(Separate)); // Median alone would pick fused.
     run(&model, 2, 12, Some(Fused)); // Capacity overrides the preference.
+    let mut model = Arc::try_unwrap(model).ok().unwrap();
+    model.placement_trials(&resolved, 1, costs, false, &[[100, 90, 94]; 20]);
+    let model = Arc::new(model);
+    run(&model, 2, 16, Some(Separate)); // Warm calls already include x and the download.
+    run(&model, 2, 12, Some(Fused)); // Only the fused plan fits.
+    run(&model, 4, 16, Some(Cpu)); // 10 ns to reload a changed weight erases the gain.
+    let mut model = Arc::try_unwrap(model).ok().unwrap();
+    model.placement_trials(&resolved, 1, costs, false, &[[100, 70, 50]; 20]);
+    let model = Arc::new(model);
+    run(&model, 2, 16, Some(Fused)); // Still wins after reloading.
     s.set_profiling(false);
     s.set_cost_model(Some(model));
     for (key, kept) in [(2, 4), (3, 0)] {

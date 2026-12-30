@@ -246,6 +246,25 @@ CUDA can overwrite a typed, initialized output slice directly. The default
 device path still clears output bytes. CUDA also clears raw or possibly
 uninitialized views before obtaining a byte slice.
 
+#### Interleaved CPU and GPU calibration
+
+Call `CostModel::placement_trials` with observations in nanoseconds in
+the order `[cpu, separate_gpu, fused_gpu]`. Alternate the order of execution.
+Include varying input uploads and the result download in the device
+observations. Keep shared inputs cached. The caller can supply the
+previous GPU choice as the incumbent when refreshing a calibration.
+
+The GPU preference follows the paired rule above. Of the feasible plans,
+the selected GPU plan must beat CPU by more than 5% in at least three
+quarters of observations, with nine observations minimum. Otherwise CPU
+runs. A cold shared input adds its measured upload time. To avoid walking
+the samples at inference, registration sorts the extra transfer allowances
+for each variant and retains the value at zero-based index
+`floor(trial_count / 4)`. Total additional uploads must be strictly below
+that limit. No varying transfer is charged twice. The earlier APIs still
+work with median-only or GPU-only tables. Keep calibrations representative
+of host memory alignment and load.
+
 ## Keep weights across calls
 
 Use one `DeviceSession` per device to reuse immutable shared inputs.

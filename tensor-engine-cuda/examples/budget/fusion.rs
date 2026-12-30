@@ -161,6 +161,7 @@ fn measure<const N: usize>(
         }],
     )?;
     let trace = matches!(sweep, Sweep::Trace | Sweep::CostTrace);
+    let offset = inputs[1].data.as_slice::<f32>()?.as_ptr().addr() % 64;
     let label = format!("{kind},{name},{rows}");
     let mut out = [TensorBatchOutput {
         descriptor: output.clone(),
@@ -208,7 +209,7 @@ fn measure<const N: usize>(
                 }
             } else if trial >= 3 {
                 println!(
-                    "{label},{choice:?},{},{elapsed},{peak},{bytes},{error}",
+                    "{label},{choice:?},{},{elapsed},{peak},{bytes},{error},{offset}",
                     trial - 2
                 );
             }
@@ -274,9 +275,9 @@ pub fn priced(sweep: Sweep) -> Result<(), TensorError> {
         "{}",
         match sweep {
             Sweep::Calibrate =>
-                "graph,shape,rows,cpu_ns,separate_ns,fused_ns,separate_peak,fused_peak,download_ns,uploads_ns,incumbent_fused,pairs_ns",
+                "graph,shape,rows,cpu_ns,separate_ns,fused_ns,separate_peak,fused_peak,download_ns,uploads_ns,incumbent_fused,pairs_ns,cpu_trials_ns,shared_mod64",
             Sweep::Cost =>
-                "graph,shape,rows,choice,trial,elapsed_ns,peak_bytes,output_bytes,max_error",
+                "graph,shape,rows,choice,trial,elapsed_ns,peak_bytes,output_bytes,max_error,shared_mod64",
             Sweep::CostTrace => "graph,shape,rows,fused,output_bytes",
             _ => unreachable!(),
         }
@@ -359,9 +360,22 @@ fn calibrate(
     // sample transfer noise without charging the timed policy for calibration.
     let mut caches = [DeviceCache::default(), DeviceCache::default()];
     let mut pairs = Vec::new();
+    let mut cpu_trials = Vec::new();
     for trial in 0..24 {
-        let mut pair = [0; 2];
-        for i in [trial % 2, 1 - trial % 2] {
+        let mut pair = [0; 3];
+        // Balance CPU first/last independently of the order of the GPU pair.
+        let mut order = [trial % 2, 1 - trial % 2, 2];
+        if trial % 4 >= 2 {
+            order.rotate_right(1);
+        }
+        for i in order {
+            if i == 2 {
+                out[0].data.zeroed_bytes()?;
+                let start = Instant::now();
+                execute(g, inputs, out)?;
+                pair[i] = start.elapsed().as_nanos();
+                continue;
+            }
             let mut session = DeviceSession::with_cache(device, std::mem::take(&mut caches[i]));
             if let Some(mode) = modes[i] {
                 session.set_fusion(Expressions::new(cones).with_epilogues(mode));
@@ -374,19 +388,22 @@ fn calibrate(
             caches[i] = session.into_cache();
         }
         if trial >= 4 {
+            cpu_trials.push(pair[2].to_string());
             pairs.push(format!("{}:{}", pair[0], pair[1]));
         }
     }
     let incumbent = modes[0].is_none()
         || EpilogueMode::auto_fuses(inputs[0].rows, inputs[0].descriptor.shape[0]);
     println!(
-        "{label},{cpu},{},{},{},{},{download},{},{incumbent},{}",
+        "{label},{cpu},{},{},{},{},{download},{},{incumbent},{},{},{}",
         times[0],
         times[1],
         peaks[0],
         peaks[1],
         uploads.join(":"),
-        pairs.join("|")
+        pairs.join("|"),
+        cpu_trials.join("|"),
+        inputs[1].data.as_slice::<f32>()?.as_ptr().addr() % 64
     );
     Ok(())
 }
@@ -431,7 +448,18 @@ fn read_model(
                 (s.parse().unwrap(), f.parse().unwrap())
             })
             .collect::<Vec<_>>();
-        model.fusion_trials(g, inputs[0].rows, costs, default.parse().unwrap(), &pairs);
+        let incumbent = default.parse().unwrap();
+        if let Some(cpu) = fields.next() {
+            let trials = cpu
+                .split('|')
+                .zip(&pairs)
+                .map(|(ns, &(s, f))| [ns.parse().unwrap(), s, f])
+                .collect::<Vec<_>>();
+            assert_eq!(trials.len(), pairs.len());
+            model.placement_trials(g, inputs[0].rows, costs, incumbent, &trials);
+        } else {
+            model.fusion_trials(g, inputs[0].rows, costs, incumbent, &pairs);
+        }
     } else {
         model.fusion(g, inputs[0].rows, costs);
     }

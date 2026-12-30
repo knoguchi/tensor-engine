@@ -40,8 +40,10 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    now compares CPU, separate CUDA kernels and fused CUDA kernels for
    calibrated single-output graphs. The largest gains came from avoiding
    transfers on small inputs. [Paired trials](../benchmarks/performance/README.md#fusion-under-measurement-variability)
-   now check that switching GPU plans gives a consistent gain. Next,
-   measure CPU crossover stability and price individual regions in
+   check that switching GPU plans gives a consistent gain.
+   [Interleaved CPU and GPU measurements](../benchmarks/performance/README.md#placement-under-measurement-variability)
+   now check placement stability with warm and missing weights. Next,
+   price individual regions in
    branched and multi-output graphs.
    Include shared transfers and live intermediates in those decisions.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent

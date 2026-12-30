@@ -1,0 +1,118 @@
+graph,shape,rows,fused,output_bytes,kernels
+map,3x17,1,0,204,expression_chain
+map,3x17,8,0,1632,expression_chain
+map,3x17,64,0,13056,expression_chain
+map,3x17,512,0,104448,expression_chain
+map,3x17,4096,0,835584,expression_chain
+map,3x17,4096,1,835584,expression_chain
+sum,3x17,1,0,12,expression_sum
+sum,3x17,8,0,96,expression_sum
+sum,3x17,64,0,768,expression_sum
+sum,3x17,512,0,6144,expression_sum
+sum,3x17,4096,0,49152,expression_sum
+sum,3x17,4096,1,49152,expression_sum
+map,1024,1,0,4096,expression_chain
+map,1024,8,0,32768,expression_chain
+map,1024,64,0,262144,expression_chain
+map,1024,512,0,2097152,expression_chain
+map,1024,512,1,2097152,expression_chain
+map,1024,4096,0,16777216,expression_chain
+map,1024,4096,1,16777216,expression_chain
+sum,1024,1,0,4,expression_long_sum
+sum,1024,8,0,32,expression_long_sum
+sum,1024,64,0,256,expression_long_sum
+sum,1024,512,0,2048,expression_long_sum
+sum,1024,4096,0,16384,expression_warp_sum
+sum,1024,4096,1,16384,expression_warp_sum
+map,8x128,1,0,4096,expression_chain
+map,8x128,8,0,32768,expression_chain
+map,8x128,64,0,262144,expression_chain
+map,8x128,512,0,2097152,expression_chain
+map,8x128,4096,0,16777216,expression_chain
+map,8x128,4096,1,16777216,expression_chain
+sum,8x128,1,0,32,expression_warp_sum
+sum,8x128,8,0,256,expression_warp_sum
+sum,8x128,64,0,2048,expression_warp_sum
+sum,8x128,512,0,16384,expression_warp_sum
+sum,8x128,4096,0,131072,expression_warp_sum
+sum,8x128,4096,1,131072,expression_warp_sum
+sigmoid,64x64,1,0,256,gemv_bias
+sigmoid,64x64,8,0,2048,gemv_bias
+sigmoid,64x64,64,0,16384,gemm_bias
+sigmoid,64x64,512,0,131072,gemm_bias
+sigmoid,64x64,512,1,131072,gemm_bias
+sigmoid,64x64,4096,0,1048576,gemm_bias
+sigmoid,64x64,4096,1,1048576,gemm_bias
+silu,64x64,1,0,256,gemv_bias
+silu,64x64,8,0,2048,gemv_bias
+silu,64x64,64,0,16384,gemm_bias
+silu,64x64,512,0,131072,gemm_bias
+silu,64x64,512,1,131072,gemm_bias
+silu,64x64,4096,0,1048576,gemm_bias
+silu,64x64,4096,1,1048576,gemm_bias
+sigmoid,128x512,1,0,2048,gemv_bias
+sigmoid,128x512,8,0,16384,gemv_bias
+sigmoid,128x512,64,0,131072,ampere_sgemm_32x32_sliced1x4_nn expression_map
+sigmoid,128x512,64,1,131072,ampere_sgemm_32x32_sliced1x4_nn expression_map
+sigmoid,128x512,512,0,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+sigmoid,128x512,512,1,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+sigmoid,128x512,4096,0,8388608,ampere_sgemm_128x64_nn expression_map
+sigmoid,128x512,4096,1,8388608,gemm_bias
+silu,128x512,1,0,2048,gemv_bias
+silu,128x512,8,0,16384,gemv_bias
+silu,128x512,64,0,131072,ampere_sgemm_32x32_sliced1x4_nn expression_map
+silu,128x512,64,1,131072,ampere_sgemm_32x32_sliced1x4_nn expression_map
+silu,128x512,512,0,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+silu,128x512,512,1,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+silu,128x512,4096,0,8388608,ampere_sgemm_128x64_nn expression_map
+silu,128x512,4096,1,8388608,ampere_sgemm_128x64_nn expression_map
+sigmoid,512x128,1,0,512,gemv_bias
+sigmoid,512x128,8,0,4096,gemv_bias
+sigmoid,512x128,64,0,32768,ampere_sgemm_64x32_sliced1x4_nn expression_map
+sigmoid,512x128,64,1,32768,ampere_sgemm_64x32_sliced1x4_nn expression_map
+sigmoid,512x128,512,0,262144,ampere_sgemm_64x32_sliced1x4_nn expression_map
+sigmoid,512x128,512,1,262144,ampere_sgemm_64x32_sliced1x4_nn expression_map
+sigmoid,512x128,4096,0,2097152,Kernel2 expression_map
+sigmoid,512x128,4096,1,2097152,Kernel2 expression_map
+silu,512x128,1,0,512,gemv_bias
+silu,512x128,8,0,4096,gemv_bias
+silu,512x128,64,0,32768,ampere_sgemm_64x32_sliced1x4_nn expression_map
+silu,512x128,64,1,32768,ampere_sgemm_64x32_sliced1x4_nn expression_map
+silu,512x128,512,0,262144,ampere_sgemm_64x32_sliced1x4_nn expression_map
+silu,512x128,512,1,262144,ampere_sgemm_64x32_sliced1x4_nn expression_map
+silu,512x128,4096,0,2097152,Kernel2 expression_map
+silu,512x128,4096,1,2097152,Kernel2 expression_map
+sigmoid,512x512,1,0,2048,gemv_bias
+sigmoid,512x512,8,0,16384,gemv_bias
+sigmoid,512x512,8,1,16384,gemv_bias
+sigmoid,512x512,64,0,131072,ampere_sgemm_64x32_sliced1x4_nn expression_map
+sigmoid,512x512,64,1,131072,ampere_sgemm_64x32_sliced1x4_nn expression_map
+sigmoid,512x512,512,0,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+sigmoid,512x512,512,1,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+sigmoid,512x512,4096,0,8388608,ampere_sgemm_128x64_nn expression_map
+sigmoid,512x512,4096,1,8388608,ampere_sgemm_128x64_nn expression_map
+silu,512x512,1,0,2048,gemv_bias
+silu,512x512,8,0,16384,gemv_bias
+silu,512x512,8,1,16384,gemv_bias
+silu,512x512,64,0,131072,ampere_sgemm_64x32_sliced1x4_nn expression_map
+silu,512x512,64,1,131072,ampere_sgemm_64x32_sliced1x4_nn expression_map
+silu,512x512,512,0,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+silu,512x512,512,1,1048576,ampere_sgemm_128x32_sliced1x4_nn expression_map
+silu,512x512,4096,0,8388608,ampere_sgemm_128x64_nn expression_map
+silu,512x512,4096,1,8388608,ampere_sgemm_128x64_nn expression_map
+sigmoid,127x255,1,0,1020,gemv_bias
+sigmoid,127x255,8,0,8160,gemv_bias
+sigmoid,127x255,64,0,65280,ampere_sgemm_32x32_sliced1x4_nn expression_map
+sigmoid,127x255,64,1,65280,ampere_sgemm_32x32_sliced1x4_nn expression_map
+sigmoid,127x255,512,0,522240,ampere_sgemm_32x32_sliced1x4_nn expression_map
+sigmoid,127x255,512,1,522240,ampere_sgemm_32x32_sliced1x4_nn expression_map
+sigmoid,127x255,4096,0,4177920,ampere_sgemm_32x128_nn expression_map
+sigmoid,127x255,4096,1,4177920,gemm_bias
+silu,127x255,1,0,1020,gemv_bias
+silu,127x255,8,0,8160,gemv_bias
+silu,127x255,64,0,65280,ampere_sgemm_32x32_sliced1x4_nn expression_map
+silu,127x255,64,1,65280,ampere_sgemm_32x32_sliced1x4_nn expression_map
+silu,127x255,512,0,522240,ampere_sgemm_32x32_sliced1x4_nn expression_map
+silu,127x255,512,1,522240,ampere_sgemm_32x32_sliced1x4_nn expression_map
+silu,127x255,4096,0,4177920,ampere_sgemm_32x128_nn expression_map
+silu,127x255,4096,1,4177920,gemm_bias
