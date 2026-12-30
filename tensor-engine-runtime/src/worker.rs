@@ -28,6 +28,7 @@ pub(crate) struct Worker {
     pool: Option<ThreadPool>,
     cache: Option<Cached>,
     pub stats: WorkerStats,
+    pub timing: Option<crate::MatmulTiming>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,11 +74,16 @@ impl Worker {
         let cache = &mut self.cache;
         let stats = &mut self.stats;
         let mut host = Ok(());
+        let start = self.timing.as_ref().map(|_| std::time::Instant::now());
+        let mut cpu = None;
+        let mut device_done = None;
         // The private scope joins even if the device fails. Neither input
         // nor output borrows can escape, and CUDA stays on the caller.
         let device = self.pool.as_ref().unwrap().in_place_scope(|scope| {
             let result = &mut host;
+            let completion = &mut cpu;
             scope.spawn(move |_| {
+                let dispatch = start.map(|s| s.elapsed());
                 *result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     stats.calls += 1;
                     if cache
@@ -115,10 +121,18 @@ impl Worker {
                         "MatMul worker panicked",
                     ))
                 });
+                *completion = dispatch.zip(start.map(|s| s.elapsed()));
             });
-            gpu()
+            let value = gpu();
+            device_done = start.map(|s| s.elapsed());
+            value
         })?;
         host?;
+        if let (Some(t), Some((dispatch, done)), Some(end)) = (&mut self.timing, cpu, device_done) {
+            t.dispatch = dispatch;
+            t.cpu_done = done;
+            t.device_done = end;
+        }
         Ok(device)
     }
 }

@@ -10,7 +10,16 @@ fn main() {
         BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     };
     use tensor_engine_runtime::{DeviceSession, MatmulSharing};
-    type Sample = (u128, u128, usize, usize, usize, usize, usize);
+    type Sample = (
+        u128,
+        u128,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        tensor_engine_runtime::MatmulTiming,
+    );
     fn run(
         model: Arc<tensor_engine_runtime::CostModel>,
         barrier: &Barrier,
@@ -25,6 +34,7 @@ fn main() {
         session.set_matmul_tiling(true);
         session.set_tile_pipeline(true);
         session.set_profiling(true);
+        session.set_matmul_wait_feedback(std::env::args().any(|arg| arg == "--feedback"));
         session.set_cost_model(Some(model));
         let graph: tensor_engine_ir::Graph =
             "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))"
@@ -76,6 +86,7 @@ fn main() {
                 op.downloaded,
                 session.resources().peak_bytes,
                 session.worker_stats().packed_bytes,
+                session.matmul_timing().unwrap_or_default(),
             ));
         }
         barrier.wait();
@@ -153,7 +164,7 @@ fn main() {
     let epoch = Instant::now();
     if mixed {
         println!(
-            "sessions,pair,room,probe,m,k,n,budget,session,trial,start,end,cpu,h2d,d2h,peak,panels"
+            "sessions,pair,room,probe,m,k,n,budget,session,trial,start,end,cpu,h2d,d2h,peak,panels,planned,dispatch,wait_cpu,wait_device"
         );
         for width in [2, 4, 8] {
             for (pair, shapes) in [
@@ -202,7 +213,7 @@ fn main() {
                                 .collect();
                             for (id, h) in handles.into_iter().enumerate() {
                                 let ((m, k, n), budget) = jobs[id % 2];
-                                for (trial, (start, end, cpu, up, down, peak, panels)) in
+                                for (trial, (start, end, cpu, up, down, peak, panels, timing)) in
                                     h.join().unwrap().into_iter().enumerate()
                                 {
                                     assert!(peak <= budget && down == 4 * (m - cpu) * n);
@@ -217,7 +228,11 @@ fn main() {
                                         );
                                     }
                                     println!(
-                                        "{width},{pair},{room},{probe},{m},{k},{n},{budget},{id},{trial},{start},{end},{cpu},{up},{down},{peak},{panels}"
+                                        "{width},{pair},{room},{probe},{m},{k},{n},{budget},{id},{trial},{start},{end},{cpu},{up},{down},{peak},{panels},{},{},{},{}",
+                                        timing.planned_cpu_rows,
+                                        timing.dispatch.as_nanos(),
+                                        timing.waiting_for_cpu().as_nanos(),
+                                        timing.waiting_for_device().as_nanos()
                                     );
                                 }
                             }
@@ -267,7 +282,7 @@ fn main() {
                                 }));
                             }
                             for (id, h) in handles.into_iter().enumerate() {
-                                for (trial, (start, end, cpu, up, down, peak, panels)) in
+                                for (trial, (start, end, cpu, up, down, peak, panels, _)) in
                                     h.join().unwrap().into_iter().enumerate()
                                 {
                                     assert!(peak <= budget && down == 4 * (m - cpu) * n);

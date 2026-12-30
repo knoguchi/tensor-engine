@@ -335,6 +335,37 @@ Validate the choices with staggered arrivals and departures before
 deploying the table. The runtime does not enforce simultaneous starts,
 reserve a global budget or infer costs for unseen mixes.
 
+### Scheduling from observed wait times
+
+Call `DeviceSession::set_matmul_wait_feedback(true)` to adapt subsequent
+warm tiled products. This is off by default. Supply the usual sharing
+calibration and measured CPU blocks. Keep a stable key for a direct
+shared weight. The first call and GPU-only decisions follow the existing
+planner. Weight packing misses cannot train the controller.
+
+The runtime measures worker dispatch and the completion of both branches
+on one host clock. `matmul_timing()` reports planned and actual CPU rows,
+plus these offsets for the last tiled product. GPU-only tiles have zero
+offsets. `waiting_for_cpu()` and `waiting_for_device()` describe the gap
+between branch completions. The device branch includes staging, GPU work
+and downloads. The gap does not measure CUDA queue delay or GPU idle time.
+
+Each session keeps one recent observation. A change of shape, available
+bytes, pipeline mode, input key, planned CPU rows or tracked active load
+invalidates the previous decision. Mixed models compare active job lists.
+Count-only models compare active counts. External processes are invisible.
+Replacing the cost model, clearing the session or toggling feedback
+discards the observation.
+
+The earlier finisher may take more rows on the next call. The controller
+tests the adjacent measured CPU block, keeps dispatch fixed, scales CPU
+compute by measured block costs and device time by row count. Two
+consecutive observations must predict a shorter critical path for the
+same move. The device prefix is replanned within budget. An adjustment
+survives only while its completion time beats both reference calls.
+A decision applies to the next matching product. Running kernels are
+never interrupted.
+
 ### Cost-based placement
 
 Attach a machine-specific `Arc<CostModel>` with

@@ -372,6 +372,9 @@ pub struct DeviceSession<'d, D: Device> {
     matmul_tiling: bool,
     tile_pipeline: bool,
     worker: crate::worker::Worker,
+    wait_feedback: bool,
+    observation: Option<crate::feedback::Observation>,
+    last_load: crate::cost::LoadSnapshot,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -397,6 +400,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             matmul_tiling: false,
             tile_pipeline: false,
             worker: Default::default(),
+            wait_feedback: false,
+            observation: None,
+            last_load: Default::default(),
         }
     }
 
@@ -409,6 +415,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// None restores capacity-based placement. Resident calls and graphs
     /// with forced host inputs or missing measurements use ordinary placement.
     pub fn set_cost_model(&mut self, model: Option<Arc<super::CostModel>>) {
+        self.observation = None;
         self.costs = model;
     }
 
@@ -454,6 +461,19 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.tile_pipeline = enabled;
     }
 
+    /// Adjust repeated warm shared MatMul splits from branch completion times.
+    /// Off by default. Changing this setting discards the previous observation.
+    pub fn set_matmul_wait_feedback(&mut self, enabled: bool) {
+        self.wait_feedback = enabled;
+        self.observation = None;
+        self.worker.timing = None;
+    }
+
+    /// Timing of the last tiled product, if feedback was enabled.
+    pub fn matmul_timing(&self) -> Option<crate::MatmulTiming> {
+        self.worker.timing
+    }
+
     /// Enable per-operation wall-clock sampling for subsequent calls.
     /// Disabled by default. Only the latest successful call is retained.
     pub fn set_profiling(&mut self, enabled: bool) {
@@ -492,6 +512,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     }
 
     pub fn clear(&mut self) {
+        self.observation = None;
         self.worker = Default::default();
         self.cache.weights.clear();
         self.cache.bytes = 0;
@@ -1117,24 +1138,46 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         Node::Input { index } => weight_key(rhs).map(|key| (index, key)),
                         _ => None,
                     };
-                    let _in_flight = self.costs.as_ref().and_then(|m| {
-                        m.enter_tiles((tiles.shape(), placement.remaining(), self.tile_pipeline))
-                    });
-                    let tiles = self
+                    let workload = (tiles.shape(), placement.remaining(), self.tile_pipeline);
+                    let in_flight = self.costs.as_ref().and_then(|m| m.enter_tiles(workload));
+                    let ready = self.worker.readiness(key, &w.descriptor.shape);
+                    let mut tiles = self
                         .costs
                         .as_deref()
                         .and_then(|model| {
-                            tiles.split(
-                                device,
-                                &op,
-                                placement.remaining(),
-                                model,
-                                self.tile_pipeline,
-                                self.worker.readiness(key, &w.descriptor.shape),
-                            )
+                            tiles.split(device, &op, workload.1, model, self.tile_pipeline, ready)
                         })
                         .unwrap_or(tiles);
+                    let planned = op.rows - tiles.shape().0;
+                    // A departing client may leave the calibrated row count
+                    // unchanged while removing the wait that justified a trial.
+                    if self.wait_feedback && self.last_load.changed(in_flight.as_ref()) {
+                        self.observation = None;
+                    }
+                    let previous = self.observation.take();
+                    if ready.packed
+                        && planned > 0
+                        && let Some(last) = previous
+                        && let Some(rows) = last.suggestion(workload, key, planned)
+                        && let Some(model) = self.costs.as_deref()
+                        && let Some(updated) = super::tiles::Tiles::plan(
+                            device,
+                            &DeviceOp {
+                                rows: op.rows - rows,
+                                ..op
+                            },
+                            workload.1,
+                            Some(model),
+                        )
+                    {
+                        tiles = updated;
+                    }
                     shared_cpu_rows = op.rows - tiles.shape().0;
+                    self.worker.timing = self.wait_feedback.then_some(crate::MatmulTiming {
+                        planned_cpu_rows: planned,
+                        cpu_rows: shared_cpu_rows,
+                        ..Default::default()
+                    });
                     let x = host.operand(lhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
                     let run = |out: &mut [u8]| {
@@ -1156,6 +1199,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     } else {
                         let result = Scratch::download(&mut pool, bytes, run)?;
                         host.results[id.index()] = Some(result);
+                    }
+                    if ready.packed
+                        && shared_cpu_rows > 0
+                        && let (Some(weight), Some(timing), Some(model)) =
+                            (key, self.worker.timing, self.costs.as_deref())
+                    {
+                        self.observation = Some(crate::feedback::Observation::record(
+                            previous, workload, weight, timing, model,
+                        ));
                     }
                     placement.account_workspace(tiles.peak);
                     downloaded += tiles.shape().0 * tiles.shape().2 * 4;
