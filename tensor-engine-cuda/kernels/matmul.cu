@@ -627,12 +627,32 @@ extern "C" __global__ void warp_softmax(const float *x, float *out, unsigned int
     if (line >= lines) return;
     x += (size_t)line * len;
     out += (size_t)line * len;
+    // The launcher limits a line to 512 elements. Keep each lane's values
+    // through both reductions, including a partial last warp stripe.
+    float values[16];
     float largest = -INFINITY, sum = 0.0f;
-    for (unsigned int i = lane; i < len; i += 32) largest = fmaxf(largest, x[i]);
+    #pragma unroll
+    for (unsigned int j = 0; j < 16; ++j) {
+        const unsigned int i = lane + j * 32;
+        if (i < len) {
+            values[j] = x[i];
+            largest = fmaxf(largest, values[j]);
+        }
+    }
     for (int d = 16; d; d >>= 1) largest = fmaxf(largest, __shfl_xor_sync(0xffffffff, largest, d));
-    for (unsigned int i = lane; i < len; i += 32) sum += expf(x[i] - largest);
+    #pragma unroll
+    for (unsigned int j = 0; j < 16; ++j) {
+        if (lane + j * 32 < len) {
+            values[j] = expf(values[j] - largest);
+            sum += values[j];
+        }
+    }
     for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
-    for (unsigned int i = lane; i < len; i += 32) out[i] = expf(x[i] - largest) / sum;
+    #pragma unroll
+    for (unsigned int j = 0; j < 16; ++j) {
+        const unsigned int i = lane + j * 32;
+        if (i < len) out[i] = values[j] / sum;
+    }
 }
 
 /// The largest of `value(j)` for the `j` in `from..to`, for every thread of a
