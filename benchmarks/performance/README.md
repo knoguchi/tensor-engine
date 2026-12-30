@@ -1988,6 +1988,64 @@ gzip -c "$d/128.csv" > "$d/ample.csv.gz"
 python3 -B benchmarks/performance/placement_report.py "$d"
 ```
 
+## Placement under GPU memory pressure
+
+Run `python3 -B benchmarks/performance/pressure.py` to export both policies
+from the [black measurements](history/placement-pressure/metadata.json).
+The report uses #82's saved timings and transfer counts for 132 cases at
+each budget. A single instrumented call per case supplied missing peak and
+eviction counters after checking that transfers and GPU op counts matched.
+Times below sum the per-case medians. Traffic sums both directions and
+peak is the maximum logical device storage including workspace.
+
+| Budget MiB | #82 ms | New ms | Traffic MiB (both) | Peak MiB (both) |
+|---:|---:|---:|---:|---:|
+| 16 | 210.962 | 211.754 | 220.24 | 16 |
+| 128 | 58.841 | 58.657 | 509.25 | 64 |
+
+Neither sweep spilled or reloaded a tensor. To force overlapping lifetimes,
+compute A = Softmax(x), B = y × y or Exp(y), C = Softmax(z), then
+Softmax((A + C) + B). Each input has 512 Float32 columns. Both policies
+ran these new cases with three warmups and eleven measured calls including
+planning and host output. The table shows median time and total MiB copied.
+
+| B | Rows | Budget MiB | #82 ms | New ms | #82 MiB | New MiB | Peak MiB (both) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mul | 1024 | 6 | 1.271 | 0.792 | 12 | 8 | 6 |
+| Exp | 1024 | 6 | 1.195 | 1.200 | 12 | 12 | 6 |
+| Mul | 4096 | 8 | 23.583 | 24.570 | 0 | 0 | 0 |
+| Mul | 4096 | 16 | 13.415 | 13.768 | 48 | 48 | 16 |
+| Mul | 4096 | 24 | 4.458 | 3.413 | 48 | 32 | 24 |
+| Exp | 4096 | 24 | 4.426 | 4.470 | 48 | 48 | 24 |
+| Mul | 4096 | 32 | 2.881 | 2.891 | 32 | 32 | 32 |
+
+Only two of 54 cases changed traffic. With room for three tensors, moving
+Mul to CPU saves one spill and one reload of 2 or 8 MiB each. Exp remains
+on GPU because its estimated CPU penalty exceeds the copies. Smaller
+budgets can still be slower. At 8 MiB the 4096-row case runs entirely on CPU.
+
+To reproduce, use separate checkouts of the baseline and current commits
+in the metadata. Run the following from each root with the same absolute
+output directory and set `policy` to `baseline` or `current`.
+
+```sh
+set -eu
+mkdir -p "$out/$policy"
+cargo build --release --locked -p tensor-engine-cuda --example placement
+python3 -B benchmarks/performance/placement.py > "$out/table"
+sweep() {
+  TE_PLACEMENT_SWEEP="$1" taskset -c 2 target/release/examples/placement "$2" < "$out/table" > "$out/tmp.csv"
+  gzip -c "$out/tmp.csv" > "$out/$policy/$3-$2.csv.gz"
+}
+for n in 1 2 4 6 8 16 24 32 128; do sweep fork "$n" fork; done
+mode=common
+if [ "$policy" = baseline ]; then mode=peak; fi
+for n in 16 128; do sweep "$mode" "$n" common; done
+```
+
+Run `python3 -B benchmarks/performance/pressure.py "$out"` from the
+checkout containing this report after collecting both sets.
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

@@ -173,10 +173,24 @@ host readers. A valid cached weight is already available on both sides.
 The plan is rebuilt on each call after validating cache keys.
 
 An unsupported device call or one that cannot fit its distinct inputs,
-workspace and output is constrained to CPU. The existing placement policy
-still enforces the budget and evicts buffers as needed. The estimate
-assumes copies survive until their last reader. It excludes extra transfers
-caused by eviction, overlap between operations, and future calls.
+workspace and output is constrained to CPU. For multi-operation calls that may
+exceed the budget, the planner simulates the cut using the executor's
+eviction policy. It tracks validated cached weights, last readers, host
+copies and device workspace without retaining the buffers themselves.
+A clean eviction costs no download. A live device-only result needs a
+download, and a later device reader can require another upload. The model
+prices each copy by direction and size using the transfer table.
+
+When these costs raise the estimate above the cut, the planner tries
+moving one device operation at a time to CPU (up to the first 32 device
+operations) and compares with all-CPU execution. This bounded search
+can miss combinations. It excludes transfer overlap and reuse in future calls.
+
+After a successful call, `DeviceSession::resources()` reports logical peak
+device bytes, eviction count, bytes downloaded to preserve victims and
+bytes uploaded again after eviction in this call. Peak includes retained
+inputs, outputs and declared workspace. Allocator pools, driver overhead
+and other sessions are outside the budget. Errors clear the counters.
 
 The calibrated subset covers dense Float32 row vectors with Add, Mul,
 Exp, last-axis Sum, Softmax and a shared matrix right operand for MatMul.
