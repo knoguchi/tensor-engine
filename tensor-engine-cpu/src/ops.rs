@@ -916,10 +916,11 @@ pub fn matmul_nd(
 
 /// `matmul_nd(lhs, dequantize(rhs))` for an `Int8` tensor, without storing the
 /// `Float32` matrices. Unlike `matmul_nd(lhs, rhs)`, it does not round `lhs`.
-/// `lhs` can also be a vector.
+/// `lhs` can also be a vector. `selection` is that of [matmul_nd].
 pub fn matmul_converted(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
+    selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     let types = (lhs.descriptor.dtype, rhs.descriptor.dtype);
@@ -927,13 +928,13 @@ pub fn matmul_converted(
         return Err(unsupported(types.1));
     }
     if lhs.descriptor.rank() != 1 {
-        return products(lhs, rhs, None, output, int8::multiply_converted);
+        return products(lhs, rhs, selection, output, int8::multiply_converted);
     }
     // A vector is a matrix of one row.
     let mut lhs = lhs.clone();
     lhs.descriptor.shape.insert(0, 1);
     output.descriptor.shape.insert(0, 1);
-    let result = products(&lhs, rhs, None, output, int8::multiply_converted);
+    let result = products(&lhs, rhs, selection, output, int8::multiply_converted);
     output.descriptor.shape.remove(0);
     result
 }

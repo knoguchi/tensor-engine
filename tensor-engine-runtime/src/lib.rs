@@ -252,12 +252,17 @@ impl<'a, 'd> State<'a, 'd> {
         let get = |id| self.operand(id, plan, rows);
         match *self.graph.node(id) {
             Node::MatMul { lhs, rhs: rhs_id } => {
-                if let Some((matrices, indices)) = plan.selection(rhs_id) {
-                    let selection = get(indices)?;
-                    return ops::matmul_nd(&get(lhs)?, &get(matrices)?, Some(&selection), output);
+                if let Some(selection) = plan.selection(rhs_id) {
+                    let (lhs, matrices) = (get(lhs)?, get(selection.matrices)?);
+                    let mut indices = get(selection.indices)?;
+                    let Some(descriptor) = selection.converted else {
+                        return ops::matmul_nd(&lhs, &matrices, Some(&indices), output);
+                    };
+                    indices.descriptor = descriptor.clone();
+                    return ops::matmul_converted(&lhs, &matrices, Some(&indices), output);
                 }
                 if let Some(matrix) = plan.converted(rhs_id) {
-                    return ops::matmul_converted(&get(lhs)?, &get(matrix)?, output);
+                    return ops::matmul_converted(&get(lhs)?, &get(matrix)?, None, output);
                 }
                 let (lhs, rhs) = (get(lhs)?, get(rhs_id)?);
                 if lhs.descriptor.rank() <= 2 && rhs.descriptor.rank() == 2 {

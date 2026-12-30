@@ -346,6 +346,83 @@ fn every_operator_matches_the_cpu() {
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
+fn converted_matrices_are_selected_in_place() {
+    let device = &mut Device::new().unwrap();
+    let graph = |matrices: &str| {
+        format!(
+            "(graph (per_row x Float32) (shared w Int8) (per_row i UInt32)
+            (output (matmul x (dequantize {matrices}))))"
+        )
+    };
+    let (direct, flat) = (
+        graph("(gather w i 0)"),
+        graph("(reshape (gather w i 0) _ 65 70)"),
+    );
+    // One and several rows of the left operand and of the batch, and more
+    // products than a grid has blocks.
+    for (graph, x, bank, ids, rows) in [
+        (&direct, &[2, 1, 1, 65][..], [4, 65, 33], &[2, 3][..], 1),
+        (&direct, &[2, 3, 1, 65], [4, 65, 33], &[2, 3], 5),
+        (&direct, &[64, 1, 1, 65], [32, 65, 70], &[64, 8], 1),
+        (&direct, &[64, 8, 1, 65], [32, 65, 70], &[64, 8], 1),
+        (&direct, &[3, 1, 65], [7, 65, 33], &[3], 100),
+        (&direct, &[300, 1, 64], [1, 64, 32], &[300], 1),
+        (&direct, &[6, 70, 40], [4, 40, 33], &[6], 1),
+        (&direct, &[70, 40], [4, 40, 33], &[2, 3], 2),
+        (&direct, &[70000, 1, 3], [70000, 3, 2], &[70000], 1),
+        (&direct, &[70000, 2, 3], [5, 3, 2], &[70000], 1),
+        (&flat, &[512, 1, 65], [32, 65, 70], &[64, 8], 1),
+        (&flat, &[6, 2, 65], [32, 65, 70], &[2, 3], 1),
+    ] {
+        let inputs = [
+            Input::f32(x, rows, false),
+            Input::i8(&bank),
+            Input::u32(ids, rows, bank[0] as u32),
+        ];
+        check(device, graph, rows, &inputs);
+        // The product is the only step.
+        let outcome = run(Some(device), graph, rows, &inputs, false).unwrap();
+        assert_eq!(outcome.on_device, [true], "{x:?} {ids:?} {rows}");
+    }
+
+    // Something else reads the selected matrices.
+    let read = "(graph (per_row x Float32) (shared w Int8) (per_row i UInt32)
+        (let* ((g (dequantize (gather w i 0)))) (output (matmul x g) (exp g))))";
+    let inputs = [
+        Input::f32(&[3, 1, 8], 1, false),
+        Input::i8(&[4, 8, 5]),
+        Input::u32(&[3], 1, 4),
+    ];
+    check(device, read, 1, &inputs);
+
+    // One index is out of range.
+    for (x, ids) in [
+        (&[3, 1, 8][..], &[3][..]),
+        (&[3, 9, 8], &[3]),
+        (&[200, 1, 8], &[200]),
+    ] {
+        let mut inputs = [
+            Input::f32(x, 1, false),
+            Input::i8(&[4, 8, 5]),
+            Input::u32(ids, 1, 4),
+        ];
+        *ids_of(&mut inputs[2]).last_mut().unwrap() = 4;
+        let error = run(Some(device), &direct, 1, &inputs, false).err().unwrap();
+        assert_eq!(error.code(), ErrorCode::IndexOutOfRange);
+        *ids_of(&mut inputs[2]).last_mut().unwrap() = 3;
+        check(device, &direct, 1, &inputs);
+    }
+}
+
+fn ids_of(input: &mut Input) -> &mut Vec<u32> {
+    match &mut input.data {
+        Data::U32(ids) => ids,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
 fn special_values_match_the_cpu() {
     let mut device = Device::new().unwrap();
     let mut x = Input::f32(&[2, 300], 1, false);

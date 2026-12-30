@@ -60,7 +60,10 @@ input and output checks.
 A reshape borrows its operand's storage. A contiguous slice of one stored
 row can borrow a subrange. For a gather of whole matrices used only as the
 right operand of eligible matrix products, the CPU and supported device kernels read
-the selected matrices in place. Other operators may materialize an intermediate.
+the selected matrices in place. The same holds for `(dequantize (gather w i 0))`
+with shared `Int8` matrices, also if a reshape changes the dimensions of the
+indices, on the CPU and on devices that convert the elements in the product.
+Other operators may materialize an intermediate.
 
 The planner tracks the final reader of each underlying buffer, including
 readers through views. A result with a single destination and no other
