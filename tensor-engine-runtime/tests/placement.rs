@@ -1573,3 +1573,146 @@ fn automatic_regions_reuse_selection_and_revalidate_each_batch() {
     plan.execute(&inputs, &[], &mut out).unwrap();
     assert_eq!(values, [[9.]; 2]);
 }
+
+#[test]
+fn overlap_submits_independent_work_before_blocking_on_a_device_result() {
+    use tensor_engine_runtime::DeviceSession;
+    let mut builder = GraphBuilder::new();
+    let x = input(&mut builder, Cardinality::PerRow);
+    let y = input(&mut builder, Cardinality::PerRow);
+    let a = builder.binary(Add, x, x).unwrap();
+    let view = builder.reshape(a, [Dim::Fixed(1)]).unwrap();
+    let cpu = builder.unary(Sqrt, view).unwrap();
+    let b = builder.binary(Add, y, y).unwrap();
+    let sum = builder.binary(Add, cpu, b).unwrap();
+    let graph = builder.finish([sum, view]).unwrap();
+    let args = [batch(&[8.], 1, false), batch(&[3.], 1, false)];
+    let d = args[0].descriptor.clone();
+    let resolved = graph.resolve(&[d.clone(), d.clone()]).unwrap();
+    for (overlap, profiling, budget, reordered) in [
+        (true, false, 64, true),
+        (false, false, 64, false),
+        (true, true, 64, false),
+        (true, false, 16, false),
+    ] {
+        let mut mock = Mock::default();
+        let mut session = DeviceSession::new(&mut mock);
+        session.set_branch_overlap(overlap);
+        session.set_profiling(profiling);
+        let mut result = [[0f32]; 2];
+        let mut outputs = result.each_mut().map(|data| TensorBatchOutput {
+            descriptor: d.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(data),
+        });
+        session
+            .execute(&resolved, &args, &[], &mut outputs, budget)
+            .unwrap();
+        assert_eq!(result, [[10.], [16.]]);
+        assert!(session.resources().peak_bytes <= budget);
+        let events = &session.device().events;
+        let submitted = events.iter().position(|e| e == &Ran(b)).unwrap();
+        let waited = events
+            .iter()
+            .position(|e| e == &Download(vec![16.]))
+            .unwrap();
+        assert_eq!(submitted < waited, reordered);
+        assert_eq!(
+            events.iter().filter(|e| e == &&Download(vec![16.])).count(),
+            1
+        );
+        assert_eq!(session.device().live.get(), 0);
+    }
+}
+
+#[test]
+fn overlap_keeps_a_shared_reader_alive_when_last_use_moves_earlier() {
+    use tensor_engine_runtime::DeviceSession;
+    let mut builder = GraphBuilder::new();
+    let x = input(&mut builder, Cardinality::PerRow);
+    let a = builder.binary(Add, x, x).unwrap();
+    let cpu = builder.unary(Sqrt, a).unwrap();
+    let b = builder.binary(Add, a, a).unwrap();
+    let sum = builder.binary(Add, cpu, b).unwrap();
+    let graph = builder.finish([sum]).unwrap();
+    let args = [batch(&[8.], 1, false)];
+    let d = args[0].descriptor.clone();
+    let resolved = graph.resolve(std::slice::from_ref(&d)).unwrap();
+    for fail in [None, Some("download")] {
+        let mut mock = Mock {
+            fail,
+            ..Default::default()
+        };
+        let mut session = DeviceSession::new(&mut mock);
+        session.set_branch_overlap(true);
+        let mut result = [0f32];
+        let out = TensorBatchOutput {
+            descriptor: d.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut result),
+        };
+        let status = session.execute(&resolved, &args, &[], &mut [out], 64);
+        if fail.is_some() {
+            assert!(status.is_err());
+        } else {
+            status.unwrap();
+            assert_eq!(result, [36.]);
+        }
+        assert_eq!(
+            &session.device().events[..4],
+            &[Upload(vec![8.]), Ran(a), Ran(b), Download(vec![16.])]
+        );
+        assert_eq!(session.device().drains, 1);
+        assert_eq!(session.device().live.get(), 0);
+    }
+}
+
+#[test]
+fn overlap_preserves_calibrated_cpu_and_device_placements() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let mut builder = GraphBuilder::new();
+    let x = input(&mut builder, Cardinality::PerRow);
+    let y = input(&mut builder, Cardinality::PerRow);
+    // Both widths have device kernels. Only the wider Add justifies
+    // transferring its input and result under the supplied calibration.
+    let small = builder.binary(Add, x, x).unwrap();
+    let large = builder.binary(Add, y, y).unwrap();
+    let graph = builder.finish([small, large]).unwrap();
+    let args = [batch(&[2.], 1, false), batch(&[3., 4.], 1, false)];
+    let types = args.each_ref().map(|arg| arg.descriptor.clone());
+    let resolved = graph.resolve(&types).unwrap();
+    let mut prices = CostModel::default();
+    prices.operation(Operation::Add, (1, 1, 1), 1, 100);
+    prices.operation(Operation::Add, (1, 2, 2), 100, 1);
+    for bytes in [4, 8] {
+        prices.upload(bytes, 1);
+        prices.download(bytes, 1);
+    }
+    let mut mock = Mock::default();
+    let mut session = DeviceSession::new(&mut mock);
+    session.set_cost_model(Some(prices.into()));
+    session.set_branch_overlap(true);
+    let mut x_out = [0f32];
+    let mut y_out = [0f32; 2];
+    let mut outputs = [
+        TensorBatchOutput {
+            descriptor: types[0].clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut x_out),
+        },
+        TensorBatchOutput {
+            descriptor: types[1].clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut y_out),
+        },
+    ];
+    session
+        .execute(&resolved, &args, &[], &mut outputs, 64)
+        .unwrap();
+    assert_eq!(x_out, [4.]);
+    assert_eq!(y_out, [6., 8.]);
+    assert_eq!(
+        session.device().events,
+        [Upload(vec![3., 4.]), Ran(large), Download(vec![6., 8.])]
+    );
+}

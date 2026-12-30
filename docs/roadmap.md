@@ -7,8 +7,8 @@ CPU. The [backend guide](backends.md) lists supported operations and types.
 
 ## Progress against the original review
 
-Of the 19 items in the review, nine are implemented, five have a prototype
-or partial coverage and five remain open. Counts give every item
+Of the 19 items in the review, nine are implemented, six have a prototype
+or partial coverage and four remain open. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
 
@@ -22,7 +22,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Schedule prefetch for arbitrary dependencies |
-| Concurrent CPU and GPU scheduling | S | Open | Run independent graph branches concurrently |
+| Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) can overlap when the full graph fits. Extend scheduling to memory pressure |
 | Products exceeding GPU capacity | S | Partial | #20 streams column tiles in the [test harness](../benchmarks/performance/README.md#test-matrix). Automate tiling in the runtime |
 | CPU and GPU sharing one MatMul | A | Partial | #20 measures fixed row splits. Choose splits at runtime |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
@@ -60,10 +60,12 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    covers the original placement suite and later fork/join graphs.
    Track one-row CPU overhead at matched weight offsets. Next, investigate joint
    placement across region boundaries under memory pressure.
-2. **CPU and GPU cooperation.** Use the existing plan to identify independent
-   branches. Schedule CPU and device work concurrently, prefetch tensors
-   with explicit completion dependencies, and account for overlap in the
-   cost model. Compare elapsed time with sequential placement.
+2. **CPU and GPU cooperation.** The opt-in [branch scheduler](../tensor-engine-runtime/docs/memory-management.md#independent-branches)
+   submits ready device work before independent CPU work and delays
+   CPU reads of device results. Next, simulate candidate schedules against
+   live memory and eviction costs. Price the critical path including
+   transfer dependencies, then prefetch inputs with explicit completion
+   events. Compare against the same placements in graph order.
 3. **Oversized tensors.** Choose tile sizes within the budget including
    workspace and staging. Double-buffer transfers, distribute tiles based
    on observed throughput, then verify results and peak memory on products

@@ -4096,3 +4096,68 @@ columns there apply to all three builds. Positive savings mean less time.
 | join | 512×512 / 512 | 64 | 80.054 / 78.524 / 80.592 | -0.67% / -2.63% | 8 | 131072 / 131072 | 2496512 |
 | join | 512×512 / 512 | 512 | 293.228 / 293.776 / 263.564 | 10.12% / 10.28% | 8 | 1048576 / 1048576 | 5249024 |
 | join | 512×512 / 512 | 4096 | 1640.356 / 1685.673 / 1637.286 | 0.19% / 2.87% | 8 | 8388608 / 8388608 | 27269120 |
+
+## Independent CPU and GPU branches
+
+On black (RTX 4070 Ti SUPER, CPU core 2), scheduling a ready GPU
+product before an independent CPU product reduced warm execution time
+in all 12 cases. The median saving was 7.47% and the range was
+1.46–25.38%. These figures cover mixed graphs that declare the CPU
+product first. Graphs already in a favorable order may see only
+planning overhead.
+
+The [example](../../tensor-engine-cuda/examples/branch_overlap.rs) keeps
+the first weight on the host with `set_host_inputs([1])`. The second
+weight stays cached on the GPU. Both calls use the same 128 MiB budget
+and input data. Each product has shape [rows, K] × [K, N]. The fork
+exports both results. The join uploads the CPU result and adds it to
+the device result on the GPU. Only `set_branch_overlap` changes between
+calls. Both modes use normal ordered submission. The scheduled mode
+moves the GPU submission ahead of CPU computation.
+
+Each of the [first](history/branch-overlap/branch1.csv.gz),
+[second](history/branch-overlap/branch2.csv.gz) and
+[third](history/branch-overlap/branch3.csv.gz) sweeps alternated
+which mode went first. Drop four warmup pairs and take the median of
+21 pairs per mode, then the median of the three sweep medians. Timings
+include planning, transfers, execution and completion. Every output was
+checked against CPU execution within 1e-5 times max(1, absolute reference).
+
+The separate [Nsight Systems trace](history/branch-overlap/activity.csv)
+covers one warm call per mode and case. Concurrent time estimates the
+intersection of GPU GEMM with the host interval from releasing its input
+to the next CUDA API call. This interval includes CPU computation in the
+scheduled mode and a small amount of bookkeeping. It approximates overlap without a
+direct CPU timer. It must not be subtracted from untraced timings.
+Kernel sequences, bytes transferred and logical device peaks matched
+between modes. There were no evictions.
+
+| Graph | Rows | CPU K / GPU K / N | Graph / scheduled µs | Saved | Launches | H2D / D2H bytes | GPU peak bytes | Concurrent µs |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fork | 8 | 32 / 1024 / 256 | 34.886 / 32.636 | 6.45% | 1 | 32768 / 8192 | 1089536 | 3.923 |
+| fork | 64 | 32 / 1024 / 256 | 91.830 / 75.723 | 17.54% | 1 | 262144 / 65536 | 1376256 | 13.604 |
+| fork | 256 | 32 / 1024 / 256 | 247.948 / 240.488 | 3.01% | 1 | 1048576 / 262144 | 2359296 | 11.160 |
+| fork | 8 | 64 / 4096 / 1024 | 103.634 / 77.334 | 25.38% | 1 | 131072 / 32768 | 16941056 | 21.171 |
+| fork | 64 | 64 / 4096 / 1024 | 344.358 / 297.005 | 13.75% | 1 | 1048576 / 262144 | 18087936 | 49.885 |
+| fork | 256 | 64 / 4096 / 1024 | 1101.072 / 1007.655 | 8.48% | 1 | 4194304 / 1048576 | 22020096 | 93.887 |
+| join | 8 | 32 / 1024 / 256 | 42.488 / 40.283 | 5.19% | 2 | 40960 / 8192 | 1089536 | 4.790 |
+| join | 64 | 32 / 1024 / 256 | 95.845 / 89.648 | 6.47% | 2 | 327680 / 65536 | 1376256 | 12.556 |
+| join | 256 | 32 / 1024 / 256 | 275.903 / 271.862 | 1.46% | 2 | 1310720 / 262144 | 2359296 | 11.432 |
+| join | 8 | 64 / 4096 / 1024 | 108.311 / 85.509 | 21.05% | 2 | 163840 / 32768 | 16941056 | 22.751 |
+| join | 64 | 64 / 4096 / 1024 | 367.609 / 322.683 | 12.22% | 2 | 1310720 / 262144 | 18087936 | 53.221 |
+| join | 256 | 64 / 4096 / 1024 | 1155.004 / 1097.647 | 4.97% | 2 | 5242880 / 1048576 | 22020096 | 95.897 |
+
+Run `python3 -B benchmarks/performance/branch_overlap.py` to verify the
+archived comparison. To collect new data on black, run the following.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example branch_overlap
+bin=target/release/examples/branch_overlap
+out=$(mktemp -d)
+for i in 1 2 3; do
+    taskset -c 2 "$bin" > "$out/branch$i.csv"
+done
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/branch" \
+    taskset -c 2 "$bin" --trace > "$out/trace.log" 2>&1
+python3 -B benchmarks/performance/branch_overlap.py "$out"
+```

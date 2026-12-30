@@ -353,6 +353,7 @@ pub struct DeviceSession<'d, D: Device> {
     choice: Option<FusionChoice>,
     resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
+    branch_overlap: bool,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -374,6 +375,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             choice: None,
             resources: Default::default(),
             host_inputs: Default::default(),
+            branch_overlap: false,
         }
     }
 
@@ -408,6 +410,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         for index in &self.host_inputs {
             self.cache.discard(*index);
         }
+    }
+
+    /// Allow independent device and CPU branches to overlap on host-output
+    /// calls. Off by default. The scheduler keeps placement decisions and
+    /// only changes order when the entire plan fits without eviction.
+    /// Profiling and resident calls always retain graph order.
+    pub fn set_branch_overlap(&mut self, enabled: bool) {
+        self.branch_overlap = enabled;
     }
 
     /// Enable per-operation wall-clock sampling for subsequent calls.
@@ -883,8 +893,50 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     weight_key(v).is_some()
                 })
             });
+        let host_step = |id: ValueId, reads: &[ValueId]| {
+            cpu || budget == 0
+                || decisions.as_ref().is_some_and(|d| !d[id.index()])
+                || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
+        };
+        let schedule = if self.branch_overlap
+            && !cpu
+            && budget > 0
+            && self.profile.is_none()
+            && resident.is_none()
+            && placement.fits_all(0)
+        {
+            placement.branch_order(plan, |id, node| {
+                if host_step(id, &plan.reads(id, node)) {
+                    return Ok(None);
+                }
+                if plan.fused.get(id.index()).is_some_and(Option::is_some) {
+                    return Ok(Some(0));
+                }
+                let (selection, converted) = selection_of(plan, node).unzip();
+                let values = selection
+                    .into_iter()
+                    .flatten()
+                    .chain(node.operands().filter(|_| selection.is_none()));
+                let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+                let op = operation(graph, id, &operands, rows)?;
+                Ok(if selection.is_some() {
+                    self.device.selected_workspace(&op)
+                } else {
+                    self.device.workspace(&op)
+                })
+            })?
+        } else {
+            None
+        };
         let device = &mut *self.device;
-        for (id, node) in ir.nodes() {
+        let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
+        for (position, original) in ir.nodes().enumerate() {
+            let (id, node) = if let Some(ids) = &mut scheduled {
+                let Some(&id) = ids.next() else { break };
+                (id, ir.node(id))
+            } else {
+                original
+            };
             if !ir.is_required(id) || plan.skip[id.index()] {
                 continue;
             }
@@ -909,11 +961,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             };
             let operands = operands_of(graph, plan, inputs, bindings(), converted.flatten());
             let op = operation(graph, id, &operands, rows)?;
-            let victims = if cpu
-                || budget == 0
-                || decisions.as_ref().is_some_and(|d| !d[id.index()])
-                || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
-            {
+            let victims = if let Some(schedule) = &schedule {
+                schedule.workspace[id.index()]
+            } else if host_step(id, &reads) {
                 None
             } else if fused.is_some() {
                 Some(0)
@@ -994,8 +1044,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 host.compute_host(id, plan, &mut pool, outputs)?;
             }
             for owner in reads {
-                placement.consumed(owner, id);
-                if plan.last_use[owner.index()] == id.index() {
+                if placement.consumed(owner, position) && plan.last_use[owner.index()] != usize::MAX
+                {
                     // A finished weight has no next reader. Placement discards
                     // it first under pressure, before spilling live results.
                     if weight_key(owner).is_some() {

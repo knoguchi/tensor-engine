@@ -598,7 +598,7 @@ impl CostModel {
                 local[i] = true;
             }
             for &v in &step.reads {
-                state.consumed(v, step.id);
+                state.consumed(v, step.id.index());
                 if plan.last_use[v.index()] == i && !retained(v) {
                     state.remove(v);
                 }
