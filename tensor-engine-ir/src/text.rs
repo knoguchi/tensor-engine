@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-use tensor_engine_core::{DType, ErrorCode, TensorError};
+use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::{
     BinaryOp, Cardinality, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK,
-    Node, Program, ReduceOp, ShapeConstraint, Source, TensorType, UnaryOp, ValueId,
+    Node, Program, ReduceOp, ShapeConstraint, Source, Start, TensorType, UnaryOp, ValueId,
 };
 
 /// How deep expressions can be nested. Reading is recursive, so this bounds
@@ -314,13 +314,9 @@ impl<'a> Parser<'a> {
         while !self.skip(")") {
             self.expect("(")?;
             let name = self.next()?;
-            let first = self.value(0)?;
+            let (dtype, start) = self.start()?;
             self.expect(")")?;
-            states.push((
-                name,
-                self.builder.dtype(first)?,
-                self.per_row(first, "the first value of a state")?,
-            ));
+            states.push((name, dtype, start));
         }
         // Declared together, so that no state starts with another one.
         for &(name, dtype, _) in &states {
@@ -385,7 +381,7 @@ impl<'a> Parser<'a> {
                 false => Ok(Source::Output(output(id))),
             })
             .collect::<Result<_, _>>()?;
-        let states = states.into_iter().map(|(_, _, first)| first).collect();
+        let states = states.into_iter().map(|(_, _, start)| start).collect();
         let repeat = Loop {
             limit,
             states,
@@ -394,6 +390,33 @@ impl<'a> Parser<'a> {
             collect,
         };
         Ok((outputs, repeat))
+    }
+
+    /// The first value of a state: an input, or zeros of a given shape.
+    fn start(&mut self) -> Result<(DType, Start), TensorError> {
+        let is_zeros = matches!(
+            self.tokens.get(self.position..self.position + 2),
+            Some([open, name]) if open.text == "(" && name.text == "zeros"
+        );
+        if !is_zeros {
+            let first = self.value(0)?;
+            let input = self.per_row(first, "the first value of a state")?;
+            return Ok((self.builder.dtype(first)?, Start::Input(input)));
+        }
+        self.expect("(")?;
+        self.expect("zeros")?;
+        let dtype = self.dtype()?;
+        if dtype == DType::Q8_0 {
+            return Err(TensorError::new(
+                ErrorCode::UnsupportedDType,
+                "zeros cannot be Q8_0",
+            ));
+        }
+        self.expect("(")?;
+        let zeros = TensorDescriptor::new(dtype, self.dimensions()?);
+        zeros.byte_size(1)?;
+        self.expect(")")?;
+        Ok((dtype, Start::Zeros(zeros)))
     }
 
     /// The position of an input among those that are not shared.
@@ -442,21 +465,25 @@ impl<'a> Parser<'a> {
         let name = self.next()?;
         let dtype = self.dtype()?;
         let shape = if self.skip("(") {
-            ShapeConstraint::Fixed(self.rest(Self::number)?)
+            ShapeConstraint::Fixed(self.dimensions()?)
         } else {
             ShapeConstraint::Unknown
         };
         self.expect(")")?;
-        if let ShapeConstraint::Fixed(shape) = &shape
-            && shape.len() > MAX_RANK
-        {
+        let value = self.builder.input(TensorType { dtype, shape }, cardinality);
+        self.define(name, value)
+    }
+
+    /// A shape after its opening parenthesis.
+    fn dimensions(&mut self) -> Result<Vec<usize>, TensorError> {
+        let shape: Vec<usize> = self.rest(Self::number)?;
+        if shape.len() > MAX_RANK {
             return Err(TensorError::new(
                 ErrorCode::UnsupportedRank,
                 format!("rank {} is above {MAX_RANK}", shape.len()),
             ));
         }
-        let value = self.builder.input(TensorType { dtype, shape }, cardinality);
-        self.define(name, value)
+        Ok(shape)
     }
 
     fn define(&mut self, name: &'a str, value: ValueId) -> Result<(), TensorError> {

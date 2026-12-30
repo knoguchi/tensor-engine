@@ -4,7 +4,8 @@ use tensor_engine_core::{ErrorCode, TensorError};
 
 use crate::infer::infer_shape;
 use crate::{
-    Dim, Extent, Graph, Limit, Loop, MAX_RANK, Node, Program, ShapeConstraint, Source, ValueId,
+    Dim, Extent, Graph, Limit, Loop, MAX_RANK, Node, Program, ShapeConstraint, Source, Start,
+    ValueId,
 };
 
 /// The dimensions of a tensor of a known rank. `None` differs between rows, or
@@ -54,7 +55,10 @@ impl Program {
 
         // The states are the last inputs.
         let mut values = inputs.to_vec();
-        values.extend(repeat.states.iter().map(|&i| inputs[per_row[i]].clone()));
+        values.extend(repeat.states.iter().map(|start| match start {
+            Start::Input(index) => inputs[per_row[*index]].clone(),
+            Start::Zeros(zeros) => zeros.shape.iter().copied().map(Some).collect(),
+        }));
         // Every round but the last one forgets a dimension.
         loop {
             let outputs = output_shapes(graph, &values)?;

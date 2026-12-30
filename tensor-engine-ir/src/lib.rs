@@ -15,7 +15,7 @@ pub const MAX_RANK: usize = 8;
 pub use graph::{Graph, GraphBuilder, ValueId};
 pub use node::{BinaryOp, CumulativeOp, Dim, Extent, Node, ReduceOp, UnaryOp};
 pub use partial::PartialShape;
-pub use program::{Limit, Loop, Program, Source};
+pub use program::{Limit, Loop, Program, Source, Start};
 pub use resolve::ResolvedGraph;
 pub use types::{Cardinality, ShapeConstraint, TensorType};
 

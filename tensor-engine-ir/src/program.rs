@@ -1,3 +1,5 @@
+use tensor_engine_core::TensorDescriptor;
+
 use crate::Graph;
 
 /// A graph, and how often it runs.
@@ -15,8 +17,8 @@ pub struct Program {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loop {
     pub limit: Limit,
-    /// The input that each state starts with.
-    pub states: Vec<usize>,
+    /// What each state starts with.
+    pub states: Vec<Start>,
     /// What each state becomes after a step.
     pub next: Vec<Source>,
     /// A `UInt32` output with one element. A step in which it is not 0 is the
@@ -24,6 +26,14 @@ pub struct Loop {
     pub until: Option<usize>,
     /// The outputs to join along their first axis.
     pub collect: Vec<usize>,
+}
+
+/// The first value of a state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+    Input(usize),
+    /// Zeros, or no elements at all if a dimension is 0.
+    Zeros(TensorDescriptor),
 }
 
 /// The highest number of steps.
