@@ -15,8 +15,14 @@ const AXES: usize = 8;
 const MAX_GRID: u32 = 65535;
 const COPY: u32 = 5;
 const DEQUANTIZE: u32 = 6;
-/// `top_k` reads every line once for each result.
+/// The kernels keep the results of a line in shared memory.
 const MAX_K: usize = 64;
+/// Blocks that share the lines of `top_k`, if there are fewer lines.
+const TOP_PARTS: u32 = 256;
+/// The least elements of a line for each of those blocks.
+const PART_LEN: u32 = 4096;
+/// Elements of `Device::partial_keys`.
+pub(super) const PARTIAL_KEYS: usize = TOP_PARTS as usize * MAX_K;
 
 pub(super) struct Functions {
     map: CudaFunction,
@@ -31,6 +37,9 @@ pub(super) struct Functions {
     block_reduce_sum: CudaFunction,
     softmax: CudaFunction,
     top_k: CudaFunction,
+    top_k_join: CudaFunction,
+    top_k_ranks: CudaFunction,
+    top_1: CudaFunction,
     rows_i8: CudaFunction,
     rows_q8: CudaFunction,
 }
@@ -55,6 +64,9 @@ impl Functions {
             block_reduce_sum: function("block_reduce_sum")?,
             softmax: function("softmax")?,
             top_k: function("top_k")?,
+            top_k_join: function("top_k_join")?,
+            top_k_ranks: function("top_k_ranks")?,
+            top_1: function("top_1")?,
             rows_i8: function("rows_i8")?,
             rows_q8: function("rows_q8")?,
         })
@@ -795,15 +807,51 @@ impl Device {
                 indices,
             } => {
                 let indices = u32::from(indices);
+                let (x, out) = (inputs[0].values(), out.values_mut());
+                if k == 1 && len <= PART_LEN {
+                    let mut launch = stream.launch_builder(&functions.top_1);
+                    launch.arg(x).arg(out).arg(&lines).arg(&len).arg(&indices);
+                    // SAFETY: as above, with a warp for each line.
+                    return launched(unsafe { launch.launch(blocks(lines.div_ceil(8))) });
+                }
+                if k > 1 && len <= 128 {
+                    let mut launch = stream.launch_builder(&functions.top_k_ranks);
+                    launch
+                        .arg(x)
+                        .arg(out)
+                        .arg(&lines)
+                        .arg(&len)
+                        .arg(&k)
+                        .arg(&indices);
+                    // SAFETY: as above, with a thread for each element.
+                    return launched(unsafe { launch.launch(threads(lines * len)) });
+                }
+                let parts = (TOP_PARTS / lines).min(len / PART_LEN).max(1);
                 let mut launch = stream.launch_builder(&functions.top_k);
                 launch
-                    .arg(inputs[0].values())
-                    .arg(out.values_mut())
+                    .arg(x)
+                    .arg(&mut *out)
+                    .arg(&mut self.partial_keys)
                     .arg(&len)
                     .arg(&k)
+                    .arg(&parts)
                     .arg(&indices);
-                // SAFETY: as above, and k is at most `len`.
-                launched(unsafe { launch.launch(blocks(lines)) })?;
+                // SAFETY: as above, and k is at most the length of a part. The
+                // keys of at most `TOP_PARTS` parts fit in `partial_keys`.
+                launched(unsafe { launch.launch(blocks(lines * parts)) })?;
+                if parts > 1 {
+                    let mut launch = stream.launch_builder(&functions.top_k_join);
+                    launch
+                        .arg(x)
+                        .arg(out)
+                        .arg(&self.partial_keys)
+                        .arg(&len)
+                        .arg(&k)
+                        .arg(&parts)
+                        .arg(&indices);
+                    // SAFETY: the launch above wrote the keys, on the same stream.
+                    launched(unsafe { launch.launch(blocks(lines)) })?;
+                }
             }
             Call::Bytes(call) => {
                 let quantized = GraphBuffer::uninit(&self.stream, call.quantized_bytes())?;
