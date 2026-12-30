@@ -85,6 +85,11 @@ shares its input. Separate projections retain the bias and activation
 expression. For ordinary expressions a separate decision declines the
 replacement at the specified root.
 
+For repeated calls, use [automatic discovery and preparation](../tensor-engine-runtime/docs/memory-management.md#discover-and-reuse-fusion-candidates).
+CUDA reports eligible expression, reduction and projection roots through
+the installed `Expressions` backend. The prepared session retains their
+compiled expression programs across calls with fresh buffers.
+
 ### Selected matrix products on CUDA
 
 For a rank-three shared Float32 bank, CUDA can multiply a vector by each

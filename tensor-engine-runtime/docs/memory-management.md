@@ -290,8 +290,40 @@ profile to inspect actual replacements. Unpriced nodes keep backend
 selection except that a downstream replacement cannot absorb a calibrated
 root. Normal liveness, kernel eligibility and memory checks still apply.
 The preference applies to the candidate at that root. Its producers can
-still be fused independently. CPU placement within each region and
-automatic discovery of calibration targets remain future work.
+still be fused independently. CPU placement within each region remains
+future work.
+
+#### Discover and reuse fusion candidates
+
+Install the graph-specific backend with `set_fusion`. For a representative
+batch call `session.fusion_candidates(&graph, &inputs, rows, budget)`.
+The runtime walks back from every export using the same storage owners
+and byte limits as execution. It probes the fused variant even when
+the ordinary shape rule would leave the product separate. It returns
+live candidates in graph order, skipping operations absorbed into larger
+replacements. This is one maximal set, not an exhaustive enumeration.
+Each candidate gives the root, backend name and whether ordinary selection
+offers the same replacement. Use that default and paired measurements
+with `CostModel::region_trials`. Discovery alone runs no timing trials.
+
+After setting the model, call
+`session.prepare_regions(&graph, &inputs, rows, budget)`. A successful
+`Some` retains the selected programs and plan through an exclusive session
+borrow. Pass fresh input batches, weight keys and output buffers to
+`prepared.execute(&inputs, &keys, &mut outputs)`. The plan holds no
+borrow of those buffers between calls. It reuses graph matching, selection,
+storage and last-use analysis. Buffer checks, weight validation, allocation,
+placement and evictions still run on each call. Use `prepared.resources()`
+or `prepared.profile()` to inspect the result.
+
+Drop the prepared handle before changing the graph, rows, budget, backend,
+model or host constraints. A different row count, type, shape or constant
+flag during replay returns an error and clears the weight cache. A missing
+region calibration, forced host inputs, zero rows or budget, or a per-row
+input supplied as a constant yields `None` at preparation. Use the usual
+`session.execute` path in that case. Discovery and preparation apply to
+host-output calls. Backends used with prepared execution must keep selected
+programs valid across repeated submissions.
 
 ## Keep weights across calls
 
