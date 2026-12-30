@@ -5,17 +5,18 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
-use tensor_engine::te_gpu_set_device;
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
-    te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant, te_gpu_set_stream,
-    te_model, te_model_execute, te_model_has_loop, te_model_input_count, te_model_input_dtype,
-    te_model_load, te_model_output_count, te_model_output_dtype, te_model_release,
-    te_model_resolve, te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create,
-    te_tensor_read, te_tensor_release, te_tensor_type,
+    TE_UNKNOWN_DIM, te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant,
+    te_gpu_set_stream, te_graph_shared_inputs, te_model, te_model_execute, te_model_has_loop,
+    te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
+    te_model_output_dtype, te_model_output_shapes, te_model_release, te_model_resolve,
+    te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create, te_tensor_read,
+    te_tensor_release, te_tensor_type,
 };
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use tensor_engine::{te_gpu_set_device, te_model_check_on_device, te_model_execute_on_device};
 
 /// The shared inputs surround an input, to test the order of binding:
 /// `x × w + b`, and the position of the largest element.
@@ -694,4 +695,252 @@ fn tensors_go_from_step_to_step_on_any_device() {
         _ => (),
     });
     select(-1);
+}
+
+fn output_shapes(model: &Model, inputs: &[(u32, &[u64])]) -> Result<Vec<Vec<u64>>, i32> {
+    let inputs: Vec<_> = (inputs.iter())
+        .map(|(dtype, shape)| descriptor(*dtype, shape))
+        .collect();
+    // SAFETY: the model is valid.
+    let count = unsafe { te_model_output_count(model.0) };
+    let mut results = Vec::with_capacity(count as usize);
+    let code = with_error(|error| {
+        // SAFETY: all pointers are valid, and there is space for the results.
+        unsafe {
+            te_model_output_shapes(
+                model.0,
+                inputs.as_ptr(),
+                inputs.len() as u64,
+                results.as_mut_ptr(),
+                count,
+                error,
+            )
+        }
+    });
+    if code != 0 {
+        return Err(code);
+    }
+    // SAFETY: written on success.
+    unsafe { results.set_len(count as usize) };
+    let shape = |result: &te_model_result| result.shape[..result.rank as usize].to_vec();
+    Ok(results.iter().map(shape).collect())
+}
+
+#[test]
+fn output_shapes_with_unknown_dimensions() {
+    const ANY: u64 = TE_UNKNOWN_DIM;
+    let model = valid();
+    let shapes = |shape: &[u64]| output_shapes(&model, &[(1, shape)]);
+    assert_eq!(shapes(&[2]), Ok(vec![vec![3], vec![1]]));
+    assert_eq!(shapes(&[ANY]), Ok(vec![vec![3], vec![1]]));
+    assert_eq!(shapes(&[ANY, 2]), Ok(vec![vec![ANY, 3], vec![ANY, 1]]));
+    assert_eq!(shapes(&[ANY, 5]), Err(4), "the matrix has two rows");
+    assert_eq!(output_shapes(&model, &[(2, &[2])]), Err(12), "element type");
+    assert_eq!(output_shapes(&model, &[]), Err(12), "input count");
+
+    let twice = [2.0, 0.0, 0.0, 2.0];
+    let model = load(LOOP.as_bytes(), &[shared_input(&[2, 2], &twice)]).unwrap();
+    // The history grows, so only its columns are known.
+    let inputs: [(u32, &[u64]); 5] = [
+        (1, &[1, 2]),
+        (1, &[0, 2]),
+        (1, &[6, 2]),
+        (3, &[ANY]),
+        (3, &[1]),
+    ];
+    assert_eq!(
+        output_shapes(&model, &inputs),
+        Ok(vec![vec![ANY, 2], vec![ANY, 2], vec![ANY]])
+    );
+    let inputs: [(u32, &[u64]); 5] = [
+        (1, &[1, 2]),
+        (1, &[0, 2]),
+        (1, &[6, 2]),
+        (3, &[ANY]),
+        (3, &[2]),
+    ];
+    assert_eq!(output_shapes(&model, &inputs), Err(4), "limit");
+
+    let text =
+        "(graph (per_row x Float32) (loop 3 ((y x)) (next (reshape y _)) (collect (exp y))))";
+    let model = load(text.as_bytes(), &[]).unwrap();
+    assert_eq!(output_shapes(&model, &[(1, &[4])]), Ok(vec![vec![ANY]]));
+    assert_eq!(
+        output_shapes(&model, &[(1, &[2, 2])]),
+        Err(3),
+        "the rank changes"
+    );
+}
+
+#[test]
+fn shapes_of_shared_inputs_come_from_the_graph() {
+    let read = |text: &str| {
+        let (mut count, mut results) = (0, Vec::<te_model_result>::with_capacity(2));
+        let (graph, len) = (text.as_ptr().cast::<c_char>(), text.len() as u64);
+        let code = with_error(|error| {
+            // SAFETY: all pointers are valid or null.
+            unsafe { te_graph_shared_inputs(graph, len, null_mut(), 0, &mut count, error) }
+        });
+        if code != 0 {
+            return Err(code);
+        }
+        assert!(count <= 2);
+        let code = with_error(|error| {
+            // SAFETY: there is space for `count` results.
+            unsafe {
+                te_graph_shared_inputs(graph, len, results.as_mut_ptr(), count, &mut count, error)
+            }
+        });
+        assert_eq!(code, 0);
+        // SAFETY: written on success.
+        unsafe { results.set_len(count as usize) };
+        Ok((results.iter())
+            .map(|ty| (ty.dtype, ty.shape[..ty.rank as usize].to_vec(), ty.byte_len))
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(read(GRAPH), Ok(vec![(1, vec![2, 3], 24), (1, vec![3], 12)]));
+    assert_eq!(
+        read("(graph (per_row x Float32) (output (exp x)))"),
+        Ok(vec![])
+    );
+    assert_eq!(read("(graph (shared w Float32) (output (exp w)))"), Err(11));
+    assert_eq!(read("(graph"), Err(11));
+}
+
+/// Runs `graph` for `rows` rows with the values of the inputs in device memory,
+/// and compares with the CPU.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn compare_in_device_memory(
+    graph: &str,
+    shared: &[te_shared],
+    inputs: &[&[u64]],
+    output: &[u64],
+    rows: usize,
+) {
+    use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
+
+    let model = load(graph.as_bytes(), shared).unwrap();
+    let types: Vec<_> = inputs.iter().map(|shape| descriptor(1, shape)).collect();
+    let size = |shape: &[u64]| rows * shape.iter().product::<u64>() as usize;
+    let values: Vec<Vec<f32>> = (inputs.iter())
+        .map(|shape| {
+            (0..size(shape))
+                .map(|i| ((i * 37 % 101) as f32 - 50.) / 50.)
+                .collect()
+        })
+        .collect();
+    let batches = |data: &[*const c_void]| -> Vec<te_batch> {
+        (inputs.iter().zip(&values).zip(data))
+            .map(|((shape, values), &data)| te_batch {
+                descriptor: descriptor(1, shape),
+                data,
+                byte_len: size_of_val(&values[..]) as u64,
+                rows: rows as u64,
+                is_constant: 0,
+                cache_key: null(),
+            })
+            .collect()
+    };
+    let result = |data: *mut c_void| te_batch_output {
+        descriptor: descriptor(1, output),
+        data,
+        byte_len: (size(output) * 4) as u64,
+        rows: rows as u64,
+    };
+
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+    let mut cpu = vec![0f32; size(output)];
+    let on_host = batches(&values.iter().map(|x| x.as_ptr().cast()).collect::<Vec<_>>());
+    let count = inputs.len() as u64;
+    let cpu_result = result(cpu.as_mut_ptr().cast());
+    // SAFETY: all pointers are valid.
+    let code = with_error(|e| unsafe {
+        te_model_execute(model.0, on_host.as_ptr(), count, &cpu_result, 1, e)
+    });
+    assert_eq!(code, 0);
+    // SAFETY: all pointers are valid. No device is selected.
+    let code =
+        with_error(|e| unsafe { te_model_check_on_device(model.0, types.as_ptr(), count, e) });
+    assert_ne!(code, 0);
+
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    // SAFETY: all pointers are valid.
+    let code =
+        with_error(|e| unsafe { te_model_check_on_device(model.0, types.as_ptr(), count, e) });
+    assert_eq!(code, 0, "{graph}");
+    // Not the stream of the device.
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let buffers: Vec<_> = values
+        .iter()
+        .map(|x| stream.clone_htod(&x[..]).unwrap())
+        .collect();
+    for _ in 0..2 {
+        let mut gpu = stream.alloc_zeros::<f32>(cpu.len()).unwrap();
+        {
+            let pointers: Vec<_> = buffers.iter().map(|x| x.device_ptr(&stream)).collect();
+            let on_device = batches(
+                &pointers
+                    .iter()
+                    .map(|x| x.0 as *const c_void)
+                    .collect::<Vec<_>>(),
+            );
+            let (address, _guard) = gpu.device_ptr_mut(&stream);
+            let gpu_result = result(address as *mut c_void);
+            let cu_stream = stream.cu_stream().cast();
+            // SAFETY: the buffers outlive the work of the stream, which `clone_dtoh` waits for.
+            let code = with_error(|e| unsafe {
+                te_model_execute_on_device(
+                    model.0,
+                    on_device.as_ptr(),
+                    count,
+                    &gpu_result,
+                    1,
+                    cu_stream,
+                    e,
+                )
+            });
+            assert_eq!(code, 0, "{graph}");
+        }
+        for (i, (gpu, cpu)) in stream
+            .clone_dtoh(&gpu)
+            .unwrap()
+            .iter()
+            .zip(&cpu)
+            .enumerate()
+        {
+            assert!(
+                (gpu - cpu).abs() <= 1e-4 * (1. + cpu.abs()),
+                "{graph} {i}: {gpu} {cpu}"
+            );
+        }
+    }
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
+fn graphs_in_device_memory_give_the_cpu_results() {
+    let w: Vec<f32> = (0..64).map(|i| (i % 7) as f32 / 7. - 0.4).collect();
+    let b = [0.1f32, -0.2, 0.3, 0.4, 0., 0., 1., -1.];
+    let shared = [shared_input(&[8, 8], &w), shared_input(&[8], &b)];
+    let layer = "(graph (shared w Float32 (8 8)) (shared b Float32 (8)) (per_row x Float32) (let* (
+        (h (reciprocal (add 1 (exp (mul (add (matmul x w) b) -1)))))
+        (y (softmax (add (matmul h w) b)))) (output y)))";
+    // 1.2 million rows do not fit in one call of a product.
+    for rows in [1, 2, 1000, 1_200_000] {
+        compare_in_device_memory(layer, &shared, &[&[8]], &[8], rows);
+    }
+    let numbers = "(graph (shared w Float32 (8 8)) (shared b Float32 (8)) (per_row x Float32) (per_row n Float32)
+        (let* ((y (reshape (matmul (reshape (mul x n) 1 8) (reshape b 8 1)) 1)) (z (matmul x w))) (output y)))";
+    compare_in_device_memory(numbers, &shared, &[&[8], &[]], &[1], 777);
+    let matrices = "(graph (per_row a Float32) (per_row m Float32)
+        (let* ((y (softmax (matmul (transpose m 1 0) a)))) (output y)))";
+    compare_in_device_memory(matrices, &[], &[&[3, 4], &[3, 5]], &[5, 4], 777);
+    let vector =
+        "(graph (per_row a Float32) (per_row m Float32) (let* ((y (matmul a m))) (output y)))";
+    compare_in_device_memory(vector, &[], &[&[3], &[3, 5]], &[5], 777);
 }

@@ -200,6 +200,24 @@ int32_t te_matmul(const te_batch *lhs,
                   te_error *error);
 
 /*
+ * Like te_matmul, but `lhs->data` and `output->data` are addresses in the
+ * memory of the selected device, and nothing goes through host memory. `rhs`
+ * is a constant in host memory with a cache key, which is copied to the device
+ * once. The elements are TE_FLOAT32 or TE_FLOAT64. `lhs` is not constant.
+ *
+ * The product is queued on `cu_stream`, a CUstream of the primary context of
+ * the device. The call does not wait for it: the device memory must stay valid
+ * until the stream is done with it. `rhs` is read only during the call.
+ *
+ * It never runs on the CPU. Without a selected device it fails.
+ */
+int32_t te_matmul_on_device(const te_batch *lhs,
+                            const te_batch *rhs,
+                            const te_batch_output *output,
+                            void *cu_stream,
+                            te_error *error);
+
+/*
  * Prepares a graph for execution.
  *
  * `graph` is a UTF-8 S-expression of `graph_len` bytes, without a terminator.
@@ -255,6 +273,44 @@ int32_t te_model_resolve(const te_model *model,
                          uint64_t result_count,
                          te_error *error);
 
+/* A dimension in te_model_output_shapes that is not known. */
+#define TE_UNKNOWN_DIM UINT64_MAX
+
+/*
+ * Determines the ranks of the outputs before the shapes of all inputs are
+ * known, also for a graph with a loop.
+ *
+ * A dimension of `inputs` can be TE_UNKNOWN_DIM. So is a dimension of a result
+ * that depends on it, or on the number of steps of a loop. `byte_len` of the
+ * results is 0. Writes `result_count` results, which must be the number of
+ * outputs. Fails if the rank of a state changes from step to step.
+ *
+ * Returns TE_OK, or another code on failure. `results` is then unwritten.
+ */
+int32_t te_model_output_shapes(const te_model *model,
+                               const te_descriptor *inputs,
+                               uint64_t input_count,
+                               te_model_result *results,
+                               uint64_t result_count,
+                               te_error *error);
+
+/*
+ * Reads the types of the shared inputs that a graph declares, to bind data that
+ * comes without a shape to te_model_load.
+ *
+ * Writes their number to `count`. `results` may be NULL to get only that.
+ * Otherwise it has space for `result_count` values, which must be that number.
+ * Fails if a shared input is declared without a shape.
+ *
+ * Returns TE_OK, or another code on failure. `results` is then unwritten.
+ */
+int32_t te_graph_shared_inputs(const char *graph,
+                               uint64_t graph_len,
+                               te_model_result *results,
+                               uint64_t result_count,
+                               uint64_t *count,
+                               te_error *error);
+
 /*
  * Computes the outputs for every row.
  *
@@ -268,6 +324,38 @@ int32_t te_model_execute(const te_model *model,
                          const te_batch_output *outputs,
                          uint64_t output_count,
                          te_error *error);
+
+/*
+ * Like te_model_execute, but `data` of the outputs, and of the inputs that are
+ * not constant, is an address in the memory of the selected device, and these
+ * values do not go through host memory. Constant inputs are in host memory.
+ *
+ * The inputs are read after the work queued on `cu_stream`, a CUstream of the
+ * primary context of the device, and the outputs are ready for the work queued
+ * on it after the call. The device memory must stay valid until the stream is
+ * done.
+ *
+ * It never computes on the CPU. It fails without a selected device, and with an
+ * operation that the device does not support, for example with TE_FLOAT64: see
+ * te_model_check_on_device. Rows that need too much device memory together are
+ * computed in parts.
+ */
+int32_t te_model_execute_on_device(const te_model *model,
+                                   const te_batch *inputs,
+                                   uint64_t input_count,
+                                   const te_batch_output *outputs,
+                                   uint64_t output_count,
+                                   void *cu_stream,
+                                   te_error *error);
+
+/*
+ * Returns TE_OK if te_model_execute_on_device supports all operations of the
+ * model for inputs of these types, none of which is constant.
+ */
+int32_t te_model_check_on_device(const te_model *model,
+                                 const te_descriptor *inputs,
+                                 uint64_t input_count,
+                                 te_error *error);
 
 /*
  * Copies one tensor from the caller. `value->rows` must be 1. Release the

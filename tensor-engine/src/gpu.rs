@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tensor_engine_core::{
-    BufferView, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
+    BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
 use tensor_engine_cuda::{
-    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, Expressions, GraphBuffer,
+    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions, GraphBuffer,
 };
 use tensor_engine_ir::ResolvedGraph;
-use tensor_engine_runtime::{DeviceCache, DeviceSession};
+use tensor_engine_runtime::{DeviceCache, DeviceSession, rows_per_batch};
 
 /// Device bytes for graphs: the shared inputs of all models, and everything
 /// that the running graph needs.
@@ -128,6 +128,105 @@ impl Gpu {
             },
         );
         result
+    }
+}
+
+impl Gpu {
+    /// Runs a graph between buffers in device memory. `inputs` are bound to the
+    /// graph inputs, with an address instead of the data for those on the device.
+    /// Large batches are computed in parts, which fit in `WORKING_BYTES`.
+    /// `outputs` are addresses with their sizes.
+    ///
+    /// # Safety
+    ///
+    /// `cu_stream` is a stream of the primary context of the device. The addresses
+    /// belong to it, have the sizes that the types tell, and stay valid until the
+    /// work queued on `cu_stream` when this returns is done.
+    pub unsafe fn execute_on_device(
+        &mut self,
+        model: u64,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[(TensorBatch<'_>, Option<u64>)],
+        cache_keys: &[Option<[u8; 16]>],
+        outputs: &[(u64, usize)],
+        cu_stream: *mut std::ffi::c_void,
+    ) -> Result<(), TensorError> {
+        let rows = inputs.first().map_or(0, |(batch, _)| batch.rows);
+        let mut batches: Vec<_> = inputs.iter().map(|(batch, _)| batch.clone()).collect();
+        let part = self.batch_rows(graph, &batches, rows)?;
+        for begin in (0..rows).step_by(part) {
+            let count = part.min(rows - begin);
+            let device: &mut Device = self.products.device_mut();
+            let mut buffers = Vec::new();
+            for (batch, (_, address)) in batches.iter_mut().zip(inputs) {
+                batch.rows = count;
+                let Some(address) = *address else {
+                    buffers.push(None);
+                    continue;
+                };
+                let row = batch.descriptor.byte_size(1)?;
+                let address = address + (begin * row) as u64;
+                // SAFETY: guaranteed by the caller.
+                let buffer = unsafe { device.copy_from(address, count * row, cu_stream as _)? };
+                buffers.push(Some(Arc::new(buffer)));
+            }
+            let results =
+                self.with_session(model, graph, &batches, cache_keys, |session, budget| {
+                    session.execute_batch_resident(
+                        graph, &batches, &buffers, cache_keys, count, budget,
+                    )
+                })?;
+            let device: &mut Device = self.products.device_mut();
+            for (result, &(address, bytes)) in results.iter().zip(outputs) {
+                let row = bytes / rows;
+                // SAFETY: guaranteed by the caller.
+                unsafe {
+                    device.copy_to(
+                        result,
+                        address + (begin * row) as u64,
+                        count * row,
+                        cu_stream as _,
+                    )?
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that the device can compute the graph, and returns how many rows
+    /// at once. Uses only the types of the inputs.
+    pub fn batch_rows(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+    ) -> Result<usize, TensorError> {
+        let device: &mut Device = self.products.device_mut();
+        rows_per_batch(device, graph, inputs, rows, WORKING_BYTES)?.ok_or_else(|| {
+            TensorError::new(
+                ErrorCode::InvalidGraph,
+                "the device does not support an operation of the graph",
+            )
+        })
+    }
+
+    /// See `CachedDevice::matmul_on_device`.
+    ///
+    /// # Safety
+    ///
+    /// As for `CachedDevice::matmul_on_device`.
+    pub unsafe fn matmul_on_device(
+        &mut self,
+        cache_key: &[u8; 16],
+        product: &DeviceProduct<'_>,
+        rhs: &TensorBatch<'_>,
+        cu_stream: *mut std::ffi::c_void,
+    ) -> Result<(), TensorError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            self.products
+                .matmul_on_device(cache_key, product, rhs, cu_stream as _)
+        }
     }
 }
 
