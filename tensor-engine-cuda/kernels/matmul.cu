@@ -472,7 +472,7 @@ extern "C" __global__ void gather_8(
     gather_positions(x, indices, out, invalid, count, outer, len, inner, selected, x_step, index_step);
 }
 
-/// Adds along one axis in order, like the CPU.
+/// Adds along one axis in order, in one thread for each result.
 extern "C" __global__ void reduce_sum(
     const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
 {
@@ -482,6 +482,51 @@ extern "C" __global__ void reduce_sum(
     float sum = 0.0f;
     for (unsigned int j = 0; j < len; j++) sum += x[(size_t)j * inner];
     out[i] = sum;
+}
+
+/// Adds `value(j)` for the `j` of one of `parts` equal parts of `0..len`, in a
+/// tree, with a whole block of 256 threads. Only thread 0 has the result.
+template <typename Value>
+__device__ __forceinline__ float block_sum(
+    unsigned int len, unsigned int parts, unsigned int part, Value value)
+{
+    __shared__ float sums[256];
+    const unsigned int t = threadIdx.x;
+    const unsigned int from = (unsigned long long)len * part / parts;
+    const unsigned int to = (unsigned long long)len * (part + 1) / parts;
+    float sum = 0.0f;
+    for (unsigned int j = t; j < to - from; j += 256) sum += value(from + j);
+    sums[t] = sum;
+    __syncthreads();
+    for (unsigned int half = 128; half > 0; half /= 2) {
+        if (t < half) sums[t] += sums[t + half];
+        __syncthreads();
+    }
+    return sums[0];
+}
+
+/// `reduce_sum` with a warp for each result.
+extern "C" __global__ void warp_reduce_sum(
+    const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
+{
+    const unsigned int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (i >= count) return;
+    x += (size_t)(i / inner) * len * inner + i % inner;
+    float sum = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) sum += x[(size_t)j * inner];
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (lane == 0) out[i] = sum;
+}
+
+/// `reduce_sum` with `parts` blocks for each result. Each writes its own sum.
+extern "C" __global__ void block_reduce_sum(
+    const float *x, float *out, unsigned int len, unsigned int inner, unsigned int parts)
+{
+    const unsigned int i = blockIdx.x / parts;
+    x += (size_t)(i / inner) * len * inner + i % inner;
+    const float sum = block_sum(len, parts, blockIdx.x % parts,
+        [=](unsigned int j) { return x[(size_t)j * inner]; });
+    if (threadIdx.x == 0) out[blockIdx.x] = sum;
 }
 
 /// One block for each line of `len` elements.
@@ -771,7 +816,7 @@ extern "C" __global__ void expression_map(Expression e)
         ? ((const float *)e.leaf[0].data)[at[0]] : evaluate(e, at, 0);
 }
 
-/// Adds in order, like the CPU, in one thread for each result.
+/// Adds in order, in one thread for each result.
 extern "C" __global__ void expression_sum(Expression e)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -797,22 +842,25 @@ extern "C" __global__ void expression_warp_sum(Expression e)
     if (lane == 0) ((float *)e.out)[out] = sum;
 }
 
-/// Adds in a tree, with a block for each result. Faster for long sums.
-extern "C" __global__ void expression_long_sum(Expression e)
+/// Adds in a tree, with `parts` blocks for each result. Faster for long sums.
+/// Several parts go to `partial`, for `expression_join_sums`.
+extern "C" __global__ void expression_long_sum(Expression e, float *partial, unsigned int parts)
 {
-    __shared__ float sums[256];
-    const unsigned int t = threadIdx.x;
+    long long at[LEAVES];
+    const size_t out = locate_leaves(e, blockIdx.x / parts, at);
+    const float sum = block_sum(e.reduce_len, parts, blockIdx.x % parts,
+        [&](unsigned int j) { return evaluate(e, at, j); });
+    if (threadIdx.x == 0) *(parts > 1 ? partial + blockIdx.x : (float *)e.out + out) = sum;
+}
+
+/// Adds the parts of each result of `expression_long_sum`.
+extern "C" __global__ void expression_join_sums(Expression e, const float *partial, unsigned int parts)
+{
     long long at[LEAVES];
     const size_t out = locate_leaves(e, blockIdx.x, at);
-    float sum = 0.0f;
-    for (unsigned int j = t; j < e.reduce_len; j += 256) sum += evaluate(e, at, j);
-    sums[t] = sum;
-    __syncthreads();
-    for (unsigned int half = 128; half > 0; half /= 2) {
-        if (t < half) sums[t] += sums[t + half];
-        __syncthreads();
-    }
-    if (t == 0) ((float *)e.out)[out] = sums[0];
+    partial += (size_t)blockIdx.x * parts;
+    const float sum = block_sum(parts, 1, 0, [=](unsigned int j) { return partial[j]; });
+    if (threadIdx.x == 0) ((float *)e.out)[out] = sum;
 }
 
 #include <cuda_fp16.h>

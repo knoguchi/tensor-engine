@@ -62,8 +62,9 @@ def report(folder):
             if fused:
                 assert len(names) == 1 and names[0].startswith("expression_")
             else:
-                assert names == (["elementwise_f32"] * 4 if graph == "map"
-                                 else ["elementwise_f32"] * 2 + ["reduce_sum"])
+                maps = 4 if graph == "map" else 2
+                assert names[:maps] == ["elementwise_f32"] * maps
+                assert [n.endswith("reduce_sum") for n in names[maps:]] == [True] * (graph != "map")
             us = median(int(s["elapsed_ns"]) for s in group) / 1000
             cases[graph, shape, rows][fused] = us, len(names), peak
     assert not samples and len(cases) == 30

@@ -27,6 +27,8 @@ pub(super) struct Functions {
     gather_32: CudaFunction,
     gather_8: CudaFunction,
     reduce_sum: CudaFunction,
+    warp_reduce_sum: CudaFunction,
+    block_reduce_sum: CudaFunction,
     softmax: CudaFunction,
     top_k: CudaFunction,
     rows_i8: CudaFunction,
@@ -49,6 +51,8 @@ impl Functions {
             gather_32: function("gather_32")?,
             gather_8: function("gather_8")?,
             reduce_sum: function("reduce_sum")?,
+            warp_reduce_sum: function("warp_reduce_sum")?,
+            block_reduce_sum: function("block_reduce_sum")?,
             softmax: function("softmax")?,
             top_k: function("top_k")?,
             rows_i8: function("rows_i8")?,
@@ -514,6 +518,32 @@ impl Bytes {
     }
 }
 
+/// Elements of `Device::partial_sums`.
+pub(super) const MAX_PARTS: u32 = 1024;
+
+/// What computes each result of `reduce_sum`.
+#[derive(Clone, Copy)]
+pub(super) enum Adders {
+    /// Adds in order.
+    Thread,
+    Warp,
+    /// Each block adds a part. If there are several, another launch adds those.
+    Blocks(u32),
+}
+
+impl Adders {
+    /// The fastest for `count` sums of `len` elements, as measured.
+    pub fn select(count: u32, len: u32) -> Self {
+        if len < 32 {
+            Self::Thread
+        } else if len <= 256 || count >= MAX_PARTS {
+            Self::Warp
+        } else {
+            Self::Blocks((MAX_PARTS / count.max(1)).min(len.div_ceil(2048)))
+        }
+    }
+}
+
 fn threads(count: u32) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (count.div_ceil(256), 1, 1),
@@ -522,7 +552,7 @@ fn threads(count: u32) -> LaunchConfig {
     }
 }
 
-fn blocks(count: u32) -> LaunchConfig {
+pub(super) fn blocks(count: u32) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (count, 1, 1),
         block_dim: (256, 1, 1),
@@ -538,12 +568,13 @@ fn elements(descriptor: &TensorDescriptor, rows: usize) -> usize {
 impl Device {
     /// Sum contiguous F32 values shaped [outer, len, inner] into [outer, inner].
     pub(super) fn launch_reduce_sum(
-        &self,
+        &mut self,
         input: &GraphBuffer,
         out: &mut GraphBuffer,
         count: u32,
         len: u32,
         inner: u32,
+        adders: Adders,
     ) -> Result<(), TensorError> {
         if inner == 0
             || !count.is_multiple_of(inner)
@@ -554,18 +585,52 @@ impl Device {
         {
             return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA sum buffers"));
         }
-        let mut launch = self
-            .kernel_stream()
-            .launch_builder(&self.strided.reduce_sum);
-        launch
-            .arg(input.values())
-            .arg(out.values_mut())
-            .arg(&count)
-            .arg(&len)
-            .arg(&inner);
-        // SAFETY: each thread writes one output and reads len elements at
-        // stride inner within the checked, same-stream input.
-        unsafe { launch.launch(threads(count)) }.map_err(|e| driver_error("reduce sum", &e))?;
+        let stream = self.kernel_stream().clone();
+        let failed = |e| driver_error("reduce sum", &e);
+        let parts = match adders {
+            Adders::Blocks(parts) => parts,
+            adders => {
+                let (kernel, config) = match adders {
+                    Adders::Warp => (&self.strided.warp_reduce_sum, blocks(count.div_ceil(8))),
+                    _ => (&self.strided.reduce_sum, threads(count)),
+                };
+                let mut launch = stream.launch_builder(kernel);
+                launch
+                    .arg(input.values())
+                    .arg(out.values_mut())
+                    .arg(&count)
+                    .arg(&len)
+                    .arg(&inner);
+                // SAFETY: each thread or warp writes one output and reads len
+                // elements at stride inner within the checked, same-stream input.
+                unsafe { launch.launch(config) }.map_err(failed)?;
+                return Ok(());
+            }
+        };
+        let kernel = &self.strided.block_reduce_sum;
+        let mut launch = stream.launch_builder(kernel);
+        launch.arg(input.values());
+        if parts == 1 {
+            launch.arg(out.values_mut());
+        } else {
+            launch.arg(&mut self.partial_sums);
+        }
+        launch.arg(&len).arg(&inner).arg(&parts);
+        // SAFETY: the blocks read the `len` elements of each result, at stride
+        // `inner` within the checked, same-stream input, and write
+        // `count * parts` sums, at most `MAX_PARTS` if there are several parts.
+        unsafe { launch.launch(blocks(count * parts)) }.map_err(failed)?;
+        if parts > 1 {
+            let mut launch = stream.launch_builder(kernel);
+            launch
+                .arg(&self.partial_sums)
+                .arg(out.values_mut())
+                .arg(&parts)
+                .arg(&1u32)
+                .arg(&1u32);
+            // SAFETY: the launch above wrote the parts, on the same stream.
+            unsafe { launch.launch(blocks(count)) }.map_err(failed)?;
+        }
         Ok(())
     }
 
@@ -706,7 +771,13 @@ impl Device {
                 launched(unsafe { launch.launch(threads(count)) })?;
             }
             Call::ReduceSum { len, inner } => {
-                self.launch_reduce_sum(inputs[0], out, count, len, inner)?;
+                // Adjacent threads read adjacent elements, which wins for wide steps.
+                let adders = if inner > 2048 {
+                    Adders::Thread
+                } else {
+                    Adders::select(count, len)
+                };
+                self.launch_reduce_sum(inputs[0], out, count, len, inner, adders)?;
             }
             Call::Softmax { lines, len } => {
                 let mut launch = stream.launch_builder(&functions.softmax);

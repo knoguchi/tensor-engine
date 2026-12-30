@@ -89,8 +89,8 @@ chains of elementwise operators in any graph and computes each result element
 in one launch. It reads through `reshape`, `slice` and `transpose`, writes the
 parts of nested `concat` in place, and takes in the operand of `reduce_sum`.
 An operator joins a chain only if nothing else reads its result. Results are
-the same as without fusion, except that sums over 64 elements or more are added
-in a different order. A single launch can process multiple logical rows,
+the same as without fusion, except that sums over 32 elements or more can be
+added in a different order. A single launch can process multiple logical rows,
 including inputs that repeat across the batch. A split concat can require
 one launch per part. The C API registers this optimization automatically.
 Rust callers register it with `DeviceSession::set_fusion`. See the
