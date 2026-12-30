@@ -4,6 +4,10 @@ use tensor_engine_core::{DType, ErrorCode, TensorDescriptor};
 use tensor_engine_cuda::{Device, GraphBatch, GraphPipeline};
 use tensor_engine_ir::{BinaryOp, Cardinality, Dim, GraphBuilder, ShapeConstraint, TensorType};
 
+// Capturing on one stream can reject CUDA calls from another test in
+// the same primary context. Give each pipeline its own capture window.
+static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn ty() -> TensorType {
     TensorType {
         dtype: DType::Float32,
@@ -14,6 +18,7 @@ fn ty() -> TensorType {
 #[test]
 #[ignore = "requires CUDA"]
 fn pipeline_branch_reshape_and_multiple_outputs() {
+    let _capture = CAPTURE.lock().unwrap();
     let mut gpu = Device::new().unwrap();
     let mut b = GraphBuilder::new();
     let a = b.input(ty(), Cardinality::PerRow);
@@ -117,6 +122,7 @@ fn pipeline_branch_reshape_and_multiple_outputs() {
 #[test]
 #[ignore = "requires CUDA"]
 fn pipeline_reuses_dead_storage_without_overwriting_aliases() {
+    let _capture = CAPTURE.lock().unwrap();
     let mut gpu = Device::new().unwrap();
     let mut b = GraphBuilder::new();
     let x = b.input(ty(), Cardinality::PerRow);
@@ -173,6 +179,7 @@ fn pipeline_reuses_dead_storage_without_overwriting_aliases() {
 #[test]
 #[ignore = "requires CUDA"]
 fn pipeline_materializes_slice_and_downloads_its_reshape() {
+    let _capture = CAPTURE.lock().unwrap();
     let mut gpu = Device::new().unwrap();
     let mut b = GraphBuilder::new();
     let x = b.input(ty(), Cardinality::PerRow);
@@ -195,6 +202,7 @@ fn pipeline_materializes_slice_and_downloads_its_reshape() {
 #[test]
 #[ignore = "requires CUDA"]
 fn smaller_slice_reuses_persistent_scratch_across_graphs() {
+    let _capture = CAPTURE.lock().unwrap();
     let mut gpu = Device::new().unwrap();
     let mut b = GraphBuilder::new();
     let x = b.input(ty(), Cardinality::PerRow);
