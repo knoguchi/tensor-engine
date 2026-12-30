@@ -4,6 +4,8 @@ mod fusion;
 #[cfg(target_os = "linux")]
 mod models;
 #[cfg(target_os = "linux")]
+mod regions;
+#[cfg(target_os = "linux")]
 mod sweep;
 
 #[cfg(target_os = "linux")]
@@ -16,6 +18,8 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         Some("--fusion-cost-calibrate") => fusion::priced(fusion::Sweep::Calibrate),
         Some("--fusion-cost") => fusion::priced(fusion::Sweep::Cost),
         Some("--fusion-cost-trace") => fusion::priced(fusion::Sweep::CostTrace),
+        Some("--regions") => regions::run(false),
+        Some("--regions-trace") => regions::run(true),
         Some("--models") => models::run(),
         Some("--weights") => models::run_weights(models::Sweep::Pricing),
         Some("--weight-bytes") => models::run_weights(models::Sweep::Bytes),

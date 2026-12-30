@@ -19,6 +19,7 @@ pub enum Operation {
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
+    regions: BTreeMap<usize, Vec<Regions>>,
     fusions: BTreeMap<usize, Vec<Sample>>,
     ops: BTreeMap<(Operation, usize, usize, usize), (u64, u64)>,
     uploads: BTreeMap<usize, u64>,
@@ -46,9 +47,7 @@ pub enum FusionChoice {
 }
 
 struct Sample {
-    nodes: Vec<(Node, Cardinality)>,
-    outputs: Vec<ValueId>,
-    inputs: Vec<tensor_engine_core::TensorDescriptor>,
+    signature: Signature,
     costs: FusionCosts,
     preferred_fused: Option<bool>,
     upload_limits: Option<[u64; 2]>,
@@ -92,7 +91,34 @@ fn prefer_fused(incumbent: bool, trials: &[(u64, u64)]) -> bool {
     incumbent ^ (trials.len() >= 9 && wins >= trials.len() - trials.len() / 4)
 }
 
-impl Sample {
+struct Regions {
+    signature: Signature,
+    choices: BTreeMap<usize, bool>,
+}
+
+struct Signature {
+    nodes: Vec<(Node, Cardinality)>,
+    outputs: Vec<ValueId>,
+    inputs: Vec<tensor_engine_core::TensorDescriptor>,
+}
+
+impl Signature {
+    fn new(graph: &ResolvedGraph<'_>) -> Self {
+        let ir = graph.graph();
+        Self {
+            nodes: ir
+                .nodes()
+                .map(|(v, n)| (n.clone(), ir.cardinality(v)))
+                .collect(),
+            outputs: ir.outputs().to_vec(),
+            inputs: ir
+                .inputs()
+                .iter()
+                .map(|&v| graph.descriptor(v).expect("resolved input").clone())
+                .collect(),
+        }
+    }
+
     fn matches(&self, graph: &ResolvedGraph<'_>) -> bool {
         let ir = graph.graph();
         self.outputs == ir.outputs()
@@ -111,6 +137,54 @@ impl Sample {
 }
 
 impl CostModel {
+    /// Price a single replacement ending at `root`. Measure pairs of
+    /// (separate, fused) calls in ns with every other choice held fixed.
+    /// Full-call samples include the shared transfer and live-buffer costs
+    /// once. Fewer than nine pairs retain the supplied incumbent.
+    /// Returns the preference before backend and budget checks.
+    /// The root must be a required operation of this graph.
+    pub fn region_trials(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        rows: usize,
+        root: ValueId,
+        incumbent_fused: bool,
+        trials: &[(u64, u64)],
+    ) -> Option<bool> {
+        let ir = graph.graph();
+        if !ir.nodes().any(|(v, n)| {
+            v == root && ir.is_required(v) && !matches!(n, Node::Input { .. } | Node::Scalar { .. })
+        }) {
+            return None;
+        }
+        let group = self.regions.entry(rows).or_default();
+        let index = group
+            .iter()
+            .position(|r| r.signature.matches(graph))
+            .unwrap_or_else(|| {
+                group.push(Regions {
+                    signature: Signature::new(graph),
+                    choices: BTreeMap::new(),
+                });
+                group.len() - 1
+            });
+        let fused = prefer_fused(incumbent_fused, trials);
+        group[index].choices.insert(root.index(), fused);
+        Some(fused)
+    }
+
+    pub(super) fn regions(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        rows: usize,
+    ) -> Option<&BTreeMap<usize, bool>> {
+        self.regions
+            .get(&rows)?
+            .iter()
+            .find(|r| r.signature.matches(graph))
+            .map(|r| &r.choices)
+    }
+
     /// Register a pair of GPU plans on a single-output graph. Replaces
     /// an earlier calibration with the same IR, descriptors and row count.
     pub fn fusion(&mut self, graph: &ResolvedGraph<'_>, rows: usize, costs: FusionCosts) {
@@ -172,24 +246,14 @@ impl CostModel {
         upload_limits: Option<[u64; 2]>,
     ) {
         let samples = self.fusions.entry(rows).or_default();
-        if let Some(existing) = samples.iter_mut().find(|s| s.matches(graph)) {
+        if let Some(existing) = samples.iter_mut().find(|s| s.signature.matches(graph)) {
             existing.costs = costs;
             existing.preferred_fused = preferred_fused;
             existing.upload_limits = upload_limits;
             return;
         }
-        let ir = graph.graph();
         samples.push(Sample {
-            nodes: ir
-                .nodes()
-                .map(|(v, n)| (n.clone(), ir.cardinality(v)))
-                .collect(),
-            outputs: ir.outputs().to_vec(),
-            inputs: ir
-                .inputs()
-                .iter()
-                .map(|&v| graph.descriptor(v).expect("resolved input").clone())
-                .collect(),
+            signature: Signature::new(graph),
             costs,
             preferred_fused,
             upload_limits,
@@ -209,7 +273,11 @@ impl CostModel {
         let [output] = graph.output_descriptors() else {
             return None;
         };
-        let sample = self.fusions.get(&rows)?.iter().find(|s| s.matches(graph))?;
+        let sample = self
+            .fusions
+            .get(&rows)?
+            .iter()
+            .find(|s| s.signature.matches(graph))?;
         let costs = sample.costs;
         let ir = graph.graph();
         if ir.cardinality(ir.outputs()[0]) == Cardinality::Shared {

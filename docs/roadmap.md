@@ -42,10 +42,12 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    transfers on small inputs. [Paired trials](../benchmarks/performance/README.md#fusion-under-measurement-variability)
    check that switching GPU plans gives a consistent gain.
    [Interleaved CPU and GPU measurements](../benchmarks/performance/README.md#placement-under-measurement-variability)
-   now check placement stability with warm and missing weights. Next,
-   price individual regions in
-   branched and multi-output graphs.
-   Include shared transfers and live intermediates in those decisions.
+   check placement stability with warm and missing weights.
+   [Per-region fusion](../benchmarks/performance/README.md#fusion-in-branched-graphs)
+   can change individual projections in fork and join graphs while
+   retaining shared intermediates. Next, reduce lookup and planning costs
+   for unchanged plans. Evaluate automatic region discovery and joint
+   placement across region boundaries under memory pressure.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent
    branches. Schedule CPU and device work concurrently, prefetch tensors
    with explicit completion dependencies, and account for overlap in the

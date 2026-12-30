@@ -1327,3 +1327,117 @@ fn calibrated_fusion_prices_transfers_cache_and_budget() {
         assert_eq!(s.cached_bytes(), kept);
     }
 }
+
+#[test]
+fn region_prices_preserve_shared_values_and_exported_roots() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::{CostModel, DeviceSession, Fusion, Replacement};
+    struct Branches {
+        x: ValueId,
+        z: ValueId,
+        left: ValueId,
+        right: ValueId,
+        total: ValueId,
+    }
+    impl Fusion<Mock> for Branches {
+        fn select(
+            &self,
+            _: &tensor_engine_ir::ResolvedGraph<'_>,
+            id: ValueId,
+        ) -> Option<Replacement> {
+            let (name, input) = if id == self.left {
+                ("left", self.z)
+            } else if id == self.right {
+                ("right", self.z)
+            } else if id == self.total {
+                ("both", self.x)
+            } else {
+                return None;
+            };
+            Some(Replacement {
+                name,
+                inputs: vec![input],
+            })
+        }
+        fn compute(
+            &self,
+            d: &mut Mock,
+            op: &DeviceOp<'_>,
+            inputs: &[&Allocation],
+        ) -> Result<Allocation, TensorError> {
+            let scale = if op.id == self.left {
+                3.
+            } else if op.id == self.right {
+                4.
+            } else {
+                14.
+            };
+            Ok(d.allocate(inputs[0].values.iter().map(|v| v * scale).collect(), 0))
+        }
+    }
+    let mut builder = GraphBuilder::new();
+    let x = input(&mut builder, Cardinality::PerRow);
+    let z = builder.binary(Add, x, x).unwrap();
+    let a = builder.binary(Add, z, z).unwrap();
+    let left = builder.binary(Add, a, z).unwrap();
+    let b = builder.binary(Add, z, z).unwrap();
+    let right = builder.binary(Add, b, b).unwrap();
+    let total = builder.binary(Add, left, right).unwrap();
+    let graph = builder.finish([total, z, left]).unwrap();
+    let mut model = CostModel::default();
+    let ty = batch(&[1.], 1, false).descriptor;
+    let resolved = graph.resolve(std::slice::from_ref(&ty)).unwrap();
+    assert_eq!(model.region_trials(&resolved, 1, x, true, &[]), None);
+    assert_eq!(
+        model.region_trials(&resolved, 1, left, false, &[(100, 70); 20]),
+        Some(true)
+    );
+    assert_eq!(
+        model.region_trials(&resolved, 1, right, true, &[(60, 100); 20]),
+        Some(false)
+    );
+    let mut d = Mock::default();
+    let mut s = DeviceSession::new(&mut d);
+    s.set_fusion(Branches {
+        x,
+        z,
+        left,
+        right,
+        total,
+    });
+    s.set_cost_model(Some(Arc::new(model)));
+    s.set_profiling(true);
+    for (width, budget, expected) in [
+        (1, 128, vec!["left"]),
+        (2, 128, vec!["left", "both"]),
+        (1, 7, vec![]),
+    ] {
+        let values = vec![2.; width];
+        let inputs = [batch(&values, 1, false)];
+        let graph = graph.resolve(&[inputs[0].descriptor.clone()]).unwrap();
+        let mut results = [vec![0f32; width], vec![0f32; width], vec![0f32; width]];
+        let mut outputs = results
+            .iter_mut()
+            .map(|data| TensorBatchOutput {
+                descriptor: inputs[0].descriptor.clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(data),
+            })
+            .collect::<Vec<_>>();
+        s.execute(&graph, &inputs, &[], &mut outputs, budget)
+            .unwrap();
+        assert_eq!(
+            results,
+            [vec![28.; width], vec![4.; width], vec![12.; width]]
+        );
+        assert_eq!(
+            s.profile()
+                .iter()
+                .filter_map(|op| op.fused)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(s.profile().iter().filter(|op| op.id == z).count(), 1);
+        assert!(s.resources().peak_bytes <= budget);
+    }
+}

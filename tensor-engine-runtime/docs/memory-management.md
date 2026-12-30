@@ -265,6 +265,34 @@ that limit. No varying transfer is charged twice. The earlier APIs still
 work with median-only or GPU-only tables. Keep calibrations representative
 of host memory alignment and load.
 
+#### Per-region fusion
+
+Use `CostModel::region_trials` for one replacement ending at a required
+operation. The operation can be internal, exported, or both. Register
+one or more roots and install the model and fusion backend on a session.
+Use the same graph, device, budget, row count and cache conditions when
+collecting and applying the table.
+
+For each root, alternate full graph calls with just that replacement
+separate or fused. This includes the cost of shared transfers and live
+values in context. Pass the times as (separate, fused) pairs in ns.
+The return value is the preferred fusion flag or `None` for an invalid
+root. Empty trials keep the supplied flag, useful for collecting each
+variant or replaying a choice. A switch requires at least nine trials
+and more than 5% savings in at least three quarters. Hold earlier
+decisions fixed when calibrating the next root. This greedy procedure
+can miss interacting choices.
+
+An exact graph and batch match takes priority over whole-graph pricing
+on host calls with ordinary input cardinalities and no forced host inputs.
+`fusion_choice()` only describes whole-graph decisions. Use the session
+profile to inspect actual replacements. Unpriced nodes keep backend
+selection except that a downstream replacement cannot absorb a calibrated
+root. Normal liveness, kernel eligibility and memory checks still apply.
+The preference applies to the candidate at that root. Its producers can
+still be fused independently. CPU placement within each region and
+automatic discovery of calibration targets remain future work.
+
 ## Keep weights across calls
 
 Use one `DeviceSession` per device to reuse immutable shared inputs.
