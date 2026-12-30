@@ -9,8 +9,8 @@ fn main() {
     use tensor_engine_core::{
         BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     };
-    use tensor_engine_runtime::{DeviceSession, MatmulSharing};
-    type Sample = (u128, u128, usize, usize, usize, usize, usize);
+    use tensor_engine_runtime::{DeviceSession, MatmulSharing, SharedDeviceBudget};
+    type Sample = (u128, u128, usize, usize, usize, usize, usize, u128);
     fn run(
         model: Arc<tensor_engine_runtime::CostModel>,
         barrier: &Barrier,
@@ -18,7 +18,7 @@ fn main() {
         id: usize,
         count: usize,
         (m, k, n): (usize, usize, usize),
-        budget: usize,
+        (budget, pool): (usize, Option<&SharedDeviceBudget>),
     ) -> Vec<Sample> {
         let mut gpu = tensor_engine_cuda::Device::new().unwrap();
         let mut session = DeviceSession::new(&mut gpu);
@@ -57,15 +57,19 @@ fn main() {
                 data: MutableBufferView::from_slice(&mut result),
             }];
             let begin = epoch.elapsed().as_nanos();
-            session
-                .execute(
-                    &resolved,
-                    &inputs,
-                    &[None, Some([id as u8; 16])],
-                    &mut out,
-                    budget,
-                )
-                .unwrap();
+            let keys = [None, Some([id as u8; 16])];
+            let waited = if let Some(pool) = pool {
+                session
+                    .execute_shared(&resolved, &inputs, &keys, &mut out, budget, pool)
+                    .unwrap()
+                    .waited
+                    .as_nanos()
+            } else {
+                session
+                    .execute(&resolved, &inputs, &keys, &mut out, budget)
+                    .unwrap();
+                0
+            };
             let end = epoch.elapsed().as_nanos();
             let op = &session.profile()[0];
             samples.push((
@@ -76,6 +80,7 @@ fn main() {
                 op.downloaded,
                 session.resources().peak_bytes,
                 session.worker_stats().packed_bytes,
+                waited,
             ));
         }
         barrier.wait();
@@ -151,9 +156,21 @@ fn main() {
     let trace = std::env::args().any(|s| s == "--trace");
     let count = if trace { 5 } else { 11 };
     let epoch = Instant::now();
+    let divisor = std::env::args().find_map(|s| {
+        s.strip_prefix("--pool=")
+            .map(|v| v.parse::<usize>().unwrap())
+    });
+    if let Some(d) = divisor {
+        assert!(mixed && !train && d > 0);
+    }
     if mixed {
+        let extra = if divisor.is_some() {
+            ",capacity,reserved,wait_ns"
+        } else {
+            ""
+        };
         println!(
-            "sessions,pair,room,probe,m,k,n,budget,session,trial,start,end,cpu,h2d,d2h,peak,panels"
+            "sessions,pair,room,probe,m,k,n,budget,session,trial,start,end,cpu,h2d,d2h,peak,panels{extra}"
         );
         for width in [2, 4, 8] {
             for (pair, shapes) in [
@@ -187,6 +204,11 @@ fn main() {
                                 pin(&mut model, shape, budget, rows);
                             }
                         }
+                        let total = width / 2 * (jobs[0].1 + jobs[1].1);
+                        let capacity =
+                            divisor.map_or(total, |d| (total / d).max(jobs[0].1.max(jobs[1].1)));
+                        let pool = divisor.map(|_| SharedDeviceBudget::new(capacity));
+                        let pool = pool.as_ref();
                         let model = Arc::new(model);
                         let barrier = Barrier::new(width);
                         let barrier = &barrier;
@@ -196,13 +218,13 @@ fn main() {
                                     let model = model.clone();
                                     let (shape, budget) = jobs[id % 2];
                                     scope.spawn(move || {
-                                        run(model, barrier, epoch, id, count, shape, budget)
+                                        run(model, barrier, epoch, id, count, shape, (budget, pool))
                                     })
                                 })
                                 .collect();
                             for (id, h) in handles.into_iter().enumerate() {
                                 let ((m, k, n), budget) = jobs[id % 2];
-                                for (trial, (start, end, cpu, up, down, peak, panels)) in
+                                for (trial, (start, end, cpu, up, down, peak, panels, waited)) in
                                     h.join().unwrap().into_iter().enumerate()
                                 {
                                     assert!(peak <= budget && down == 4 * (m - cpu) * n);
@@ -216,8 +238,13 @@ fn main() {
                                             }
                                         );
                                     }
+                                    let extra = pool.map_or_else(String::new, |p| {
+                                        let (used, peak) = p.usage();
+                                        assert!(used == 0 && peak <= capacity);
+                                        format!(",{capacity},{peak},{waited}")
+                                    });
                                     println!(
-                                        "{width},{pair},{room},{probe},{m},{k},{n},{budget},{id},{trial},{start},{end},{cpu},{up},{down},{peak},{panels}"
+                                        "{width},{pair},{room},{probe},{m},{k},{n},{budget},{id},{trial},{start},{end},{cpu},{up},{down},{peak},{panels}{extra}"
                                     );
                                 }
                             }
@@ -263,11 +290,11 @@ fn main() {
                             for id in 0..width {
                                 let model = costs.clone();
                                 handles.push(scope.spawn(move || {
-                                    run(model, barrier, epoch, id, count, (m, k, n), budget)
+                                    run(model, barrier, epoch, id, count, (m, k, n), (budget, None))
                                 }));
                             }
                             for (id, h) in handles.into_iter().enumerate() {
-                                for (trial, (start, end, cpu, up, down, peak, panels)) in
+                                for (trial, (start, end, cpu, up, down, peak, panels, _)) in
                                     h.join().unwrap().into_iter().enumerate()
                                 {
                                     assert!(peak <= budget && down == 4 * (m - cpu) * n);

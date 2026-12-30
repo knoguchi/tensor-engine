@@ -1,8 +1,10 @@
 //! Synchronous execution with a single optional device and CPU fallback.
+mod admission;
 use super::{
     FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
     placement::Placement,
 };
+pub use admission::{Admission, SharedDeviceBudget};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tensor_engine_core::memory::{Space, hold};

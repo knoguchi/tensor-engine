@@ -715,3 +715,26 @@ final output export. Graph resolution, initial placement, output export and
 other work outside the node loop are outside these times. A zero budget
 profiles the host path. The next call or disabling profiling discards the
 events. Profiling defaults to off.
+
+## Sharing a device budget across sessions
+
+Create one `SharedDeviceBudget::new(capacity_bytes)` for sessions on the
+same device. Pass a shared reference (for example through an `Arc`) as
+the last argument to `DeviceSession::execute_shared` after the usual
+`execute` arguments. Use host inputs and outputs and an empty device
+cache. Clear an existing cache before joining. Continue to use separate
+device handles so a waiting thread holds no lock needed for completion.
+
+The pool reserves the effective per-call byte limit before planning.
+The oldest request runs when it fits, and more requests enter whenever
+space permits. Requests larger than capacity return `ResourceExhausted`.
+A zero budget bypasses admission. Success returns the reserved bytes and
+queue wait. `usage()` reports current and peak reservations. Each call
+releases its device cache before returning the reservation, including on
+errors. CPU packing and worker reuse remain available across successful
+calls. FIFO can leave space unused behind a large request.
+
+This opt-in limit covers logical runtime buffers. Reserve separate
+headroom for device contexts, allocator pools, resident outputs, other
+processes and calls outside the pool. The pool does not query free VRAM
+or cancel queued requests.
