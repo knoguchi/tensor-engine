@@ -2176,6 +2176,111 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/kern
 python3 benchmarks/performance/fusion.py "$out"
 ```
 
+## CUDA MatMul epilogues
+
+The [projection benchmark](../../tensor-engine-cuda/examples/budget/fusion.rs)
+measures Float32 `z = XW + b` followed by sigmoid or SiLU on black (RTX 4070
+Ti SUPER, driver 595.112.07). X has M rows, W has shape K×N, and b has N
+elements. The three modes in each cell are in this order.
+
+1. **Separate** runs the ordinary GEMV or cuBLAS product and the #94 fused
+   expression for bias and activation.
+2. **Fused** writes the activated result from a single GEMV or tiled GEMM.
+3. **Auto** fuses when M ≤ 8 or K ≤ 64 and keeps the separate path otherwise.
+
+A first sweep on the same device informed the Auto rule. This repeat at
+`88f1bbe` rotates all three modes and uses the same shapes, so it does
+not establish universal cutoffs. Auto fused 26 of 50 cases. All 26
+reduced median time, with a median reduction of 13.2% across those cases.
+Always fusing won 32 cases and lost 18. At 64 rows of 512×128 SiLU,
+forced fusion took 84.741 µs versus 47.759 µs separate and 47.824 µs auto.
+Timing variation between identical dispatches should not be attributed
+to the selector.
+
+Every fused call removed one launch. With W and b retained, separate
+execution needs space for the larger of X plus one output or two outputs.
+Fusion needs X and one output. Thus logical peak falls only when N exceeds K.
+For 4,096 rows of 128×512, forcing fusion saved 6 MiB. Auto kept cuBLAS
+there. Under Auto the largest saving in this sweep was 12 KiB. Peaks
+exclude driver pools and the other modes' retained buffers.
+
+The [3,150 samples](history/matmul-epilogue/epilogue.csv.gz) use three
+warmups then 21 synchronous calls per mode with a 128 MiB session budget.
+Wall times include planning, input upload, computation, output download and
+synchronization. Construction, graph resolution and comparison with CPU
+are outside the timer. The driver checks each result within 1e-5 times
+the larger of one and the absolute reference. A separate Nsight Systems
+pass records [kernel names](history/matmul-epilogue/kernels.csv) between
+successive result downloads for one cold call per mode and shape. The
+`fused` column encodes Separate as 0, Fused as 1 and Auto as 2.
+
+| Activation | K×N | Rows | Median µs | Auto savings | Launches | Peak bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| sigmoid | 64x64 | 1 | 24.765 / 13.902 / 13.975 | 43.6% | 2 / 1 / 1 | 17152 / 17152 / 17152 |
+| sigmoid | 64x64 | 8 | 26.574 / 14.428 / 14.531 | 45.3% | 2 / 1 / 1 | 20736 / 20736 / 20736 |
+| sigmoid | 64x64 | 64 | 31.659 / 27.549 / 27.471 | 13.2% | 2 / 1 / 1 | 49408 / 49408 / 49408 |
+| sigmoid | 64x64 | 512 | 51.603 / 47.335 / 47.583 | 7.8% | 2 / 1 / 1 | 278784 / 278784 / 278784 |
+| sigmoid | 64x64 | 4096 | 273.050 / 258.653 / 258.206 | 5.4% | 2 / 1 / 1 | 2113792 / 2113792 / 2113792 |
+| silu | 64x64 | 1 | 24.456 / 13.738 / 13.753 | 43.8% | 2 / 1 / 1 | 17152 / 17152 / 17152 |
+| silu | 64x64 | 8 | 26.145 / 14.201 / 14.119 | 46.0% | 2 / 1 / 1 | 20736 / 20736 / 20736 |
+| silu | 64x64 | 64 | 30.069 / 26.026 / 25.847 | 14.0% | 2 / 1 / 1 | 49408 / 49408 / 49408 |
+| silu | 64x64 | 512 | 51.579 / 47.744 / 47.206 | 8.5% | 2 / 1 / 1 | 278784 / 278784 / 278784 |
+| silu | 64x64 | 4096 | 273.136 / 260.046 / 257.274 | 5.8% | 2 / 1 / 1 | 2113792 / 2113792 / 2113792 |
+| sigmoid | 128x512 | 1 | 24.366 / 21.389 / 21.645 | 11.2% | 2 / 1 / 1 | 268288 / 266752 / 266752 |
+| sigmoid | 128x512 | 8 | 28.880 / 24.669 / 24.751 | 14.3% | 2 / 1 / 1 | 296960 / 284672 / 284672 |
+| sigmoid | 128x512 | 64 | 45.055 / 49.071 / 45.041 | 0.0% | 2 / 1 / 2 | 526336 / 428032 / 526336 |
+| sigmoid | 128x512 | 512 | 206.888 / 199.761 / 206.602 | 0.1% | 2 / 1 / 2 | 2361344 / 1574912 / 2361344 |
+| sigmoid | 128x512 | 4096 | 987.103 / 979.817 / 990.556 | -0.3% | 2 / 1 / 2 | 17041408 / 10749952 / 17041408 |
+| silu | 128x512 | 1 | 24.785 / 21.869 / 21.965 | 11.4% | 2 / 1 / 1 | 268288 / 266752 / 266752 |
+| silu | 128x512 | 8 | 29.249 / 25.058 / 24.923 | 14.8% | 2 / 1 / 1 | 296960 / 284672 / 284672 |
+| silu | 128x512 | 64 | 45.059 / 48.912 / 44.749 | 0.7% | 2 / 1 / 2 | 526336 / 428032 / 526336 |
+| silu | 128x512 | 512 | 205.562 / 198.042 / 204.375 | 0.6% | 2 / 1 / 2 | 2361344 / 1574912 / 2361344 |
+| silu | 128x512 | 4096 | 989.447 / 981.139 / 992.728 | -0.3% | 2 / 1 / 2 | 17041408 / 10749952 / 17041408 |
+| sigmoid | 512x128 | 1 | 24.689 / 21.552 / 21.618 | 12.4% | 2 / 1 / 1 | 265216 / 265216 / 265216 |
+| sigmoid | 512x128 | 8 | 27.718 / 23.410 / 23.579 | 14.9% | 2 / 1 / 1 | 283136 / 283136 / 283136 |
+| sigmoid | 512x128 | 64 | 49.722 / 86.852 / 49.700 | 0.0% | 2 / 1 / 2 | 426496 / 426496 / 426496 |
+| sigmoid | 512x128 | 512 | 162.714 / 198.115 / 162.064 | 0.4% | 2 / 1 / 2 | 1573376 / 1573376 / 1573376 |
+| sigmoid | 512x128 | 4096 | 814.077 / 834.312 / 815.149 | -0.1% | 2 / 1 / 2 | 10748416 / 10748416 / 10748416 |
+| silu | 512x128 | 1 | 24.706 / 21.590 / 21.612 | 12.5% | 2 / 1 / 1 | 265216 / 265216 / 265216 |
+| silu | 512x128 | 8 | 27.549 / 23.932 / 23.431 | 14.9% | 2 / 1 / 1 | 283136 / 283136 / 283136 |
+| silu | 512x128 | 64 | 47.759 / 84.741 / 47.824 | -0.1% | 2 / 1 / 2 | 426496 / 426496 / 426496 |
+| silu | 512x128 | 512 | 156.453 / 192.569 / 156.295 | 0.1% | 2 / 1 / 2 | 1573376 / 1573376 / 1573376 |
+| silu | 512x128 | 4096 | 840.978 / 857.087 / 839.554 | 0.2% | 2 / 1 / 2 | 10748416 / 10748416 / 10748416 |
+| sigmoid | 512x512 | 1 | 24.401 / 22.072 / 22.175 | 9.1% | 2 / 1 / 1 | 1054720 / 1054720 / 1054720 |
+| sigmoid | 512x512 | 8 | 29.880 / 26.051 / 25.968 | 13.1% | 2 / 1 / 1 | 1083392 / 1083392 / 1083392 |
+| sigmoid | 512x512 | 64 | 61.084 / 98.424 / 60.801 | 0.5% | 2 / 1 / 2 | 1312768 / 1312768 / 1312768 |
+| sigmoid | 512x512 | 512 | 276.962 / 296.073 / 277.285 | -0.1% | 2 / 1 / 2 | 3147776 / 3147776 / 3147776 |
+| sigmoid | 512x512 | 4096 | 1460.906 / 1479.948 / 1460.349 | 0.0% | 2 / 1 / 2 | 17827840 / 17827840 / 17827840 |
+| silu | 512x512 | 1 | 25.165 / 22.157 / 22.097 | 12.2% | 2 / 1 / 1 | 1054720 / 1054720 / 1054720 |
+| silu | 512x512 | 8 | 30.053 / 25.977 / 26.081 | 13.2% | 2 / 1 / 1 | 1083392 / 1083392 / 1083392 |
+| silu | 512x512 | 64 | 58.684 / 95.977 / 54.730 | 6.7% | 2 / 1 / 2 | 1312768 / 1312768 / 1312768 |
+| silu | 512x512 | 512 | 277.802 / 294.876 / 277.973 | -0.1% | 2 / 1 / 2 | 3147776 / 3147776 / 3147776 |
+| silu | 512x512 | 4096 | 1462.407 / 1483.166 / 1468.553 | -0.4% | 2 / 1 / 2 | 17827840 / 17827840 / 17827840 |
+| sigmoid | 127x255 | 1 | 24.561 / 21.262 / 21.382 | 12.9% | 2 / 1 / 1 | 132600 / 132088 / 132088 |
+| sigmoid | 127x255 | 8 | 27.376 / 23.546 / 23.652 | 13.6% | 2 / 1 / 1 | 146880 / 142784 / 142784 |
+| sigmoid | 127x255 | 64 | 39.625 / 43.660 / 39.465 | 0.4% | 2 / 1 / 2 | 261120 / 228352 / 261120 |
+| sigmoid | 127x255 | 512 | 125.877 / 128.848 / 126.022 | -0.1% | 2 / 1 / 2 | 1175040 / 912896 / 1175040 |
+| sigmoid | 127x255 | 4096 | 603.136 / 589.784 / 602.270 | 0.1% | 2 / 1 / 2 | 8486400 / 6389248 / 8486400 |
+| silu | 127x255 | 1 | 24.517 / 21.373 / 21.395 | 12.7% | 2 / 1 / 1 | 132600 / 132088 / 132088 |
+| silu | 127x255 | 8 | 27.848 / 23.472 / 23.748 | 14.7% | 2 / 1 / 1 | 146880 / 142784 / 142784 |
+| silu | 127x255 | 64 | 40.128 / 44.089 / 40.038 | 0.2% | 2 / 1 / 2 | 261120 / 228352 / 261120 |
+| silu | 127x255 | 512 | 125.937 / 128.639 / 126.524 | -0.5% | 2 / 1 / 2 | 1175040 / 912896 / 1175040 |
+| silu | 127x255 | 4096 | 607.199 / 588.407 / 606.211 | 0.2% | 2 / 1 / 2 | 8486400 / 6389248 / 8486400 |
+
+Run `python3 benchmarks/performance/epilogue.py` for the saved report.
+To collect a new run on a CUDA machine with Nsight Systems, use the
+following commands.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+out=$(mktemp -d)
+bin=target/release/examples/budget
+taskset -c 2 "$bin" --epilogue > "$out/epilogue.csv"
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/kernels" \
+    taskset -c 2 "$bin" --epilogue-trace > "$out/trace.log" 2>&1
+python3 benchmarks/performance/epilogue.py "$out"
+```
+
 ## Run a release
 
 Use a clean checkout on the same Linux host, with Python 3.10 or later,

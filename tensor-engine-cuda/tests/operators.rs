@@ -733,3 +733,47 @@ fn batch_fusion_checks_all_rows_against_budget() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn projection_epilogues_respect_shapes_and_readers() {
+    let mut device = Device::new().unwrap();
+    for (rows, k, n, inner, expected) in [
+        (1, 17, 35, 1, 1),
+        (8, 127, 65, 1, 1),
+        (9, 17, 35, 1, 1),
+        (23, 31, 67, 3, 1),
+        (64, 127, 65, 1, 2),
+    ] {
+        let x = if inner == 1 { vec![k] } else { vec![inner, k] };
+        let inputs = [
+            Input::f32(&x, rows, false),
+            Input::f32(&[k, n], rows, true),
+            Input::f32(&[n], rows, true),
+        ];
+        for body in ["s", "(mul s z)", "(mul z z)"] {
+            let graph = format!(
+                "(graph (per_row x Float32) (shared w Float32) (shared b Float32)
+                (let* ((z (add b (matmul x w))) (s (reciprocal (add 1.0 (exp (mul -1.0 z))))))
+                (output {body})))"
+            );
+            assert_eq!(compare(&mut device, &graph, rows, &inputs, true), expected);
+        }
+    }
+    let inputs = [
+        Input::f32(&[7], 3, false),
+        Input::f32(&[7, 13], 3, true),
+        Input::f32(&[13], 3, true),
+    ];
+    let graph = "(graph (per_row x Float32) (shared w Float32) (shared b Float32)
+        (let* ((y (matmul x w)) (z (add y b))) (output y (mul z z))))";
+    assert_eq!(compare(&mut device, graph, 3, &inputs, true), 2);
+    let inputs = [
+        Input::f32(&[7], 3, false),
+        Input::f32(&[7, 13], 3, true),
+        Input::f32(&[13], 3, false),
+    ];
+    let graph = "(graph (per_row x Float32) (shared w Float32) (per_row b Float32)
+        (let* ((z (add (matmul x w) b))) (output (mul z z))))";
+    assert_eq!(compare(&mut device, graph, 3, &inputs, true), 2);
+}
