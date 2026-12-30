@@ -15,7 +15,7 @@ use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
     SharedDevice, catch, check_graph_on_device, descriptor, execute_in_device_memory,
-    execute_on_device, input, output_batch, release_on_device, report, size, te_batch,
+    execute_on_device, input, measure, output_batch, release_on_device, report, size, te_batch,
     te_batch_output, te_descriptor, te_error,
 };
 
@@ -600,7 +600,7 @@ pub unsafe extern "C" fn te_model_execute(
     output_count: u64,
     error: *mut te_error,
 ) -> i32 {
-    let outcome = catch(|| {
+    let outcome = measure(|| {
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
         model.check_no_loop()?;
@@ -671,7 +671,7 @@ pub unsafe extern "C" fn te_model_execute_on_device(
     cu_stream: *mut c_void,
     error: *mut te_error,
 ) -> i32 {
-    let outcome = catch(|| {
+    let outcome = measure(|| {
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
         model.check_no_loop()?;

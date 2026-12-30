@@ -4,6 +4,7 @@ use super::{
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
@@ -478,7 +479,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 && old.key == key
                 && old.descriptor == inputs[index].descriptor
             {
-                placement.insert(id, old.buffer);
+                placement.insert_kept(id, old.buffer);
             }
         }
         for (&id, buffer) in ir.inputs().iter().zip(on_device) {
@@ -486,7 +487,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 continue;
             };
             if placement.has_room(id) {
-                placement.insert(id, buffer.clone());
+                placement.insert_kept(id, buffer.clone());
             } else {
                 let bytes = plan.byte_len[id.index()];
                 let device = &mut *self.device;
@@ -563,7 +564,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     if placement.get(owner).is_none() {
                         let data = host.operand(owner, &plan, rows)?.data;
                         uploaded += data.byte_len();
-                        placement.insert(owner, Arc::new(device.upload(data)?));
+                        let buffer = Arc::new(device.upload(data)?);
+                        match weight_key(owner) {
+                            Some(_) => placement.insert_kept(owner, buffer),
+                            None => placement.insert(owner, buffer),
+                        }
                     }
                 }
                 let buffers: Vec<_> = bindings()
@@ -573,6 +578,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             .expect("resident operand")
                     })
                     .collect();
+                let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
                 let result = if fused.is_some() {
                     let fusion = self.fusion.as_ref().unwrap();
                     if self.profile.is_some() {
@@ -585,6 +591,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 } else {
                     device.enqueue(&op, &buffers)?
                 };
+                drop(held);
                 placement.insert(id, Arc::new(result));
                 placement.account_workspace(workspace);
             } else if device_only {
@@ -630,6 +637,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 });
             }
         }
+        let mut copies = hold(Space::Device, 0);
         if let Some(resident) = resident {
             for &id in ir.outputs() {
                 let owner = plan.storage[id.index()];
@@ -638,7 +646,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {
                         host.ensure(owner, &plan, &mut pool, device, &placement)?;
-                        Arc::new(device.upload(host.operand(id, &plan, rows)?.data)?)
+                        let data = host.operand(id, &plan, rows)?.data;
+                        copies.resize(copies.bytes() + data.byte_len());
+                        Arc::new(device.upload(data)?)
                     }
                 };
                 resident.outputs.push(buffer);

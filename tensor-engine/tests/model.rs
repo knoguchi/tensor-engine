@@ -9,14 +9,17 @@ use std::ptr::{null, null_mut};
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
     TE_UNKNOWN_DIM, te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant,
-    te_gpu_set_stream, te_graph_shared_inputs, te_model, te_model_execute, te_model_has_loop,
-    te_model_input_count, te_model_input_dtype, te_model_load, te_model_output_count,
-    te_model_output_dtype, te_model_output_shapes, te_model_release, te_model_resolve,
-    te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create, te_tensor_read,
-    te_tensor_release, te_tensor_type,
+    te_gpu_set_stream, te_graph_shared_inputs, te_last_call_memory, te_memory, te_model,
+    te_model_execute, te_model_has_loop, te_model_input_count, te_model_input_dtype, te_model_load,
+    te_model_output_count, te_model_output_dtype, te_model_output_shapes, te_model_release,
+    te_model_resolve, te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create,
+    te_tensor_read, te_tensor_release, te_tensor_type,
 };
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use tensor_engine::{te_gpu_set_device, te_model_check_on_device, te_model_execute_on_device};
+use tensor_engine::{
+    te_device_constant_bytes, te_gpu_set_device, te_model_check_on_device,
+    te_model_execute_on_device,
+};
 
 // GPU selection is process-wide, including calls that switch back to CPU.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -697,6 +700,96 @@ fn tensors_go_from_step_to_step_on_any_device() {
         _ => (),
     });
     select(-1);
+}
+
+const CHAIN: &str = "(graph
+  (shared w Float32 (64 64))
+  (per_row x Float32)
+  (output (matmul (matmul (matmul x w) w) w)))";
+
+/// Multiplies `rows` vectors three times, and returns the memory of the call.
+fn run_chain(model: &Model, rows: u64) -> te_memory {
+    let x = vec![1.0f32; 64 * rows as usize];
+    let mut y = vec![0.0f32; x.len()];
+    let shape = [64];
+    let byte_len = size_of_val(&x[..]) as u64;
+    let input = te_batch {
+        descriptor: descriptor(1, &shape),
+        data: x.as_ptr().cast(),
+        byte_len,
+        rows,
+        is_constant: 0,
+        cache_key: null(),
+    };
+    let output = te_batch_output {
+        descriptor: descriptor(1, &shape),
+        data: y.as_mut_ptr().cast(),
+        byte_len,
+        rows,
+    };
+    // SAFETY: all pointers are valid.
+    let code = with_error(|e| unsafe { te_model_execute(model.0, &input, 1, &output, 1, e) });
+    assert_eq!(code, 0);
+    te_last_call_memory()
+}
+
+#[test]
+fn memory_is_that_of_the_intermediate_results() {
+    let w = vec![0.5; 64 * 64];
+    let model = load(CHAIN.as_bytes(), &[shared_input(&[64, 64], &w)]).unwrap();
+    // Two results exist at once. The third is the output.
+    for rows in [2, 1, 4] {
+        let expected = te_memory {
+            host_bytes: 2 * rows * 256,
+            device_bytes: 0,
+        };
+        assert_eq!(run_chain(&model, rows), expected);
+    }
+    // Loading computes nothing, so the last call is still the same.
+    let _other = load(CHAIN.as_bytes(), &[shared_input(&[64, 64], &w)]).unwrap();
+    assert_eq!(te_last_call_memory().host_bytes, 2048);
+}
+
+#[test]
+fn memory_of_a_loop_includes_its_states() {
+    let graph = "(graph (per_row x Float32) (loop 4 ((y x))
+        (let* ((z (concat y x 0))) (next z) (collect z))))";
+    let model = load(graph.as_bytes(), &[]).unwrap();
+    let x = tensor(&[1, 256], &[1.0; 256]);
+    let _results: [Tensor; 1] = run(&model, &[&x]).unwrap();
+    // The last step makes a state of 5 KiB from one of 4 KiB, after 9 KiB of
+    // results.
+    assert!(te_last_call_memory().host_bytes >= 18 << 10);
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
+fn device_memory_is_reported() {
+    // SAFETY: the error is null, which is allowed.
+    let select = |index| assert_eq!(unsafe { te_gpu_set_device(index, null_mut()) }, 0);
+    select(0);
+    let w = vec![0.5; 64 * 64];
+    let shared_inputs = [shared_input(&[64, 64], &w)];
+    let model = load(CHAIN.as_bytes(), &shared_inputs).unwrap();
+    assert_eq!(te_device_constant_bytes(), 0);
+    let memory = run_chain(&model, 100);
+    // At least the operand and the result of a product.
+    assert!(memory.device_bytes >= 2 * 25600, "{memory:?}");
+    assert!(memory.device_bytes < 6 * 25600, "{memory:?}");
+    assert_eq!(te_device_constant_bytes(), 16384);
+    // The matrix is there already.
+    assert_eq!(run_chain(&model, 100), memory);
+    assert_eq!(te_device_constant_bytes(), 16384);
+
+    let other = load(CHAIN.as_bytes(), &shared_inputs).unwrap();
+    run_chain(&other, 1);
+    assert_eq!(te_device_constant_bytes(), 2 * 16384);
+    drop(model);
+    assert_eq!(te_device_constant_bytes(), 16384);
+    select(-1);
+    assert_eq!(te_device_constant_bytes(), 0);
+    assert_eq!(run_chain(&other, 1).device_bytes, 0);
 }
 
 fn output_shapes(model: &Model, inputs: &[(u32, &[u64])]) -> Result<Vec<Vec<u64>>, i32> {

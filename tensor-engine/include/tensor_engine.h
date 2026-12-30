@@ -170,6 +170,33 @@ int32_t te_gpu_set_stream(int32_t index, void *cu_stream, te_error *error);
  */
 int32_t te_forget_constant(const uint8_t *identity, te_error *error);
 
+/* Bytes in host memory and in the memory of the device. */
+typedef struct {
+    uint64_t host_bytes;
+    uint64_t device_bytes;
+} te_memory;
+
+/*
+ * The most working memory that the last te_matmul, te_model_execute, te_model_run
+ * or their variant on the device used at once on this thread, also if it failed:
+ * intermediate results, copies of inputs and outputs in the other memory, and
+ * workspace of the kernels. The states of a loop are part of it.
+ *
+ * It leaves out the memory of the caller, the tensors that te_model_run returns
+ * outside of a loop once they are complete, and what stays for the next calls:
+ * te_device_constant_bytes, and the rearranged copies of te_model_load. Bytes are
+ * those that the engine asked for, without the overhead of the allocators.
+ */
+te_memory te_last_call_memory(void);
+
+/*
+ * Device memory of the shared inputs and constants that the engine keeps there
+ * for the next calls, of all models in the process. It changes when a call
+ * uploads or evicts one, with te_model_release and te_forget_constant, and when
+ * another device is selected. Does not wait for the device.
+ */
+uint64_t te_device_constant_bytes(void);
+
 /*
  * Determines the output of te_matmul from the input types, without data.
  *

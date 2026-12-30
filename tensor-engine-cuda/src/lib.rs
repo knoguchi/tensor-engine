@@ -49,6 +49,7 @@ use cudarc::driver::{
     PushKernelArg, ValidAsZeroBits,
 };
 use cudarc::nvrtc::Ptx;
+use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
     TensorDescriptor, TensorError, infer_matmul,
@@ -274,6 +275,7 @@ impl MatmulAccelerator for CachedDevice {
         let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
         if !self.keep(&key, rhs)? {
             // Too large to keep: compute with a matrix that is dropped.
+            let _held = hold(Space::Device, rhs.data.byte_len());
             let matrix = self.device.upload(rhs)?;
             self.device.matmul(lhs, &matrix, output)?;
             return Ok(true);
@@ -549,6 +551,17 @@ impl Device {
         };
         to_u32(out_elements)?;
         to_u32(stored_rows * n)?;
+
+        let output_bytes = result.byte_size(output.rows)?;
+        let rounded_bytes = match &rhs.buffer {
+            Buffer::F32(_) | Buffer::F64(_) => 0,
+            _ => stored_rows * (n + blocks * size_of::<f32>()),
+        };
+        let _on_device = hold(
+            Space::Device,
+            lhs.data.byte_len() + rounded_bytes + output_bytes,
+        );
+        let _on_host = hold(Space::Host, output_bytes);
 
         // `infer_matmul` has checked that the operand types are supported.
         match &rhs.buffer {

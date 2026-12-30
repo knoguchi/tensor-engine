@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
+use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
 };
@@ -648,6 +649,7 @@ fn top_k<T: Float, R: Element>(
     assert_shape(output, &with_dim(&input.descriptor.shape, axis, k));
     let input = Rows::<T>::new(input)?;
     let mut order: Vec<u32> = Vec::new();
+    let mut held = hold(Space::Host, 0);
     for_each_row(output, |row, out| {
         for (xs, ys) in input
             .row(row)
@@ -676,6 +678,7 @@ fn top_k<T: Float, R: Element>(
                     format!("cannot allocate {len} top-k indices: {error}"),
                 )
             })?;
+            held.resize(order.capacity() * size_of::<u32>());
             order.extend(0..len as u32);
             if k < len {
                 order.select_nth_unstable_by(k, compare);

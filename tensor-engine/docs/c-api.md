@@ -167,6 +167,19 @@ caller owns. Its stream must outlive the device selection.
 Models and products on the device run one at a time. Work on the CPU runs on the
 calling threads at the same time. A new selection waits for the running one.
 
+## Measure memory
+
+`te_last_call_memory` returns the working memory of the last call on this
+thread that computed something, as the most bytes in use at once, for the host
+and for the device. It includes intermediate results, transfers, the workspace
+of the kernels and the states of a loop. It leaves out the caller's memory and
+what stays for the next call.
+
+`te_device_constant_bytes` returns what stays on the device: the shared inputs
+of all models, and the constants with a cache key. Add both for the memory that
+the device needs. The CUDA context itself and unused memory in the pool of the
+driver come on top, so tools like `nvidia-smi` show more.
+
 ## Memory and errors
 
 - A descriptor contains the dtype, rank and a pointer to `rank` dimensions.

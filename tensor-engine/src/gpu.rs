@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
@@ -40,6 +41,12 @@ impl Gpu {
             models: HashMap::new(),
             clock: 0,
         }
+    }
+
+    /// Device bytes that stay between calls.
+    pub fn constant_bytes(&self) -> usize {
+        let models: usize = self.models.values().map(|model| model.cache.bytes()).sum();
+        self.products.cached_bytes() + models
     }
 
     pub fn release(&mut self, model: u64) {
@@ -177,6 +184,7 @@ impl Gpu {
             let count = part.min(rows - begin);
             let device: &mut Device = self.products.device_mut();
             let mut buffers = Vec::new();
+            let mut held = hold(Space::Device, 0);
             for (batch, (_, address)) in batches.iter_mut().zip(inputs) {
                 batch.rows = count;
                 let Some(address) = *address else {
@@ -185,6 +193,7 @@ impl Gpu {
                 };
                 let row = batch.descriptor.byte_size(1)?;
                 let address = address + (begin * row) as u64;
+                held.resize(held.bytes() + count * row);
                 // SAFETY: guaranteed by the caller.
                 let buffer = unsafe {
                     match device.borrow_graph_buffer(address, count * row) {

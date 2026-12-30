@@ -1,8 +1,16 @@
 //! Placement policy for immutable buffers. All IDs are storage owners, never views.
 use std::collections::BTreeMap;
+use tensor_engine_core::memory::{Held, Space, hold};
 use tensor_engine_ir::{Graph, ValueId};
 
 use super::Plan;
+
+struct Resident<B> {
+    id: ValueId,
+    buffer: B,
+    /// None for buffers that exist without this call.
+    _held: Option<Held>,
+}
 
 /// Per-call logical device accounting. Excludes allocator pools, driver
 /// overhead and buffers outside the runtime budget.
@@ -24,7 +32,9 @@ pub(super) struct Placement<'a, B> {
     used: usize,
     pub stats: DeviceResources,
     evicted: Vec<bool>,
-    resident: BTreeMap<usize, (ValueId, B)>,
+    resident: BTreeMap<usize, Resident<B>>,
+    /// Whether the buffers take memory, and are not only planned.
+    is_real: bool,
     // Reader positions in reverse order. Outputs live through final export.
     readers: Vec<Vec<usize>>,
 }
@@ -49,6 +59,7 @@ impl<'a, B> Placement<'a, B> {
             stats: DeviceResources::default(),
             evicted: Vec::new(),
             resident: BTreeMap::new(),
+            is_real: true,
             readers,
         }
     }
@@ -64,8 +75,16 @@ impl<'a, B> Placement<'a, B> {
             resident: self
                 .resident
                 .iter()
-                .map(|(&i, &(id, _))| (i, (id, ())))
+                .map(|(&i, resident)| {
+                    let planned = Resident {
+                        id: resident.id,
+                        buffer: (),
+                        _held: None,
+                    };
+                    (i, planned)
+                })
                 .collect(),
+            is_real: false,
             readers: self.readers.clone(),
         }
     }
@@ -87,7 +106,9 @@ impl<'a, B> Placement<'a, B> {
     }
 
     pub fn get(&self, id: ValueId) -> Option<&B> {
-        self.resident.get(&id.index()).map(|(_, buffer)| buffer)
+        self.resident
+            .get(&id.index())
+            .map(|resident| &resident.buffer)
     }
 
     /// Whether `id` fits in addition to what is resident.
@@ -95,8 +116,25 @@ impl<'a, B> Placement<'a, B> {
         self.sizes[id.index()] <= self.budget.saturating_sub(self.used)
     }
 
+    /// Adds a buffer that is working memory of this call.
     pub fn insert(&mut self, id: ValueId, buffer: B) {
-        let previous = self.resident.insert(id.index(), (id, buffer));
+        let bytes = self.sizes[id.index()];
+        let held = self.is_real.then(|| hold(Space::Device, bytes));
+        self.add(id, buffer, held);
+    }
+
+    /// Adds a buffer that stays on the device between calls.
+    pub fn insert_kept(&mut self, id: ValueId, buffer: B) {
+        self.add(id, buffer, None);
+    }
+
+    fn add(&mut self, id: ValueId, buffer: B, held: Option<Held>) {
+        let resident = Resident {
+            id,
+            buffer,
+            _held: held,
+        };
+        let previous = self.resident.insert(id.index(), resident);
         debug_assert!(previous.is_none());
         self.used += self.sizes[id.index()];
         self.account_workspace(0);
@@ -121,9 +159,9 @@ impl<'a, B> Placement<'a, B> {
     }
 
     pub fn remove(&mut self, id: ValueId) -> Option<B> {
-        let (_, buffer) = self.resident.remove(&id.index())?;
+        let resident = self.resident.remove(&id.index())?;
         self.used -= self.sizes[id.index()];
-        Some(buffer)
+        Some(resident.buffer)
     }
 
     pub fn consumed(&mut self, owner: ValueId, step: ValueId) {
@@ -160,7 +198,7 @@ impl<'a, B> Placement<'a, B> {
         let mut candidates: Vec<_> = self
             .resident
             .values()
-            .map(|&(id, _)| id)
+            .map(|resident| resident.id)
             .filter(|id| !reads.contains(id))
             .collect();
         candidates.sort_by_key(|&id| {

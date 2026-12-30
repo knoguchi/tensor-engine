@@ -937,6 +937,7 @@ fn cost_model_charges_a_shared_upload_only_once_for_two_branches() {
 
 #[test]
 fn pressure_prices_spills_and_reloads_before_submission() {
+    use tensor_engine_core::memory;
     use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
     let mut g = GraphBuilder::new();
     let x = input(&mut g, Cardinality::PerRow);
@@ -968,11 +969,14 @@ fn pressure_prices_spills_and_reloads_before_submission() {
             data: MutableBufferView::from_slice(&mut data),
         }];
         let before = session.device().queued;
+        memory::reset_peaks();
         session
             .execute(&resolved, &inputs, &[], &mut outputs, budget)
             .unwrap();
         assert_eq!(data, [16.]);
         let stats = session.resources();
+        // The plan simulates placements, which use no memory.
+        assert_eq!(memory::peak(memory::Space::Device), stats.peak_bytes);
         assert_eq!(stats.peak_bytes, budget);
         assert_eq!(stats.spill_bytes, spill);
         assert_eq!(stats.reload_bytes, reload);
