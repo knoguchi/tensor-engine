@@ -493,6 +493,20 @@ impl tensor_engine_runtime::Device for Device {
             .or_else(|| Call::select(op).map(|call| call.workspace()))
     }
 
+    fn pipeline_matmul(
+        &mut self,
+        plan: &tensor_engine_runtime::MatmulTiles,
+        x: &[f32],
+        w: &[f32],
+        out: &mut [u8],
+    ) -> Result<Option<usize>, TensorError> {
+        if self.recording.is_some() {
+            return Ok(None);
+        }
+        self.finish_graph_step()?;
+        self.run_tiles(plan, x, w, out)
+    }
+
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
         // Transfers preserve the bit pattern. The selected kernel reads
         // UInt32 indices with __float_as_uint.

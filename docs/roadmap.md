@@ -20,9 +20,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    weights larger than physical VRAM as well as smaller logical budgets.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy
-   engines. Add completion events and two staging buffers only when both
-   fit. First compare synchronous and pipelined tiles at identical splits,
-   then let CPU and GPU process disjoint output tiles of the same MatMul.
+   engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
+   overlaps DMA with compute inside the existing budget. Next, model
+   pipeline startup and extra launches, then let CPU and GPU process
+   disjoint output tiles of the same MatMul.
 3. **Share resources.** Once completion and ownership are explicit, share
    immutable weights across models, enforce admission and cancellation
    across requests and extend the allocator to multiple devices. Measure
@@ -47,7 +48,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Cost-based device placement | S | Implemented | #82, #85 [Opt-in placement for calibrated shapes](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement) |
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
-| Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Schedule prefetch for arbitrary dependencies |
+| Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Schedule prefetch for arbitrary dependencies |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
 | Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verify beyond physical VRAM |
 | CPU and GPU sharing one MatMul | A | Partial | #20 measures fixed row splits. Choose splits at runtime |
@@ -125,8 +126,8 @@ Graphs with `Float64` run on the CPU today even with a GPU, see
    events. Compare against the same placements in graph order.
 3. **Oversized tensors.** #122 covers dense Float32 products with shared
    weights. At 2048 rows with a 2048×1024 matrix and 4 MiB budget,
-   calibrated traversal cut uploads from 88 to 54 MiB. Measure how much
-   of the remaining transfer time can overlap computation.
+   calibrated traversal cut uploads from 88 to 54 MiB. Pipelining overlapped
+   61.11% of DMA time with computation for the same case.
 4. **Multiple devices.** Define allocation ownership and scheduling across
    a device pool. For distributed attention compare partitioned and complete
    KV caches at the same precision. Test uneven and fully masked partitions,

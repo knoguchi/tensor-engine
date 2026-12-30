@@ -35,6 +35,7 @@ mod on_device;
 pub use on_device::DeviceProduct;
 mod product;
 mod q81;
+mod tile_pipeline;
 pub use q81::Q81Gemm;
 mod strided;
 pub use expression::{Cones, EpilogueMode, Expressions};
@@ -78,6 +79,7 @@ pub struct Device {
     kernel_f32: CudaFunction,
     graph_scratch: graph::Scratch,
     graph_upload: graph::Upload,
+    tile_pipeline: Option<tile_pipeline::Pipeline>,
     graph_readback: graph::Readback,
     graph_outputs: Vec<(tensor_engine_ir::ValueId, GraphBuffer)>,
     graph_kernel: Option<&'static str>,
@@ -461,6 +463,7 @@ impl Device {
             stream,
             graph_scratch: Default::default(),
             graph_upload: Default::default(),
+            tile_pipeline: None,
             graph_readback: Default::default(),
             graph_outputs: Vec::new(),
             graph_kernel: None,
