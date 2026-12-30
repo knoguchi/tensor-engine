@@ -38,6 +38,7 @@ struct Mock {
     queued: usize,
     drains: usize,
     workspace: usize,
+    matmul: bool,
     fail: Option<&'static str>,
 }
 
@@ -63,6 +64,9 @@ impl Device for Mock {
     type Buffer = Allocation;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        if self.matmul && matches!(op.node, Node::MatMul { .. }) {
+            return Some(self.workspace);
+        }
         if matches!(op.node, Node::Binary { op: Add, .. })
             && op.output.dtype == DType::Float32
             && op
@@ -115,6 +119,21 @@ impl Device for Mock {
         self.events.push(Ran(op.id));
         self.check("compute")?;
         let width = op.output.byte_size(1)? / 4;
+        if matches!(op.node, Node::MatMul { .. }) {
+            let k = op.operands[0].descriptor.shape[0];
+            let mut values = Vec::new();
+            for row in inputs[0].values.chunks_exact(k) {
+                for col in 0..width {
+                    values.push(
+                        row.iter()
+                            .enumerate()
+                            .map(|(i, x)| x * inputs[1].values[i * width + col])
+                            .sum(),
+                    );
+                }
+            }
+            return Ok(self.allocate(values, self.workspace));
+        }
         let get = |i: usize, index: usize| {
             let view = &op.operands[i];
             let at = if view.is_constant {
@@ -1593,7 +1612,8 @@ fn overlap_submits_independent_work_before_blocking_on_a_device_result() {
         (true, false, 64, true),
         (false, false, 64, false),
         (true, true, 64, false),
-        (true, false, 16, false),
+        (true, false, 16, true),
+        (true, false, 8, false),
     ] {
         let mut mock = Mock::default();
         let mut session = DeviceSession::new(&mut mock);
@@ -1715,4 +1735,122 @@ fn overlap_preserves_calibrated_cpu_and_device_placements() {
         session.device().events,
         [Upload(vec![3., 4.]), Ran(large), Download(vec![6., 8.])]
     );
+}
+
+#[test]
+fn overlap_consumes_a_branch_before_spilling_an_export() {
+    use tensor_engine_runtime::DeviceSession;
+    let mut builder = GraphBuilder::new();
+    let x = input(&mut builder, Cardinality::PerRow);
+    let y = input(&mut builder, Cardinality::PerRow);
+    let cpu = builder.unary(Sqrt, x).unwrap();
+    let a = builder.binary(Add, x, x).unwrap();
+    let b = builder.binary(Add, y, y).unwrap();
+    let c = builder.binary(Add, a, a).unwrap();
+    let d = builder.binary(Add, b, b).unwrap();
+    let graph = builder.finish([cpu, c, d]).unwrap();
+    let args = [batch(&[4.], 1, false), batch(&[3.], 1, false)];
+    let desc = args[0].descriptor.clone();
+    let resolved = graph.resolve(&[desc.clone(), desc.clone()]).unwrap();
+    // In compact order x is still needed by the CPU. Its clean GPU copy
+    // can be discarded without a download before spilling the export c.
+    for (enabled, evictions, spill, reload) in [(false, 3, 12, 8), (true, 2, 4, 0)] {
+        let mut mock = Mock {
+            workspace: 4,
+            ..Mock::default()
+        };
+        let mut session = DeviceSession::new(&mut mock);
+        session.set_branch_overlap(enabled);
+        let mut result = [[0f32]; 3];
+        let mut outputs = result.each_mut().map(|data| TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(data),
+        });
+        session
+            .execute(&resolved, &args, &[], &mut outputs, 12)
+            .unwrap();
+        assert_eq!(result, [[2.], [16.], [12.]]);
+        let stats = session.resources();
+        assert_eq!(stats.peak_bytes, 12);
+        assert_eq!(session.device().peak, 12);
+        assert_eq!(stats.evictions, evictions);
+        assert_eq!(stats.spill_bytes, spill);
+        assert_eq!(stats.reload_bytes, reload);
+        assert_eq!(session.device().live.get(), 0);
+    }
+}
+
+#[test]
+fn tiled_matmul_handles_tails_workspace_and_host_intermediates() {
+    use tensor_engine_runtime::DeviceSession;
+    let (m, k, n) = (7, 5, 11);
+    let x: Vec<_> = (1..=m * k).map(|v| v as f32).collect();
+    let w: Vec<_> = (1..=k * n).map(|v| v as f32).collect();
+    let mut weight = batch(&w, m, true);
+    weight.descriptor.shape = vec![k, n];
+    let args = [batch(&x, m, false), weight];
+    for expression in ["(matmul x w)", "(sqrt (matmul x w))"] {
+        let graph: Graph =
+            format!("(graph (per_row x Float32) (shared w Float32) (output {expression}))")
+                .parse()
+                .unwrap();
+        let resolved = graph
+            .resolve(&args.each_ref().map(|v| v.descriptor.clone()))
+            .unwrap();
+        let mut reference = vec![0f32; m * n];
+        let desc = resolved.output_descriptors()[0].clone();
+        execute(
+            &resolved,
+            &args,
+            &mut [TensorBatchOutput {
+                descriptor: desc.clone(),
+                rows: m,
+                data: MutableBufferView::from_slice(&mut reference),
+            }],
+        )
+        .unwrap();
+        // A single dot product needs 44 bytes and 3 bytes of workspace.
+        for budget in [46, 47, 100, 161, 248, 450, 670] {
+            let mut mock = Mock {
+                matmul: true,
+                workspace: 3,
+                ..Mock::default()
+            };
+            let mut session = DeviceSession::new(&mut mock);
+            session.set_profiling(true);
+            session.set_matmul_tiling(true);
+            let mut result = vec![f32::NAN; m * n];
+            session
+                .execute(
+                    &resolved,
+                    &args,
+                    &[],
+                    &mut [TensorBatchOutput {
+                        descriptor: desc.clone(),
+                        rows: m,
+                        data: MutableBufferView::from_slice(&mut result),
+                    }],
+                    budget,
+                )
+                .unwrap();
+            assert_eq!(result, reference);
+            let s = session.resources();
+            assert_eq!(session.device().peak, s.peak_bytes);
+            assert!(s.peak_bytes <= budget);
+            let op = &session.profile()[0];
+            assert_eq!(op.on_device, budget >= 47);
+            assert_eq!(op.downloaded, if budget >= 47 { 4 * m * n } else { 0 });
+            assert_eq!(
+                op.uploaded,
+                session
+                    .device()
+                    .events
+                    .iter()
+                    .map(|e| if let Upload(v) = e { v.len() * 4 } else { 0 })
+                    .sum::<usize>()
+            );
+            assert_eq!(session.device().live.get(), 0);
+        }
+    }
 }

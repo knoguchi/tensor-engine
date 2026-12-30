@@ -152,10 +152,36 @@ scalars needs twelve. With an eight-byte budget the CPU handles the second
 operation and a later operation may run on the device again.
 
 A zero budget selects the CPU for the entire call. The CPU also handles
-operations that the device declines and operations too large for the budget. A transfer or kernel
+operations that the device declines and, by default, operations too large
+for the budget. A transfer or kernel
 failure ends the call. The runtime never retries a failed kernel on the CPU.
 The caller receives host outputs, and all per-call device buffers are
 released on return.
+
+### Tiled matrix products
+
+Enable `session.set_matmul_tiling(true)` to try smaller device calls before
+falling back to CPU. The ordinary whole-operation path still runs first.
+This option supports a Float32 vector of length K per row and a shared
+Float32 matrix of shape K×N. It applies to host-output graphs, including
+intermediates. Explicit host placement, a cost-model CPU decision, resident
+execution and a reordered branch schedule take precedence.
+
+A tile of R rows and C columns needs 4(RK + KC + RC) device bytes plus
+backend workspace. The planner uses the remaining budget after live buffers
+and checks every distinct edge shape before uploading anything. It samples
+successively smaller row counts and column widths, preferring fewer device
+calls, then fewer uploaded bytes, then fewer column panels. No tile splits
+the reduction dimension. Unsupported plans keep CPU execution.
+
+Execution uploads one weight panel at a time and reuses it across row
+tiles. When all input rows fit together, they stay resident across panels.
+Otherwise the input is uploaded again for each panel. Column splits require
+host packing and a staging buffer for the result. The assembled result is
+on the host, so a later device consumer needs a new upload. Device operation
+profiles include these tile uploads and downloads. Tiling is synchronous,
+does not cache panels across calls and can be expensive for very small
+budgets. It is disabled by default.
 
 ### Cost-based placement
 
@@ -479,12 +505,24 @@ with no device producers, then CPU calls that may require a download.
 Last-use positions follow that order. Independent errors can consequently
 surface in a different order.
 
-The first implementation conservatively requires the sum of planned
-byte lengths plus the largest workspace to fit the device budget.
-It keeps graph order for tighter budgets, resident calls and per-operation
-profiling. It does not split an operation or change the cost of a placement
-to account for overlap. Scheduling work is included on every enabled call,
-so compare both modes on representative inputs.
+When all planned buffers plus the largest workspace fit, this order
+requires no eviction. Under tighter budgets the scheduler also tries
+consuming newly ready results first. This can shrink a large intermediate
+before the next branch needs its storage. Each operation must still fit
+with its distinct inputs, output and workspace or it runs on the CPU.
+
+The scheduler simulates graph order and each distinct candidate from the
+same cached weights. It uses the execution policy for selecting victims
+and accounts for host copies, spills, reloads and final exports. It rejects
+orders that increase either direction of traffic, spill or reload bytes,
+eviction count, or lose a weight retained by graph order. Among remaining
+orders it minimizes total bytes transferred, then evictions, then logical
+peak bytes. A tie favors device-first execution. Peak bytes can increase
+within the budget when this avoids transfers.
+
+Resident calls and per-operation profiling keep graph order. The scheduler
+does not split an operation or predict concurrent elapsed time. Planning
+runs on each enabled call, so compare both modes on representative inputs.
 
 ## Register fused device kernels
 

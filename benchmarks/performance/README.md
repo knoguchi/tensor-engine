@@ -4161,3 +4161,147 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite -o "$out/bran
     taskset -c 2 "$bin" --trace > "$out/trace.log" 2>&1
 python3 -B benchmarks/performance/branch_overlap.py "$out"
 ```
+
+## Branch scheduling under memory pressure
+
+On black (RTX 4070 Ti SUPER, driver 595.112.07), compare #120
+(`060d616`) and #121 with branch overlap enabled in both. One independent
+CPU product uses a 64×N matrix. Two GPU products share a keyed K×N weight.
+Each GPU result reduces to one sum per row, then the two sums are added.
+Graph order creates both matrices before reducing either. Under pressure
+#121 can reduce the first before starting the second.
+
+For R rows of Float32 data, let B = 4(KN + RK + RN) bytes, the working set
+of one GPU product. Across eight shapes, median time savings were
+
+- **20.32% at B**. Spilling and reloading R values replaced RN values.
+  At K=N=256 the shared weight also stayed cached across calls.
+- **27.54% at B + 4R**. Evictions fell from one to zero in every case.
+  At K=2048 the peak increased by 4R bytes to avoid the spill.
+- **4.38% at B + 4RN**. Neither version evicted data. The smaller live
+  set saved 4R(N−1) bytes. The smallest case took 0.99% longer.
+- **0.04% at 128 MiB**. Both used the full-capacity scheduling path.
+  Changes ranged from 1.54% slower to 0.89% faster.
+
+Each cell shows #120 / #121 or a single unchanged value. Saved is the
+decrease in elapsed time. Times include scheduling, execution, transfers
+and completion. Each is the median of six process medians, with four
+warmups and 21 timed calls per case per process. Launch order alternated
+by round. Both outputs matched the CPU reference exactly for these inputs.
+A backend wrapper counted actual host/device payloads without turning on
+synchronous profiling. Evictions include clean discards. Peak is runtime
+device accounting including workspace and cached weights, excluding driver
+and allocator pools. These timings combine changes to overlap and traffic.
+
+| K×N | Rows | Budget B | Time µs | Saved | H2D B | D2H B | Evictions | Peak B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256×256 | 16 | 294912 | 77.894 / 53.759 | 30.98% | 311296 / 32832 | 16448 / 128 | 2 / 1 | 294912 |
+| 256×256 | 16 | 294976 | 55.849 / 41.708 | 25.32% | 49152 / 32768 | 16448 / 64 | 1 / 0 | 294976 |
+| 256×256 | 16 | 311296 | 41.303 / 41.712 | -0.99% | 32768 | 64 | 0 | 311296 / 294976 |
+| 256×256 | 16 | 134217728 | 37.285 / 37.859 | -1.54% | 32768 | 64 | 0 | 311296 |
+| 256×256 | 64 | 393216 | 112.942 / 82.203 | 27.22% | 458752 / 131328 | 65792 / 512 | 2 / 1 | 393216 |
+| 256×256 | 64 | 393472 | 92.761 / 62.865 | 32.23% | 196608 / 131072 | 65792 / 256 | 1 / 0 | 393472 |
+| 256×256 | 64 | 458752 | 65.139 / 62.605 | 3.89% | 131072 | 256 | 0 | 458752 / 393472 |
+| 256×256 | 64 | 134217728 | 59.322 / 59.252 | 0.12% | 131072 | 256 | 0 | 458752 |
+| 256×256 | 256 | 786432 | 208.953 / 147.441 | 29.44% | 1048576 / 525312 | 263168 / 2048 | 2 / 1 | 786432 |
+| 256×256 | 256 | 787456 | 185.464 / 126.063 | 32.03% | 786432 / 524288 | 263168 / 1024 | 1 / 0 | 787456 |
+| 256×256 | 256 | 1048576 | 128.237 / 126.070 | 1.69% | 524288 | 1024 | 0 | 1048576 / 787456 |
+| 256×256 | 256 | 134217728 | 122.203 / 123.228 | -0.84% | 524288 | 1024 | 0 | 1048576 |
+| 256×256 | 512 | 1310720 | 347.795 / 240.639 | 30.81% | 1835008 / 1050624 | 526336 / 4096 | 2 / 1 | 1310720 |
+| 256×256 | 512 | 1312768 | 323.026 / 216.865 | 32.86% | 1572864 / 1048576 | 526336 / 2048 | 1 / 0 | 1312768 |
+| 256×256 | 512 | 1835008 | 219.646 / 217.433 | 1.01% | 1048576 | 2048 | 0 | 1835008 / 1312768 |
+| 256×256 | 512 | 134217728 | 213.406 / 213.623 | -0.10% | 1048576 | 2048 | 0 | 1835008 |
+| 2048×512 | 16 | 4358144 | 109.502 / 104.863 | 4.24% | 294912 / 262208 | 32832 / 128 | 1 | 4358144 |
+| 2048×512 | 16 | 4358208 | 109.059 / 83.507 | 23.43% | 294912 / 262144 | 32832 / 64 | 1 / 0 | 4358144 / 4358208 |
+| 2048×512 | 16 | 4390912 | 93.892 / 83.202 | 11.39% | 262144 | 64 | 0 | 4390912 / 4358208 |
+| 2048×512 | 16 | 134217728 | 81.841 / 81.112 | 0.89% | 262144 | 64 | 0 | 4390912 |
+| 2048×512 | 64 | 4849664 | 219.730 / 202.137 | 8.01% | 1179648 / 1048832 | 131328 / 512 | 1 | 4849664 |
+| 2048×512 | 64 | 4849920 | 218.630 / 153.549 | 29.77% | 1179648 / 1048576 | 131328 / 256 | 1 / 0 | 4849664 / 4849920 |
+| 2048×512 | 64 | 4980736 | 178.034 / 152.830 | 14.16% | 1048576 | 256 | 0 | 4980736 / 4849920 |
+| 2048×512 | 64 | 134217728 | 150.571 / 150.632 | -0.04% | 1048576 | 256 | 0 | 4980736 |
+| 2048×512 | 256 | 6815744 | 582.087 / 503.963 | 13.42% | 4718592 / 4195328 | 525312 / 2048 | 1 | 6815744 |
+| 2048×512 | 256 | 6816768 | 581.271 / 439.798 | 24.34% | 4718592 / 4194304 | 525312 / 1024 | 1 / 0 | 6815744 / 6816768 |
+| 2048×512 | 256 | 7340032 | 466.492 / 437.486 | 6.22% | 4194304 | 1024 | 0 | 7340032 / 6816768 |
+| 2048×512 | 256 | 134217728 | 436.680 / 435.050 | 0.37% | 4194304 | 1024 | 0 | 7340032 |
+| 2048×512 | 512 | 9437184 | 1048.766 / 909.346 | 13.29% | 9437184 / 8390656 | 1050624 / 4096 | 1 | 9437184 |
+| 2048×512 | 512 | 9439232 | 1048.023 / 814.763 | 22.26% | 9437184 / 8388608 | 1050624 / 2048 | 1 / 0 | 9437184 / 9439232 |
+| 2048×512 | 512 | 10485760 | 858.293 / 816.452 | 4.87% | 8388608 | 2048 | 0 | 10485760 / 9439232 |
+| 2048×512 | 512 | 134217728 | 810.951 / 806.952 | 0.49% | 8388608 | 2048 | 0 | 10485760 |
+
+Run `python3 benchmarks/performance/branch_pressure.py` to verify the
+measurements in `history/branch-pressure/` including spill, reload
+and matching weight bytes. To repeat, set `base` to a separate checkout
+of `060d616` and run from the new checkout on black.
+
+```bash
+out=$(mktemp -d)
+cp tensor-engine-cuda/examples/branch_pressure.rs "$base/tensor-engine-cuda/examples/"
+for dir in "$base" .; do
+    (cd "$dir" && cargo build --release --locked -p tensor-engine-cuda --example branch_pressure)
+done
+cp "$base/target/release/examples/branch_pressure" "$out/baseline"
+cp target/release/examples/branch_pressure "$out/current"
+for i in 1 2 3 4 5 6; do
+    pair="baseline current"
+    if [ $((i%2)) = 0 ]; then pair="current baseline"; fi
+    for bin in $pair; do "$out/$bin" > "$out/$bin$i.csv"; done
+done
+python3 benchmarks/performance/branch_pressure.py "$out"
+```
+
+## Tiled products under a device budget
+
+On black (RTX 4070 Ti SUPER), #122 compares the same session with
+`set_matmul_tiling` disabled and enabled. For each Float32 product, the
+first budget holds half the weight, the second holds the weight and half
+the input and output rows, and the third fits the whole operation. The
+first two budgets previously forced CPU execution. Both modes use a single
+GPU product in the third case. These are logical budgets on a larger GPU.
+
+All 12 constrained cases improved. When the weight itself exceeded the
+budget, speedups ranged from 1.63× to 4.55×. When a whole weight fit,
+splitting rows gave 2.58× to 18.28×. The largest tight case uploaded
+88 MiB including five passes over the 16 MiB input. At 20 MiB the same
+product uploaded 24 MiB. Controls stayed within 0.4% of parity.
+
+Times include planning, packing, transfers, kernels and host assembly.
+Each time is the median of three process medians with nine alternating
+pairs per process after two warmups. All 972 timed results matched CPU
+exactly on these inputs. Peak and transfer columns describe the enabled
+mode. The disabled mode used zero device bytes under pressure and the
+same bytes in the full-budget control. Peak counts runtime-managed GPU
+memory. Transfer totals use a separate profiled warmup with the final
+export added for whole-device products. No weights were cached across calls.
+
+| K×N | Rows | Budget MiB | Off / on ms | Speedup | Peak MiB | H2D MiB | D2H MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 1.001 / 0.614 | 1.630× | 1.9973 | 4.2500 | 0.2500 |
+| 1024×1024 | 64 | 4.25 | 0.987 / 0.382 | 2.584× | 4.2500 | 4.2500 | 0.2500 |
+| 1024×1024 | 64 | 4.5 | 0.358 / 0.357 | 1.003× | 4.5000 | 4.2500 | 0.2500 |
+| 1024×1024 | 512 | 2 | 6.468 / 2.184 | 2.962× | 1.9961 | 16.0000 | 2.0000 |
+| 1024×1024 | 512 | 6 | 6.467 / 0.712 | 9.083× | 6.0000 | 6.0000 | 2.0000 |
+| 1024×1024 | 512 | 8 | 0.696 / 0.696 | 1.000× | 8.0000 | 6.0000 | 2.0000 |
+| 1024×1024 | 2048 | 2 | 25.612 / 7.959 | 3.218× | 1.9961 | 52.0000 | 8.0000 |
+| 1024×1024 | 2048 | 12 | 25.561 / 1.862 | 13.727× | 12.0000 | 12.0000 | 8.0000 |
+| 1024×1024 | 2048 | 20 | 1.671 / 1.669 | 1.001× | 20.0000 | 12.0000 | 8.0000 |
+| 2048×1024 | 64 | 4 | 1.981 / 1.117 | 1.773× | 3.9966 | 8.5000 | 0.2500 |
+| 2048×1024 | 64 | 8.375 | 1.968 / 0.670 | 2.938× | 8.3750 | 8.5000 | 0.2500 |
+| 2048×1024 | 64 | 8.75 | 0.634 / 0.635 | 0.997× | 8.7500 | 8.5000 | 0.2500 |
+| 2048×1024 | 512 | 4 | 13.076 / 3.212 | 4.070× | 3.9951 | 28.0000 | 2.0000 |
+| 2048×1024 | 512 | 11 | 13.111 / 1.150 | 11.401× | 11.0000 | 12.0000 | 2.0000 |
+| 2048×1024 | 512 | 14 | 1.126 / 1.128 | 0.998× | 14.0000 | 12.0000 | 2.0000 |
+| 2048×1024 | 2048 | 4 | 51.882 / 11.410 | 4.547× | 3.9951 | 88.0000 | 8.0000 |
+| 2048×1024 | 2048 | 20 | 51.837 / 2.836 | 18.277× | 20.0000 | 24.0000 | 8.0000 |
+| 2048×1024 | 2048 | 32 | 2.705 / 2.707 | 0.999× | 32.0000 | 24.0000 | 8.0000 |
+
+Replay the archive in `history/tiled-matmul/` with
+`python3 benchmarks/performance/tiled_matmul.py`. To collect new runs on Linux with CUDA:
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example tiled_matmul
+out=$(mktemp -d)
+for i in 1 2 3; do
+    target/release/examples/tiled_matmul > "$out/tiles$i.csv"
+done
+python3 benchmarks/performance/tiled_matmul.py "$out"
+```
