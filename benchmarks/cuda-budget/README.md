@@ -149,3 +149,54 @@ the first product of the next call, saving 4 MiB. At 20 MiB both matrices
 survive. At 64 rows and a 4,864 KiB budget one matrix remains at the end
 but must be evicted before the first product of the next call. Check actual
 upload bytes as well as retained bytes when sizing a session.
+
+## Competing models
+
+Four models take turns on one GPU. Each has a distinct 4 MiB Float32
+weight matrix of shape 1024 × 1024. One request multiplies a batch by one
+matrix and returns the result to the host. The [driver](../../tensor-engine-cuda/examples/budget/models.rs)
+runs three sequences of 12 model IDs, starting each with an empty cache.
+
+| Sequence | Model IDs | Access pattern |
+| --- | --- | --- |
+| cycle | 012301230123 | Round robin |
+| hot | 001200230031 | Repeated demand for model 0 |
+| shift | 001212332121 | Demand moves away from model 0 |
+
+The [recording](models.csv.gz) on black at commit `21d90c4` used an
+RTX 4070 Ti SUPER, driver 595.112.07 and Core i7-14700KF. With space for
+two weights plus input and output, only hot and shift changed the number
+of transfers. Median elapsed time covers all 12 requests in milliseconds.
+
+| Rows | Peak MiB | Cycle LRU / second chance | Hot LRU / second chance | Shift LRU / second chance |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8.008 | 3.580 / 3.579 | 2.184 / 1.918 | 1.635 / 1.909 |
+| 64 | 8.5 | 4.471 / 4.434 | 3.015 / 2.739 | 2.452 / 2.722 |
+| 256 | 10 | 6.794 / 6.801 | 5.331 / 5.043 | 4.801 / 5.073 |
+
+At 64 rows, second chance protected a previously reused model for one
+eviction pass. On hot this raised hits from 5 to 6, cut uploads from 31
+to 27 MiB and saved 9.2%. On shift the stale protection cost one hit
+(7 to 6), increased uploads from 23 to 27 MiB and added 11.0%. Both
+downloaded 3 MiB. Cycle had zero hits until all four weights fit.
+With one, three or four slots the policies had identical transfer counts
+on every sequence. Keep LRU as the default for changing workloads.
+
+Each nonzero budget adds two batch buffers to the specified weight slots.
+Zero runs on CPU only. Peak bytes include idle weights and the active
+session's logical peak. Cached bytes are measured after the sequence.
+Elapsed time includes planning, eviction, allocation, execution, transfers
+and synchronization. Blocked time sums the host time in upload, download
+and finish, which can include queued computation. It overlaps elapsed time.
+Resolution and comparison against CPU results are outside the timer.
+The driver checks every result within 1e-5 times the larger of one and
+the absolute reference. One warm-up sweep precedes 11 measured sweeps
+with rotating capacity order and alternating policy order. The 891 samples
+cover serialized requests with equal weight sizes.
+
+```bash
+cargo build --locked --release -p tensor-engine-cuda --example budget
+taskset -c 2 target/release/examples/budget --models > target/models.csv
+python3 benchmarks/cuda-budget/models.py target/models.csv
+python3 benchmarks/cuda-budget/models.py benchmarks/cuda-budget/models.csv.gz
+```
