@@ -1,5 +1,5 @@
 //! Placement policy for immutable buffers. All IDs are storage owners, never views.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use tensor_engine_core::memory::{Held, Space, hold};
 use tensor_engine_ir::{Graph, ValueId};
 
@@ -167,11 +167,72 @@ impl<'a, B> Placement<'a, B> {
         Some(resident.buffer)
     }
 
-    pub fn consumed(&mut self, owner: ValueId, step: ValueId) {
-        let uses = &mut self.readers[owner.index()];
-        while uses.last() == Some(&step.index()) {
-            uses.pop();
+    /// Schedule ready device work, then independent CPU work, then CPU work
+    /// that must wait for a device result. The existing reader lists are the
+    /// outgoing edges of the materialized DAG (including fused inputs).
+    pub fn branch_order(&mut self, plan: &Plan<'_>, device: &[bool]) -> Option<Vec<ValueId>> {
+        let ir = plan.graph.graph();
+        let ids: Vec<_> = ir.nodes().map(|(id, _)| id).collect();
+        let mut pending = vec![0usize; ids.len()];
+        let mut queue = vec![0usize; ids.len()];
+        let mut ready: [VecDeque<usize>; 3] = Default::default();
+        let mut count = 0;
+        for (i, &id) in ids.iter().enumerate() {
+            if !ir.is_required(id) || plan.skip[i] {
+                continue;
+            }
+            count += 1;
+            let mut waits = false;
+            for owner in plan.reads(id, ir.node(id)) {
+                if !plan.skip[owner.index()] {
+                    pending[i] += 1;
+                    waits |= device[owner.index()];
+                }
+            }
+            queue[i] = if device[i] {
+                0
+            } else if waits {
+                2
+            } else {
+                1
+            };
+            if pending[i] == 0 {
+                ready[queue[i]].push_back(i);
+            }
         }
+        let mut order = Vec::with_capacity(count);
+        while let Some(i) = ready.iter_mut().find_map(VecDeque::pop_front) {
+            order.push(ids[i]);
+            for &reader in self.readers[i].iter().rev() {
+                pending[reader] -= 1;
+                if pending[reader] == 0 {
+                    ready[queue[reader]].push_back(reader);
+                }
+            }
+        }
+        if order.len() != count || order.windows(2).all(|w| w[0].index() < w[1].index()) {
+            return None;
+        }
+        // Reuse the indegree array for the inverse permutation. Reader
+        // positions drive both release and victim selection.
+        for (position, id) in order.iter().enumerate() {
+            pending[id.index()] = position;
+        }
+        for uses in &mut self.readers {
+            for index in uses.iter_mut() {
+                *index = pending[*index];
+            }
+            uses.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        Some(order)
+    }
+
+    /// True when this is the last operator reading this storage owner.
+    pub fn consumed(&mut self, owner: ValueId, position: usize) -> bool {
+        let uses = &mut self.readers[owner.index()];
+        debug_assert_eq!(uses.last(), Some(&position));
+        uses.pop();
+        uses.is_empty()
     }
 
     /// None means that even an empty device could not run this operation.

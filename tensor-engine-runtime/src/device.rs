@@ -353,6 +353,7 @@ pub struct DeviceSession<'d, D: Device> {
     choice: Option<FusionChoice>,
     resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
+    branch_overlap: bool,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -374,6 +375,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             choice: None,
             resources: Default::default(),
             host_inputs: Default::default(),
+            branch_overlap: false,
         }
     }
 
@@ -408,6 +410,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         for index in &self.host_inputs {
             self.cache.discard(*index);
         }
+    }
+
+    /// Allow independent device and CPU branches to overlap on host-output
+    /// calls. Off by default. The scheduler keeps placement decisions and
+    /// only changes order when the entire plan fits without eviction.
+    /// Profiling and resident calls always retain graph order.
+    pub fn set_branch_overlap(&mut self, enabled: bool) {
+        self.branch_overlap = enabled;
     }
 
     /// Enable per-operation wall-clock sampling for subsequent calls.
@@ -883,8 +893,64 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     weight_key(v).is_some()
                 })
             });
+        let host_step = |id: ValueId, reads: &[ValueId]| {
+            cpu || budget == 0
+                || decisions.as_ref().is_some_and(|d| !d[id.index()])
+                || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
+        };
+        let order = if self.branch_overlap
+            && !cpu
+            && budget > 0
+            && self.profile.is_none()
+            && resident.is_none()
+            && placement.fits_all(0)
+        {
+            let mut on_device = vec![false; plan.storage.len()];
+            let mut max_workspace = 0;
+            let mut mixed = [false; 2];
+            for (id, node) in ir.nodes() {
+                if !ir.is_required(id) || plan.skip[id.index()] {
+                    continue;
+                }
+                let workspace = if host_step(id, &plan.reads(id, node)) {
+                    None
+                } else if plan.fused.get(id.index()).is_some_and(Option::is_some) {
+                    Some(0)
+                } else {
+                    let (selection, converted) = selection_of(plan, node).unzip();
+                    let values = selection
+                        .into_iter()
+                        .flatten()
+                        .chain(node.operands().filter(|_| selection.is_none()));
+                    let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+                    let op = operation(graph, id, &operands, rows)?;
+                    if selection.is_some() {
+                        self.device.selected_workspace(&op)
+                    } else {
+                        self.device.workspace(&op)
+                    }
+                };
+                max_workspace = max_workspace.max(workspace.unwrap_or(0));
+                on_device[id.index()] = workspace.is_some();
+                mixed[usize::from(workspace.is_some())] = true;
+            }
+            if mixed == [true, true] && placement.fits_all(max_workspace) {
+                placement.branch_order(plan, &on_device)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let device = &mut *self.device;
-        for (id, node) in ir.nodes() {
+        let steps = ir
+            .nodes()
+            .enumerate()
+            .map_while(|(position, original)| match &order {
+                Some(ids) => ids.get(position).map(|&id| (id, ir.node(id))),
+                None => Some(original),
+            });
+        for (position, (id, node)) in steps.enumerate() {
             if !ir.is_required(id) || plan.skip[id.index()] {
                 continue;
             }
@@ -909,11 +975,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             };
             let operands = operands_of(graph, plan, inputs, bindings(), converted.flatten());
             let op = operation(graph, id, &operands, rows)?;
-            let victims = if cpu
-                || budget == 0
-                || decisions.as_ref().is_some_and(|d| !d[id.index()])
-                || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
-            {
+            let victims = if host_step(id, &reads) {
                 None
             } else if fused.is_some() {
                 Some(0)
@@ -994,8 +1056,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 host.compute_host(id, plan, &mut pool, outputs)?;
             }
             for owner in reads {
-                placement.consumed(owner, id);
-                if plan.last_use[owner.index()] == id.index() {
+                if placement.consumed(owner, position) && plan.last_use[owner.index()] != usize::MAX
+                {
                     // A finished weight has no next reader. Placement discards
                     // it first under pressure, before spilling live results.
                     if weight_key(owner).is_some() {
