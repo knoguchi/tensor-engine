@@ -16,6 +16,9 @@ const TRACES: [(&str, [usize; 12]); 3] = [
     ("shift", [0, 0, 1, 2, 1, 2, 3, 3, 2, 1, 2, 1]),
 ];
 
+mod weights;
+pub use weights::run as run_weights;
+
 struct Trace {
     gpu: Cuda,
     up: usize,
@@ -77,15 +80,28 @@ fn output(data: &mut [f32]) -> TensorBatchOutput<'_> {
     }
 }
 
+impl Trace {
+    fn new() -> Result<Self, TensorError> {
+        Ok(Self {
+            gpu: Cuda::new()?,
+            up: 0,
+            down: 0,
+            uploads: 0,
+            downloads: 0,
+            blocked_ns: 0,
+        })
+    }
+    fn reset(&mut self) {
+        self.up = 0;
+        self.down = 0;
+        self.uploads = 0;
+        self.downloads = 0;
+        self.blocked_ns = 0;
+    }
+}
+
 pub fn run() -> Result<(), TensorError> {
-    let mut meter = Trace {
-        gpu: Cuda::new()?,
-        up: 0,
-        down: 0,
-        uploads: 0,
-        downloads: 0,
-        blocked_ns: 0,
-    };
+    let mut meter = Trace::new()?;
     let graph: Graph =
         "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))".parse()?;
     let x = TensorDescriptor::new(DType::Float32, [WIDTH]);
@@ -148,11 +164,7 @@ pub fn run() -> Result<(), TensorError> {
                         let mut peak = 0;
                         let mut ns = 0;
                         let mut error = 0f32;
-                        meter.up = 0;
-                        meter.down = 0;
-                        meter.uploads = 0;
-                        meter.downloads = 0;
-                        meter.blocked_ns = 0;
+                        meter.reset();
                         for id in trace {
                             let keys = [None, Some([id as u8; 16])];
                             actual.fill(f32::NAN);
