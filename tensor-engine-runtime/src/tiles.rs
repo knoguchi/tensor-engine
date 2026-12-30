@@ -5,14 +5,16 @@ use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{BufferView, DType, TensorDescriptor, TensorError};
 use tensor_engine_ir::Node;
 
-pub(super) struct Tiles {
+/// Shape and device storage bound for a dense tiled Float32 product.
+pub struct Tiles {
+    m: usize,
     rows: usize,
     cols: usize,
     k: usize,
     n: usize,
-    pub peak: usize,
+    pub(crate) peak: usize,
     by_row: bool,
-    pub ns: Option<u128>,
+    pub(crate) ns: Option<u128>,
 }
 
 // Rebuild the same operation with dense tile descriptors, including tails.
@@ -79,7 +81,23 @@ fn strip_cost(cost: &TileCosts<'_>, len: usize, step: usize, k: usize, passes: u
 }
 
 impl Tiles {
-    pub fn plan<D: Device>(
+    /// Full dimensions (M, K, N).
+    pub fn shape(&self) -> (usize, usize, usize) {
+        (self.m, self.k, self.n)
+    }
+    /// Maximum tile dimensions (rows, columns).
+    pub fn tile(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+    /// True if row strips are visited in the outer loop.
+    pub fn by_row(&self) -> bool {
+        self.by_row
+    }
+    /// Maximum additional device bytes including workspace.
+    pub fn peak_bytes(&self) -> usize {
+        self.peak
+    }
+    pub(crate) fn plan<D: Device>(
         device: &D,
         op: &DeviceOp<'_>,
         budget: usize,
@@ -133,6 +151,7 @@ impl Tiles {
             let panels = n.div_ceil(cols);
             let calls = height * panels;
             let base = Self {
+                m,
                 rows,
                 cols,
                 k,
@@ -224,18 +243,22 @@ impl Tiles {
         }
     }
 
-    pub fn run<D: Device>(
+    pub(crate) fn run<D: Device>(
         &self,
         device: &mut D,
         op: &DeviceOp<'_>,
         x: BufferView<'_>,
         w: BufferView<'_>,
         out: &mut [u8],
+        pipeline: bool,
     ) -> Result<usize, TensorError> {
         let (m, k, n) = (op.rows, self.k, self.n);
         let x = x.as_slice::<f32>()?;
         let w = w.as_slice::<f32>()?;
         let _allocation = hold(Space::Device, self.peak);
+        if pipeline && let Some(bytes) = device.pipeline_matmul(self, x, w, out)? {
+            return Ok(bytes);
+        }
         let mut packed = Vec::new();
         let mut tile = Vec::new();
         // Reuse staging for all panels. A full-width product needs none.

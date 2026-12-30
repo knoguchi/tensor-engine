@@ -1669,3 +1669,71 @@ fn grouped_pipeline_overlaps_fresh_batches_and_drains_errors() {
         assert_eq!(pipe.run(&batches).unwrap(), out);
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -- --ignored"]
+fn pipelined_tiles_keep_budget_and_reuse_turns() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let _guard = CONTEXT.read().unwrap();
+    let mut device = Device::new().unwrap();
+    let graph: tensor_engine_ir::Graph =
+        "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))"
+            .parse()
+            .unwrap();
+    for (m, k, n, budget) in [
+        (7, 5, 11, 144),
+        (17, 13, 23, 640),
+        (11, 7, 5, 380),
+        (3, 17, 41, 520),
+        (9, 7, 15, 60),
+        (31, 23, 19, 1536),
+    ] {
+        let types = [vec![k], vec![k, n]].map(|shape| TensorDescriptor::new(DType::Float32, shape));
+        let resolved = graph.resolve(&types).unwrap();
+        let mut model = CostModel::default();
+        model.operation(Operation::MatMul, (1, k, 1), 10000, 100);
+        model.upload(4, 1);
+        model.upload(10000, 10000);
+        model.download(4, 10);
+        let mut session = DeviceSession::new(&mut device);
+        session.set_matmul_tiling(true);
+        session.set_cost_model(Some(std::sync::Arc::new(model)));
+        session.set_profiling(true);
+        for seed in [1, 5] {
+            let data = [values(m * k, seed), values(k * n, seed + 1)];
+            let inputs = std::array::from_fn::<_, 2, _>(|i| TensorBatch {
+                descriptor: types[i].clone(),
+                rows: m,
+                is_constant: i == 1,
+                data: BufferView::from_slice(&data[i]),
+            });
+            let mut reference = vec![0f32; m * n];
+            let mut counters = None;
+            for pipeline in [false, true] {
+                session.set_tile_pipeline(pipeline);
+                let mut result = vec![f32::NAN; m * n];
+                let mut out = [TensorBatchOutput {
+                    descriptor: resolved.output_descriptors()[0].clone(),
+                    rows: m,
+                    data: MutableBufferView::from_slice(&mut result),
+                }];
+                session
+                    .execute(&resolved, &inputs, &[], &mut out, budget)
+                    .unwrap();
+                let profile = &session.profile()[0];
+                assert!(profile.on_device);
+                let peak = session.resources().peak_bytes;
+                assert!(peak <= budget);
+                let metrics = (profile.uploaded, profile.downloaded, peak);
+                assert_eq!(*counters.get_or_insert(metrics), metrics);
+                if pipeline {
+                    for (a, b) in result.iter().zip(&reference) {
+                        assert!((a - b).abs() < 1e-5 * b.abs().max(1.));
+                    }
+                } else {
+                    reference = result;
+                }
+            }
+        }
+    }
+}

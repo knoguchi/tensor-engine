@@ -4364,3 +4364,80 @@ for i in 1 2 3; do
 done
 python3 benchmarks/performance/tile_cost.py "$out"
 ```
+
+## Overlapping tiled MatMul transfers
+
+On black (RTX 4070 Ti SUPER, driver 595.112.07), compare the archived
+#126 calibrated timings with the opt-in CUDA pipeline. The planner selects
+the same tiles in both modes. CUDA splits the moving operand and result
+into two slots inside that allocation and issues smaller kernels.
+Host-to-device and device-to-host bytes and logical GPU peaks matched in
+all 18 cases. Host staging is pinned and reused across calls. Cold setup,
+driver pools and pinned host bytes are outside the reported GPU peaks.
+
+- At half the weight size all six cases improved by 21.93–27.61%.
+  Median kernel active time rose from 11.21% to 28.03% of the GPU
+  activity window and median DMA overlap reached 46.61%.
+- With space for the weight and half the rows, the median time saving was
+  0.14%. Three cases slowed down, at worst by 2.67%. The fixed weight
+  upload occurs before the pipeline starts. More kernels and staging
+  can offset the gain from overlapping the remaining transfers.
+- Full-budget controls use ordinary GPU execution in both modes. Their
+  times changed by less than 0.6%.
+
+Time pairs show #126 / pipeline. Each is the median of three process
+medians with nine timed calls after two warmups. All 486 new outputs
+matched CPU exactly. The original archive had no overlap traces. Separate
+Nsight Systems captures used the synchronous and pipelined paths on the
+same shapes with two warmups and two measured calls. Profiles do not
+supply wall times in the table. The archive retains GPU event boundaries,
+directions, payload sizes and stream IDs for both traces.
+
+DMA overlap is the fraction of the union of H2D and D2H intervals that
+intersects any kernel. Kernel active is the union of kernel intervals
+divided by the span from first GPU activity to last completion per call.
+This measures time coverage. It cannot establish SM occupancy or
+arithmetic throughput. Both percentages show synchronous / pipeline
+medians. The last column gives the pipeline time with both directions
+of DMA and a kernel simultaneously active. Synchronous runs had none.
+
+| K×N | Rows | Budget MiB | Time ms | Saved | H2D / D2H MiB | Peak MiB | DMA overlap % | Kernel active % | All three µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024×1024 | 64 | 2 | 0.625 / 0.457 | 26.94% | 4.2500 / 0.25 | 1.9973 | 0.00 / 22.90 | 7.78 / 19.26 | 21.76 |
+| 1024×1024 | 64 | 4.25 | 0.382 / 0.373 | 2.23% | 4.2500 / 0.25 | 4.2500 | 0.00 / 8.09 | 7.32 / 10.33 | 1.10 |
+| 1024×1024 | 64 | 4.5 | 0.358 / 0.358 | 0.01% | 4.2500 / 0.25 | 4.5000 | 0.00 / 0.00 | 4.68 / 4.73 | 0.00 |
+| 1024×1024 | 512 | 2 | 1.644 / 1.190 | 27.59% | 9.3398 / 2 | 1.8350 | 0.00 / 58.01 | 11.41 / 27.89 | 124.62 |
+| 1024×1024 | 512 | 6 | 0.706 / 0.723 | -2.44% | 6.0000 / 2 | 6.0000 | 0.00 / 12.58 | 7.99 / 9.97 | 23.23 |
+| 1024×1024 | 512 | 8 | 0.697 / 0.694 | 0.40% | 6.0000 / 2 | 8.0000 | 0.00 / 0.00 | 8.88 / 8.84 | 0.00 |
+| 1024×1024 | 2048 | 2 | 6.280 / 4.903 | 21.93% | 27.0000 / 8 | 1.9973 | 0.00 / 70.66 | 17.51 / 36.04 | 468.62 |
+| 1024×1024 | 2048 | 12 | 1.821 / 1.856 | -1.95% | 12.0000 / 8 | 12.0000 | 0.00 / 15.90 | 10.11 / 11.94 | 91.60 |
+| 1024×1024 | 2048 | 20 | 1.668 / 1.678 | -0.59% | 12.0000 / 8 | 20.0000 | 0.00 / 0.00 | 9.15 / 9.01 | 0.00 |
+| 2048×1024 | 64 | 4 | 1.118 / 0.810 | 27.61% | 8.5000 / 0.25 | 3.9966 | 0.00 / 22.72 | 7.79 / 21.01 | 21.87 |
+| 2048×1024 | 64 | 8.375 | 0.680 / 0.648 | 4.64% | 8.5000 / 0.25 | 8.3750 | 0.00 / 5.49 | 7.50 / 10.73 | 6.43 |
+| 2048×1024 | 64 | 8.75 | 0.643 / 0.639 | 0.56% | 8.5000 / 0.25 | 8.7500 | 0.00 / 0.00 | 4.25 / 4.17 | 0.00 |
+| 2048×1024 | 512 | 4 | 2.704 / 1.962 | 27.45% | 18.4062 / 2 | 3.8018 | 0.00 / 35.21 | 11.00 / 28.17 | 143.42 |
+| 2048×1024 | 512 | 11 | 1.144 / 1.102 | 3.70% | 12.0000 / 2 | 11.0000 | 0.00 / 13.01 | 9.04 / 11.71 | 48.02 |
+| 2048×1024 | 512 | 14 | 1.131 / 1.130 | 0.05% | 12.0000 / 2 | 14.0000 | 0.00 / 0.00 | 10.05 / 10.03 | 0.00 |
+| 2048×1024 | 2048 | 4 | 9.601 / 7.424 | 22.67% | 54.0000 / 8 | 3.9966 | 0.00 / 61.11 | 13.76 / 35.16 | 663.18 |
+| 2048×1024 | 2048 | 20 | 2.812 / 2.887 | -2.67% | 24.0000 / 8 | 20.0000 | 0.00 / 19.54 | 12.25 / 14.77 | 193.82 |
+| 2048×1024 | 2048 | 32 | 2.721 / 2.715 | 0.22% | 24.0000 / 8 | 32.0000 | 0.00 / 0.00 | 10.74 / 10.69 | 0.00 |
+
+Replay with `python3 -B benchmarks/performance/tile_pipeline.py`. To
+capture new data on black without rerunning #126 wall timings, run
+
+```bash
+out=$(mktemp -d)
+python3 benchmarks/performance/placement.py > "$out/costs.txt"
+cargo build --locked --release -p tensor-engine-cuda --example tiled_matmul
+bin=target/release/examples/tiled_matmul
+for i in 1 2 3; do
+    "$bin" "$out/costs.txt" --pipeline > "$out/tiles$i.csv"
+done
+for mode in sync pipe; do
+    arg=""
+    if [ "$mode" = pipe ]; then arg=--pipeline; fi
+    nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+        -o "$out/$mode" "$bin" "$out/costs.txt" --trace $arg
+done
+python3 -B benchmarks/performance/tile_pipeline.py "$out"
+```

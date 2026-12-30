@@ -193,9 +193,36 @@ CPU time. A CPU placement for a product that fits stays on the CPU.
 Column splits require host packing and a staging buffer for the result.
 The assembled result is on the host, so a later device consumer needs
 a new upload. Device profiles include tile uploads and downloads.
-Execution is synchronous and panels are released after the product.
+By default each tile completes before the next one starts.
 The model does not price packing or scattering explicitly. Very small
 budgets can still be expensive. Tiling is disabled by default.
+
+### Overlapping tile transfers
+
+With tiling enabled, call `session.set_tile_pipeline(true)` to let CUDA
+overlap uploads and downloads with the current product. The session API
+still returns only after the host output is complete. Other backends can
+decline the optional `Device::pipeline_matmul` hook before submission.
+
+CUDA keeps the outer operand on the device. It splits the inner extent
+of each planned tile into two parts, allocating distinct input and output
+slots for each half. Together these use the same space as the unsplit
+tile. At a turn both parts of the final strip are reused. A single-element
+tail drains the pipeline before consecutive uses of the same slot. A plan
+whose maximum moving extent is one uses synchronous execution.
+
+The calling thread stages the next input and waits for the current upload.
+CUDA events let the upload and download streams wait for the previous
+kernel while the compute stream starts the current kernel. The two copy
+streams can then send the next input and return the previous output at
+the same time. The thread waits for the download before scattering it or
+reusing its buffer. Errors drain outstanding work before release. The
+device retains copy streams and pinned host staging at the largest size
+used per slot. This host memory is outside the GPU budget. Whole-width
+outputs download directly to their destination.
+
+Use the [pipeline comparison](../../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
+to check whether the extra kernel submissions pay off for your shapes.
 
 ### Cost-based placement
 

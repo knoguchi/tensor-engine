@@ -103,6 +103,19 @@ pub trait Device {
         self.compute(op, inputs)
     }
 
+    /// Optionally execute a host-backed tiled Float32 product. Return the
+    /// actual upload bytes after completing all output writes. Decline with
+    /// None before submission. Stay within the plan's device peak.
+    fn pipeline_matmul(
+        &mut self,
+        _plan: &crate::MatmulTiles,
+        _x: &[f32],
+        _w: &[f32],
+        _out: &mut [u8],
+    ) -> Result<Option<usize>, TensorError> {
+        Ok(None)
+    }
+
     /// Drain queued work and report deferred errors before the session returns.
     fn finish(&mut self) -> Result<(), TensorError> {
         Ok(())
@@ -355,6 +368,7 @@ pub struct DeviceSession<'d, D: Device> {
     host_inputs: std::collections::BTreeSet<usize>,
     branch_overlap: bool,
     matmul_tiling: bool,
+    tile_pipeline: bool,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -378,6 +392,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             host_inputs: Default::default(),
             branch_overlap: false,
             matmul_tiling: false,
+            tile_pipeline: false,
         }
     }
 
@@ -427,6 +442,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// free capacity and never evict other live buffers.
     pub fn set_matmul_tiling(&mut self, enabled: bool) {
         self.matmul_tiling = enabled;
+    }
+
+    /// Allow the backend to overlap transfers and computation for tiled
+    /// MatMul. Requires set_matmul_tiling(true). Off by default.
+    pub fn set_tile_pipeline(&mut self, enabled: bool) {
+        self.tile_pipeline = enabled;
     }
 
     /// Enable per-operation wall-clock sampling for subsequent calls.
@@ -1083,7 +1104,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     let w = host.operand(rhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
                     let run = |out: &mut [u8]| {
-                        uploaded += tiles.run(device, &op, x.data, w.data, out)?;
+                        uploaded +=
+                            tiles.run(device, &op, x.data, w.data, out, self.tile_pipeline)?;
                         Ok(())
                     };
                     if let Some(index) = plan.direct_output[id.index()] {
