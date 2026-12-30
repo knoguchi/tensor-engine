@@ -11,6 +11,7 @@ use tensor_engine_runtime::{CostModel, DeviceCache, DeviceSession, execute};
 const BUDGET: usize = 128 << 20;
 
 pub fn run(trace: bool, prepared: bool) -> Result<(), TensorError> {
+    let probe = prepared && std::env::args().nth(3).as_deref() == Some("--probe-join");
     let mut device = Device::new()?;
     let replay = (trace || prepared).then(|| {
         std::fs::read_to_string(std::env::args().nth(2).expect("timings or calibration CSV"))
@@ -50,6 +51,9 @@ pub fn run(trace: bool, prepared: bool) -> Result<(), TensorError> {
             let resolved = graph.resolve(&types)?;
             let cones = Cones::new(&graph);
             for rows in [1, 8, 64, 512, 4096] {
+                if probe && (!join || k != 64 || n != 64 || rows != 8) {
+                    continue;
+                }
                 let label = format!("{kind},{k},{n},{m},{rows}");
                 let data = [rows * k, k, k * n, n, k * m, m].map(|size| {
                     (0..size)
@@ -196,7 +200,14 @@ impl Case<'_> {
             .prepare_regions(self.graph, self.inputs, self.rows, BUDGET)?
             .unwrap();
         let prepare_ns = start.elapsed().as_nanos();
-        for t in 0..if trace { 2 } else { 25 } {
+        let probe = std::env::args().nth(3).as_deref() == Some("--probe-join");
+        for t in 0..if probe {
+            1024
+        } else if trace {
+            2
+        } else {
+            25
+        } {
             for v in &mut actual {
                 v.fill(f32::NAN);
             }
@@ -206,8 +217,8 @@ impl Case<'_> {
             let ns = start.elapsed().as_nanos();
             let peak = plan.resources().peak_bytes;
             let error = check(&actual, &reference);
-            if trace || t >= 4 {
-                let trial = if trace { t } else { t - 3 };
+            if probe || trace || t >= 4 {
+                let trial = if probe || trace { t } else { t - 3 };
                 let [left, right] = choices;
                 println!(
                     "{label},1,{trial},{left},{right},{ns},{peak},{error},{discovery_ns},{prepare_ns}"

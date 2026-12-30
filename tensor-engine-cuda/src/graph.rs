@@ -15,6 +15,17 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 pub(super) type Scratch = Arc<Mutex<Option<CudaSlice<f32>>>>;
 const MAX_SCRATCH: usize = 16 << 20;
 
+// Pageable D2H can block the submitting thread even for a tiny result.
+// Bound pinned host storage per device and avoid retrying failed allocations.
+const SMALL_DOWNLOAD: usize = 64 << 10;
+#[derive(Default)]
+pub(super) enum Download {
+    #[default]
+    Unused,
+    Pageable,
+    Pinned(cudarc::driver::PinnedHostSlice<u8>),
+}
+
 enum Storage {
     Owned,
     Borrowed,
@@ -341,6 +352,10 @@ impl Device {
         self.stream
             .synchronize()
             .map_err(|e| driver_error("complete graph step", &e))?;
+        self.check_graph_status()
+    }
+
+    fn check_graph_status(&mut self) -> Result<(), TensorError> {
         if !std::mem::take(&mut self.check_status) {
             return Ok(());
         }
@@ -417,8 +432,39 @@ impl tensor_engine_runtime::Device for Device {
                 "invalid CUDA graph download",
             ));
         }
+        if data.is_empty() {
+            buffer.read(data)?;
+            return self.finish_graph_step();
+        }
+        if data.len() <= SMALL_DOWNLOAD {
+            if matches!(self.graph_download, Download::Unused) {
+                // SAFETY: initialize the entire host allocation before use.
+                self.graph_download = match unsafe {
+                    self.stream
+                        .context()
+                        .alloc_pinned_with_flags::<u8>(SMALL_DOWNLOAD, 0)
+                } {
+                    Ok(mut host) => {
+                        host.as_mut_slice()
+                            .map_err(|e| driver_error("initialize graph download", &e))?
+                            .fill(0);
+                        Download::Pinned(host)
+                    }
+                    Err(_) => Download::Pageable,
+                };
+            }
+            if let Download::Pinned(host) = &mut self.graph_download {
+                let staged = &mut host
+                    .as_mut_slice()
+                    .map_err(|e| driver_error("stage graph download", &e))?[..data.len()];
+                // read synchronizes the stream before the CPU accesses these bytes.
+                buffer.read(staged)?;
+                data.copy_from_slice(staged);
+                return self.check_graph_status();
+            }
+        }
         buffer.read(data)?;
-        self.finish_graph_step()
+        self.check_graph_status()
     }
 
     fn compute(
