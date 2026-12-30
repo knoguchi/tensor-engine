@@ -18,6 +18,10 @@ use tensor_engine::{
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use tensor_engine::{te_gpu_set_device, te_model_check_on_device, te_model_execute_on_device};
 
+// GPU selection is process-wide, including calls that switch back to CPU.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+static CUDA_SELECTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The shared inputs surround an input, to test the order of binding:
 /// `x × w + b`, and the position of the largest element.
 const GRAPH: &str = "(graph
@@ -383,6 +387,7 @@ fn gpu_stream_rejects_a_missing_stream_or_index() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn cuda_gives_the_cpu_results() {
+    let _selection = CUDA_SELECTION.lock().unwrap();
     let model = valid();
     // SAFETY: the error is null, which is allowed.
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
@@ -678,6 +683,7 @@ fn a_loop_can_be_cancelled() {
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn tensors_go_from_step_to_step_on_any_device() {
+    let _selection = CUDA_SELECTION.lock().unwrap();
     // SAFETY: the error is null, which is allowed.
     let select = |index| assert_eq!(unsafe { te_gpu_set_device(index, null_mut()) }, 0);
     select(0);
@@ -920,6 +926,7 @@ fn compare_in_device_memory(
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn graphs_in_device_memory_give_the_cpu_results() {
+    let _selection = CUDA_SELECTION.lock().unwrap();
     let w: Vec<f32> = (0..64).map(|i| (i % 7) as f32 / 7. - 0.4).collect();
     let b = [0.1f32, -0.2, 0.3, 0.4, 0., 0., 1., -1.];
     let shared = [shared_input(&[8, 8], &w), shared_input(&[8], &b)];
@@ -945,6 +952,7 @@ fn graphs_in_device_memory_give_the_cpu_results() {
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn device_graph_rejects_mismatched_rows() {
+    let _selection = CUDA_SELECTION.lock().unwrap();
     use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
     use tensor_engine_core::ErrorCode;
 

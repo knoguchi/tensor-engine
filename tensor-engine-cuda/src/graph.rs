@@ -183,6 +183,11 @@ impl Device {
         struct Reset<'a>(&'a mut Device);
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
+                // The normal finish path drains even failed submissions.
+                // An unwind can bypass it while kernels still use borrowed I/O.
+                if std::thread::panicking() {
+                    let _ = self.0.stream.synchronize();
+                }
                 self.0.graph_outputs.clear();
             }
         }

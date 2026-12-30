@@ -141,10 +141,19 @@ copy when its contents are no longer needed.
 `te_matmul_on_device` multiplies tensors that are already in the memory of the
 device, and leaves the result there. It queues the product on a stream of the
 caller and does not wait. The right operand is a constant with a cache key.
-`te_model_execute_on_device` does the same for a whole graph: the inputs that
-are not constant and the outputs stay in the memory of the device. It never
-uses the CPU, so call `te_model_check_on_device` first to find out whether the
-device supports the graph.
+
+`te_model_execute_on_device` runs a graph with caller-owned CUDA buffers.
+It waits for prior work on the caller stream and synchronizes the graph
+stream before returning direct results. Keep all buffers valid until the
+caller stream finishes. Outputs must be disjoint from inputs and each other.
+Use `te_model_check_on_device` to check operator support.
+
+The graph reads nonconstant inputs and writes materialized results directly
+when addresses and byte lengths are multiples of four. Constants still come
+from host memory. Views, duplicate exports, partial words and results evicted
+under memory pressure can require copies. For repeated calls the device can
+keep one private intermediate of up to 16 MiB matching an output size.
+Caller memory never enters this cache.
 
 Models use up to 4 GiB of device memory, and constants with a cache key another
 4 GiB.
