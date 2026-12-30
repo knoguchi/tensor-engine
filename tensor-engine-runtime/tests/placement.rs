@@ -1050,3 +1050,75 @@ fn models_share_one_budget_and_validate_weights() {
         assert_eq!(device.live.get(), 0);
     }
 }
+
+#[test]
+fn weight_eviction_prices_only_useful_bytes_and_reloads_missing_slots() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::{CostModel, EvictionPolicy, ModelCache};
+    let mut g = GraphBuilder::new();
+    let a = input(&mut g, Cardinality::Shared);
+    let b = input(&mut g, Cardinality::Shared);
+    let x = input(&mut g, Cardinality::PerRow);
+    let y = input(&mut g, Cardinality::PerRow);
+    let ax = g.binary(Add, x, a).unwrap();
+    let by = g.binary(Add, y, b).unwrap();
+    let graph = g.finish([ax, by]).unwrap();
+    let inputs = [
+        batch(&[1.], 1, true),
+        batch(&[2., 3.], 1, true),
+        batch(&[4.], 1, false),
+        batch(&[5., 6.], 1, false),
+    ];
+    let resolved = graph
+        .resolve(&inputs.clone().map(|i| i.descriptor))
+        .unwrap();
+    for (small_ns, large_ns, kept) in [(10, Some(15), 8), (20, Some(15), 4), (20, None, 8)] {
+        let mut device = Mock::default();
+        let mut costs = CostModel::default();
+        costs.upload(4, small_ns);
+        if let Some(ns) = large_ns {
+            costs.upload(8, ns);
+        }
+        let mut pool = ModelCache::new(64, EvictionPolicy::WeightCost);
+        pool.set_reload_costs(Some(Arc::new(costs)));
+        for expected in [0, kept] {
+            let mut left = [0f32];
+            let mut right = [0f32; 2];
+            pool.with_session(&mut device, 7, 64, |s, limit| {
+                assert_eq!(s.cached_bytes(), expected);
+                s.execute(
+                    &resolved,
+                    &inputs,
+                    &[Some([1; 16]), Some([2; 16]), None, None],
+                    &mut [
+                        TensorBatchOutput {
+                            descriptor: inputs[2].descriptor.clone(),
+                            rows: 1,
+                            data: MutableBufferView::from_slice(&mut left),
+                        },
+                        TensorBatchOutput {
+                            descriptor: inputs[3].descriptor.clone(),
+                            rows: 1,
+                            data: MutableBufferView::from_slice(&mut right),
+                        },
+                    ],
+                    limit,
+                )?;
+                assert_eq!(s.resources().matched_weight_bytes, expected);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(left, [5.]);
+            assert_eq!(right, [7., 9.]);
+            assert_eq!(pool.bytes(), 12);
+            pool.set_budget(8);
+            assert_eq!(pool.bytes(), kept);
+            assert_eq!(device.live.get(), kept);
+            assert_eq!(pool.evictions(), 0);
+            pool.set_budget(64);
+        }
+        pool.set_budget(1);
+        assert_eq!(device.live.get(), 0);
+        assert_eq!(pool.evictions(), 1);
+    }
+}
