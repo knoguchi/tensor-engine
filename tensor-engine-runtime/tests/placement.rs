@@ -779,6 +779,23 @@ fn replacements_respect_other_readers_budget_and_host_inputs() {
         let mut session = DeviceSession::new(&mut device);
         session.set_fusion(Triple(x, triple));
         session.set_profiling(true);
+        // Legacy extensions must never see a batch they did not opt into.
+        let mut two = [0f32; 2];
+        session
+            .execute(
+                &resolved,
+                &[batch(&[2., 3.], 2, false)],
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: types[0].clone(),
+                    rows: 2,
+                    data: MutableBufferView::from_slice(&mut two),
+                }],
+                64,
+            )
+            .unwrap();
+        assert!(session.profile().iter().all(|op| op.fused.is_none()));
+        assert_eq!(two, if shared { [10., 15.] } else { [6., 9.] });
         for (budget, pinned) in [(7, false), (8, false), (16, true), (16, false)] {
             session.set_host_inputs(pinned.then_some(0));
             let mut data = [0f32];
