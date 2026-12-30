@@ -141,6 +141,10 @@ copy when its contents are no longer needed.
 `te_matmul_on_device` multiplies tensors that are already in the memory of the
 device, and leaves the result there. It queues the product on a stream of the
 caller and does not wait. The right operand is a constant with a cache key.
+`te_model_execute_on_device` does the same for a whole graph: the inputs that
+are not constant and the outputs stay in the memory of the device. It never
+uses the CPU, so call `te_model_check_on_device` first to find out whether the
+device supports the graph.
 
 Models use up to 4 GiB of device memory, and constants with a cache key another
 4 GiB.

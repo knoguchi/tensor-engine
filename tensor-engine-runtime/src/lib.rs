@@ -13,7 +13,7 @@ pub use buffer::{Allocation, BufferPlan};
 pub use cost::{CostModel, Operation};
 pub use device::{
     Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
-    execute_on,
+    execute_on, rows_per_batch,
 };
 pub use packed::PackedInputs;
 use plan::Plan;

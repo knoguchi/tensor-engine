@@ -5,7 +5,7 @@ use super::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tensor_engine_core::{
-    BufferView, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+    BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{Cardinality, Node, ResolvedGraph, ValueId};
 
@@ -175,6 +175,9 @@ struct Weight<B> {
 struct Resident<'a, B> {
     inputs: &'a [Option<Arc<B>>],
     outputs: &'a mut Vec<Arc<B>>,
+    rows: usize,
+    /// Fail instead of computing an operation on the CPU.
+    device_only: bool,
 }
 
 /// Keep immutable shared graph inputs on one device across synchronous calls.
@@ -315,11 +318,55 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if self.cache.bytes > budget {
             self.clear();
         }
+        self.run_resident(graph, inputs, on_device, cache_keys, (1, false), budget)
+    }
+
+    /// Like [Self::execute_resident], for `rows` rows, and without the CPU: an
+    /// operation that the device does not support or has no memory for is an
+    /// error. An output has the tensors of all rows, one after another.
+    pub fn execute_batch_resident(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        on_device: &[Option<Arc<D::Buffer>>],
+        cache_keys: &[Option<[u8; 16]>],
+        rows: usize,
+        budget: usize,
+    ) -> Result<Vec<Arc<D::Buffer>>, TensorError> {
+        let ir = graph.graph();
+        if let Some(id) =
+            (ir.outputs().iter()).find(|&&id| ir.cardinality(id) == Cardinality::Shared)
+        {
+            return Err(internal(
+                *id,
+                "is an output that does not depend on the rows",
+            ));
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.clear();
+        }
+        if self.cache.bytes > budget {
+            self.clear();
+        }
+        self.run_resident(graph, inputs, on_device, cache_keys, (rows, true), budget)
+    }
+
+    fn run_resident(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        on_device: &[Option<Arc<D::Buffer>>],
+        cache_keys: &[Option<[u8; 16]>],
+        (rows, device_only): (usize, bool),
+        budget: usize,
+    ) -> Result<Vec<Arc<D::Buffer>>, TensorError> {
         let mut outputs = Vec::new();
         self.finish(budget, |session| {
             let resident = Resident {
                 inputs: on_device,
                 outputs: &mut outputs,
+                rows,
+                device_only,
             };
             session.run(graph, inputs, cache_keys, &mut [], Some(resident), budget)
         })?;
@@ -363,8 +410,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let on_device = resident
             .as_ref()
             .map_or(&[][..], |resident| resident.inputs);
-        let rows = match resident {
-            Some(_) => 1,
+        let device_only = resident
+            .as_ref()
+            .is_some_and(|resident| resident.device_only);
+        let rows = match &resident {
+            Some(resident) => resident.rows,
             None => check_outputs(graph, outputs)?,
         };
         check_inputs(graph, inputs, on_device, rows)?;
@@ -457,12 +507,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let (mut uploaded, mut downloaded) = (0, 0);
             let reads = plan.reads(id, node);
             let fused = plan.fused.get(id.index()).and_then(Option::as_ref);
-            let selection = match *node {
-                Node::MatMul { lhs, rhs } if fused.is_none() => {
-                    plan.selection(rhs).map(|(w, i)| [lhs, w, i])
-                }
-                _ => None,
-            };
+            let selection = selection_of(&plan, node).filter(|_| fused.is_none());
             // Preserve repeated operands and aliases in kernel order. Placement
             // separately charges each distinct backing allocation once.
             let bindings = || {
@@ -476,33 +521,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         ),
                     )
             };
-            let operands: Vec<_> = bindings()
-                .map(|input| {
-                    let owner = plan.storage[input.index()];
-                    let is_constant = match *ir.node(owner) {
-                        Node::Input { index } => inputs[index].is_constant,
-                        _ => ir.cardinality(owner) == Cardinality::Shared,
-                    };
-                    Operand {
-                        descriptor: graph.descriptor(input).expect("resolved operand"),
-                        offset: plan.start[input.index()].unwrap_or(0),
-                        is_constant,
-                    }
-                })
-                .collect();
-            let op = DeviceOp {
-                id,
-                node: graph.node(id),
-                operands: &operands,
-                output: graph
-                    .descriptor(id)
-                    .ok_or_else(|| internal(id, "has no type"))?,
-                rows: if ir.cardinality(id) == Cardinality::Shared {
-                    1
-                } else {
-                    rows
-                },
-            };
+            let operands = operands_of(graph, &plan, inputs, bindings());
+            let op = operation(graph, id, &operands, rows)?;
             let victims = if budget == 0
                 || decisions.as_ref().is_some_and(|d| !d[id.index()])
                 || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
@@ -553,6 +573,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     device.enqueue(&op, &buffers)?
                 };
                 placement.insert(id, Arc::new(result));
+            } else if device_only {
+                return Err(TensorError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!(
+                        "the device has no kernel or no memory for {:?} with {rows} rows",
+                        graph.node(id)
+                    ),
+                ));
             } else {
                 for &owner in &reads {
                     downloaded += host.ensure(owner, &plan, &mut pool, device, &placement)?;
@@ -591,12 +619,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if let Some(resident) = resident {
             for &id in ir.outputs() {
                 let owner = plan.storage[id.index()];
-                let whole = host.descriptor(id)?.byte_size(1)? == plan.byte_len[owner.index()];
+                let whole = host.descriptor(id)?.byte_size(rows)? == plan.byte_len[owner.index()];
                 let buffer = match placement.get(owner) {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {
                         host.ensure(owner, &plan, &mut pool, device, &placement)?;
-                        Arc::new(device.upload(host.operand(id, &plan, 1)?.data)?)
+                        Arc::new(device.upload(host.operand(id, &plan, rows)?.data)?)
                     }
                 };
                 resident.outputs.push(buffer);
@@ -638,6 +666,121 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         Ok(())
     }
+}
+
+/// The left operand, the matrices and the indices of a product with selected
+/// matrices.
+fn selection_of(plan: &Plan<'_>, node: &Node) -> Option<[ValueId; 3]> {
+    match *node {
+        Node::MatMul { lhs, rhs } => plan.selection(rhs).map(|(w, i)| [lhs, w, i]),
+        _ => None,
+    }
+}
+
+fn operands_of<'a>(
+    graph: &'a ResolvedGraph<'_>,
+    plan: &Plan<'_>,
+    inputs: &[TensorBatch<'_>],
+    values: impl Iterator<Item = ValueId>,
+) -> Vec<Operand<'a>> {
+    let ir = graph.graph();
+    values
+        .map(|input| {
+            let owner = plan.storage[input.index()];
+            let is_constant = match *ir.node(owner) {
+                Node::Input { index } => inputs[index].is_constant,
+                _ => ir.cardinality(owner) == Cardinality::Shared,
+            };
+            Operand {
+                descriptor: graph.descriptor(input).expect("resolved operand"),
+                offset: plan.start[input.index()].unwrap_or(0),
+                is_constant,
+            }
+        })
+        .collect()
+}
+
+fn operation<'a>(
+    graph: &'a ResolvedGraph<'_>,
+    id: ValueId,
+    operands: &'a [Operand<'a>],
+    rows: usize,
+) -> Result<DeviceOp<'a>, TensorError> {
+    let is_shared = graph.graph().cardinality(id) == Cardinality::Shared;
+    Ok(DeviceOp {
+        id,
+        node: graph.node(id),
+        operands,
+        output: graph
+            .descriptor(id)
+            .ok_or_else(|| internal(id, "has no type"))?,
+        rows: if is_shared { 1 } else { rows },
+    })
+}
+
+/// How many of `rows` rows [DeviceSession::execute_batch_resident] can compute
+/// at once, so that all values other than the shared inputs have `bytes` bytes
+/// together. At least one, or None if `device` does not support an operation.
+/// Only the types of `inputs` are used, and whether they are constant.
+pub fn rows_per_batch<D: Device>(
+    device: &D,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    rows: usize,
+    bytes: usize,
+) -> Result<Option<usize>, TensorError> {
+    let ir = graph.graph();
+    let one = Plan::new(graph, 1, inputs)?;
+    let (mut shared, mut per_row) = (0usize, 0usize);
+    for (id, node) in ir.nodes() {
+        // Slices have a place of their own if there are several rows.
+        let size = match ir.is_required(id) {
+            true => one.byte_len[id.index()],
+            false => 0,
+        };
+        match (ir.cardinality(id), node) {
+            (Cardinality::Shared, Node::Input { .. }) => (),
+            (Cardinality::Shared, _) => shared = shared.saturating_add(size),
+            (Cardinality::PerRow, _) => per_row = per_row.saturating_add(size),
+        }
+    }
+    let mut part = (bytes.saturating_sub(shared) / per_row.max(1)).clamp(1, rows.max(1));
+    // The kernels limit the size of a call.
+    while !supports(device, graph, inputs, part)? {
+        if part == 1 {
+            return Ok(None);
+        }
+        part /= 2;
+    }
+    Ok(Some(part))
+}
+
+fn supports<D: Device>(
+    device: &D,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    rows: usize,
+) -> Result<bool, TensorError> {
+    let ir = graph.graph();
+    let plan = Plan::new(graph, rows, inputs)?;
+    for (id, node) in ir.nodes() {
+        if !ir.is_required(id) || plan.skip[id.index()] {
+            continue;
+        }
+        let selection = selection_of(&plan, node);
+        let values = (selection.into_iter().flatten())
+            .chain(node.operands().filter(|_| selection.is_none()));
+        let operands = operands_of(graph, &plan, inputs, values);
+        let op = operation(graph, id, &operands, rows)?;
+        let workspace = match selection {
+            Some(_) => device.selected_workspace(&op),
+            None => device.workspace(&op),
+        };
+        if workspace.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl State<'_, '_> {

@@ -14,8 +14,9 @@ use tensor_engine_ir::{
 use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
-    SharedDevice, catch, descriptor, execute_on_device, input, output_batch, release_on_device,
-    report, size, te_batch, te_batch_output, te_descriptor, te_error,
+    SharedDevice, catch, check_graph_on_device, descriptor, execute_in_device_memory,
+    execute_on_device, input, output_batch, release_on_device, report, size, te_batch,
+    te_batch_output, te_descriptor, te_error,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -648,6 +649,184 @@ pub unsafe extern "C" fn te_model_execute(
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
+}
+
+/// Like [`te_model_execute`], but the data of the inputs that are not constant and of the outputs is in the memory of
+/// the selected device. The outputs are ready for the work queued on `cu_stream` after the call.
+///
+/// It never runs on the CPU: without a selected device, or with an operation that the device does not support, it fails.
+///
+/// # Safety
+///
+/// As for [`te_model_execute`], except that `data` of the outputs and of the inputs that are not constant points to
+/// device memory of the primary context of the selected device, valid until the work queued on `cu_stream`, a stream of
+/// that context, is done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_execute_on_device(
+    model: *const te_model,
+    inputs: *const te_batch,
+    input_count: u64,
+    outputs: *const te_batch_output,
+    output_count: u64,
+    cu_stream: *mut c_void,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        // SAFETY: guaranteed by the caller.
+        let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
+        model.check_no_loop()?;
+        if cu_stream.is_null() {
+            return Err(null("cu_stream"));
+        }
+        // SAFETY: guaranteed by the caller.
+        let (batches, outputs) = unsafe {
+            (
+                array(inputs, input_count, "inputs")?,
+                array(outputs, output_count, "outputs")?,
+            )
+        };
+        let rows = size(outputs.first().map_or(0, |output| output.rows))?;
+        let inputs = batches
+            .iter()
+            .map(|batch| {
+                if batch.is_constant != 0 {
+                    // SAFETY: guaranteed by the caller.
+                    return Ok((unsafe { input(batch)? }, None));
+                }
+                // SAFETY: guaranteed by the caller.
+                let descriptor = unsafe { descriptor(&batch.descriptor)? };
+                check_on_device("input", &descriptor, batch.data, batch.byte_len, batch.rows)?;
+                let on_device = TensorBatch {
+                    descriptor,
+                    data: BufferView::from_slice::<f32>(&[]),
+                    rows: size(batch.rows)?,
+                    is_constant: false,
+                };
+                Ok((on_device, Some(batch.data as u64)))
+            })
+            .collect::<Result<Vec<_>, TensorError>>()?;
+
+        let types = inputs.iter().map(|(input, _)| input.descriptor.clone());
+        let resolved = model.resolve(types.collect())?;
+        let expected = resolved.output_descriptors();
+        if expected.len() != outputs.len() {
+            return Err(TensorError::new(
+                ErrorCode::OutputMismatch,
+                format!(
+                    "model has {} outputs, got {}",
+                    expected.len(),
+                    outputs.len()
+                ),
+            ));
+        }
+        let mut addresses = Vec::new();
+        for (output, expected) in outputs.iter().zip(expected) {
+            // SAFETY: guaranteed by the caller.
+            let descriptor = unsafe { descriptor(&output.descriptor)? };
+            if descriptor != *expected {
+                return Err(TensorError::new(
+                    ErrorCode::OutputMismatch,
+                    format!("output is {descriptor:?}, expected {expected:?}"),
+                ));
+            }
+            if size(output.rows)? != rows {
+                return Err(TensorError::new(
+                    ErrorCode::RowCountMismatch,
+                    "the outputs have different numbers of rows",
+                ));
+            }
+            check_on_device(
+                "output",
+                &descriptor,
+                output.data,
+                output.byte_len,
+                output.rows,
+            )?;
+            addresses.push((output.data as u64, size(output.byte_len)?));
+        }
+        let shared_input = |_: usize, shared_input: &TensorBatch<'static>| {
+            let batch = TensorBatch {
+                rows,
+                ..shared_input.clone()
+            };
+            (batch, None)
+        };
+        let count = inputs.len();
+        let bound = model.bind(shared_input, inputs)?;
+        let cache_keys = model.bind(|index, _| Some(model.cache_keys[index]), vec![None; count])?;
+        if rows == 0 {
+            return Ok(());
+        }
+        // SAFETY: guaranteed by the caller, and the sizes are checked above.
+        unsafe {
+            execute_in_device_memory(
+                model.id,
+                &resolved,
+                &bound,
+                &cache_keys,
+                &addresses,
+                cu_stream,
+            )
+        }
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+/// Checks that the selected device can compute the outputs from inputs of these types, none of which is constant, so that
+/// [`te_model_execute_on_device`] does not fail for them.
+///
+/// # Safety
+///
+/// `model`, `inputs` and `error` as for [`te_model_resolve`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_check_on_device(
+    model: *const te_model,
+    inputs: *const te_descriptor,
+    input_count: u64,
+    error: *mut te_error,
+) -> i32 {
+    let outcome = catch(|| {
+        // SAFETY: guaranteed by the caller.
+        let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
+        model.check_no_loop()?;
+        // SAFETY: guaranteed by the caller.
+        let types = unsafe { array(inputs, input_count, "inputs")? }
+            .iter()
+            // SAFETY: guaranteed by the caller.
+            .map(|input| unsafe { descriptor(input) })
+            .collect::<Result<Vec<_>, _>>()?;
+        let inputs = types.iter().map(|descriptor| TensorBatch {
+            descriptor: descriptor.clone(),
+            data: BufferView::from_slice::<f32>(&[]),
+            rows: 2,
+            is_constant: false,
+        });
+        let bound = model.bind(|_, shared| shared.clone(), inputs.collect())?;
+        let resolved = model.resolve(types)?;
+        check_graph_on_device(&resolved, &bound)
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&outcome, error) }
+}
+
+fn check_on_device(
+    name: &str,
+    descriptor: &TensorDescriptor,
+    data: *const c_void,
+    byte_len: u64,
+    rows: u64,
+) -> Result<(), TensorError> {
+    if descriptor.byte_size(size(rows)?)? != size(byte_len)? {
+        return Err(TensorError::new(
+            ErrorCode::InvalidBuffer,
+            format!("{name} has {byte_len} bytes, not those of {rows} rows"),
+        ));
+    }
+    if byte_len != 0 && data.is_null() {
+        return Err(null(name));
+    }
+    Ok(())
 }
 
 /// Frees a model.

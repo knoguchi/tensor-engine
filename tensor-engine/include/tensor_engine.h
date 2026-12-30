@@ -326,6 +326,38 @@ int32_t te_model_execute(const te_model *model,
                          te_error *error);
 
 /*
+ * Like te_model_execute, but `data` of the outputs, and of the inputs that are
+ * not constant, is an address in the memory of the selected device, and these
+ * values do not go through host memory. Constant inputs are in host memory.
+ *
+ * The inputs are read after the work queued on `cu_stream`, a CUstream of the
+ * primary context of the device, and the outputs are ready for the work queued
+ * on it after the call. The device memory must stay valid until the stream is
+ * done.
+ *
+ * It never computes on the CPU. It fails without a selected device, and with an
+ * operation that the device does not support, for example with TE_FLOAT64: see
+ * te_model_check_on_device. Rows that need too much device memory together are
+ * computed in parts.
+ */
+int32_t te_model_execute_on_device(const te_model *model,
+                                   const te_batch *inputs,
+                                   uint64_t input_count,
+                                   const te_batch_output *outputs,
+                                   uint64_t output_count,
+                                   void *cu_stream,
+                                   te_error *error);
+
+/*
+ * Returns TE_OK if te_model_execute_on_device supports all operations of the
+ * model for inputs of these types, none of which is constant.
+ */
+int32_t te_model_check_on_device(const te_model *model,
+                                 const te_descriptor *inputs,
+                                 uint64_t input_count,
+                                 te_error *error);
+
+/*
  * Copies one tensor from the caller. `value->rows` must be 1. Release the
  * result with te_tensor_release.
  *

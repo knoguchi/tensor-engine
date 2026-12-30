@@ -5,8 +5,6 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
-use tensor_engine::te_gpu_set_device;
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
@@ -17,6 +15,8 @@ use tensor_engine::{
     te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create, te_tensor_read,
     te_tensor_release, te_tensor_type,
 };
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use tensor_engine::{te_gpu_set_device, te_model_check_on_device, te_model_execute_on_device};
 
 /// The shared inputs surround an input, to test the order of binding:
 /// `x × w + b`, and the position of the largest element.
@@ -805,4 +805,142 @@ fn shapes_of_shared_inputs_come_from_the_graph() {
     );
     assert_eq!(read("(graph (shared w Float32) (output (exp w)))"), Err(11));
     assert_eq!(read("(graph"), Err(11));
+}
+
+/// Runs `graph` for `rows` rows with the values of the inputs in device memory,
+/// and compares with the CPU.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn compare_in_device_memory(
+    graph: &str,
+    shared: &[te_shared],
+    inputs: &[&[u64]],
+    output: &[u64],
+    rows: usize,
+) {
+    use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
+
+    let model = load(graph.as_bytes(), shared).unwrap();
+    let types: Vec<_> = inputs.iter().map(|shape| descriptor(1, shape)).collect();
+    let size = |shape: &[u64]| rows * shape.iter().product::<u64>() as usize;
+    let values: Vec<Vec<f32>> = (inputs.iter())
+        .map(|shape| {
+            (0..size(shape))
+                .map(|i| ((i * 37 % 101) as f32 - 50.) / 50.)
+                .collect()
+        })
+        .collect();
+    let batches = |data: &[*const c_void]| -> Vec<te_batch> {
+        (inputs.iter().zip(&values).zip(data))
+            .map(|((shape, values), &data)| te_batch {
+                descriptor: descriptor(1, shape),
+                data,
+                byte_len: size_of_val(&values[..]) as u64,
+                rows: rows as u64,
+                is_constant: 0,
+                cache_key: null(),
+            })
+            .collect()
+    };
+    let result = |data: *mut c_void| te_batch_output {
+        descriptor: descriptor(1, output),
+        data,
+        byte_len: (size(output) * 4) as u64,
+        rows: rows as u64,
+    };
+
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+    let mut cpu = vec![0f32; size(output)];
+    let on_host = batches(&values.iter().map(|x| x.as_ptr().cast()).collect::<Vec<_>>());
+    let count = inputs.len() as u64;
+    let cpu_result = result(cpu.as_mut_ptr().cast());
+    // SAFETY: all pointers are valid.
+    let code = with_error(|e| unsafe {
+        te_model_execute(model.0, on_host.as_ptr(), count, &cpu_result, 1, e)
+    });
+    assert_eq!(code, 0);
+    // SAFETY: all pointers are valid. No device is selected.
+    let code =
+        with_error(|e| unsafe { te_model_check_on_device(model.0, types.as_ptr(), count, e) });
+    assert_ne!(code, 0);
+
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    // SAFETY: all pointers are valid.
+    let code =
+        with_error(|e| unsafe { te_model_check_on_device(model.0, types.as_ptr(), count, e) });
+    assert_eq!(code, 0, "{graph}");
+    // Not the stream of the device.
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let buffers: Vec<_> = values
+        .iter()
+        .map(|x| stream.clone_htod(&x[..]).unwrap())
+        .collect();
+    for _ in 0..2 {
+        let mut gpu = stream.alloc_zeros::<f32>(cpu.len()).unwrap();
+        {
+            let pointers: Vec<_> = buffers.iter().map(|x| x.device_ptr(&stream)).collect();
+            let on_device = batches(
+                &pointers
+                    .iter()
+                    .map(|x| x.0 as *const c_void)
+                    .collect::<Vec<_>>(),
+            );
+            let (address, _guard) = gpu.device_ptr_mut(&stream);
+            let gpu_result = result(address as *mut c_void);
+            let cu_stream = stream.cu_stream().cast();
+            // SAFETY: the buffers outlive the work of the stream, which `clone_dtoh` waits for.
+            let code = with_error(|e| unsafe {
+                te_model_execute_on_device(
+                    model.0,
+                    on_device.as_ptr(),
+                    count,
+                    &gpu_result,
+                    1,
+                    cu_stream,
+                    e,
+                )
+            });
+            assert_eq!(code, 0, "{graph}");
+        }
+        for (i, (gpu, cpu)) in stream
+            .clone_dtoh(&gpu)
+            .unwrap()
+            .iter()
+            .zip(&cpu)
+            .enumerate()
+        {
+            assert!(
+                (gpu - cpu).abs() <= 1e-4 * (1. + cpu.abs()),
+                "{graph} {i}: {gpu} {cpu}"
+            );
+        }
+    }
+    // SAFETY: the error is null, which is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
+fn graphs_in_device_memory_give_the_cpu_results() {
+    let w: Vec<f32> = (0..64).map(|i| (i % 7) as f32 / 7. - 0.4).collect();
+    let b = [0.1f32, -0.2, 0.3, 0.4, 0., 0., 1., -1.];
+    let shared = [shared_input(&[8, 8], &w), shared_input(&[8], &b)];
+    let layer = "(graph (shared w Float32 (8 8)) (shared b Float32 (8)) (per_row x Float32) (let* (
+        (h (reciprocal (add 1 (exp (mul (add (matmul x w) b) -1)))))
+        (y (softmax (add (matmul h w) b)))) (output y)))";
+    // 1.2 million rows do not fit in one call of a product.
+    for rows in [1, 2, 1000, 1_200_000] {
+        compare_in_device_memory(layer, &shared, &[&[8]], &[8], rows);
+    }
+    let numbers = "(graph (shared w Float32 (8 8)) (shared b Float32 (8)) (per_row x Float32) (per_row n Float32)
+        (let* ((y (reshape (matmul (reshape (mul x n) 1 8) (reshape b 8 1)) 1)) (z (matmul x w))) (output y)))";
+    compare_in_device_memory(numbers, &shared, &[&[8], &[]], &[1], 777);
+    let matrices = "(graph (per_row a Float32) (per_row m Float32)
+        (let* ((y (softmax (matmul (transpose m 1 0) a)))) (output y)))";
+    compare_in_device_memory(matrices, &[], &[&[3, 4], &[3, 5]], &[5, 4], 777);
+    let vector =
+        "(graph (per_row a Float32) (per_row m Float32) (let* ((y (matmul a m))) (output y)))";
+    compare_in_device_memory(vector, &[], &[&[3], &[3, 5]], &[5], 777);
 }

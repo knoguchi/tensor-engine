@@ -8,10 +8,10 @@ mod model;
 mod tensor;
 
 pub use model::{
-    TE_MAX_RANK, TE_UNKNOWN_DIM, te_graph_shared_inputs, te_model, te_model_execute,
-    te_model_has_loop, te_model_input_count, te_model_input_dtype, te_model_load,
-    te_model_output_count, te_model_output_dtype, te_model_output_shapes, te_model_release,
-    te_model_resolve, te_model_result, te_shared,
+    TE_MAX_RANK, TE_UNKNOWN_DIM, te_graph_shared_inputs, te_model, te_model_check_on_device,
+    te_model_execute, te_model_execute_on_device, te_model_has_loop, te_model_input_count,
+    te_model_input_dtype, te_model_load, te_model_output_count, te_model_output_dtype,
+    te_model_output_shapes, te_model_release, te_model_resolve, te_model_result, te_shared,
 };
 
 pub use tensor::{
@@ -93,6 +93,73 @@ pub(crate) fn execute_on_device(
     };
     device.execute(model, graph, inputs, cache_keys, outputs)?;
     Ok(true)
+}
+
+/// Runs a graph between buffers in the memory of the selected device, see `te_model_execute_on_device`.
+///
+/// # Safety
+///
+/// As for `Gpu::execute_on_device`.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) unsafe fn execute_in_device_memory(
+    model: u64,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[(TensorBatch<'_>, Option<u64>)],
+    cache_keys: &[Option<[u8; 16]>],
+    outputs: &[(u64, usize)],
+    cu_stream: *mut c_void,
+) -> Result<(), TensorError> {
+    let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(device) = device.as_mut() else {
+        return Err(TensorError::new(
+            ErrorCode::ResourceExhausted,
+            "no device is selected",
+        ));
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { device.execute_on_device(model, graph, inputs, cache_keys, outputs, cu_stream) }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub(crate) unsafe fn execute_in_device_memory(
+    _: u64,
+    _: &ResolvedGraph<'_>,
+    _: &[(TensorBatch<'_>, Option<u64>)],
+    _: &[Option<[u8; 16]>],
+    _: &[(u64, usize)],
+    _: *mut c_void,
+) -> Result<(), TensorError> {
+    Err(TensorError::new(
+        ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
+}
+
+/// See `te_model_check_on_device`.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) fn check_graph_on_device(
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+) -> Result<(), TensorError> {
+    let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+    match device.as_mut() {
+        Some(device) => device.batch_rows(graph, inputs, 2).map(|_| ()),
+        None => Err(TensorError::new(
+            ErrorCode::ResourceExhausted,
+            "no device is selected",
+        )),
+    }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn check_graph_on_device(
+    _: &ResolvedGraph<'_>,
+    _: &[TensorBatch<'_>],
+) -> Result<(), TensorError> {
+    Err(TensorError::new(
+        ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
 }
 
 /// Frees what the device keeps for a model.

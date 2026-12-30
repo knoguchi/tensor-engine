@@ -1,7 +1,7 @@
 use super::{BLOCK, Device, driver_error, error};
 use crate::strided::Call;
 use cudarc::driver::{
-    CudaContext, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys,
+    CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
 use std::sync::Arc;
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
@@ -90,6 +90,89 @@ impl GraphBuffer {
 }
 
 impl Device {
+    /// Copies `bytes` bytes of device memory of the caller, after the work
+    /// queued on `stream` so far.
+    ///
+    /// # Safety
+    ///
+    /// `stream` is a valid stream of the primary context of this device. `data`
+    /// belongs to that context, and is valid until the stream of this device
+    /// has finished the copy.
+    pub unsafe fn copy_from(
+        &self,
+        data: sys::CUdeviceptr,
+        bytes: usize,
+        stream: sys::CUstream,
+    ) -> Result<GraphBuffer, TensorError> {
+        let buffer = GraphBuffer::uninit(&self.stream, bytes)?;
+        let context = self.stream.context();
+        // SAFETY: guaranteed by the caller. The wrapper is dropped before the
+        // function returns.
+        let stream = unsafe { context.wrap_borrowed_stream(stream) };
+        self.stream
+            .join(&stream)
+            .map_err(|e| driver_error("wait for the caller", &e))?;
+        if bytes != 0 {
+            let (target, _guard) = DevicePtr::device_ptr(&buffer.words, &self.stream);
+            // SAFETY: the allocation has at least `bytes` bytes, and the rest
+            // is guaranteed by the caller.
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    target,
+                    data,
+                    bytes,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| driver_error("copy an input on the device", &e))?;
+        }
+        Ok(buffer)
+    }
+
+    /// Copies `bytes` bytes, all of a buffer, to device memory of the caller,
+    /// before the work that is queued on `stream` later.
+    ///
+    /// # Safety
+    ///
+    /// As for [Self::copy_from]. `data` has room for `bytes` bytes.
+    pub unsafe fn copy_to(
+        &self,
+        buffer: &GraphBuffer,
+        data: sys::CUdeviceptr,
+        bytes: usize,
+        stream: sys::CUstream,
+    ) -> Result<(), TensorError> {
+        if buffer.bytes != bytes {
+            return Err(error(
+                ErrorCode::Internal,
+                "unexpected size of a graph output",
+            ));
+        }
+        let context = self.stream.context();
+        context
+            .bind_to_thread()
+            .map_err(|e| driver_error("use the device", &e))?;
+        if buffer.bytes != 0 {
+            let (source, _guard) = DevicePtr::device_ptr(&buffer.words, &self.stream);
+            // SAFETY: a producer initialized all of these bytes, and the rest
+            // is guaranteed by the caller.
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    data,
+                    source,
+                    buffer.bytes,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| driver_error("copy an output on the device", &e))?;
+        }
+        // SAFETY: as in `copy_from`.
+        let stream = unsafe { context.wrap_borrowed_stream(stream) };
+        stream
+            .join(&self.stream)
+            .map_err(|e| driver_error("make the caller wait", &e))
+    }
+
     /// Dense F32 GEMV for custom CUDA graphs. Launch one (32, 8) block
     /// per 32 output columns with (x, weights, output, k: u32, n: u32).
     pub fn gemv_kernel(&self) -> &cudarc::driver::CudaFunction {
