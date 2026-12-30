@@ -1,0 +1,479 @@
+//! Selects a kernel for graph operations on tensors of any layout, for every
+//! device. `dense::Kernel` covers the layouts that need no index arithmetic,
+//! and is tried first.
+use crate::{DeviceOp, Operand};
+use tensor_engine_core::{DType, TensorDescriptor};
+use tensor_engine_ir::{BinaryOp, Extent, Node, UnaryOp};
+
+/// The most axes of a [Strided].
+pub const AXES: usize = 8;
+/// A code of [Strided::op] that copies 32 bits of any type.
+pub const COPY: u32 = 5;
+/// A code of [Strided::op] that converts `Int8` to `Float32`.
+pub const DEQUANTIZE: u32 = 6;
+/// The largest k of `top_k`. Kernels keep the results of a line in memory
+/// that the threads share.
+pub const MAX_K: usize = 64;
+/// Consecutive values of the left operand that are rounded with one scale.
+const GROUP: u32 = 32;
+
+/// Where the elements of both operands and the output are. The layout is that
+/// of `Strided` in the kernels. `op` is a code of `dense::Elementwise`,
+/// [COPY] or [DEQUANTIZE].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Strided {
+    pub a_start: u64,
+    pub b_start: u64,
+    pub out_start: u64,
+    pub count: u32,
+    pub axes: u32,
+    pub op: u32,
+    pub dims: [u32; AXES],
+    pub a: [u32; AXES],
+    pub b: [u32; AXES],
+    pub out: [u32; AXES],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Call {
+    /// One launch, or two for `concat`.
+    Map(Strided, Option<Strided>),
+    MatMul {
+        batch: Strided,
+        rows: u32,
+        k: u32,
+        m: u32,
+        /// The matrix on the right is `Int8`. Its elements are converted.
+        bytes: bool,
+    },
+    Gather {
+        outer: u32,
+        len: u32,
+        inner: u32,
+        selected: u32,
+        input_step: u32,
+        index_step: u32,
+        bytes: bool,
+    },
+    ReduceSum {
+        len: u32,
+        inner: u32,
+    },
+    Softmax {
+        lines: u32,
+        len: u32,
+    },
+    TopK {
+        lines: u32,
+        len: u32,
+        k: u32,
+        indices: bool,
+    },
+    /// A product with 8-bit weights.
+    Bytes(Bytes),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bytes {
+    /// Rows of the left operand that are stored, and of the output.
+    pub stored: u32,
+    pub rows: u32,
+    pub k: u32,
+    pub m: u32,
+    /// Matrices to select from, or 0 for a single one.
+    pub matrices: u32,
+    /// Consecutive output rows that use the same row of the left operand.
+    pub repeat: u32,
+    pub period: u32,
+    pub is_q8: bool,
+}
+
+impl Bytes {
+    pub fn groups(&self) -> u32 {
+        self.k.div_ceil(GROUP)
+    }
+
+    pub fn quantized_bytes(&self) -> usize {
+        self.stored as usize * self.k as usize
+    }
+
+    pub fn scales(&self) -> usize {
+        self.stored as usize * self.groups() as usize
+    }
+}
+
+/// Element steps of a dense tensor along the axes of `rank` broadcast axes.
+fn steps(shape: &[usize], rank: usize) -> Vec<usize> {
+    let mut steps = vec![0; rank];
+    let mut step = 1;
+    for (axis, &dim) in shape.iter().enumerate().rev() {
+        if dim != 1 {
+            steps[axis + rank - shape.len()] = step;
+        }
+        step *= dim;
+    }
+    steps
+}
+
+/// The step from one row of the batch to the next.
+fn row_step(operand: &Operand<'_>) -> usize {
+    if operand.is_constant {
+        0
+    } else {
+        operand.descriptor.shape.iter().product()
+    }
+}
+
+struct Space {
+    dims: Vec<usize>,
+    /// Of both operands and the output.
+    steps: [Vec<usize>; 3],
+    starts: [usize; 3],
+}
+
+impl Space {
+    /// Merges axes that are contiguous in every tensor.
+    fn build(self, op: u32) -> Option<Strided> {
+        let mut axes: Vec<(usize, [usize; 3])> = Vec::new();
+        for (axis, &dim) in self.dims.iter().enumerate() {
+            if dim == 1 {
+                continue;
+            }
+            let steps = [0, 1, 2].map(|i| self.steps[i][axis]);
+            match axes.last_mut() {
+                Some((outer, outer_steps)) if (0..3).all(|i| outer_steps[i] == steps[i] * dim) => {
+                    *outer *= dim;
+                    *outer_steps = steps;
+                }
+                _ => axes.push((dim, steps)),
+            }
+        }
+        if axes.len() > AXES {
+            return None;
+        }
+        let mut result = Strided {
+            a_start: self.starts[0] as u64,
+            b_start: self.starts[1] as u64,
+            out_start: self.starts[2] as u64,
+            count: self.dims.iter().product::<usize>().try_into().ok()?,
+            axes: axes.len() as u32,
+            op,
+            ..Default::default()
+        };
+        for (axis, (dim, steps)) in axes.into_iter().enumerate() {
+            result.dims[axis] = dim.try_into().ok()?;
+            result.a[axis] = steps[0].try_into().ok()?;
+            result.b[axis] = steps[1].try_into().ok()?;
+            result.out[axis] = steps[2].try_into().ok()?;
+        }
+        Some(result)
+    }
+}
+
+/// The start of an operand in elements, if it is aligned to them.
+fn start(operand: &Operand<'_>) -> Option<usize> {
+    let bytes = operand.descriptor.dtype.block().1;
+    operand
+        .offset
+        .is_multiple_of(bytes)
+        .then_some(operand.offset / bytes)
+}
+
+fn with_rows(rows: usize, shape: &[usize]) -> Vec<usize> {
+    [&[rows], shape].concat()
+}
+
+fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
+    (
+        shape[..axis].iter().product(),
+        shape[axis],
+        shape[axis + 1..].iter().product(),
+    )
+}
+
+impl Call {
+    /// None if the CPU has to compute the operation.
+    pub fn select(op: &DeviceOp<'_>) -> Option<Self> {
+        // Every index in the kernels has 32 bits.
+        u32::try_from(op.output.byte_size(op.rows).ok()?)
+            .ok()
+            .filter(|&bytes| bytes > 0)?;
+        for operand in op.operands {
+            operand
+                .descriptor
+                .byte_size(if operand.is_constant { 1 } else { op.rows })
+                .ok()?;
+            u32::try_from(elements(operand.descriptor, op.rows)).ok()?;
+        }
+        let shape = &op.output.shape;
+        let rank = shape.len();
+        let dtype = |i: usize| op.operands[i].descriptor.dtype;
+        let whole = |i: usize| op.operands[i].offset == 0;
+        // Along the rows of the batch, then the axes of the output.
+        let batched = |operand: &Operand<'_>| {
+            [
+                &[row_step(operand)][..],
+                &steps(&operand.descriptor.shape, rank),
+            ]
+            .concat()
+        };
+        let out_steps = |shape: &[usize]| {
+            let size = shape.iter().product();
+            [&[size][..], &steps(shape, shape.len())].concat()
+        };
+        let words = |dtype| matches!(dtype, DType::Float32 | DType::UInt32);
+        let map = |code, a: Vec<usize>, a_start, b: Option<(Vec<usize>, usize)>| {
+            let (b, b_start) = b.unwrap_or((vec![0; rank + 1], 0));
+            Space {
+                dims: with_rows(op.rows, shape),
+                steps: [a, b, out_steps(shape)],
+                starts: [a_start, b_start, 0],
+            }
+            .build(code)
+            .map(|space| Call::Map(space, None))
+        };
+
+        match (op.node, op.operands) {
+            (Node::MatMul { .. }, [_, _, _]) => Self::selected(op),
+            (Node::MatMul { .. }, [lhs, rhs]) => {
+                if dtype(0) != DType::Float32 {
+                    return None;
+                }
+                let (a, b) = (&lhs.descriptor.shape, &rhs.descriptor.shape);
+                if let DType::Int8 | DType::Q8_0 = dtype(1)
+                    && !rhs.is_converted
+                {
+                    if a.len() > 2 || b.len() != 2 || !rhs.is_constant || !whole(0) || !whole(1) {
+                        return None;
+                    }
+                    let per_row = if a.len() == 2 { a[0] } else { 1 };
+                    let rows = op.rows * per_row;
+                    return Bytes {
+                        stored: if lhs.is_constant { per_row } else { rows } as u32,
+                        rows: rows as u32,
+                        k: b[0] as u32,
+                        m: b[1] as u32,
+                        matrices: 0,
+                        repeat: 1,
+                        period: if lhs.is_constant { per_row as u32 } else { 0 },
+                        is_q8: dtype(1) == DType::Q8_0,
+                    }
+                    .checked();
+                }
+                // A vector is a matrix of one row.
+                let row = [1, a.last().copied().unwrap_or(0)];
+                let a = if a.len() == 1 { &row[..] } else { &a[..] };
+                let bytes = rhs.is_converted && dtype(1) == DType::Int8;
+                if (dtype(1) != DType::Float32 && !bytes)
+                    || a.len() < 2
+                    || b.len() < 2
+                    || b.contains(&0)
+                {
+                    return None;
+                }
+                // The rows of a batch are rows of one matrix, if all of them
+                // use the same matrix on the right.
+                let mut a = a.to_vec();
+                let mut batches = op.rows;
+                if bytes && a.len() == 2 && b.len() == 2 && rhs.is_constant && !lhs.is_constant {
+                    a[0] *= batches;
+                    batches = 1;
+                }
+                let a = &a[..];
+                let batch = &shape[..rank.saturating_sub(2)];
+                let [rows, k] = a[a.len() - 2..] else {
+                    return None;
+                };
+                let m = b[b.len() - 1];
+                let of_matrices = |operand: &Operand<'_>, shape: &[usize]| {
+                    let (outer, matrix) = shape.split_at(shape.len() - 2);
+                    let size = matrix[0] * matrix[1];
+                    let mut all = vec![row_step(operand)];
+                    all.extend(steps(outer, batch.len()).iter().map(|step| step * size));
+                    all
+                };
+                let batch = Space {
+                    dims: with_rows(batches, batch),
+                    steps: [
+                        of_matrices(lhs, a),
+                        of_matrices(rhs, b),
+                        vec![0; batch.len() + 1],
+                    ],
+                    starts: [start(lhs)?, start(rhs)?, 0],
+                }
+                .build(0)?;
+                Some(Self::MatMul {
+                    batch,
+                    rows: rows as u32,
+                    k: k as u32,
+                    m: m as u32,
+                    bytes,
+                })
+            }
+            (Node::Binary { op: code, .. }, [a, b]) if op.output.dtype == DType::Float32 => {
+                let code = match code {
+                    BinaryOp::Add => 0,
+                    BinaryOp::Mul => 1,
+                    _ => return None,
+                };
+                map(code, batched(a), start(a)?, Some((batched(b), start(b)?)))
+            }
+            (Node::Unary { op: code, .. }, [a]) if op.output.dtype == DType::Float32 => {
+                let code = match code {
+                    UnaryOp::Exp => 2,
+                    UnaryOp::Sqrt => 3,
+                    UnaryOp::Reciprocal => 4,
+                    _ => return None,
+                };
+                map(code, batched(a), start(a)?, None)
+            }
+            (Node::Dequantize { .. }, [a]) if dtype(0) == DType::Int8 => {
+                map(DEQUANTIZE, batched(a), start(a)?, None)
+            }
+            (Node::Transpose { permutation, .. }, [a]) if words(dtype(0)) => {
+                let from = steps(&a.descriptor.shape, rank);
+                let mut a_steps = vec![row_step(a)];
+                a_steps.extend(permutation.iter().map(|&axis| from[axis]));
+                map(COPY, a_steps, start(a)?, None)
+            }
+            (
+                Node::Slice {
+                    axis,
+                    start: Extent::Fixed(first),
+                    ..
+                },
+                [a],
+            ) if words(dtype(0)) => {
+                let (_, _, inner) = split(&a.descriptor.shape, *axis);
+                map(COPY, batched(a), start(a)? + first * inner, None)
+            }
+            (Node::Concat { axis, .. }, [a, b]) if words(dtype(0)) => {
+                let (_, _, inner) = split(shape, *axis);
+                let out = out_steps(shape);
+                let part = |operand: &Operand<'_>, position: usize| {
+                    Space {
+                        dims: with_rows(op.rows, &operand.descriptor.shape),
+                        steps: [batched(operand), vec![0; rank + 1], out.clone()],
+                        starts: [start(operand)?, 0, position * inner],
+                    }
+                    .build(COPY)
+                };
+                Some(Self::Map(
+                    part(a, 0)?,
+                    Some(part(b, a.descriptor.shape[*axis])?),
+                ))
+            }
+            (Node::Gather { axis, .. }, [input, indices])
+                if (words(dtype(0)) || dtype(0) == DType::Int8) && whole(0) && whole(1) =>
+            {
+                let (outer, len, inner) = split(&input.descriptor.shape, *axis);
+                Some(Self::Gather {
+                    outer: outer as u32,
+                    len: len as u32,
+                    inner: inner as u32,
+                    selected: indices.descriptor.shape.iter().product::<usize>() as u32,
+                    input_step: row_step(input) as u32,
+                    index_step: row_step(indices) as u32,
+                    bytes: dtype(0) == DType::Int8,
+                })
+            }
+            (Node::ReduceSum { axis, .. }, [a]) if Self::is_dense(op, a) => {
+                let (_, len, inner) = split(&a.descriptor.shape, *axis);
+                Some(Self::ReduceSum {
+                    len: len as u32,
+                    inner: inner as u32,
+                })
+            }
+            (Node::Softmax { .. }, [a]) if Self::is_dense(op, a) => {
+                let len = *a.descriptor.shape.last()?;
+                Some(Self::Softmax {
+                    lines: (op.rows * a.descriptor.shape.iter().product::<usize>() / len) as u32,
+                    len: len as u32,
+                })
+            }
+            (Node::TopKValues { .. } | Node::TopKIndices { .. }, [a]) if Self::is_dense(op, a) => {
+                let (len, k) = (*a.descriptor.shape.last()?, *shape.last()?);
+                (k <= MAX_K).then_some(Self::TopK {
+                    lines: (op.rows * shape.iter().product::<usize>() / k) as u32,
+                    len: len as u32,
+                    k: k as u32,
+                    indices: matches!(op.node, Node::TopKIndices { .. }),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether every row is stored, from the start of the buffer.
+    fn is_dense(op: &DeviceOp<'_>, operand: &Operand<'_>) -> bool {
+        operand.offset == 0
+            && operand.descriptor.dtype == DType::Float32
+            && (!operand.is_constant || op.rows == 1)
+    }
+
+    /// A row of the left operand for each token, or for each choice.
+    fn selected(op: &DeviceOp<'_>) -> Option<Self> {
+        let [x, bank, ids] = op.operands else {
+            return None;
+        };
+        if x.descriptor.dtype != DType::Float32
+            || !matches!(bank.descriptor.dtype, DType::Int8 | DType::Q8_0)
+            || op.rows != 1
+            || !bank.is_constant
+            || op.operands.iter().any(|operand| operand.offset != 0)
+        {
+            return None;
+        }
+        let (&[tokens, choices], &[matrices, k, m]) = (
+            ids.descriptor.shape.as_slice(),
+            bank.descriptor.shape.as_slice(),
+        ) else {
+            return None;
+        };
+        let repeat = if x.descriptor.shape == [tokens, 1, 1, k] {
+            choices
+        } else if x.descriptor.shape == [tokens, choices, 1, k] {
+            1
+        } else {
+            return None;
+        };
+        if op.output.shape != [tokens, choices, 1, m] || matrices == 0 {
+            return None;
+        }
+        let rows = tokens * choices;
+        Bytes {
+            stored: (rows / repeat) as u32,
+            rows: rows as u32,
+            k: k as u32,
+            m: m as u32,
+            matrices: matrices as u32,
+            repeat: repeat as u32,
+            period: 0,
+            is_q8: bank.descriptor.dtype == DType::Q8_0,
+        }
+        .checked()
+    }
+
+    /// Bytes that a device needs in addition to the output.
+    pub fn workspace(&self) -> usize {
+        match self {
+            // `quantized` is allocated in words.
+            Self::Bytes(call) => call.quantized_bytes().next_multiple_of(4) + 4 * call.scales() + 4,
+            Self::Gather { .. } => 4,
+            _ => 0,
+        }
+    }
+}
+
+impl Bytes {
+    fn checked(self) -> Option<Call> {
+        let fits = self.k > 0 && self.m > 0 && u32::try_from(self.quantized_bytes()).is_ok();
+        fits.then_some(Call::Bytes(self))
+    }
+}
+
+/// Elements of `descriptor` in `rows` rows.
+pub fn elements(descriptor: &TensorDescriptor, rows: usize) -> usize {
+    descriptor.shape.iter().product::<usize>() * rows
+}

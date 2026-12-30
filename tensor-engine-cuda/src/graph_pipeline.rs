@@ -1,9 +1,9 @@
 //! Planned Float32 IR replay with budgeted, stream-ordered host transfers.
 use super::*;
-use crate::strided::Call;
 use cudarc::driver::{CudaGraph, PinnedHostSlice};
 use tensor_engine_core::BufferView;
 use tensor_engine_ir::{Cardinality, Node, ResolvedGraph};
+use tensor_engine_runtime::strided::Call;
 use tensor_engine_runtime::{
     Allocation, BufferPlan, Device as Runtime, DeviceOp, Operand, dense::Kernel,
 };

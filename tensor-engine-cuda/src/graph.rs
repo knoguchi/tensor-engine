@@ -1,5 +1,4 @@
 use super::{BLOCK, Device, driver_error, error};
-use crate::strided::Call;
 use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
@@ -7,6 +6,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_ir::ValueId;
+use tensor_engine_runtime::strided::Call;
 use tensor_engine_runtime::{DeviceOp, dense::Kernel};
 
 // Keep at most one same-size intermediate across synchronous calls.
