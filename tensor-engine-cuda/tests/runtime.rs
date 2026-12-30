@@ -377,3 +377,44 @@ fn dense_graph_dispatch_respects_shape_and_budget() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn prefetch_respects_host_capacity_and_reuses_slots_after_fanout() {
+    let graph: tensor_engine_ir::Graph =
+        "(graph (per_row x Float32) (per_row y Float32) (per_row h Float32)
+        (let* ((a (add x x)) (b (add y y)) (p (add a h)) (q (add b h)) (z (add a b)))
+        (output (add p q) z)))"
+            .parse()
+            .unwrap();
+    let desc = TensorDescriptor::new(DType::Float32, [17]);
+    let resolved = graph
+        .resolve(&[desc.clone(), desc.clone(), desc.clone()])
+        .unwrap();
+    let mut device = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut device);
+    session.set_host_inputs([2]);
+    session.set_branch_overlap(true);
+    for (trial, count) in [2, 1, 0, 2].into_iter().enumerate() {
+        let t = trial as f32;
+        let data = [[t; 17], [3.; 17], [4.; 17]];
+        let inputs = data.each_ref().map(|a| TensorBatch {
+            descriptor: desc.clone(),
+            rows: 1,
+            is_constant: false,
+            data: BufferView::from_slice(a),
+        });
+        let mut result = [[f32::NAN; 17]; 2];
+        let mut outputs = result.each_mut().map(|a| TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(a),
+        });
+        session.set_prefetch_limit(count * 68);
+        session
+            .execute(&resolved, &inputs, &[], &mut outputs, 4096)
+            .unwrap();
+        assert_eq!(result, [[2. * t + 14.; 17], [2. * t + 6.; 17]]);
+        assert_eq!(session.resources().prefetched_bytes, count * 68);
+    }
+}

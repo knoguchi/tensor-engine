@@ -72,6 +72,12 @@ pub trait Device {
     fn enqueue_input(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError> {
         self.upload(data)
     }
+    /// Optionally start a readback of this immutable result. Keep the
+    /// transfer alive until download or buffer destruction, even on errors.
+    /// Decline before submission if staging would exceed the host limit.
+    fn prefetch(&mut self, _buffer: &mut Self::Buffer, _limit: usize) -> Result<bool, TensorError> {
+        Ok(false)
+    }
     /// Copy the whole allocation into an equally sized host buffer.
     fn download(&mut self, buffer: &Self::Buffer, data: &mut [u8]) -> Result<(), TensorError>;
 
@@ -369,6 +375,7 @@ pub struct DeviceSession<'d, D: Device> {
     resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
     branch_overlap: bool,
+    prefetch_limit: usize,
     matmul_tiling: bool,
     tile_pipeline: bool,
     worker: crate::worker::Worker,
@@ -394,6 +401,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             resources: Default::default(),
             host_inputs: Default::default(),
             branch_overlap: false,
+            prefetch_limit: 0,
             matmul_tiling: false,
             tile_pipeline: false,
             worker: Default::default(),
@@ -439,6 +447,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// Profiling and resident calls always retain graph order.
     pub fn set_branch_overlap(&mut self, enabled: bool) {
         self.branch_overlap = enabled;
+    }
+
+    /// Enable early device-to-host transfers for CPU edges during branch
+    /// overlap. Zero (default) disables prefetch. The backend may decline.
+    pub fn set_prefetch_limit(&mut self, host_bytes: usize) {
+        self.prefetch_limit = host_bytes;
     }
 
     /// Try budget-sized tiles for oversized Float32 vector × shared matrix
@@ -938,15 +952,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 || decisions.as_ref().is_some_and(|d| !d[id.index()])
                 || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
         };
+        let mut prefetch = Vec::new();
         let schedule = if self.branch_overlap
             && !cpu
             && budget > 0
             && self.profile.is_none()
             && resident.is_none()
         {
+            if self.prefetch_limit > 0 {
+                prefetch.resize(plan.storage.len(), false);
+            }
             placement.branch_order(
                 plan,
                 |v| weight_key(v).is_some(),
+                &mut prefetch,
                 |id, node, reads| {
                     if host_step(id, reads) {
                         return Ok(None);
@@ -1058,7 +1077,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     })
                     .collect();
                 let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
-                let result = if fused.is_some() {
+                let mut result = if fused.is_some() {
                     let fusion = self.fusion.as_ref().unwrap();
                     if self.profile.is_some() {
                         fusion.compute(device, &op, &buffers)?
@@ -1071,6 +1090,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     device.enqueue(&op, &buffers)?
                 };
                 drop(held);
+                if prefetch.get(id.index()) == Some(&true)
+                    && plan.byte_len[id.index()] <= self.prefetch_limit
+                    && device.prefetch(&mut result, self.prefetch_limit)?
+                {
+                    placement.stats.prefetched_bytes += plan.byte_len[id.index()];
+                }
                 placement.insert(id, Arc::new(result));
                 placement.account_workspace(workspace);
             } else if device_only {

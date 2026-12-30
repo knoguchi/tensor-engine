@@ -5023,3 +5023,51 @@ The archive in `history/mixed-matmul` keeps training and validation
 separate from the `evaluation` timings and extracted CUDA intervals.
 To repeat the complete experiment on a CUDA host from the repository
 root run `bash benchmarks/performance/run_mixed.sh "$(mktemp -d)"`.
+
+## Branch prefetch
+
+A GPU add feeds both a CPU matrix product and a chain of GPU matrix
+products. A final GPU add joins the two results. The CPU product reads
+a host-only weight. The GPU chain reuses a resident normalized Walsh
+matrix, keeping its output nonzero even at depth 32. Both modes submit
+the GPU chain before calling the CPU product. Blocking downloads the
+shared input after the chain. Early starts the readback when the fork
+is produced. Its pinned host allowance equals one intermediate.
+
+On black (RTX 4070 Ti SUPER), alternate mode order for 15 pairs per
+process, discard three warmup pairs and pool three processes. Each
+time is the median of 36 calls. Check every result against CPU. GPU
+peak counts logical device allocations. A separate Nsight Systems run
+checks uploads and downloads including weight initialization. Overlap
+is the median fraction of the early readback interval concurrent with a
+kernel over three pairs. It excludes CPU computation.
+
+| Rows | Width | GPU products | Blocking µs | Early µs | Time Δ | GPU peak MiB | D2H KiB | Early copy overlap |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 512 | 1 | 224.1 | 212.1 | -5.34% | 1.188 | 128 | 0.0% |
+| 32 | 512 | 8 | 295.4 | 243.3 | -17.61% | 1.188 | 128 | 0.0% |
+| 32 | 512 | 32 | 536.6 | 373.5 | -30.40% | 1.188 | 128 | 0.0% |
+| 128 | 512 | 1 | 581.5 | 579.4 | -0.36% | 1.750 | 512 | 0.0% |
+| 128 | 512 | 8 | 648.3 | 597.1 | -7.90% | 1.750 | 512 | 0.0% |
+| 128 | 512 | 32 | 871.0 | 722.8 | -17.01% | 1.750 | 512 | 0.0% |
+| 256 | 1024 | 1 | 3856.5 | 4015.7 | +4.13% | 7.000 | 2048 | 41.6% |
+| 256 | 1024 | 8 | 4042.3 | 4014.7 | -0.68% | 7.000 | 2048 | 68.6% |
+| 256 | 1024 | 32 | 4588.9 | 3851.3 | -16.07% | 7.000 | 2048 | 68.5% |
+
+The deep chains save 16–30% even when the readback completes before
+the next GPU kernel. The CPU can consume it without draining the chain.
+The shallow 256-row case costs 4.13% more despite partial DMA overlap.
+These are synthetic branch timings. The option stays disabled by default.
+
+Replay the stored intervals and samples with
+`python3 -B benchmarks/performance/branch_prefetch.py`. To repeat on CUDA:
+
+```sh
+out=$(mktemp -d)
+cargo build --locked --release -p tensor-engine-cuda --example branch_prefetch
+bin=target/release/examples/branch_prefetch
+for i in 1 2 3; do "$bin" > "$out/run$i.csv"; done
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+    -o "$out/dag" "$bin" --trace
+python3 -B benchmarks/performance/branch_prefetch.py "$out"
+```

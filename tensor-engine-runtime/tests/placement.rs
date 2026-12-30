@@ -33,6 +33,7 @@ impl Drop for Allocation {
 #[derive(Default)]
 struct Mock {
     events: Vec<Event>,
+    prefetched: Vec<(usize, Vec<f32>)>,
     live: Rc<Cell<usize>>,
     peak: usize,
     queued: usize,
@@ -85,6 +86,13 @@ impl Device for Mock {
         self.events.push(Upload(values.clone()));
         self.check("upload")?;
         Ok(self.allocate(values, 0))
+    }
+
+    fn prefetch(&mut self, buffer: &mut Allocation, _limit: usize) -> Result<bool, TensorError> {
+        self.check("prefetch")?;
+        self.prefetched
+            .push((self.events.len(), buffer.values.clone()));
+        Ok(true)
     }
 
     fn download(&mut self, buffer: &Allocation, data: &mut [u8]) -> Result<(), TensorError> {
@@ -1618,6 +1626,7 @@ fn overlap_submits_independent_work_before_blocking_on_a_device_result() {
         let mut mock = Mock::default();
         let mut session = DeviceSession::new(&mut mock);
         session.set_branch_overlap(overlap);
+        session.set_prefetch_limit(4);
         session.set_profiling(profiling);
         let mut result = [[0f32]; 2];
         let mut outputs = result.each_mut().map(|data| TensorBatchOutput {
@@ -1637,6 +1646,15 @@ fn overlap_submits_independent_work_before_blocking_on_a_device_result() {
             .position(|e| e == &Download(vec![16.]))
             .unwrap();
         assert_eq!(submitted < waited, reordered);
+        let expected = if reordered { 4 } else { 0 };
+        assert_eq!(session.resources().prefetched_bytes, expected);
+        if reordered {
+            let [(at, values)] = session.device().prefetched.as_slice() else {
+                panic!("one backing allocation expected")
+            };
+            assert!(*at <= submitted);
+            assert_eq!(values, &[16.]);
+        }
         assert_eq!(
             events.iter().filter(|e| e == &&Download(vec![16.])).count(),
             1
@@ -2213,4 +2231,37 @@ fn matmul_setup_costs_follow_session_and_weight_identity() {
         assert_eq!(session.profile()[0].shared_cpu_rows, expected);
         assert!(result.iter().all(|&v| v == 16.));
     }
+}
+
+#[test]
+fn failed_prefetch_drains_the_producer_and_releases_its_allocation() {
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let a = g.binary(Add, x, x).unwrap();
+    let b = g.binary(Add, a, a).unwrap();
+    let c = g.unary(Sqrt, a).unwrap();
+    let graph = g.finish([b, c]).unwrap();
+    let arg = batch(&[2.], 1, false);
+    let resolved = graph
+        .resolve(std::slice::from_ref(&arg.descriptor))
+        .unwrap();
+    let mut mock = Mock {
+        fail: Some("prefetch"),
+        ..Default::default()
+    };
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut mock);
+    session.set_branch_overlap(true);
+    session.set_prefetch_limit(4);
+    let mut data = [[0f32]; 2];
+    let mut outputs = data.each_mut().map(|d| TensorBatchOutput {
+        descriptor: arg.descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(d),
+    });
+    let err = session
+        .execute(&resolved, &[arg], &[], &mut outputs, 64)
+        .unwrap_err();
+    assert_eq!(err.message(), "prefetch");
+    assert_eq!(session.device().drains, 1);
+    assert_eq!(session.device().live.get(), 0);
 }

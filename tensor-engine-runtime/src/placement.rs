@@ -26,6 +26,8 @@ struct Resident<B> {
 pub struct DeviceResources {
     /// High water mark including retained inputs, outputs and operation workspace.
     pub peak_bytes: usize,
+    /// Logical device-to-host bytes queued ahead of CPU readers.
+    pub prefetched_bytes: usize,
     /// Cached bytes matching required input slots, keys and descriptors at
     /// call entry. A later eviction can still force a new upload.
     pub matched_weight_bytes: usize,
@@ -186,6 +188,7 @@ impl<'a, B> Placement<'a, B> {
         &mut self,
         plan: &Plan<'_>,
         retained: impl Fn(ValueId) -> bool,
+        prefetch: &mut [bool],
         classify: impl Fn(ValueId, &Node, &[ValueId]) -> Result<Option<usize>, TensorError>,
     ) -> Result<Option<Schedule>, TensorError> {
         let ir = plan.graph.graph();
@@ -216,6 +219,33 @@ impl<'a, B> Placement<'a, B> {
         if gpu_count == 0 || gpu_count == count {
             return Ok(None);
         }
+        // Mark crossings once per backing allocation. An immediate CPU
+        // reader has no intervening work to hide a readback behind.
+        let mut mark_crossings = |order: &[ValueId]| {
+            if prefetch.is_empty() {
+                return;
+            }
+            prefetch.fill(false);
+            let mut next: Option<usize> = None;
+            for &id in order.iter().rev() {
+                let i = id.index();
+                if !ir.is_required(id) || plan.skip[i] {
+                    continue;
+                }
+                if next.is_some_and(|j| workspace[j].is_none() && dependencies[j].contains(&id)) {
+                    prefetch[i] = false;
+                }
+                if workspace[i].is_none() {
+                    for &owner in &dependencies[i] {
+                        if workspace[owner.index()].is_some() {
+                            prefetch[owner.index()] = true;
+                        }
+                    }
+                }
+                next = Some(i);
+            }
+        };
+        mark_crossings(&ids);
         let pressure = !self.fits_all(workspace.iter().flatten().copied().max().unwrap_or(0));
         let priority = |i: usize| match (workspace[i], waits[i]) {
             (Some(_), _) => 0,
@@ -287,6 +317,7 @@ impl<'a, B> Placement<'a, B> {
         } else if order.windows(2).all(|w| w[0].index() < w[1].index()) {
             return Ok(None);
         }
+        mark_crossings(&order);
         self.reindex(&dependencies, &order);
         Ok(Some(Schedule { order, workspace }))
     }

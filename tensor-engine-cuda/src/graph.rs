@@ -124,16 +124,87 @@ enum Storage {
     Reusable(Scratch),
 }
 
+// The producer and the pool share each slot until the last reader or
+// eviction. Only the pool can write, and only after regaining exclusivity.
+#[derive(Default)]
+pub(super) struct Prefetch {
+    stream: Option<Arc<CudaStream>>,
+    slots: Vec<Arc<PinnedHostSlice<u8>>>,
+}
+
+impl Prefetch {
+    fn submit(&mut self, source: &mut GraphBuffer, limit: usize) -> Result<bool, TensorError> {
+        let size = source.bytes;
+        if size == 0 || size > limit || source.pending.is_some() {
+            return Ok(false);
+        }
+        let available = |s: &Arc<PinnedHostSlice<u8>>| Arc::strong_count(s) == 1;
+        let mut used: usize = self.slots.iter().map(|s| s.len()).sum();
+        let reusable = self
+            .slots
+            .iter()
+            .position(|s| available(s) && s.len() >= size);
+        let index = if let Some(i) = reusable.filter(|_| used <= limit) {
+            i
+        } else {
+            if used > limit - size {
+                self.slots.retain(|s| !available(s));
+                used = self.slots.iter().map(|s| s.len()).sum();
+                if used > limit - size {
+                    return Ok(false);
+                }
+            }
+            let ctx = source.words.stream().context();
+            // SAFETY: initialize all staging bytes before the first DMA.
+            let Ok(mut slot) = (unsafe { ctx.alloc_pinned_with_flags(size, 0) }) else {
+                return Ok(false);
+            };
+            slot.as_mut_slice()
+                .map_err(|e| driver_error("initialize prefetch", &e))?
+                .fill(0);
+            self.slots.push(Arc::new(slot));
+            self.slots.len() - 1
+        };
+        let producer = source.words.stream();
+        if self.stream.is_none() {
+            self.stream = Some(
+                producer
+                    .context()
+                    .new_stream()
+                    .map_err(|e| driver_error("create prefetch stream", &e))?,
+            );
+        }
+        let copy = self.stream.as_ref().unwrap();
+        copy.join(producer)
+            .map_err(|e| driver_error("wait for graph producer", &e))?;
+        // SAFETY: the producer writes the logical prefix before the event.
+        let bytes = unsafe { source.words.transmute::<u8>(size) }
+            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid prefetch size"))?;
+        let slot = &mut self.slots[index];
+        // Pass the pinned allocation itself so cudarc records completion
+        // on its event. A plain slice would lose that dependency.
+        copy.memcpy_dtoh(&bytes, Arc::get_mut(slot).unwrap())
+            .map_err(|e| driver_error("start graph prefetch", &e))?;
+        source.pending = Some(slot.clone());
+        Ok(true)
+    }
+}
+
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
     words: ManuallyDrop<CudaSlice<f32>>,
     storage: Storage,
+    pending: Option<Arc<PinnedHostSlice<u8>>>,
     bytes: usize,
 }
 
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
+        // Also fence an abandoned read before recycling scratch on error.
+        if let Some(slot) = self.pending.take() {
+            let _ = slot.as_ptr();
+        }
         crate::prepare_to_free(self.words.stream());
         // SAFETY: taken exactly once, only in Drop. leak releases cudarc's
         // stream and events without freeing the caller's allocation.
@@ -168,6 +239,7 @@ impl GraphBuffer {
         let bytes = values.len() * 4;
         Self {
             words: ManuallyDrop::new(values),
+            pending: None,
             storage: Storage::Owned,
             bytes,
         }
@@ -181,6 +253,7 @@ impl GraphBuffer {
             .map_err(|e| driver_error("allocate graph output", &e))?;
         Ok(Self {
             words: ManuallyDrop::new(words),
+            pending: None,
             storage: Storage::Owned,
             bytes,
         })
@@ -270,6 +343,7 @@ impl Device {
         let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
         Some(GraphBuffer {
             words: ManuallyDrop::new(words),
+            pending: None,
             storage: Storage::Borrowed,
             bytes,
         })
@@ -573,6 +647,14 @@ impl tensor_engine_runtime::Device for Device {
         Ok(buffer)
     }
 
+    fn prefetch(&mut self, buffer: &mut GraphBuffer, limit: usize) -> Result<bool, TensorError> {
+        // Status-producing kernels require a checked stream drain.
+        if self.check_status || !buffer.is_on(self) || matches!(buffer.storage, Storage::Borrowed) {
+            return Ok(false);
+        }
+        self.graph_prefetch.submit(buffer, limit)
+    }
+
     fn download_output(
         &mut self,
         buffer: &GraphBuffer,
@@ -587,6 +669,16 @@ impl tensor_engine_runtime::Device for Device {
                 ErrorCode::InvalidBuffer,
                 "invalid CUDA graph download",
             ));
+        }
+        if let Some(slot) = &buffer.pending {
+            if data.len() != buffer.bytes {
+                return Err(error(ErrorCode::InvalidBuffer, "invalid prefetched length"));
+            }
+            let ready = slot
+                .as_slice()
+                .map_err(|e| driver_error("wait for prefetch", &e))?;
+            data.copy_from_slice(&ready[..data.len()]);
+            return self.check_graph_status();
         }
         // A small pageable read behind queued kernels can spend longer
         // waiting in the copy API than draining the stream first.
