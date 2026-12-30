@@ -1441,3 +1441,135 @@ fn region_prices_preserve_shared_values_and_exported_roots() {
         assert!(s.resources().peak_bytes <= budget);
     }
 }
+
+#[test]
+fn automatic_regions_reuse_selection_and_revalidate_each_batch() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Fusion, Replacement};
+    struct Triples {
+        roots: [ValueId; 2],
+        shared: ValueId,
+        selections: Rc<Cell<usize>>,
+    }
+    impl Fusion<Mock> for Triples {
+        fn select(
+            &self,
+            _: &tensor_engine_ir::ResolvedGraph<'_>,
+            id: ValueId,
+        ) -> Option<Replacement> {
+            self.selections.set(self.selections.get() + 1);
+            self.roots.contains(&id).then(|| Replacement {
+                name: "triple",
+                inputs: vec![self.shared],
+            })
+        }
+        fn compute(
+            &self,
+            d: &mut Mock,
+            _: &DeviceOp<'_>,
+            inputs: &[&Allocation],
+        ) -> Result<Allocation, TensorError> {
+            Ok(d.allocate(inputs[0].values.iter().map(|v| v * 3.).collect(), 0))
+        }
+    }
+    let mut builder = GraphBuilder::new();
+    let x = input(&mut builder, Cardinality::PerRow);
+    let b = input(&mut builder, Cardinality::Shared);
+    let z = builder.binary(Add, x, b).unwrap();
+    let roots = std::array::from_fn(|_| {
+        let t = builder.binary(Add, z, z).unwrap();
+        builder.binary(Add, z, t).unwrap()
+    });
+    let graph = builder.finish(roots).unwrap();
+    let inputs = [batch(&[1.], 1, false), batch(&[2.], 1, true)];
+    let ty = inputs[0].descriptor.clone();
+    let g = graph.resolve(&[ty.clone(), ty.clone()]).unwrap();
+    let mut device = Mock::default();
+    let mut session = DeviceSession::new(&mut device);
+    let selections = Rc::new(Cell::new(0));
+    session.set_fusion(Triples {
+        roots,
+        shared: z,
+        selections: selections.clone(),
+    });
+    assert!(
+        session
+            .fusion_candidates(&g, &inputs, 1, 7)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        session
+            .prepare_regions(&g, &inputs, 1, 128)
+            .unwrap()
+            .is_none()
+    );
+    let mut model = CostModel::default();
+    let candidates = session.fusion_candidates(&g, &inputs, 1, 128).unwrap();
+    assert_eq!(candidates.iter().map(|c| c.root).collect::<Vec<_>>(), roots);
+    for (i, c) in candidates.iter().enumerate() {
+        assert!(c.default_fused);
+        let pair = if i == 0 { (90, 30) } else { (30, 90) };
+        model
+            .region_trials(&g, 1, c.root, c.default_fused, &[pair; 20])
+            .unwrap();
+    }
+    session.set_cost_model(Some(std::sync::Arc::new(model)));
+    session.set_profiling(true);
+    session.set_host_inputs([0]);
+    assert!(
+        session
+            .prepare_regions(&g, &inputs, 1, 128)
+            .unwrap()
+            .is_none()
+    );
+    session.set_host_inputs([]);
+    let mut plan = session
+        .prepare_regions(&g, &inputs, 1, 128)
+        .unwrap()
+        .unwrap();
+    let before = selections.get();
+    for (x, b, key, matched) in [(1., 2., 1, 0), (3., 2., 1, 4), (5., 4., 2, 0)] {
+        let values = [x];
+        let bias = [b];
+        let inputs = [batch(&values, 1, false), batch(&bias, 1, true)];
+        let mut results = [[0f32]; 2];
+        let mut outputs = results.each_mut().map(|v| TensorBatchOutput {
+            descriptor: ty.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(v),
+        });
+        plan.execute(&inputs, &[None, Some([key; 16])], &mut outputs)
+            .unwrap();
+        assert_eq!(results, [[3. * (x + b)]; 2]);
+        assert_eq!(plan.resources().matched_weight_bytes, matched);
+        assert_eq!(
+            plan.profile()
+                .iter()
+                .filter(|p| p.fused.is_some())
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            [roots[0]]
+        );
+        assert_eq!(selections.get(), before);
+    }
+    let mut values = [[0f32; 2]; 2];
+    let mut out = values.each_mut().map(|v| TensorBatchOutput {
+        descriptor: ty.clone(),
+        rows: 2,
+        data: MutableBufferView::from_slice(v),
+    });
+    assert!(plan.execute(&inputs, &[], &mut out).is_err());
+    assert!(plan.profile().is_empty());
+    assert_eq!(plan.resources().peak_bytes, 0);
+    let mut values = [[0f32]; 2];
+    let mut out = values.each_mut().map(|v| TensorBatchOutput {
+        descriptor: ty.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(v),
+    });
+    let mut invalid = inputs.clone();
+    invalid[0].is_constant = true;
+    assert!(plan.execute(&invalid, &[], &mut out).is_err());
+    plan.execute(&inputs, &[], &mut out).unwrap();
+    assert_eq!(values, [[9.]; 2]);
+}
