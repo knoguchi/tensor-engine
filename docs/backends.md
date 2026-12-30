@@ -89,8 +89,11 @@ in one launch. It reads through `reshape`, `slice` and `transpose`, writes the
 parts of nested `concat` in place, and takes in the operand of `reduce_sum`.
 An operator joins a chain only if nothing else reads its result. Results are
 the same as without fusion, except that sums over 64 elements or more are added
-in a different order. It needs a single logical row. The C API uses it for all
-models, and Rust callers register it with `DeviceSession::set_fusion`.
+in a different order. A single launch can process multiple logical rows,
+including inputs that repeat across the batch. A split concat can require
+one launch per part. The C API registers this optimization automatically.
+Rust callers register it with `DeviceSession::set_fusion`. See the
+[batch measurements](../benchmarks/performance/README.md#multi-row-expression-fusion).
 
 ### Granite CUDA fusion
 

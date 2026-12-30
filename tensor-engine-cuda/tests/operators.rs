@@ -461,3 +461,102 @@ fn resident_values_survive_any_budget() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn fused_rows_keep_their_own_offsets_and_share_constants() {
+    let mut device = Device::new().unwrap();
+    for rows in [2, 7, 129] {
+        // A constant-only concat part has no leaf address to copy from.
+        let graph =
+            "(graph (per_row x Float32) (output (concat x (reshape (scalar Float32 1) 1) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[3], rows, false)],
+                true
+            ),
+            1
+        );
+        for width in [17, 64, 127, 128, 257] {
+            let graph = "(graph (per_row x Float32) (shared b Float32) (output (reduce_sum (mul (add x b) x) 1)))";
+            let inputs = [
+                Input::f32(&[3, width], rows, false),
+                Input::f32(&[width], rows, true),
+            ];
+            assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+        }
+        let graph =
+            "(graph (per_row x Float32) (output (concat (slice (exp x) 0 1 2) (mul x x) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[5, 7], rows, false)],
+                true
+            ),
+            1
+        );
+        let graph = "(graph (per_row x Float32) (per_row b Float32) (output (sqrt (mul (add x b) (add x b)))))";
+        let inputs = [
+            Input::f32(&[2, 1, 2, 1, 2, 1, 2, 7], rows, false),
+            Input::f32(&[7], rows, true),
+        ];
+        assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn batch_fusion_checks_all_rows_against_budget() {
+    let graph: Graph = "(graph (per_row x Float32) (shared b Float32) (output (exp (add x b))))"
+        .parse()
+        .unwrap();
+    let rows = 7;
+    let values = [Input::f32(&[5], rows, false), Input::f32(&[5], rows, true)];
+    let inputs = values.each_ref().map(|x| x.batch(rows));
+    let resolved = graph
+        .resolve(&inputs.each_ref().map(|v| v.descriptor.clone()))
+        .unwrap();
+    let mut device = Device::new().unwrap();
+    let cones = Cones::new(&graph);
+    let mut s = DeviceSession::new(&mut device);
+    s.set_fusion(Expressions::new(&cones));
+    s.set_profiling(true);
+    let budget = 4 * 5 * (rows * 2 + 1);
+    let mut actual = vec![0f32; 5 * rows];
+    let mut reference = actual.clone();
+    let desc = inputs[0].descriptor.clone();
+    execute(
+        &resolved,
+        &inputs,
+        &mut [TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows,
+            data: MutableBufferView::from_slice(&mut reference),
+        }],
+    )
+    .unwrap();
+    for (limit, expected) in [(budget - 1, false), (budget, true)] {
+        s.execute(
+            &resolved,
+            &inputs,
+            &[],
+            &mut [TensorBatchOutput {
+                descriptor: desc.clone(),
+                rows,
+                data: MutableBufferView::from_slice(&mut actual),
+            }],
+            limit,
+        )
+        .unwrap();
+        assert_eq!(s.profile().iter().any(|op| op.fused.is_some()), expected);
+        assert!(s.resources().peak_bytes <= limit);
+        for (a, b) in actual.iter().zip(&reference) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+}

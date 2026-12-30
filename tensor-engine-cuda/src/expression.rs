@@ -31,6 +31,8 @@ const CONSTANT: u8 = 6;
 
 pub(super) struct Functions {
     map: CudaFunction,
+    chain: CudaFunction,
+    warp_sum: CudaFunction,
     sum: CudaFunction,
     long_sum: CudaFunction,
 }
@@ -44,6 +46,8 @@ impl Functions {
         };
         Ok(Self {
             map: function("expression_map")?,
+            chain: function("expression_chain")?,
+            warp_sum: function("expression_warp_sum")?,
             sum: function("expression_sum")?,
             long_sum: function("expression_long_sum")?,
         })
@@ -59,6 +63,7 @@ struct Leaf {
     steps: [u32; MAX_RANK],
     reduce_step: u32,
     is_int8: u32,
+    row_step: u32,
 }
 
 #[repr(C)]
@@ -81,6 +86,7 @@ struct Expression {
     leaves: u32,
     steps: u32,
     reduce_len: u32,
+    row_step: u32,
     dims: [u32; MAX_RANK],
     out_steps: [u32; MAX_RANK],
     leaf: [Leaf; LEAVES],
@@ -652,6 +658,23 @@ impl Fusion<Device> for Expressions<'_> {
         None
     }
 
+    fn select_batch(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+    ) -> Option<Replacement> {
+        // Each part has at most one block per output element. Keep both
+        // the linear thread index and grid.x within CUDA limits.
+        let output = graph.descriptor(id)?;
+        if !matches!(output.dtype, DType::Float32 | DType::UInt32)
+            || output.byte_size(rows).ok()? / 4 > i32::MAX as usize
+        {
+            return None;
+        }
+        self.select(graph, id)
+    }
+
     fn compute(
         &self,
         device: &mut Device,
@@ -679,21 +702,39 @@ impl Fusion<Device> for Expressions<'_> {
         for part in &program.parts {
             let mut expression = part.expression;
             expression.out = address(&out);
-            for (leaf, &input) in expression.leaf.iter_mut().zip(&part.inputs) {
-                if let Some(input) = inputs.get(input) {
-                    leaf.data = address(input);
+            if op.rows > 1 {
+                // Parts of a concat span only part of each output row.
+                // The stride is the entire storage owner, not the part.
+                expression.row_step = (op.output.byte_size(1)? / 4) as u32;
+                expression.count *= op.rows as u32;
+            }
+            for (leaf, &index) in expression.leaf[..expression.leaves as usize]
+                .iter_mut()
+                .zip(&part.inputs)
+            {
+                leaf.data = address(inputs[index]);
+                let operand = &op.operands[index];
+                if op.rows > 1 && !operand.is_constant {
+                    let bytes = operand.descriptor.byte_size(1)?;
+                    leaf.row_step = (if leaf.is_int8 != 0 { bytes } else { bytes / 4 }) as u32;
                 }
             }
             let is_long = program.sums && expression.reduce_len as usize >= LONG_SUM;
-            let function = match (program.sums, is_long) {
-                (false, _) => &device.expression.map,
-                (true, false) => &device.expression.sum,
-                (true, true) => &device.expression.long_sum,
-            };
-            let blocks = if is_long {
-                expression.count
+            let warp_sum = is_long && expression.reduce_len <= 256 && expression.count >= 256;
+            let kernels = &device.expression;
+            let (function, blocks) = if warp_sum {
+                (&kernels.warp_sum, expression.count.div_ceil(8))
+            } else if is_long {
+                (&kernels.long_sum, expression.count)
             } else {
-                expression.count.div_ceil(256)
+                let function = if program.sums {
+                    &kernels.sum
+                } else if expression.is_chain() {
+                    &kernels.chain
+                } else {
+                    &kernels.map
+                };
+                (function, expression.count.div_ceil(256))
             };
             let mut launch = stream.launch_builder(function);
             launch.arg(&expression);
@@ -710,5 +751,22 @@ impl Fusion<Device> for Expressions<'_> {
             .map_err(|e| driver_error("launch an expression", &e))?;
         }
         Ok(out)
+    }
+}
+
+// Two loads followed by a linear chain can stay in registers. Each
+// arithmetic step uses the previous result and optionally either load.
+// General DAGs, constants and copies use the full interpreter.
+impl Expression {
+    fn is_chain(&self) -> bool {
+        let steps = &self.step[..self.steps as usize];
+        self.leaves == 2
+            && steps.len() >= 3
+            && steps[0].op == LOAD
+            && steps[1].op == LOAD
+            && steps[2..].iter().enumerate().all(|(i, step)| {
+                let available = |r: u8| r < 2 || r as usize == i + 1;
+                step.op < LOAD && available(step.a) && (step.op >= 2 || available(step.b))
+            })
     }
 }

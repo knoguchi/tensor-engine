@@ -93,6 +93,18 @@ pub struct Replacement {
 /// before pruning, e.g. for small budgets or inputs restricted to the host.
 pub trait Fusion<D: Device> {
     fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement>;
+
+    /// Opt in to batches of multiple logical rows. Existing kernels only
+    /// receive single-row calls unless they explicitly support this layout.
+    fn select_batch(
+        &self,
+        _graph: &ResolvedGraph<'_>,
+        _id: ValueId,
+        _rows: usize,
+    ) -> Option<Replacement> {
+        None
+    }
+
     fn compute(
         &self,
         device: &mut D,
@@ -248,7 +260,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.costs = model;
     }
 
-    /// Install optional single-row kernels for subsequent executions.
+    /// Install optional replacement kernels for subsequent executions.
     pub fn set_fusion(&mut self, fusion: impl Fusion<D> + 'd) {
         self.fusion = Some(Box::new(fusion));
     }
@@ -465,11 +477,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         if budget > 0
-            && rows == 1
             && let Some(fusion) = &self.fusion
         {
             plan.fuse(budget, |id| {
-                fusion.select(graph, id).filter(|spec| {
+                let selected = if rows == 1 {
+                    fusion.select(graph, id)
+                } else {
+                    fusion.select_batch(graph, id, rows)
+                };
+                selected.filter(|spec| {
                     spec.inputs
                         .iter()
                         .all(|v| v.index() < id.index() && !host_only(v))
