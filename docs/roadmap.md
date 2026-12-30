@@ -45,9 +45,11 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
    check placement stability with warm and missing weights.
    [Per-region fusion](../benchmarks/performance/README.md#fusion-in-branched-graphs)
    can change individual projections in fork and join graphs while
-   retaining shared intermediates. Next, reduce lookup and planning costs
-   for unchanged plans. Evaluate automatic region discovery and joint
-   placement across region boundaries under memory pressure.
+   retaining shared intermediates. [Automatic discovery and prepared
+   plans](../benchmarks/performance/README.md#automatic-fusion-discovery-and-plan-reuse)
+   move selection and liveness analysis out of repeated calls. Next,
+   investigate short-call latency variation and joint placement across
+   region boundaries under memory pressure.
 2. **CPU and GPU cooperation.** Use the existing plan to identify independent
    branches. Schedule CPU and device work concurrently, prefetch tensors
    with explicit completion dependencies, and account for overlap in the

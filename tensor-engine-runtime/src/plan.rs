@@ -48,7 +48,7 @@ enum Execution<'a> {
 
 /// How the operators of a graph map to calls of the backend.
 pub(super) struct Plan<'g> {
-    graph: &'g ResolvedGraph<'g>,
+    pub(super) graph: &'g ResolvedGraph<'g>,
     pub(super) fused: Vec<Option<super::Replacement>>,
     /// The value that holds the elements. A reshaped value and a slice that
     /// is contiguous in its operand have none themselves.

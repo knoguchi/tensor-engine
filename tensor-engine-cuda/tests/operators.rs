@@ -777,3 +777,44 @@ fn projection_epilogues_respect_shapes_and_readers() {
         (let* ((z (add (matmul x w) b))) (output (mul z z))))";
     assert_eq!(compare(&mut device, graph, 3, &inputs, true), 2);
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn discover_projection_and_expressions_in_graph_order() {
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (shared b Float32)
+        (let* ((p (add (matmul x w) b)) (a (mul p p))
+               (z (add x x)) (r (reduce_sum (mul z z) 0)) (s (exp (mul z -1.0))))
+         (output s a r z)))"
+        .parse()
+        .unwrap();
+    let mut device = Device::new().unwrap();
+    let cones = Cones::new(&graph);
+    let mut session = DeviceSession::new(&mut device);
+    session.set_fusion(Expressions::new(&cones));
+    for rows in [1, 64] {
+        let data = [
+            Input::f32(&[127], rows, false),
+            Input::f32(&[127, 65], rows, true),
+            Input::f32(&[65], rows, true),
+        ];
+        let inputs = data.each_ref().map(|v| v.batch(rows));
+        let resolved = graph
+            .resolve(&inputs.each_ref().map(|v| v.descriptor.clone()))
+            .unwrap();
+        let candidates = session
+            .fusion_candidates(&resolved, &inputs, rows, BUDGET)
+            .unwrap();
+        let outputs = graph.outputs();
+        assert_eq!(
+            candidates.iter().map(|c| c.root).collect::<Vec<_>>(),
+            [outputs[1], outputs[2], outputs[0]]
+        );
+        assert_eq!(candidates[0].name, "MatMulBiasActivation");
+        assert_eq!(candidates[0].default_fused, rows == 1);
+        assert!(
+            candidates[1..]
+                .iter()
+                .all(|c| c.name == "Expression" && c.default_fused)
+        );
+    }
+}
