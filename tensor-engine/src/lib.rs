@@ -402,6 +402,108 @@ pub unsafe extern "C" fn te_matmul(
     unsafe { report(&result, error) }
 }
 
+/// Like [`te_matmul`], but `lhs.data` and `output.data` are addresses in the memory of the selected device. `rhs` is a
+/// constant in host memory with a cache key. The product is queued on `cu_stream`, and the call does not wait for it.
+///
+/// It never runs on the CPU: without a selected device it fails.
+///
+/// # Safety
+///
+/// As for [`te_matmul`], except that `lhs.data` and `output.data` point to device memory of the primary context of the
+/// selected device, valid until the work that this call queues on `cu_stream`, a stream of that context, is done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_matmul_on_device(
+    lhs: *const te_batch,
+    rhs: *const te_batch,
+    output: *const te_batch_output,
+    cu_stream: *mut c_void,
+    error: *mut te_error,
+) -> i32 {
+    let result = catch(|| {
+        // SAFETY: the caller guarantees that non-null pointers are valid.
+        let (lhs, rhs, output) = unsafe { (lhs.as_ref(), rhs.as_ref(), output.as_ref()) };
+        let (Some(lhs), Some(rhs), Some(output), false) = (lhs, rhs, output, cu_stream.is_null())
+        else {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "lhs, rhs, output, or the stream is null",
+            ));
+        };
+        check_cache_key(rhs, "rhs")?;
+        if rhs.cache_key.is_null() || lhs.is_constant != 0 {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                "a product in device memory needs a constant rhs with a cache key, and an lhs that is not constant",
+            ));
+        }
+        if lhs.rows != output.rows || lhs.rows != rhs.rows {
+            return Err(TensorError::new(
+                ErrorCode::RowCountMismatch,
+                format!(
+                    "row counts are {} (lhs), {} (rhs), {} (output)",
+                    lhs.rows, rhs.rows, output.rows
+                ),
+            ));
+        }
+        // SAFETY: the caller guarantees the pointers of `rhs`, the shapes, the device memory and the stream.
+        unsafe { matmul_on_device(lhs, rhs, output, cu_stream) }
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&result, error) }
+}
+
+/// # Safety
+///
+/// As for [`te_matmul_on_device`]. `rhs.cache_key` is not null.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+unsafe fn matmul_on_device(
+    lhs: &te_batch,
+    rhs: &te_batch,
+    output: &te_batch_output,
+    cu_stream: *mut c_void,
+) -> Result<(), TensorError> {
+    // SAFETY: guaranteed by the caller.
+    let (matrix, cache_key, lhs_type, output_type) = unsafe {
+        (
+            input(rhs)?,
+            *rhs.cache_key.cast::<[u8; 16]>(),
+            descriptor(&lhs.descriptor)?,
+            descriptor(&output.descriptor)?,
+        )
+    };
+    let product = tensor_engine_cuda::DeviceProduct {
+        lhs: &lhs_type,
+        lhs_data: lhs.data as u64,
+        lhs_bytes: size(lhs.byte_len)?,
+        output: &output_type,
+        output_data: output.data as u64,
+        output_bytes: size(output.byte_len)?,
+        rows: size(lhs.rows)?,
+    };
+    let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(device) = device.as_mut() else {
+        return Err(TensorError::new(
+            ErrorCode::ResourceExhausted,
+            "no device is selected",
+        ));
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { device.matmul_on_device(&cache_key, &product, &matrix, cu_stream) }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+unsafe fn matmul_on_device(
+    _: &te_batch,
+    _: &te_batch,
+    _: &te_batch_output,
+    _: *mut c_void,
+) -> Result<(), TensorError> {
+    Err(TensorError::new(
+        ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
+}
+
 /// Sets the message and returns the code.
 ///
 /// # Safety

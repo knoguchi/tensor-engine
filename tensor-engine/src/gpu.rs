@@ -6,7 +6,7 @@ use tensor_engine_core::{
     BufferView, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
 use tensor_engine_cuda::{
-    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, Expressions, GraphBuffer,
+    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions, GraphBuffer,
 };
 use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_runtime::{DeviceCache, DeviceSession};
@@ -128,6 +128,27 @@ impl Gpu {
             },
         );
         result
+    }
+}
+
+impl Gpu {
+    /// See `CachedDevice::matmul_on_device`.
+    ///
+    /// # Safety
+    ///
+    /// As for `CachedDevice::matmul_on_device`.
+    pub unsafe fn matmul_on_device(
+        &mut self,
+        cache_key: &[u8; 16],
+        product: &DeviceProduct<'_>,
+        rhs: &TensorBatch<'_>,
+        cu_stream: *mut std::ffi::c_void,
+    ) -> Result<(), TensorError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            self.products
+                .matmul_on_device(cache_key, product, rhs, cu_stream as _)
+        }
     }
 }
 

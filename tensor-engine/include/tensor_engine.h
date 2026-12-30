@@ -200,6 +200,24 @@ int32_t te_matmul(const te_batch *lhs,
                   te_error *error);
 
 /*
+ * Like te_matmul, but `lhs->data` and `output->data` are addresses in the
+ * memory of the selected device, and nothing goes through host memory. `rhs`
+ * is a constant in host memory with a cache key, which is copied to the device
+ * once. The elements are TE_FLOAT32 or TE_FLOAT64. `lhs` is not constant.
+ *
+ * The product is queued on `cu_stream`, a CUstream of the primary context of
+ * the device. The call does not wait for it: the device memory must stay valid
+ * until the stream is done with it. `rhs` is read only during the call.
+ *
+ * It never runs on the CPU. Without a selected device it fails.
+ */
+int32_t te_matmul_on_device(const te_batch *lhs,
+                            const te_batch *rhs,
+                            const te_batch_output *output,
+                            void *cu_stream,
+                            te_error *error);
+
+/*
  * Prepares a graph for execution.
  *
  * `graph` is a UTF-8 S-expression of `graph_len` bytes, without a terminator.

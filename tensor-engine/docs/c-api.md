@@ -138,6 +138,10 @@ only during the call. Pass `NULL` when there is none. The product then runs on
 the CPU and nothing is cached. Call `te_forget_constant` with a key to drop the
 copy when its contents are no longer needed.
 
+`te_matmul_on_device` multiplies tensors that are already in the memory of the
+device, and leaves the result there. It queues the product on a stream of the
+caller and does not wait. The right operand is a constant with a cache key.
+
 Models use up to 4 GiB of device memory, and constants with a cache key another
 4 GiB.
 
