@@ -1201,6 +1201,30 @@ split or insufficient budget returns `ResourceExhausted`. The caller
 never has to allocate the full input as a fallback. See the
 [measurements](../../benchmarks/performance/README.md#streaming-beyond-host-memory).
 
+### Storage-backed shared weights
+
+For a single MatMul of a per-row input and a shared matrix, enable
+`set_k_tiling(true)` before `execute_host_stream`. When the complete
+weight and one row cannot fit in host memory, a supported device can
+keep the partial product and request weight panels through `TileIo::read`.
+The [file example](../../tensor-engine-cuda/examples/storage_panels.rs)
+uses positional reads. Return an error for a short read and keep the
+source immutable for all passes and retries.
+
+The host reservation includes a batch of activations and unpublished
+outputs, one aligned weight panel, packed activations and result scratch.
+At least one logical activation and output row must fit with the minimum
+panel. The device budget excludes room already held by cached weights.
+The same K planner handles dense, integer and encoded products. Q8_0
+ranges use physical column-major blocks. Noncontiguous strips may require
+several reads per panel. This synchronous path never caches a partial
+weight or publishes an incomplete sum.
+
+Cancellation is cooperative between reads. A blocking read or submitted
+device operation may finish first. Discard any completed row batches on
+failure and start a new call at row zero. See the
+[storage comparison](../../benchmarks/performance/README.md#shared-weights-from-storage).
+
 ### Reductions across tile boundaries
 
 Both streaming entry points can split a `reduce_sum` across the partition

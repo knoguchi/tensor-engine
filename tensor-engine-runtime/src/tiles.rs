@@ -1,7 +1,7 @@
 //! Host-backed matrix products.
 mod contraction;
 use crate::{CostModel, Device, DeviceOp, Operand, cost::TileCosts};
-pub(crate) use contraction::Contraction;
+pub(crate) use contraction::{Contraction, Weights};
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,

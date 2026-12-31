@@ -431,3 +431,11 @@ mod axis_tiles;
 fn axis_tiles() {
     axis_tiles::check(&mut Device::new().unwrap(), true);
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/storage.rs"]
+mod storage;
+#[test]
+#[ignore = "requires CUDA"]
+fn storage_panels() {
+    storage::check(&mut Device::new().unwrap());
+}

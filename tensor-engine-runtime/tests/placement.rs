@@ -3728,3 +3728,15 @@ mod axis_tiles;
 fn axis_tiles() {
     axis_tiles::check(&mut Mock::default(), false);
 }
+
+#[path = "common/storage.rs"]
+mod storage;
+#[test]
+fn storage_panels() {
+    let mut d = Mock {
+        matmul: true,
+        ..Default::default()
+    };
+    storage::check(&mut d);
+    assert_eq!(d.live.get(), 0);
+}

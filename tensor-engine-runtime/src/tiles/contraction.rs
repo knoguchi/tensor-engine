@@ -44,6 +44,23 @@ impl Layout {
     }
 }
 
+pub(crate) enum Weights<'a> {
+    Resident(BufferView<'a>),
+    Storage {
+        staging: &'a mut [u8],
+        read: &'a mut dyn PanelReader,
+    },
+}
+
+pub(crate) trait PanelReader {
+    fn read(&mut self, offset: usize, dst: &mut [u8]) -> Result<(), TensorError>;
+}
+impl<F: FnMut(usize, &mut [u8]) -> Result<(), TensorError>> PanelReader for F {
+    fn read(&mut self, offset: usize, dst: &mut [u8]) -> Result<(), TensorError> {
+        self(offset, dst)
+    }
+}
+
 pub(crate) struct Contraction {
     layout: Layout,
     shape: [usize; 3],
@@ -198,6 +215,16 @@ impl Contraction {
         best
     }
 
+    pub(crate) fn storage_shape(&self) -> (usize, usize, usize) {
+        let [r, d, c] = self.tile;
+        let [m, k, n] = self.shape;
+        (
+            self.layout.bytes(d, c),
+            m.div_ceil(r) * n.div_ceil(c) * k.div_ceil(d),
+            d,
+        )
+    }
+
     pub(crate) fn pipeline(
         &self,
         model: &CostModel,
@@ -211,7 +238,7 @@ impl Contraction {
         device: &mut D,
         op: &DeviceOp<'_>,
         x: BufferView<'_>,
-        w: BufferView<'_>,
+        w: Weights<'_>,
         out: &mut [u8],
         pipeline: bool,
     ) -> Result<(usize, usize, usize, bool), TensorError> {
@@ -219,6 +246,7 @@ impl Contraction {
         let depth = self.tile[1];
         let _device = hold(Space::Device, self.peak);
         if self.layout == Layout::Dense
+            && let Weights::Resident(w) = w
             && pipeline
             && depth >= 2
             && depth < k
@@ -233,39 +261,27 @@ impl Contraction {
             debug_assert!(peak <= self.peak);
             return Ok((up, 4 * m * n, peak, true));
         }
+        macro_rules! run {
+            ($f:ty,$t:ty) => {
+                self.panels::<D, $f, $t>(device, op, x.as_slice::<$f>()?, w, out)
+            };
+        }
         match self.layout {
-            Layout::Integer(ty) => {
-                macro_rules! integer {
-                    ($t:ty) => {
-                        self.panels(device, op, x.as_slice::<$t>()?, w.as_slice::<$t>()?, out)
-                    };
-                }
-                match ty {
-                    DType::Int8 => integer!(i8),
-                    DType::Int16 => integer!(i16),
-                    DType::Int32 => integer!(i32),
-                    DType::Int64 => integer!(i64),
-                    DType::UInt8 => integer!(u8),
-                    DType::UInt16 => integer!(u16),
-                    DType::UInt32 => integer!(u32),
-                    DType::UInt64 => integer!(u64),
-                    _ => unreachable!(),
-                }
-            }
-            Layout::Double => {
-                self.panels(device, op, x.as_slice::<f64>()?, w.as_slice::<f64>()?, out)
-            }
-            Layout::Dense => {
-                self.panels(device, op, x.as_slice::<f32>()?, w.as_slice::<f32>()?, out)
-            }
-            Layout::Int8 => self.panels(device, op, x.as_slice::<f32>()?, w.as_slice::<i8>()?, out),
-            Layout::Columns => self.panels(
-                device,
-                op,
-                x.as_slice::<f32>()?,
-                w.as_slice::<Q8Block>()?,
-                out,
-            ),
+            Layout::Integer(ty) => match ty {
+                DType::Int8 => run!(i8, i8),
+                DType::Int16 => run!(i16, i16),
+                DType::Int32 => run!(i32, i32),
+                DType::Int64 => run!(i64, i64),
+                DType::UInt8 => run!(u8, u8),
+                DType::UInt16 => run!(u16, u16),
+                DType::UInt32 => run!(u32, u32),
+                DType::UInt64 => run!(u64, u64),
+                _ => unreachable!(),
+            },
+            Layout::Double => run!(f64, f64),
+            Layout::Dense => run!(f32, f32),
+            Layout::Int8 => run!(f32, i8),
+            Layout::Columns => run!(f32, Q8Block),
         }
     }
 
@@ -274,7 +290,7 @@ impl Contraction {
         device: &mut D,
         op: &DeviceOp<'_>,
         x: &[F],
-        w: &[T],
+        mut w: Weights<'_>,
         out: &mut [u8],
     ) -> Result<(usize, usize, usize, bool), TensorError> {
         let [m, k, n] = self.shape;
@@ -298,7 +314,9 @@ impl Contraction {
         if depth < k && height > 1 {
             left.try_reserve_exact(height * depth).map_err(failure)?;
         }
-        if (columns && depth < k && width > 1) || (!columns && width < n && depth > 1) {
+        if matches!(w, Weights::Resident(_))
+            && ((columns && depth < k && width > 1) || (!columns && width < n && depth > 1))
+        {
             right
                 .try_reserve_exact(depth / T::LEN * width)
                 .map_err(failure)?;
@@ -354,23 +372,37 @@ impl Contraction {
                         up += size_of_val(input);
                     }
                     let a = input_slot.as_ref().unwrap();
-                    let weights = if columns {
-                        // Q8 blocks are consecutive down a column, then across columns.
-                        panel(
-                            &w[(col * k + p) / T::LEN..],
-                            c,
-                            d / T::LEN,
-                            k / T::LEN,
-                            &mut right,
-                        )
+                    // Offsets, pitches and widths are in physical elements,
+                    // including 34-byte blocks for column-major Q8_0.
+                    let (offset, lines, len, pitch) = if columns {
+                        ((col * k + p) / T::LEN, c, d / T::LEN, k / T::LEN)
                     } else {
-                        panel(&w[p * n + col..], d, c, n, &mut right)
+                        (p * n + col, d, c, n)
                     };
-                    weight_slot = Some(
-                        device.upload_panel(weight_slot.take(), BufferView::from_slice(weights))?,
-                    );
+                    let weights = match &mut w {
+                        Weights::Resident(data) => BufferView::from_slice(panel(
+                            &data.as_slice::<T>()?[offset..],
+                            lines,
+                            len,
+                            pitch,
+                            &mut right,
+                        )),
+                        Weights::Storage { staging, read } => {
+                            let bytes = size_of::<T>();
+                            let dst = &mut staging[..lines * len * bytes];
+                            if len == pitch {
+                                read.read(offset * bytes, dst)?;
+                            } else {
+                                for (i, line) in dst.chunks_exact_mut(len * bytes).enumerate() {
+                                    read.read((offset + i * pitch) * bytes, line)?;
+                                }
+                            }
+                            BufferView::from_bytes(dst)
+                        }
+                    };
+                    weight_slot = Some(device.upload_panel(weight_slot.take(), weights)?);
                     let b = weight_slot.as_ref().unwrap();
-                    up += size_of_val(weights);
+                    up += weights.byte_len();
                     if matches!(self.layout, Layout::Integer(_)) {
                         acc = Some(product(op, r, d, c, |t| {
                             device.integer_panel(t, [a, b], acc.take())
