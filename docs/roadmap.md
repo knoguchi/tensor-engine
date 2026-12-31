@@ -33,7 +33,8 @@ separately. Use [v0.4.0](validation.md) as the cross-platform baseline.
 
 | Status | Coverage still needed | Acceptance check |
 | --- | --- | --- |
-| Open | Repeat the four-backend checks for each release candidate | Archive the source revision, placement, timings and pairwise errors. Include long wind tunnel and weather trajectories on both GPUs. |
+| Open | Investigate long weather trajectories | [#202](validation.md#weather-limits) found 48 field comparisons outside tolerance after 600 seconds and a stability failure around 1,600 seconds on all four paths. Locate the first unstable field and distinguish model sensitivity from backend differences. |
+| Recurring | Repeat the four-backend checks for each release candidate | Archive the revision, placement, timings and pairwise errors. [#202 results](validation.md#v050-release-validation) cover 4,096 wind steps and 2,400 weather steps. |
 | On hold | Physical CUDA peer transfers | Verify expert routing on two GPUs in one host when hardware is available. |
 
 ## v0.4.0 milestones

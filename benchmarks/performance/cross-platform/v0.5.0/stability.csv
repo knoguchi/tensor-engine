@@ -1,0 +1,9 @@
+backend,dt,last_observed_step,status
+mac-cpu,0.25,6411,sedimentation needs substeps; reduce dt
+mac-metal,0.25,6415,sedimentation needs substeps; reduce dt
+mac-cpu,0.5,3214,sedimentation needs substeps; reduce dt
+mac-metal,0.5,3207,sedimentation needs substeps; reduce dt
+black-cpu,0.25,6411,sedimentation needs substeps; reduce dt
+black-cuda,0.25,6424,sedimentation needs substeps; reduce dt
+black-cpu,0.5,3214,sedimentation needs substeps; reduce dt
+black-cuda,0.5,3216,sedimentation needs substeps; reduce dt
