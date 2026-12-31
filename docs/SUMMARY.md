@@ -30,6 +30,10 @@
 - [CUDA](../tensor-engine-cuda/README.md)
 - [Metal](../tensor-engine-metal/README.md)
 
+# Applications
+
+- [Rainfall nowcast in ClickHouse](../examples/mrms/README.md)
+
 # Performance
 
 - [Evaluation plan](../benchmarks/performance/README.md)

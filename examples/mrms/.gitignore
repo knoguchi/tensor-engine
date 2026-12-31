@@ -1,0 +1,9 @@
+/.venv/
+/raw/
+/rain.bin
+/rain.tmp
+/labels.bin
+/scores.tsv
+/*.png
+/radar.html
+/overlap.csv
