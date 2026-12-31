@@ -6,11 +6,16 @@ use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
+pub(crate) use tensor_engine_cuda::GraphBuffer;
 use tensor_engine_cuda::{
-    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions, GraphBuffer,
+    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions,
 };
 use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, rows_per_batch};
+
+pub(crate) fn read(buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
+    buffer.read(data)
+}
 
 /// Device bytes for graphs: the shared inputs of all models, and everything
 /// that the running graph needs.

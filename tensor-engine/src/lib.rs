@@ -5,6 +5,9 @@
 mod codec;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod gpu;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[path = "metal.rs"]
+mod gpu;
 mod model;
 mod tensor;
 
@@ -41,14 +44,17 @@ use tensor_engine_ir::ResolvedGraph;
 
 /// The device for graphs and products with constant inputs, set by `te_gpu_set_device`.
 /// `None` means the CPU computes everything.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
-static DEVICE: Mutex<Option<gpu::Gpu>> = Mutex::new(None);
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
-static DEVICE: Mutex<Option<NoDevice>> = Mutex::new(None);
+static DEVICE: Mutex<Option<SelectedDevice>> = Mutex::new(None);
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+))]
 type SelectedDevice = gpu::Gpu;
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+)))]
 type SelectedDevice = NoDevice;
 
 /// What `te_device_constant_bytes` returns. Reading it does not wait for the
@@ -84,10 +90,16 @@ impl Drop for DeviceLock {
 }
 
 /// The device of a build without GPU support. It has no values.
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+)))]
 pub(crate) enum NoDevice {}
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+)))]
 impl MatmulAccelerator for NoDevice {
     fn forget(&mut self, _: &[u8; 16]) {
         match *self {}
@@ -104,7 +116,10 @@ impl MatmulAccelerator for NoDevice {
     }
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+)))]
 impl NoDevice {
     fn constant_bytes(&self) -> usize {
         match *self {}
@@ -262,14 +277,22 @@ fn open_device_on_stream(ordinal: usize, cu_stream: *mut c_void) -> Result<gpu::
 }
 
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-fn open_device_on_stream(_: usize, _: *mut c_void) -> Result<NoDevice, TensorError> {
+fn open_device_on_stream(_: usize, _: *mut c_void) -> Result<SelectedDevice, TensorError> {
     Err(TensorError::new(
         tensor_engine_core::ErrorCode::ResourceExhausted,
         "this build has no GPU support",
     ))
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn open_device(ordinal: usize) -> Result<gpu::Gpu, TensorError> {
+    gpu::Gpu::open(ordinal)
+}
+
+#[cfg(not(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+)))]
 fn open_device(_: usize) -> Result<NoDevice, TensorError> {
     Err(TensorError::new(
         tensor_engine_core::ErrorCode::ResourceExhausted,
@@ -326,7 +349,7 @@ pub struct te_error {
     pub message: [c_char; 256],
 }
 
-/// Uses the CUDA device with the given ordinal, from 0, for models with shared
+/// Selects a CUDA ordinal on Linux or the default Metal device (0) on macOS for models with shared
 /// inputs and for products with constant inputs, or the CPU only if `index` is
 /// negative. The previous
 /// device, with its cached shared inputs, is dropped.

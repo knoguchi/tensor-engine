@@ -9,7 +9,7 @@ te_model *load_graph(const char *source, int gpu, uint64_t n, int maps, const vo
         snprintf(err->message, sizeof err->message, "incompatible TE ABI");
         return NULL;
     }
-    if (gpu && te_gpu_set_device(0, err)) return NULL;
+    if (te_gpu_set_device(gpu ? 0 : -1, err)) return NULL;
     te_shared shared[maps];
     for (int i = 0; i < maps; ++i)
         shared[i] = (te_shared){{TE_UINT32, TE_PLAIN, 1, &n}, data[i], n*4};

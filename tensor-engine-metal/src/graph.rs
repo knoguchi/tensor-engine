@@ -64,20 +64,9 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
-        if buffer.len != data.len() {
-            return Err(error(
-                ErrorCode::InvalidBuffer,
-                "invalid Metal graph download",
-            ));
-        }
         self.wait()?;
-        // SAFETY: the GPU has finished all operations, so the shared storage
-        // is initialized for this length, and nothing writes to it.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(buffer.buffer.contents().as_ptr().cast::<u8>(), data.len())
-        };
-        data.copy_from_slice(bytes);
-        Ok(())
+        // SAFETY: wait completed all writes to the buffer.
+        unsafe { buffer.read_completed(data) }
     }
 
     fn compute(
@@ -258,4 +247,31 @@ fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), Tenso
         }
     }
     Ok(())
+}
+
+impl GraphBuffer {
+    /// Whether the buffer can be an input of this device.
+    pub fn is_on(&self, device: &Device) -> bool {
+        self.buffer.device() == device.device
+    }
+
+    /// Read an immutable result even after its queue has been dropped.
+    ///
+    /// # Safety
+    /// All GPU writes must have completed successfully before this call.
+    pub unsafe fn read_completed(&self, data: &mut [u8]) -> Result<(), TensorError> {
+        if self.len != data.len() {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal graph download",
+            ));
+        }
+        // SAFETY: the GPU has finished all operations, so the shared storage
+        // is initialized for this length, and nothing writes to it.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.buffer.contents().as_ptr().cast::<u8>(), data.len())
+        };
+        data.copy_from_slice(bytes);
+        Ok(())
+    }
 }

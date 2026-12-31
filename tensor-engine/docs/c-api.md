@@ -124,12 +124,29 @@ Pass a function as `is_cancelled` to end a long loop early. The call then return
 
 ## Select a GPU
 
-On Linux, build the library with `--features cuda`. A model with shared inputs
-then runs on the device as a whole. Its shared inputs stay there until the
-model is released, or until other models need the space. This includes models with `Float64` shared
-inputs. Unsupported operations such as gathers from Q8_0 run on the CPU
-and transfer the values they need. Chains of elementwise operators are
-[computed together](../../docs/backends.md#expressions-on-cuda).
+Build one backend for the host. Both use the existing ABI 3 header.
+
+```sh
+# macOS
+cargo build --release --locked -p tensor-engine --features metal
+cc -Itensor-engine/include caller.c target/release/libtensor_engine.a -lobjc \
+  -framework Foundation -framework Metal -framework MetalPerformanceShaders -o caller
+
+# Linux
+cargo build --release --locked -p tensor-engine --features cuda
+```
+
+Call `te_gpu_set_device(0, &error)` once before running models. On macOS,
+0 opens the default Metal GPU. On Linux, the index is the CUDA ordinal.
+A negative index selects CPU on every build. Check the return code. A failed
+selection leaves the previous device and cache intact. A successful change
+waits for the current graph and drops the previous cache. Device selection
+applies to the whole process. Concurrent GPU calls take turns.
+
+A model with shared inputs can keep them resident until model release or
+eviction. A step such as Float64 arithmetic on Metal can run on the CPU
+and transfer the values it needs. See [graph placement](../../docs/backends.md#verified-graph-placement).
+CUDA also supports [expression fusion](../../docs/backends.md#expressions-on-cuda).
 
 `te_matmul` and models without shared inputs use the
 device only for products with a constant that has a cache key.
@@ -140,6 +157,15 @@ whose key it has seen, so equal keys must mean equal contents. The key is read
 only during the call. Pass `NULL` when there is none. The product then runs on
 the CPU and nothing is cached. Call `te_forget_constant` with a key to drop the
 copy when its contents are no longer needed.
+
+The model cache has a 4 GiB limit. Direct products use a separate cache of
+up to 4 GiB. Metal retains the most recent keyed right operand.
+
+### CUDA streams and device pointers
+
+These entry points require CUDA. On Metal use host batches or opaque
+`te_tensor` handles. `te_gpu_set_stream` selects a caller-owned CUDA
+stream that must outlive device selection.
 
 `te_matmul_on_device` multiplies tensors that are already in the memory of the
 device, and leaves the result there. It queues the product on a stream of the
@@ -158,18 +184,6 @@ from host memory. Views, duplicate exports, partial words and results evicted
 under memory pressure can require copies. For repeated calls the device can
 keep one private intermediate of up to 16 MiB matching an output size.
 Caller memory never enters this cache.
-
-Models use up to 4 GiB of device memory, and constants with a cache key another
-4 GiB.
-
-`te_gpu_set_device` chooses the device for the whole process. Pass a
-negative index to return to the CPU. Without CUDA support, or when the driver
-is missing, the call fails and the device stays as it was, so the CPU path
-keeps working. `te_gpu_set_stream` does the same on a CUDA stream that the
-caller owns. Its stream must outlive the device selection.
-
-Models and products on the device run one at a time. Work on the CPU runs on the
-calling threads at the same time. A new selection waits for the running one.
 
 ## Decode columns
 

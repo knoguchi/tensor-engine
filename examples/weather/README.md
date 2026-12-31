@@ -16,6 +16,11 @@ On Linux, install Python 3.12 with NumPy, a C compiler and Rust. For the optiona
 reference check, install gfortran, curl and sha256sum. Start at the repository root.
 Omit the CUDA feature and GPU commands for CPU-only machines.
 
+On macOS build with `--features metal`, then run `./build.sh` from
+`examples/weather`. With NumPy installed, run the two 1,200-step commands
+below, saving the GPU output as `metal.npz`. Run `python compare.py metal.npz`
+to apply the same tolerances. The Fortran reference is optional.
+
 ```sh
 cargo build --locked --release -p tensor-engine --features cuda
 cd examples/weather

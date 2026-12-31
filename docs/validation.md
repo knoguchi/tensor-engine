@@ -115,3 +115,68 @@ mkdir -p target/linux
 scp "black:$REMOTE/target/fixtures/*.[01]" target/linux/
 python3 benchmarks/performance/cross-platform/compare.py target/fixtures target/linux
 ```
+
+## C simulation results
+
+After v0.4.0, #179 added Metal to the C interface. The tables below use
+the same two hosts as the Rust tests above. Both C99 and C++17 callers
+built with the v0.4.0 header ran the new library on both GPUs.
+
+| Host and backend | Wind tunnel, ms | Peak host / device bytes | Weather, ms | Peak host / device bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Mac CPU | 128.72 | 57,507,840 / 0 | 1,640.25 | 425,992 / 0 |
+| Mac Metal | 149.64 | 56,623,104 / 4,227,076 | 6,137.38 | 49,152 / 507,908 |
+| Linux CPU | 158.77 | 57,507,840 / 0 | 2,150.59 | 425,992 / 0 |
+| Linux CUDA | 55.04 | 56,623,104 / 4,521,984 | 3,169.71 | 49,152 / 524,288 |
+
+**Wind tunnel.** One `te_model_run` advances a 256 × 96 cylinder domain
+at Reynolds number 100 for 256 D2Q9 steps. The loop collects every eighth
+state. All four runs returned identical values for all nine populations
+at all 32 checkpoints. CUDA took 35% of the Linux CPU time. Metal took
+16% longer than the Mac CPU. Times are medians of ten calls after one
+warm-up, including collection and excluding the final caller read.
+
+**Weather.** A 16 × 16 × 16 warm bubble evolves for 1,200 half-second
+steps. Each step makes four host-buffer calls to `te_model_execute`
+for three Runge–Kutta stages and warm rain. Times are medians of three
+runs including Python stepping and checkpoint copies, excluding setup
+and file writes. Both CPUs finished faster than their GPUs on this grid.
+Both GPU paths used device memory in every stage.
+
+All six backend pairs passed the [existing field tolerances](../examples/weather/compare.py)
+at steps 600 and 1,200. The largest difference in vertical velocity was
+0.00834 m/s or less. Accumulated rainfall differed by at most 0.00000112 mm.
+Before dense Metal operations used the same floating-point settings as
+strided operations, the final Metal versus Mac CPU differences reached
+0.02567 m/s for vertical velocity and 1.87e-6 kg/kg for rainwater.
+Both exceeded the original limits of 0.02 m/s and 1e-6 kg/kg.
+
+Peaks are the largest [TE working memory](../tensor-engine/docs/c-api.md#measure-memory)
+values per space across calls. They exclude application arrays, cached
+weights, unused pooled allocations and driver overhead. On Apple silicon
+the two columns describe logical uses of unified memory. Collected wind
+states alone account for about 27 MiB before copying into the final tensor.
+
+See [individual trials](../benchmarks/performance/cross-platform/simulation-times.csv)
+and [312 comparisons](../benchmarks/performance/cross-platform/simulation-errors.csv).
+
+### Reproduce the C simulations
+
+Use matching checkouts, Python with NumPy, a C compiler and the
+[simulation driver](../benchmarks/performance/cross-platform/simulations.py).
+On the Mac set `REMOTE` to the checkout on black and run from the project root.
+
+```sh
+REMOTE=/path/to/tensor-engine
+driver=benchmarks/performance/cross-platform/simulations.py
+cargo build --release --locked -p tensor-engine --features metal
+python3 "$driver" fixtures
+python3 "$driver" measure
+ssh black "cd $REMOTE && mkdir -p target/simulations && cargo build --release --locked -p tensor-engine --features cuda"
+scp target/simulations/initial.bin target/simulations/initial.npz target/simulations/sampled.te "black:$REMOTE/target/simulations/"
+ssh black "cd $REMOTE && python3 $driver measure"
+scp "black:$REMOTE/target/simulations/black-*" target/simulations/
+python3 "$driver" compare
+```
+
+The comparison writes `times.csv` and `errors.csv` under `target/simulations`.
