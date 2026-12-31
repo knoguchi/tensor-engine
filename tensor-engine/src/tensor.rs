@@ -476,7 +476,7 @@ fn run_loop(
         .map(|&index| Collected::new(&first.output_descriptors()[index]))
         .collect::<Result<Vec<_>, _>>()?;
 
-    for _ in 0..limit {
+    for tick in 1..=limit {
         if is_cancelled() {
             return Err(TensorError::new(ErrorCode::Cancelled, "cancelled"));
         }
@@ -490,8 +490,12 @@ fn run_loop(
         {
             break;
         }
-        for (collected, &index) in collected.iter_mut().zip(&repeat.collect) {
-            collected.push(&results[index].tensor)?;
+        // Skip the host copy and history allocation, never the state update.
+        if tick.is_multiple_of(repeat.collect_every.get()) || (repeat.collect_last && tick == limit)
+        {
+            for (collected, &index) in collected.iter_mut().zip(&repeat.collect) {
+                collected.push(&results[index].tensor)?;
+            }
         }
         let next: Vec<_> = (repeat.next.iter())
             .map(|&source| match source {

@@ -519,3 +519,9 @@ fn packed_q8_matches_expanded_cpu_through_growth_and_reset() {
     assert_eq!(quant.step(&[3]).unwrap(), next);
     assert_eq!(quant.graph_counts().1, 37);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_reuses_granite_weights_after_reset() {
+    check_device(&mut tensor_engine_metal::Device::new().unwrap(), true);
+}

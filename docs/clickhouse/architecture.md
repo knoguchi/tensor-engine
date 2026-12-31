@@ -26,7 +26,7 @@ become a single graph. Turning the setting off separates functions.
 Individual functions can still call Tensor Engine.
 
 **Use an explicit graph** for a model with named intermediates, shared
-weights, multiple outputs or a loop. The experimental
+weights, multiple outputs or a loop. The
 [`tensorGraphEvaluate` adapter](https://github.com/knoguchi/ClickHouse/blob/fixed-array-gpu/src/Functions/tensorGraphEvaluate.cpp)
 takes the graph as a constant string. You control the operations and
 their dependencies. The engine chooses how to execute them.

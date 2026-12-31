@@ -23,3 +23,6 @@ tensor-engine-runtime.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensor-engine-metal.workspace = true

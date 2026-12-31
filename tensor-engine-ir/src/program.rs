@@ -26,6 +26,10 @@ pub struct Loop {
     pub until: Option<usize>,
     /// The outputs to join along their first axis.
     pub collect: Vec<usize>,
+    /// Collect steps divisible by this stride, counting from one.
+    pub collect_every: std::num::NonZeroU32,
+    /// Also collect the limit step if it falls between samples.
+    pub collect_last: bool,
 }
 
 /// The first value of a state.

@@ -43,7 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             "cuda"
         };
-        if !gpu && cfg!(target_os = "linux") {
+        if !gpu && cfg!(target_os = "linux") && !std::env::args().any(|arg| arg == "--include-cpu")
+        {
             continue;
         }
         for ty in [DType::Float32, DType::Int8, DType::Int64, DType::Float64] {

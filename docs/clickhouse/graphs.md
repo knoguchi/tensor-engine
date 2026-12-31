@@ -15,7 +15,7 @@ flowchart LR
 
 ## Bind the weights
 
-The experimental `tensorGraphEvaluate(graph, weights_table, inputs...)`
+`tensorGraphEvaluate(graph, weights_table, inputs...)`
 takes a constant [graph expression](../../tensor-engine-ir/docs/graph-language.md)
 and a table name. Number each `shared` input from zero in declaration
 order. The six numbers at position 0 fill the three rows of the matrix

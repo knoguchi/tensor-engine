@@ -9,9 +9,11 @@ one GPU together: CUDA from Rust and C, or Metal from Rust.
 
 It is designed for ClickHouse. A call takes a block of rows, constant weights
 stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
-`T64` are decoded on the GPU as they are stored in a table.
+`T64` are decoded on CUDA as they are stored in a table.
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
+
+[Compare CPU, Metal and CUDA](docs/validation.md) on the same matrix products, wind tunnel and weather graphs.
 
 ## Getting started
 
@@ -19,6 +21,11 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 - [Multiply two rows](tensor-engine-cpu/README.md#example) or [run a classifier](tensor-engine-runtime/README.md#example) in Rust.
 - [Link the C library](tensor-engine/README.md) or [call it from ClickHouse](docs/clickhouse-integration.md).
 - [Choose a backend](docs/backends.md) for your data types and memory budget.
+
+## Examples
+
+- [Standalone Tensor Engine](examples/README.md) — watch a Kármán vortex street, compare three wing angles or simulate rainfall.
+- [ClickHouse integration](examples/clickhouse.md) — step the same graphs from SQL and inspect intermediate results.
 
 ## Crates
 

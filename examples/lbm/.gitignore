@@ -1,0 +1,12 @@
+*.bin
+*.so
+*.npz
+*.sql
+*.dat
+*.mp4
+*.png
+__pycache__/
+!media/*.mp4
+.venv/
+bench_loop
+*.te

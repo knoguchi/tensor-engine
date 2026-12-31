@@ -7,6 +7,7 @@
 - [Getting started](getting-started.md)
 - [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
+- [v0.4.0 cross-platform validation](validation.md)
 
 # Embedding
 
@@ -36,6 +37,15 @@
 - [CPU](../tensor-engine-cpu/README.md)
 - [CUDA](../tensor-engine-cuda/README.md)
 - [Metal](../tensor-engine-metal/README.md)
+
+# Examples
+
+- [Standalone Tensor Engine](../examples/README.md)
+  - [Wind tunnel on CUDA](../examples/lbm/README.md)
+  - [Moist convection and rainfall](../examples/weather/README.md)
+- [ClickHouse integration examples](../examples/clickhouse.md)
+  - [Wind tunnel in SQL](../examples/lbm/clickhouse.md)
+  - [Rainfall nowcast in SQL](../examples/mrms/README.md)
 
 # Performance
 

@@ -633,6 +633,21 @@ fn check_graph_loop() {
         let ty = unsafe { te_tensor_type(positions.0) };
         assert_eq!((ty.dtype, ty.rank, ty.shape[0]), (3, 1, count));
     }
+    // The stop at step four wins both on and between sampling boundaries.
+    for (stride, stop, expected) in [
+        (2, &[1u32][..], vec![4.0, -12.0]),
+        (3, &[1][..], vec![8.0, -24.0]),
+        (5, &[1][..], vec![]),
+    ] {
+        let source = LOOP.replace("(collect ", &format!("(collect (every {stride} last) "));
+        let sampled = load(source.as_bytes(), &[shared_input(&[2, 2], &twice)]).unwrap();
+        let [values, _, _] = run(
+            &sampled,
+            &[&x, &none, &table, &indices(stop), &indices(&[6])],
+        )
+        .unwrap();
+        assert_eq!(read(&values).1, expected);
+    }
     // The table has no row for the step 7.
     assert_eq!(run_with(&[], 7).err(), Some(4));
 }
@@ -1154,3 +1169,31 @@ fn device_graph_rejects_mismatched_rows() {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 #[path = "model/device_io.rs"]
 mod device_io;
+
+#[test]
+fn collect_samples_steps_without_skipping_state_updates() {
+    let x = tensor(&[1, 1], &[0.0]);
+    for (option, limit, expected) in [
+        ("(every 8)", 32, vec![8., 16., 24., 32.]),
+        ("(every 8)", 19, vec![8., 16.]),
+        ("(every 8)", 7, vec![]),
+        ("(every 8 last)", 0, vec![]),
+        ("(every 8 last)", 19, vec![8., 16., 19.]),
+        ("(every 8 last)", 16, vec![8., 16.]),
+        ("(every 1)", 3, vec![1., 2., 3.]),
+    ] {
+        let text = format!(
+            "(graph (per_row x Float32) (per_row limit UInt32)
+            (loop limit ((s x)) (let* ((every (add s 1.0)))
+                (next every) (collect {option} every (mul every 2.0)))))"
+        );
+        let model = load(text.as_bytes(), &[]).unwrap();
+        let [a, b] = run(&model, &[&x, &indices(&[limit])]).unwrap();
+        let shape = vec![expected.len() as u64, 1];
+        assert_eq!(
+            read(&b),
+            (shape.clone(), expected.iter().map(|v| v * 2.).collect())
+        );
+        assert_eq!(read(&a), (shape, expected));
+    }
+}

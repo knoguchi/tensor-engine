@@ -46,7 +46,8 @@ value       = name | operation
 loop        = "(" "loop" limit "(" ("(" name start ")")* ")" steps ")"
 start       = name | "(" "zeros" dtype shape ")"
 steps       = step | "(" "let*" "(" binding* ")" step ")"
-step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value+ ")"
+step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" sample? value+ ")"
+sample      = "(" "every" positive_u32 "last"? ")"
 ```
 
 - A semicolon starts a comment through the end of the line. Names begin with
@@ -194,13 +195,30 @@ one multiplies `x` by a matrix until the position of the largest element is in
   loop ends, and this step collects nothing.
 - **`collect`.** The outputs of the graph. Each joins the results of all steps
   along the first axis, so a result needs at least one axis. The other
-  dimensions must stay the same. Without any step, the first one is zero.
+  dimensions must stay the same. With no samples, the first one is zero.
+- **Sampling.** By default every step contributes. Put `(every 8)` first
+  inside `collect` to keep steps 8, 16, 24 and so on for all outputs.
+  The stride is a positive UInt32 literal. `(every 8 last)` also keeps
+  the limit step once, so a limit of 19 yields steps 8, 16 and 19.
+  A step that triggers `until` never contributes. Skipping a sample does
+  not skip computation, cancellation checks or state updates.
+
+For example, with a vector of zeros as x, the four rows contain 8, 16,
+24 and 32 respectively. Reshaping gives each sample a first axis of size 1.
+
+```text
+(graph (per_row x Float32)
+  (loop 32 ((state x))
+    (let* ((updated (add state 1.0)))
+      (next updated)
+      (collect (every 8) (reshape updated 1 _)))))
+```
 
 The loop is the last part of a graph, and there can be only one. Rust callers parse
 it as a `Program`, whose `Graph` is a single step. The
 [C API](../../tensor-engine/docs/c-api.md#keep-results-between-calls) runs it
 with `te_model_run`. On a CUDA device, inputs and states stay in its memory. After each
-step, the value of `until` and the collected ones are read.
+step, the engine reads `until` if present. It reads history values only on sampled steps.
 
 ## When checks happen
 
