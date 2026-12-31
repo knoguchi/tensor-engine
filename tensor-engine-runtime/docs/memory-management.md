@@ -650,6 +650,18 @@ An operation that reads a device result on the CPU waits at download.
 Device consumers use stream order. The final session fence still runs
 after errors. Output positions follow the graph declaration.
 
+With branch overlap enabled, set `session.set_prefetch_limit(host_bytes)`
+to allow early readbacks for intermediate results with CPU readers.
+The default is zero. The planner marks a storage owner once across
+views and repeated uses. It skips an immediate CPU reader. CUDA queues
+a copy after the producer on a separate stream. A CPU reader waits on
+the staging allocation's event and can start before unrelated kernels
+finish. The limit covers pinned readback slots for this feature. The
+device can retain idle slots for later calls. Dropping the device frees
+them. Staging pressure, checked device indices and unsupported backends
+can fall back to ordinary downloads. Inspect `resources().prefetched_bytes`
+for the logical bytes submitted early. These replace ordinary transfers.
+
 The scheduler treats storage owners as dependencies, so aliases, repeated
 inputs, selected products and fused inputs use the same edges as the
 lifetime plan. It prioritizes ready device calls, then ready CPU calls

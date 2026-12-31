@@ -21,7 +21,11 @@ storage plan as the source of truth for aliases, consumers and exports.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy
    engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
-   overlaps DMA with compute inside the existing budget. The runtime
+   overlaps DMA with compute inside the existing budget.
+   [Branch prefetch](../benchmarks/performance/README.md#branch-prefetch)
+   starts GPU-to-CPU transfers at the producer across graph branches.
+   Next, schedule input uploads from dependency and lifetime information.
+   The runtime
    [splits rows across CPU and GPU](../benchmarks/performance/README.md#sharing-a-tiled-matmul)
    for calibrated shapes and
    [reuses a CPU worker and packed weights](../benchmarks/performance/README.md#reusing-the-cpu-worker-and-packed-weights)
@@ -57,7 +61,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Cost-based device placement | S | Implemented | #82, #85 [Opt-in placement for calibrated shapes](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement) |
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
-| Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Schedule prefetch for arbitrary dependencies |
+| Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Branch prefetch covers intermediate GPU-to-CPU edges. Plan uploads and eviction together |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
 | Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verify beyond physical VRAM |
 | CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
