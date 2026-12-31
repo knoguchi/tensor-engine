@@ -2,6 +2,30 @@
 
 ## v0.5.0 release validation
 
+The final run used develop `715ecc3`. Release workspace suites passed
+311 tests on Apple M4 Pro and 259 on Linux x86-64, with 93 and 164
+ignored respectively. The native ARM64 probe exercised NEON, NeonDot
+and Portable. All 346 CPU comparisons matched exactly. Across 243
+graph transformation cases, only fused GPU results differed between
+hosts, with maximum absolute error 4.883e-4 and relative error 2.454e-7.
+
+The [final wind trials](../../benchmarks/performance/cross-platform/v0.5.0/release-wind.csv)
+used the same 4,096 steps and sampling interval as below. Each of the
+four 54 MiB checkpoint files had SHA-256
+`6fc500ca8e158a90833d9532604c2cf2616ce4cf8d6a3fd95f31d3a36c497d0c`.
+The Metal Granite cancellation and page reuse test passed. The CUDA
+ownership test needs the Q8_0 export in the workspace's `model/` directory.
+
+After the version bump, 86 tests passed in the Metal-enabled C library
+and Metal backend suites (11 ignored). The Linux CUDA run passed 168
+tests with the ROCm-only Granite test filtered out. These suites overlap
+the workspace tests. Both hosts passed the C99 and C++17 sanitizer
+checks. Linux packaged and verified all eight publishable crates.
+The host NVML version mismatch affected `nvidia-smi`. The CUDA driver
+initialized and the tests ran on a physical RTX 4070 Ti SUPER.
+
+### Earlier validation
+
 On
 [develop at 5df4a24](https://github.com/knoguchi/tensor-engine/commit/5df4a24a4bb408e1dd891d10d140ef97f24069c2)
 all four backends agreed throughout the wind tunnel run.
