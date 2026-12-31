@@ -106,11 +106,15 @@ CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selecte
 
 ### Any operator on CUDA
 
-The backend has kernels for every operator on `Float32`, for products with
-`Int8` and Q8_0 matrices, and for `convert` and the operators that move
-elements on `UInt32`, `Int8` and `UInt8`. They
-accept view offsets, broadcasts and many rows. `Float64`, `gather` and
-`dequantize` on Q8_0, `contains`, and `top_k` with k above 64 use the CPU. A product with
+CUDA runs elementwise arithmetic, matrix products, reductions, cumulative
+operations, softmax and top-k in `Float32` and `Float64`. Double products
+use cuBLAS DGEMM when the layout permits it. Top-k compares the original
+doubles and returns `UInt32` indices. Use `convert` to change precision.
+Movement and conversion also support `UInt32`, `Int8` and `UInt8`.
+The CPU handles `gather` and `dequantize` on Q8_0, `contains`, and
+`top_k` when both k exceeds 64 and the last axis exceeds 2048.
+
+Use `Float32` for products with `Int8` or Q8_0 matrices. A product with
 an 8-bit matrix gives the same result as on the CPU up to the order in which
 the CPU adds. `(matmul x (dequantize w))` with an `Int8` matrix has kernels of
 its own, which convert the elements while they multiply. They read matrices that

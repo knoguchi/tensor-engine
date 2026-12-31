@@ -5654,3 +5654,44 @@ bin=target/release/examples/query_queue
 "$bin" > "$out/queries.csv"
 python3 -B benchmarks/performance/query_queue.py "$out"
 ```
+
+## Float64 graphs on CUDA
+
+Run `cargo run --release --locked -p tensor-engine-cuda --example graph_f64`
+on Linux with CUDA. [All 105 trials](history/float64/black.csv) ran on
+black with an Intel Core i7-14700KF and a GeForce RTX 4070 Ti SUPER.
+Times are medians in microseconds over seven calls after one warm-up.
+Each call starts and ends on the host. CUDA uses `DeviceSession` without
+cache keys. Replay uses `GraphPipeline::new_f64` with shared weights
+uploaded during construction. Timings exclude graph construction and
+capture and include per-row transfers. The warm-up checks device placement.
+
+Each row is a vector of the given width. Map computes exp((x + 1e-13) × x).
+Sum and softmax operate within each row. Matmul uses a square shared matrix
+of the given width. Pipeline adds a scalar to that product and applies
+softmax. Both GPU paths check every element against the CPU with absolute
+error at most 1e-12 × (1 + |CPU|). The last column gives the largest
+observed absolute error across both paths and all trials.
+
+| Graph | Rows × width | CPU µs | CUDA µs | Replay µs | Max error |
+|---|---:|---:|---:|---:|---:|
+| map | 1 × 128 | 1.45 | 24.88 | 17.47 | 2.2e-16 |
+| map | 64 × 256 | 50.03 | 55.24 | 40.25 | 2.2e-16 |
+| map | 512 × 512 | 1395.70 | 388.47 | 527.97 | 2.2e-16 |
+| sum | 1 × 128 | 0.40 | 12.67 | 17.53 | 5.6e-16 |
+| sum | 64 × 256 | 1.50 | 25.08 | 35.32 | 8.9e-16 |
+| sum | 512 × 512 | 25.77 | 161.75 | 272.99 | 1.7e-15 |
+| softmax | 1 × 128 | 0.93 | 15.00 | 17.38 | 3.5e-18 |
+| softmax | 64 × 256 | 53.27 | 45.03 | 40.78 | 2.6e-18 |
+| softmax | 512 × 512 | 795.04 | 407.39 | 556.08 | 1.3e-18 |
+| matmul | 1 × 128 | 1.41 | 28.55 | 17.39 | 7.2e-16 |
+| matmul | 64 × 256 | 137.99 | 135.07 | 97.67 | 0 |
+| matmul | 512 × 512 | 3434.11 | 977.81 | 960.81 | 0 |
+| pipeline | 1 × 128 | 2.50 | 41.08 | 17.30 | 1e-17 |
+| pipeline | 64 × 256 | 194.54 | 151.97 | 98.85 | 1.4e-17 |
+| pipeline | 512 × 512 | 4819.35 | 1036.10 | 1021.68 | 5.2e-18 |
+
+Replay was 4.72 times as fast as the CPU on the largest pipeline.
+The CPU won all three sums and every single-row case. Replay also took
+longer than eager CUDA on the largest map and softmax. These measurements
+cover a single batch per call and do not measure overlap between batches.

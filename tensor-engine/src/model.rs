@@ -69,11 +69,9 @@ impl Drop for te_model {
 
 impl te_model {
     /// Whether a device should run the whole graph. Without shared inputs, only
-    /// products with constants are worth the transfer, and the kernels for
-    /// graphs do not support `Float64`.
+    /// products with constants are worth the transfer.
     pub(crate) fn runs_on_device(&self) -> bool {
         !self.shared_inputs.is_empty()
-            && (self.shared_inputs.iter()).all(|input| input.descriptor.dtype != DType::Float64)
     }
 
     fn input_count(&self) -> usize {

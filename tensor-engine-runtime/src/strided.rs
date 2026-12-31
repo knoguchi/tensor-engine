@@ -7,7 +7,7 @@ use tensor_engine_ir::{BinaryOp, CumulativeOp, Extent, Node, ReduceOp, UnaryOp};
 
 /// The most axes of a [Strided].
 pub const AXES: usize = 8;
-/// A code of [Strided::op] that copies 32 bits of any type.
+/// A code of [Strided::op] that copies one word at the selected precision.
 pub const COPY: u32 = 5;
 /// Like [COPY], for 8 bits.
 pub const COPY_BYTE: u32 = 14;
@@ -20,7 +20,7 @@ pub const MAX_SORTED: usize = 2048;
 /// The code of [Strided::op] that copies elements of a type.
 fn copy_code(dtype: DType) -> Option<u32> {
     match dtype {
-        DType::Float32 | DType::UInt32 => Some(COPY),
+        DType::Float32 | DType::Float64 | DType::UInt32 => Some(COPY),
         DType::Int8 | DType::UInt8 => Some(COPY_BYTE),
         _ => None,
     }
@@ -34,6 +34,7 @@ pub fn convert_code(from: DType, to: DType) -> Option<u32> {
         DType::UInt32 => Some(1),
         DType::Int8 => Some(2),
         DType::UInt8 => Some(3),
+        DType::Float64 => Some(4),
         _ => None,
     };
     Some(64 + 8 * number(from)? + number(to)?)
@@ -288,6 +289,49 @@ fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
 impl Call {
     /// None if the CPU has to compute the operation.
     pub fn select(op: &DeviceOp<'_>) -> Option<Self> {
+        Self::select_precision(op, false)
+    }
+
+    /// Select for a backend with both floating precisions. Dispatch using
+    /// the operand type for reductions and top-k, including index outputs.
+    pub fn select_with_float64(op: &DeviceOp<'_>) -> Option<Self> {
+        Self::select_precision(op, true)
+    }
+
+    fn select_precision(op: &DeviceOp<'_>, supports_double: bool) -> Option<Self> {
+        // A double kernel reads and writes whole doubles, except for
+        // explicit conversions and the UInt32 index lanes.
+        if op.output.dtype == DType::Float64
+            || op
+                .operands
+                .iter()
+                .any(|a| a.descriptor.dtype == DType::Float64)
+        {
+            if !supports_double {
+                return None;
+            }
+            let valid = match (op.node, op.operands) {
+                (Node::Convert { .. }, [_]) => true,
+                (Node::TopKIndices { .. }, [a]) => {
+                    a.descriptor.dtype == DType::Float64 && op.output.dtype == DType::UInt32
+                }
+                (Node::Gather { .. }, [a, i]) => {
+                    a.descriptor.dtype == DType::Float64
+                        && i.descriptor.dtype == DType::UInt32
+                        && op.output.dtype == DType::Float64
+                }
+                _ => {
+                    op.output.dtype == DType::Float64
+                        && op
+                            .operands
+                            .iter()
+                            .all(|a| a.descriptor.dtype == DType::Float64)
+                }
+            };
+            if !valid {
+                return None;
+            }
+        }
         // Every index in the kernels has 32 bits.
         u32::try_from(op.output.byte_size(op.rows).ok()?)
             .ok()
@@ -332,7 +376,7 @@ impl Call {
             }
             (Node::MatMul { .. }, [_, _, _]) => Self::selected(op),
             (Node::MatMul { .. }, [lhs, rhs]) => {
-                if dtype(0) != DType::Float32 {
+                if !dtype(0).is_float() || dtype(0) != op.output.dtype {
                     return None;
                 }
                 let (a, b) = (&lhs.descriptor.shape, &rhs.descriptor.shape);
@@ -360,10 +404,7 @@ impl Call {
                 let row = [1, a.last().copied().unwrap_or(0)];
                 let a = if a.len() == 1 { &row[..] } else { &a[..] };
                 let bytes = rhs.is_converted && dtype(1) == DType::Int8;
-                if (dtype(1) != DType::Float32 && !bytes)
-                    || a.len() < 2
-                    || b.len() < 2
-                    || b.contains(&0)
+                if (dtype(1) != dtype(0) && !bytes) || a.len() < 2 || b.len() < 2 || b.contains(&0)
                 {
                     return None;
                 }
@@ -399,11 +440,11 @@ impl Call {
                     bytes,
                 })
             }
-            (Node::Binary { op: code, .. }, [a, b]) if op.output.dtype == DType::Float32 => {
+            (Node::Binary { op: code, .. }, [a, b]) if op.output.dtype.is_float() => {
                 let b = Some((batched(b), start(b)?));
                 map(binary_code(*code)?.into(), batched(a), start(a)?, b)
             }
-            (Node::Unary { op: code, .. }, [a]) if op.output.dtype == DType::Float32 => {
+            (Node::Unary { op: code, .. }, [a]) if op.output.dtype.is_float() => {
                 map(unary_code(*code)?.into(), batched(a), start(a)?, None)
             }
             (Node::Convert { .. } | Node::Dequantize { .. }, [a]) => {
@@ -530,7 +571,7 @@ impl Call {
     /// Whether every row is stored, from the start of the buffer.
     fn is_dense(op: &DeviceOp<'_>, operand: &Operand<'_>) -> bool {
         operand.offset == 0
-            && operand.descriptor.dtype == DType::Float32
+            && operand.descriptor.dtype.is_float()
             && (!operand.is_constant || op.rows == 1)
     }
 

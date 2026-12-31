@@ -395,28 +395,41 @@ __device__ __forceinline__ void locate(
 }
 
 /// The operations with codes from 7, for `strided_map` and expressions.
-__device__ __forceinline__ float more_elementwise(unsigned int op, float x, float y)
+template<class T>
+__device__ __forceinline__ T more_elementwise(unsigned int op, T x, T y)
 {
     switch (op) {
-        case 7: return fmaxf(x, y);
-        case 8: return fminf(x, y);
+        case 7: return fmax(x, y);
+        case 8: return fmin(x, y);
         case 9: return x < y ? 1.0f : 0.0f;
         case 10: return x == y ? 1.0f : 0.0f;
         case 11: return y == 0.0f ? -0.0f : x;
-        default: return fabsf(x);
+        default: return fabs(x);
     }
 }
 
-/// The conversions between `Float32`, `UInt32`, `Int8` and `UInt8`, which have
-/// the numbers 0 to 3. The octal digits of `op` are the types of `a` and `out`.
+/// Float32, UInt32, Int8, UInt8 and Float64 have the numbers 0 to 4. The octal digits of `op` are the types of `a` and `out`.
 /// Integers saturate, and NaN becomes 0.
 __device__ __forceinline__ void convert(
     unsigned int op, const void *a, size_t x, void *out, size_t z)
 {
     const unsigned int from = op >> 3 & 7, to = op & 7;
+    if (from == 4) {
+        const double v = ((const double *)a)[x];
+        const double number = isnan(v) ? 0.0 : v;
+        switch (to) {
+            case 0: ((float *)out)[z] = (float)v; break;
+            case 1: ((unsigned *)out)[z] = (unsigned)fmin(fmax(number, 0.), 4294967295.); break;
+            case 2: ((signed char *)out)[z] = (signed char)fmin(fmax(number, -128.), 127.); break;
+            case 3: ((unsigned char *)out)[z] = (unsigned char)fmin(fmax(number, 0.), 255.); break;
+            case 4: ((double *)out)[z] = v; break;
+        }
+        return;
+    }
     if (from == 0) {
         const float v = ((const float *)a)[x];
         switch (to) {
+            case 4: ((double *)out)[z] = v; break;
             case 0: ((float *)out)[z] = v; break;
             case 1: ((unsigned int *)out)[z] = __float2uint_rz(v); break;
             // The conversion to int saturates and makes NaN 0.
@@ -429,6 +442,7 @@ __device__ __forceinline__ void convert(
         : from == 2 ? (long long)((const signed char *)a)[x]
         : (long long)((const unsigned char *)a)[x];
     switch (to) {
+        case 4: ((double *)out)[z] = (double)v; break;
         case 0: ((float *)out)[z] = from == 1 ? (float)(unsigned int)v : (float)(int)v; break;
         case 1: ((unsigned int *)out)[z] = v < 0 ? 0 : (unsigned int)v; break;
         case 2: ((signed char *)out)[z] = (signed char)(v > 127 ? 127 : v); break;
@@ -436,10 +450,11 @@ __device__ __forceinline__ void convert(
     }
 }
 
-// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and 14
+// Codes 0 to 4 match elementwise_f32. 5 copies one word of type T, and 14
 // copies 8. Codes from 64 convert.
-extern "C" __global__ void strided_map(
-    const float *a, const float *b, float *out, Strided s)
+template<class T>
+__device__ __forceinline__ void map_elements(
+    const T *a, const T *b, T *out, Strided s)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.count) return;
@@ -448,17 +463,27 @@ extern "C" __global__ void strided_map(
     switch (s.op) {
         case 0: out[z] = a[x] + b[y]; break;
         case 1: out[z] = a[x] * b[y]; break;
-        case 2: out[z] = expf(a[x]); break;
-        case 3: out[z] = sqrtf(a[x]); break;
-        case 4: out[z] = 1.0f / a[x]; break;
-        case 5: ((unsigned int *)out)[z] = ((const unsigned int *)a)[x]; break;
-        case 12: out[z] = fabsf(a[x]); break;
+        case 2: out[z] = exp(a[x]); break;
+        case 3: out[z] = sqrt(a[x]); break;
+        case 4: out[z] = T(1) / a[x]; break;
+        case 5: out[z] = a[x]; break;
+        case 12: out[z] = fabs(a[x]); break;
         case 14: ((unsigned char *)out)[z] = ((const unsigned char *)a)[x]; break;
         default:
             if (s.op >= 64) convert(s.op, a, x, out, z);
             else out[z] = more_elementwise(s.op, a[x], b[y]);
             break;
     }
+}
+
+extern "C" __global__ void strided_map(const float *a, const float *b, float *out, Strided s)
+{
+    map_elements(a, b, out, s);
+}
+
+extern "C" __global__ void strided_map_f64(const double *a, const double *b, double *out, Strided s)
+{
+    map_elements(a, b, out, s);
 }
 
 /// The matrices of a product. Without `chosen`, they are at the positions that
@@ -487,9 +512,9 @@ __device__ __forceinline__ bool find_matrix(
 }
 
 /// Products of the matrices that `s` visits, `[rows, k] x [k, m]` each.
-template <typename T>
+template <typename F, typename T>
 __device__ __forceinline__ void multiply_strided(
-    const float *a, const T *b, float *out, const Strided &s, const Bank &bank,
+    const F *a, const T *b, F *out, const Strided &s, const Bank &bank,
     unsigned int rows, unsigned int k, unsigned int m)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -499,13 +524,20 @@ __device__ __forceinline__ void multiply_strided(
     if (!find_matrix(bank, y, k, m)) return;
     x += (size_t)(i / m % rows) * k;
     y += i % m;
-    float sum = 0.0f;
-    for (unsigned int j = 0; j < k; j++) sum = fmaf(a[x + j], (float)b[y + (size_t)j * m], sum);
+    F sum = 0;
+    for (unsigned int j = 0; j < k; j++) sum = fma(a[x + j], (F)b[y + (size_t)j * m], sum);
     out[i] = sum;
 }
 
 extern "C" __global__ void strided_matmul(
     const float *a, const float *b, float *out, Strided s,
+    unsigned int rows, unsigned int k, unsigned int m)
+{
+    multiply_strided(a, b, out, s, Bank{}, rows, k, m);
+}
+
+extern "C" __global__ void strided_matmul_f64(
+    const double *a, const double *b, double *out, Strided s,
     unsigned int rows, unsigned int k, unsigned int m)
 {
     multiply_strided(a, b, out, s, Bank{}, rows, k, m);
@@ -602,6 +634,14 @@ extern "C" __global__ void gather_32(
     gather_positions(x, indices, out, invalid, count, outer, len, inner, selected, x_step, index_step);
 }
 
+extern "C" __global__ void gather_64(
+    const double *x, const unsigned int *indices, double *out, unsigned int *invalid,
+    unsigned int count, unsigned int outer, unsigned int len, unsigned int inner,
+    unsigned int selected, unsigned int x_step, unsigned int index_step)
+{
+    gather_positions(x, indices, out, invalid, count, outer, len, inner, selected, x_step, index_step);
+}
+
 extern "C" __global__ void gather_8(
     const unsigned char *x, const unsigned int *indices, unsigned char *out, unsigned int *invalid,
     unsigned int count, unsigned int outer, unsigned int len, unsigned int inner,
@@ -668,9 +708,10 @@ extern "C" __global__ void block_reduce_sum(
 }
 
 /// The codes of `Call::Reduce` and `Call::Cumulative`.
-__device__ __forceinline__ float combine(unsigned int op, float a, float b)
+template<class T>
+__device__ __forceinline__ T combine(unsigned int op, T a, T b)
 {
-    return op == 0 ? fmaxf(a, b) : op == 1 ? fminf(a, b) : op == 2 ? a * b : a + b;
+    return op == 0 ? fmax(a, b) : op == 1 ? fmin(a, b) : op == 2 ? a * b : a + b;
 }
 
 /// Changes nothing in `combine`: of NaN and a number, the number is the result.
@@ -692,13 +733,14 @@ extern "C" __global__ void reduce_in_threads(
 }
 
 /// With a block of 256 threads for each result.
-extern "C" __global__ void reduce_in_blocks(
-    const float *x, float *out, unsigned int len, unsigned int inner, unsigned int op)
+template<class T>
+__device__ __forceinline__ void reduce_in_blocks_impl(
+    const T *x, T *out, unsigned int len, unsigned int inner, unsigned int op)
 {
-    __shared__ float shared[256];
+    __shared__ T shared[256];
     const unsigned int i = blockIdx.x, t = threadIdx.x;
     x += (size_t)(i / inner) * len * inner + i % inner;
-    float value = neutral(op);
+    T value = neutral(op);
     for (unsigned int j = t; j < len; j += 256) value = combine(op, value, x[(size_t)j * inner]);
     shared[t] = value;
     __syncthreads();
@@ -709,15 +751,26 @@ extern "C" __global__ void reduce_in_blocks(
     if (t == 0) out[i] = shared[0];
 }
 
-/// With a block of 256 threads for each line, each of which has a part of it.
-extern "C" __global__ void cumulative(const float *x, float *out, unsigned int len, unsigned int op)
+extern "C" __global__ void reduce_in_blocks(const float *x, float *out, unsigned int len, unsigned int inner, unsigned int op)
 {
-    __shared__ float shared[2][256];
+    reduce_in_blocks_impl(x, out, len, inner, op);
+}
+
+extern "C" __global__ void reduce_in_blocks_f64(const double *x, double *out, unsigned int len, unsigned int inner, unsigned int op)
+{
+    reduce_in_blocks_impl(x, out, len, inner, op);
+}
+
+/// With a block of 256 threads for each line, each of which has a part of it.
+template<class T>
+__device__ __forceinline__ void cumulative_impl(const T *x, T *out, unsigned int len, unsigned int op)
+{
+    __shared__ T shared[2][256];
     const unsigned int t = threadIdx.x;
     x += (size_t)blockIdx.x * len;
     out += (size_t)blockIdx.x * len;
     const unsigned int from = (unsigned long long)len * t / 256, to = (unsigned long long)len * (t + 1) / 256;
-    float value = neutral(op);
+    T value = neutral(op);
     for (unsigned int i = from; i < to; i++) value = combine(op, value, x[i]);
     shared[0][t] = value;
     __syncthreads();
@@ -735,32 +788,53 @@ extern "C" __global__ void cumulative(const float *x, float *out, unsigned int l
     }
 }
 
-/// One block for each line of `len` elements.
-extern "C" __global__ void softmax(const float *x, float *out, unsigned int len)
+extern "C" __global__ void cumulative(const float *x, float *out, unsigned int len, unsigned int op)
 {
-    __shared__ float shared[256];
+    cumulative_impl(x, out, len, op);
+}
+
+extern "C" __global__ void cumulative_f64(const double *x, double *out, unsigned int len, unsigned int op)
+{
+    cumulative_impl(x, out, len, op);
+}
+
+/// One block for each line of `len` elements.
+template<class T>
+__device__ __forceinline__ void softmax_impl(const T *x, T *out, unsigned int len)
+{
+    __shared__ T shared[256];
     const unsigned int t = threadIdx.x;
     x += (size_t)blockIdx.x * len;
     out += (size_t)blockIdx.x * len;
-    float value = -INFINITY;
-    for (unsigned int i = t; i < len; i += 256) value = fmaxf(value, x[i]);
+    T value = -INFINITY;
+    for (unsigned int i = t; i < len; i += 256) value = fmax(value, x[i]);
     shared[t] = value;
     __syncthreads();
     for (unsigned int half = 128; half > 0; half /= 2) {
-        if (t < half) shared[t] = fmaxf(shared[t], shared[t + half]);
+        if (t < half) shared[t] = fmax(shared[t], shared[t + half]);
         __syncthreads();
     }
-    const float largest = shared[0];
+    const T largest = shared[0];
     __syncthreads();
     value = 0.0f;
-    for (unsigned int i = t; i < len; i += 256) value += expf(x[i] - largest);
+    for (unsigned int i = t; i < len; i += 256) value += exp(x[i] - largest);
     shared[t] = value;
     __syncthreads();
     for (unsigned int half = 128; half > 0; half /= 2) {
         if (t < half) shared[t] += shared[t + half];
         __syncthreads();
     }
-    for (unsigned int i = t; i < len; i += 256) out[i] = expf(x[i] - largest) / shared[0];
+    for (unsigned int i = t; i < len; i += 256) out[i] = exp(x[i] - largest) / shared[0];
+}
+
+extern "C" __global__ void softmax(const float *x, float *out, unsigned int len)
+{
+    softmax_impl(x, out, len);
+}
+
+extern "C" __global__ void softmax_f64(const double *x, double *out, unsigned int len)
+{
+    softmax_impl(x, out, len);
 }
 
 /// `softmax` with a warp for each line.
@@ -1314,4 +1388,44 @@ extern "C" __global__ void pack_grouped_rows(const float4 *input, signed char *o
     #pragma unroll
     for (int d=4; d; d>>=1) sum += __shfl_down_sync(mask,sum,d,8);
     if (!(col%32)) reinterpret_cast<unsigned *>(row+k)[col/32] = half_pair(scale,scale*sum);
+}
+
+// A double and an index do not fit the packed 64-bit Float32 sort key.
+// Keep indices and compare original values, with NaNs last and stable ties.
+__device__ __forceinline__ bool before_f64(const double *x, unsigned i, unsigned j)
+{
+    if (i == ~0u) return false;
+    if (j == ~0u) return true;
+    const double a = x[i], b = x[j];
+    if (isnan(a) != isnan(b)) return isnan(b);
+    return a > b || (!(a < b) && i < j);
+}
+
+extern "C" __global__ void top_k_f64(
+    const double *x, void *out, unsigned len, unsigned k, unsigned indices)
+{
+    __shared__ unsigned best[256];
+    const unsigned t = threadIdx.x;
+    x += (size_t)blockIdx.x * len;
+    unsigned previous = ~0u;
+    for (unsigned rank = 0; rank < k; ++rank) {
+        unsigned winner = ~0u;
+        for (size_t j = t; j < len; j += 256) {
+            if (rank && !before_f64(x, previous, j)) continue;
+            if (before_f64(x, j, winner)) winner = j;
+        }
+        best[t] = winner;
+        __syncthreads();
+        for (unsigned step = 128; step; step >>= 1) {
+            if (t < step && before_f64(x, best[t + step], best[t])) best[t] = best[t + step];
+            __syncthreads();
+        }
+        previous = best[0];
+        if (t == 0) {
+            const size_t dst = (size_t)blockIdx.x * k + rank;
+            if (indices) ((unsigned *)out)[dst] = previous;
+            else ((double *)out)[dst] = x[previous];
+        }
+        __syncthreads();
+    }
 }

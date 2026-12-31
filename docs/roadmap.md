@@ -114,13 +114,13 @@ Three rules hold for every operator:
 | Add `UInt8` to `DType`, the C header, the graph language and the operators that move elements | Implemented |
 | Add `convert` on the CPU, CUDA and Metal | Implemented |
 | Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators and `reduce_sum` on CUDA |
-| Add `Float64` kernels for graphs on CUDA | Open |
+| Add `Float64` kernels for graphs on CUDA | [Implemented and measured](../benchmarks/performance/README.md#float64-graphs-on-cuda) |
 | Test every operator with every type from one table, and compare it with the documentation | Implemented |
 
 The device must not change what a user can write, only where it runs.
-Graphs with `Float64` run on the CPU today even with a GPU, see
-[CUDA](backends.md#any-operator-on-cuda) and
-[Metal](backends.md#any-operator-on-metal), and Metal has no `Float64`.
+[CUDA](backends.md#any-operator-on-cuda) runs double-precision operations and
+can replay homogeneous `Float64` graphs. [Metal](backends.md#any-operator-on-metal)
+uses the CPU for `Float64` operations.
 
 ## Evidence and remaining work
 

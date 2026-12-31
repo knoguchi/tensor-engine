@@ -473,7 +473,8 @@ initial zero fill. Profiling still waits after each operation.
 
 ### Repeated batches with CUDA Graphs
 
-For a fixed Float32 DAG, call `GraphPipeline::new` with a mutable device,
+For a fixed DAG, use `GraphPipeline::new` for Float32 or
+`GraphPipeline::new_f64` for Float64. Pass a mutable device,
 the resolved graph, shared input slices in declaration order, allowed positive
 row counts and a device byte budget. Submit an ordered slice of `GraphBatch`
 values, each with a planned row count and per-row input slices in declaration
@@ -494,7 +495,9 @@ the pipeline drains before continuing. A single slot still permits replay.
 overhead. `pinned_bytes()` counts host staging only. `graph_count()` counts
 executables. Construction fails if even one full slot cannot fit. Use
 `DeviceSession` for mixed placement or unsupported graphs. Replay requires
-nonempty Float32 tensors, per-row inputs and computed per-row outputs.
+nonempty tensors of one floating type, per-row inputs and computed per-row
+outputs. Use `DeviceSession` for mixed types such as Float64 with UInt32
+indices. See the [Float64 comparison](../benchmarks/performance/README.md#float64-graphs-on-cuda).
 It supports dense CUDA kernels, reshape aliases and strided operations
 requiring no extra workspace, including reductions and softmax.
 

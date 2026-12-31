@@ -167,7 +167,13 @@ impl Gpu {
                 held.resize(held.bytes() + count * row);
                 // SAFETY: guaranteed by the caller.
                 let buffer = unsafe {
-                    match device.borrow_graph_buffer(address, count * row) {
+                    let borrowed = if address.is_multiple_of(batch.descriptor.dtype.align() as u64)
+                    {
+                        device.borrow_graph_buffer(address, count * row)
+                    } else {
+                        None
+                    };
+                    match borrowed {
                         Some(buffer) => buffer,
                         None => device.copy_from(address, count * row, cu_stream as _)?,
                     }
@@ -175,7 +181,16 @@ impl Gpu {
                 buffers.push(Some(Arc::new(buffer)));
             }
             let mut destinations = Vec::new();
-            for (&id, &(address, bytes)) in graph.graph().outputs().iter().zip(outputs) {
+            for ((&id, &(address, bytes)), desc) in graph
+                .graph()
+                .outputs()
+                .iter()
+                .zip(outputs)
+                .zip(graph.output_descriptors())
+            {
+                if !address.is_multiple_of(desc.dtype.align() as u64) {
+                    continue;
+                }
                 let row = bytes / rows;
                 // SAFETY: output regions are disjoint. Only shared model
                 // inputs can enter the cache. DeviceSession drains all work
