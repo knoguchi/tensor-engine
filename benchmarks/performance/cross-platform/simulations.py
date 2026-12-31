@@ -1,4 +1,4 @@
-"""Run C ABI 3 trajectories. See docs/validation.md for the two-host procedure."""
+"""Run C ABI 3 trajectories. See docs/internal/validation.md for the two-host procedure."""
 
 import csv
 import os

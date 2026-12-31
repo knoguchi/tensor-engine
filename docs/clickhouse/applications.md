@@ -80,11 +80,8 @@ SELECT llm_detokenize(
 ```
 
 Expect one text column. The exact answer depends on the loaded model.
-This optional example follows the companion project and was not run in
-the benchmark. Its [generation query](https://github.com/knoguchi/clickhouse-llm/blob/tensor-run/sql/tensor.sql)
+The [generation query](https://github.com/knoguchi/clickhouse-llm/blob/tensor-run/sql/tensor.sql)
 uses a recursive CTE. Each iteration
 passes the attention history (the KV cache) to the next step. The
 weights can be shared, while each sequence needs its own history.
-The [recorded ClickHouse trace](../../benchmarks/performance/clickhouse_llm/README.md)
-shows how that choice affects transfers. Compare it with a
-[loop inside the graph](graphs.md#run-a-loop).
+You can also keep state in a [loop inside the graph](graphs.md#run-a-loop).

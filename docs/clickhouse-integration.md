@@ -36,7 +36,7 @@ cd build
 
 The fork pins a Tensor Engine revision under `contrib/tensor-engine`.
 For a different revision check the C header against the adapter and
-rebuild both together. See the [tested versions](clickhouse/performance.md#reproduce-the-comparison).
+rebuild both together. See [how to measure a query](clickhouse/performance.md#reproduce-the-comparison).
 
 Use one session in an empty scratch database. For a local CPU run, start
 the fork's binary from its build directory with a fresh data path.

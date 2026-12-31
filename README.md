@@ -16,11 +16,9 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
 
-[Compare CPU, Metal and CUDA](docs/validation.md) on the same matrix products and wind tunnel graphs.
-
 ## Getting started
 
-- [Build and test the workspace](docs/getting-started.md) with Rust 1.92 or later.
+- [Run your first matrix product](docs/getting-started.md) with Rust 1.92 or later.
 - [Multiply two rows](tensor-engine-cpu/README.md#example) or [run a classifier](tensor-engine-runtime/README.md#example) in Rust.
 - [Link the C library](tensor-engine/README.md) or [call it from ClickHouse](docs/clickhouse-integration.md).
 - [Choose a backend](docs/backends.md) for your data types and memory budget.
@@ -44,10 +42,8 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 | [`tensor-engine-llm`](tensor-engine-llm/README.md) | Optional language model operations and Granite inference |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 
-The API is under development. See the [architecture](docs/architecture.md)
-for crate boundaries and the [roadmap](docs/roadmap.md) for experiments.
-The optional [Granite benchmark](benchmarks/granite/README.md) compares
-inference with llama.cpp.
+See [architecture](docs/architecture.md) for crate boundaries and
+[performance and memory](docs/performance.md) for sizing examples.
 
 ## License
 

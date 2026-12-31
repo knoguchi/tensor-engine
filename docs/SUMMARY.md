@@ -5,9 +5,8 @@
 # Guide
 
 - [Getting started](getting-started.md)
-- [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
-- [Cross-platform validation](validation.md)
+- [Performance and memory](performance.md)
 
 # Embedding
 
@@ -24,6 +23,7 @@
 
 # Reference
 
+- [Architecture](architecture.md)
 - [Tensor semantics](../tensor-engine-core/docs/tensor-semantics.md)
 - [Graph language](../tensor-engine-ir/docs/graph-language.md)
 - [Memory management](../tensor-engine-runtime/docs/memory-management.md)
@@ -45,23 +45,4 @@
   - [Wind tunnel](../examples/lbm/README.md)
 - [ClickHouse integration examples](../examples/clickhouse.md)
   - [Wind tunnel in SQL](../examples/lbm/clickhouse.md)
-
-# Performance
-
-- [Evaluation plan](../benchmarks/performance/README.md)
-- [Granite inference in ClickHouse](../benchmarks/performance/clickhouse_llm/README.md)
-- [CUDA memory budget](../benchmarks/cuda-budget/README.md)
-- [Runtime optimization](../benchmarks/scaling/README.md)
-
-# Language models
-
 - [Granite inference](../tensor-engine-llm/README.md)
-- [Benchmark against llama.cpp](../benchmarks/granite/README.md)
-  - [Granite on Apple M4 Pro](../benchmarks/granite/metal-189.md)
-  - [Metal operation profiles](../benchmarks/granite/metal-profile/README.md)
-- [Metal and CUDA expert split](../benchmarks/granite/history/hybrid/README.md)
-
-# Development
-
-- [Roadmap](roadmap.md)
-- [Writing documentation](writing.md)

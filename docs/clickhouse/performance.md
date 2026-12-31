@@ -2,7 +2,8 @@
 
 The [grid filter](applications.md#filter-a-grid) is useful for
 checking both the arithmetic and the cost of overlapping windows.
-On black, the same SQL over 128 synthetic grids of 128 × 128 cells
+On Linux with an Intel Core i7-14700KF and an RTX 4070 Ti SUPER,
+this query over 128 synthetic grids of 128 × 128 cells
 returned **283481856** on every CPU and CUDA run. This checksum forces
 the query to consume the filtered values without printing two million
 numbers.
@@ -65,14 +66,8 @@ WHERE type = 'QueryFinish' AND current_database = currentDatabase()
 ORDER BY log_comment;
 ```
 
-Measured on Linux, Intel Core i7-14700KF and NVIDIA RTX 4070 Ti SUPER.
-The verification binary linked [Tensor Engine develop at b0d9cbc](https://github.com/knoguchi/tensor-engine/commit/b0d9cbca693f4952f36ee1ddcb8769b82a39eb02)
-with existing GPU-enabled ClickHouse 27.1.1.1 objects from the local
-`fixed-array-gpu` checkout based on `6977c8c87f39`, including local
-adapter changes. The fork's recorded submodule revision differs.
-[Individual observations](../../benchmarks/performance/history/clickhouse-guide/windows.csv)
-include the first query. One machine and one shape do not predict the
-crossover point for other workloads.
+These results use ClickHouse 27.1.1.1 with a custom GPU adapter and
+Tensor Engine at `b0d9cbc`. Measure your own build and block sizes.
 
 ## When a graph can cost more
 

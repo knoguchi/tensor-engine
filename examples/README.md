@@ -4,8 +4,7 @@ Start with a simulation that only needs the TE library. The Python drivers
 build tensor graphs and call the C ABI. They also handle inputs, numerical
 checks and visualization.
 
-The C drivers run on CPU, Metal or CUDA. Compare [full simulation runs](../docs/validation.md#c-simulation-results)
-or [individual Rust graph calls](../docs/validation.md#reproduce).
+Compare [execution time and memory use](../docs/performance.md) on CPU, Metal and CUDA.
 
 | Experiment | What to look for |
 |---|---|

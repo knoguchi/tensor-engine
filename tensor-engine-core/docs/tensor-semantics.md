@@ -121,7 +121,6 @@ GPU. The host validates the framing and exception positions. Metal unpacks
 values and checks dictionary indices. Direct reduction allocates one
 32-byte summary per group of up to 1,024 values and a final summary.
 A T64 prefix gets its own group and contributes no values.
-See [Metal validation](../../docs/validation.md#metal-column-codecs).
 
 These are column operations outside the tensor graph.
 
