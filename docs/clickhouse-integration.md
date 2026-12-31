@@ -165,6 +165,5 @@ Keep weight storage alive until the last model using it is released.
 
 The [`tensor-run` branch of clickhouse-llm](https://github.com/knoguchi/clickhouse-llm/tree/tensor-run)
 generates text with Granite in SQL. Its README explains how to load a model.
-The branch still calls `tensorGraphEvaluate` by its earlier name, `tensor_run`.
 The KV cache belongs to one sequence. The immutable model weights can be
 shared across queries.

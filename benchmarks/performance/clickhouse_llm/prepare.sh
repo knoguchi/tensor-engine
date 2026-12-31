@@ -9,7 +9,7 @@ for f in before after; do
 done
 # The builds use the same #88 memory ABI required by the ClickHouse objects.
 # Discard the separate charge for input staging in the direct-path build.
-# This comparison only uses host I/O via tensor_run.
+# This comparison only uses host I/O via tensorGraphEvaluate.
 sed -i '/let mut held = hold(Space::Device, 0);/d; /held.resize(held.bytes() + count \* row);/d; /use tensor_engine_core::memory::{Space, hold};/d' after/tensor-engine/src/gpu.rs
 git -C "$TE" diff 2f1dd45 1ceaf54 -- tensor-engine/src/gpu.rs tensor-engine-cuda/src |
     (cd after && git apply -)

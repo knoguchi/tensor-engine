@@ -1725,8 +1725,7 @@ another run use the same procedure as #78 with the new report script.
 ## ClickHouse Granite inference
 
 The [Granite comparison](clickhouse_llm/README.md) covers the SQL path
-through `llm_generate_q8` and `tensor_run`, now `tensorGraphEvaluate`, at six
-prompt lengths. It records
+through `llm_generate_q8` and `tensorGraphEvaluate` at six prompt lengths. It records
 prefill and decode rates, query duration, explicit GPU transfers and the
 memory counters from #88. Run `python3 benchmarks/performance/clickhouse_llm/report.py`
 to check the saved results and export CSV.
@@ -1741,7 +1740,8 @@ request, a 1024-row block, an in-memory input table and a MergeTree weight
 table. The query runs 32 successive Float32 products with a shared 512 × 512
 identity matrix. Each row contains 512 copies of its row number. Every
 response must sum the first output coordinate to 523776. The query cache is
-off. This exercises the ordinary DeviceSession path used by `tensor_run`, which is now `tensorGraphEvaluate`.
+off. This exercises the ordinary DeviceSession path used by
+`tensorGraphEvaluate`.
 The optional recorded GraphPipeline is not used.
 
 Each client warms up with three requests before a barrier. Each concurrency
