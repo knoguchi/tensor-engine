@@ -3,8 +3,8 @@
 //
 // codec_split walks over the headers of a block with one thread, and splits
 // the block in parts. codec_decode decodes a part with a block of threads.
-// Nothing is read or written outside of the block and its output, except for
-// the rest of an aligned word, whatever the block holds.
+// Nothing is read or written outside of the block and its output, even when
+// the last value ends on an unaligned address.
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -80,18 +80,18 @@ struct Part {
 };
 static_assert(sizeof(Part) == 80);
 
-// Reads a little-endian value of any alignment, by the aligned words it is in.
-template <typename T> __device__ T load(const char *from) {
-    const auto address = reinterpret_cast<uintptr_t>(from);
-    const auto *words = reinterpret_cast<const uint64_t *>(address & ~uintptr_t{7});
-    const unsigned skipped = address & 7;
-    uint64_t value = words[0] >> (skipped * CHAR_BIT);
-    if (skipped + sizeof(T) > sizeof(uint64_t))
-        value |= words[1] << ((sizeof(uint64_t) - skipped) * CHAR_BIT);
-    return static_cast<T>(value);
-}
-
 __device__ uint8_t byte_at(const char *from) { return *reinterpret_cast<const uint8_t *>(from); }
+
+// Encoded and decoded columns can end on any byte, without padding.
+// A pair of aligned word loads could cross either allocation boundary.
+template <typename T> __device__ T load(const char *from) {
+    if (reinterpret_cast<uintptr_t>(from) % sizeof(T) == 0)
+        return *reinterpret_cast<const T *>(from);
+    uint64_t result = 0;
+    for (unsigned i = 0; i < sizeof(T); ++i)
+        result |= uint64_t(byte_at(from + i)) << (i * CHAR_BIT);
+    return static_cast<T>(result);
+}
 
 __device__ uint64_t load(const char *from, unsigned width) {
     switch (width) {
@@ -499,25 +499,6 @@ __device__ Summary warp_reduce(Summary v) {
 }
 } // namespace
 
-// A decoded column may end on any byte, with no padding.
-template <typename T> __device__ uint64_t read_value(const char *ptr) {
-    if (reinterpret_cast<uintptr_t>(ptr) % sizeof(T) == 0)
-        return *reinterpret_cast<const T *>(ptr);
-    uint64_t result = 0;
-    for (unsigned i = 0; i < sizeof(T); ++i)
-        result |= uint64_t(byte_at(ptr + i)) << (i * CHAR_BIT);
-    return result;
-}
-
-__device__ uint64_t read_value(const char *ptr, unsigned width) {
-    switch (width) {
-    case 1: return byte_at(ptr);
-    case 2: return read_value<uint16_t>(ptr);
-    case 4: return read_value<uint32_t>(ptr);
-    default: return read_value<uint64_t>(ptr);
-    }
-}
-
 extern "C" __global__ void codec_reduce(const Block *blocks, const Part *parts,
                                          Summary *partials, uint32_t *failures) {
     Part p = parts[blockIdx.x];
@@ -538,7 +519,7 @@ extern "C" __global__ void codec_reduce(const Block *blocks, const Part *parts,
     }
     Summary local{};
     for (size_t i = threadIdx.x; i < p.values; i += blockDim.x) {
-        const auto bits = p.to ? read_value(p.to + i * p.width, p.width) : t64_value(p, i);
+        const auto bits = p.to ? load(p.to + i * p.width, p.width) : t64_value(p, i);
         local.consume(bits, b);
     }
     __shared__ Summary warps[32];
