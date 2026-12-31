@@ -35,6 +35,7 @@ pub(super) struct Operators {
     reduce_threads: Pipeline,
     reduce_groups: Pipeline,
     cumulative_groups: Pipeline,
+    large_top_k: Pipeline,
     sort_groups: Pipeline,
 }
 
@@ -68,6 +69,7 @@ impl Operators {
             reduce_threads: pipeline("reduce_threads")?,
             reduce_groups: pipeline("reduce_groups")?,
             cumulative_groups: pipeline("cumulative_groups")?,
+            large_top_k: pipeline("large_top_k")?,
             sort_groups: pipeline("sort_groups")?,
         })
     }
@@ -90,6 +92,7 @@ impl Operators {
             Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
             Call::Reduce { .. } => fits(&[&self.reduce_groups]),
             Call::Cumulative { .. } => fits(&[&self.cumulative_groups]),
+            Call::LargeTopK(_) => fits(&[&self.large_top_k]),
             Call::Sort { .. } => fits(&[&self.sort_groups]),
             Call::Softmax { .. } => fits(&[
                 &self.softmax_simds,
@@ -280,6 +283,21 @@ impl Device {
                 let buffers = [inputs[0], out];
                 let pipeline = &kernels.cumulative_groups;
                 self.groups(encoder, pipeline, &buffers, &params, lines as usize);
+            }
+            Call::LargeTopK(plan) => {
+                let mut src = self.graph_buffer(plan.buffer_bytes())?;
+                let mut dst = self.graph_buffer(plan.buffer_bytes())?;
+                for pass in plan.passes() {
+                    let target = if pass.final_pass { out } else { &dst.buffer };
+                    self.groups(
+                        encoder,
+                        &kernels.large_top_k,
+                        &[inputs[0], &src.buffer, target],
+                        &pass.args,
+                        pass.blocks as usize,
+                    );
+                    std::mem::swap(&mut src, &mut dst);
+                }
             }
             Call::Sort {
                 lines,

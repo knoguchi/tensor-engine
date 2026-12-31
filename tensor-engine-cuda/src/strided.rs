@@ -49,6 +49,7 @@ pub(super) struct Functions {
     reduce_in_threads: CudaFunction,
     reduce_in_blocks: CudaFunction,
     cumulative: CudaFunction,
+    large_top_k: CudaFunction,
     sort_lines: CudaFunction,
     softmax: CudaFunction,
     warp_softmax: CudaFunction,
@@ -98,6 +99,7 @@ impl Functions {
             reduce_in_threads: function("reduce_in_threads")?,
             reduce_in_blocks: function("reduce_in_blocks")?,
             cumulative: function("cumulative")?,
+            large_top_k: function("large_top_k")?,
             sort_lines: function("sort_lines")?,
             softmax: function("softmax")?,
             warp_softmax: function("warp_softmax")?,
@@ -686,6 +688,27 @@ impl Device {
                     .arg(&code);
                 // SAFETY: one block for each output, with the checked reduction stride.
                 launched(unsafe { launch.launch(blocks(count)) })?;
+            }
+            Call::LargeTopK(plan) => {
+                let mut src = GraphBuffer::uninit(&stream, plan.buffer_bytes())?;
+                let mut dst = GraphBuffer::uninit(&stream, plan.buffer_bytes())?;
+                let precision = u32::from(double);
+                for pass in plan.passes() {
+                    let target = if pass.final_pass { &mut *out } else { &mut dst };
+                    let mut launch = stream.launch_builder(&functions.large_top_k);
+                    launch
+                        .arg(inputs[0].values())
+                        .arg(src.values())
+                        .arg(target.values_mut());
+                    for arg in &pass.args {
+                        launch.arg(arg);
+                    }
+                    launch.arg(&precision);
+                    // SAFETY: the tile pass ignores src. Each merge reads only
+                    // initialized ranks, and only the final pass writes out.
+                    launched(unsafe { launch.launch(blocks(pass.blocks)) })?;
+                    std::mem::swap(&mut src, &mut dst);
+                }
             }
             Call::TopK {
                 lines,

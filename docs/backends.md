@@ -259,9 +259,20 @@ placements apply to materialized dense steps with enough memory.
 | `dequantize` | Int8 or Q8_0 to Float32 | CPU | GPU | GPU |
 | `matmul` | Float32 with a shared Int8 or Q8_0 matrix | CPU | GPU | GPU |
 
-**CPU fallback.** Both graph backends use the CPU for top-k when
-`k > 64` **and** the last axis exceeds 2,048. The placement test checks
-values and indices with `k = 65` and a length of 2,049. Metal also uses
+**Large top-k.** For dense lines longer than 2,048 with `k > 64`,
+both backends sort tiles of 256 elements and merge pairs of sorted runs
+on the GPU. Each run keeps at most `k` original indices. Each output
+rank finds its position by binary search. The last merge writes values
+or indices directly. Equal values favor earlier positions and NaNs come
+last. CUDA compares Float64 inputs at full precision.
+
+For a line of length `n`, the two temporary index buffers together cost
+`8 × min(n, ceil(n / 256) × k)` bytes per line. The device session includes
+this space in the placement budget. The separate CUDA GraphPipeline
+capture path only accepts operations with zero workspace.
+See the [boundary tests](validation.md#large-top-k).
+
+**CPU fallback.** Metal uses
 the CPU for the Float64 computations above, even when top-k returns
 UInt32 indices. A byte budget too small for the operation, an unsupported
 stride or offset, or a shape beyond kernel indexing limits can move
@@ -269,20 +280,20 @@ other steps to CPU. For example, `contains` and `gather` require zero
 input offsets. A view has no compute step. ALP and T64 are separate CPU
 and CUDA column APIs outside graph placement.
 
-**Test results.** The [238 cases](../benchmarks/performance/history/operator-coverage/placement.csv)
+**Test results.** The [238 cases](../benchmarks/performance/cross-platform/placement-184.csv)
 use two logical rows and a 16 MiB budget. Each graph runs first with
 `execute`, then with a profiled `DeviceSession` without optional fusion.
 The test requires exactly one recorded step on the expected device and
 zero CPU co-execution rows, or no step for a reshape. It compares copies,
-integers and encoded blocks exactly. The floating error limit is
+integers, top-k results and encoded blocks exactly. The floating error limit is
 `tolerance × (1 + abs(reference))`, with 1e-5 for Float32 and 1e-12 for
 Float64. All cases matched. Results describe these shapes, not a guarantee
 for every layout.
 
 | Host | GPU steps | CPU steps | Views |
 | --- | ---: | ---: | ---: |
-| black, RTX 4070 Ti SUPER | 224 | 4 | 10 |
-| Apple M4 Pro | 184 | 44 | 10 |
+| black, RTX 4070 Ti SUPER | 228 | 0 | 10 |
+| Apple M4 Pro | 186 | 42 | 10 |
 
 Run the corresponding command on each host to print placement per graph.
 

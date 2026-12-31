@@ -449,3 +449,10 @@ fn operator_coverage() {
     coverage::direct(&device);
     coverage::matrix(&mut device, true);
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn large_top_k() {
+    let mut device = Device::new().unwrap();
+    coverage::top_k(&mut device, true);
+}
