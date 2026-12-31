@@ -8,7 +8,7 @@
 //! `CompressionCodecALP.cpp` and `CompressionCodecT64.cpp`.
 //!
 //! The kernels in `tensor-engine-cuda/kernels/codec.cu` decode the same blocks.
-use tensor_engine_core::codec::{ALP, T64, T64Layout, check_dtype};
+use tensor_engine_core::codec::{ALP, BlockSummary, T64, T64Layout, check_dtype};
 use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 /// The values of an `ALP` block that are encoded together.
@@ -25,14 +25,144 @@ const MATRIX: usize = 64;
 /// On error discard the output. An error tells that the block is corrupted,
 /// of another type or of another codec.
 pub fn decode(block: &[u8], dtype: DType, output: &mut [u8]) -> Result<(), TensorError> {
+    let bytes = output.len();
+    process(block, dtype, bytes, &mut Sink::Plain(output))
+}
+
+/// Reduce an encoded block with at most one ALP vector or T64 matrix
+/// in scratch. Ignore any T64 prefix before the first complete value.
+pub fn summarize(
+    block: &[u8],
+    dtype: DType,
+    decoded_bytes: usize,
+) -> Result<BlockSummary, TensorError> {
+    match dtype {
+        DType::Float32 => summary_with::<{ VECTOR * 4 }>(block, dtype, decoded_bytes),
+        DType::Float64 => summary_with::<{ VECTOR * 8 }>(block, dtype, decoded_bytes),
+        _ => summary_with::<{ MATRIX * 8 }>(block, dtype, decoded_bytes),
+    }
+}
+
+// Isolate the stack frames so integer blocks do not reserve a float vector.
+#[inline(never)]
+fn summary_with<const N: usize>(
+    block: &[u8],
+    dtype: DType,
+    decoded_bytes: usize,
+) -> Result<BlockSummary, TensorError> {
+    let mut result = BlockSummary::default();
+    let mut scratch = [0u8; N];
+    process(
+        block,
+        dtype,
+        decoded_bytes,
+        &mut Sink::Summary {
+            result: &mut result,
+            scratch: &mut scratch,
+            dtype,
+        },
+    )?;
+    Ok(result)
+}
+
+/// Reference reduction for little-endian values from a decoded block.
+pub fn summarize_plain(values: &[u8], dtype: DType) -> BlockSummary {
+    let mut result = BlockSummary::default();
+    accumulate(&mut result, &values[values.len() % dtype.width()..], dtype);
+    result
+}
+
+fn accumulate(result: &mut BlockSummary, values: &[u8], dtype: DType) {
+    let width = dtype.width();
+    let signed = matches!(
+        dtype,
+        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64
+    );
+    let compare = |x: u64, y: u64| match dtype {
+        DType::Float32 => f32::from_bits(x as u32).total_cmp(&f32::from_bits(y as u32)),
+        DType::Float64 => f64::from_bits(x).total_cmp(&f64::from_bits(y)),
+        _ if signed => {
+            let sign = 1u64 << (width * 8 - 1);
+            (x ^ sign).cmp(&(y ^ sign))
+        }
+        _ => x.cmp(&y),
+    };
+    for bytes in values.chunks_exact(width) {
+        let bits = load(bytes);
+        let zero = match dtype {
+            DType::Float32 => {
+                let x = f32::from_bits(bits as u32);
+                if x.is_nan() {
+                    continue;
+                }
+                x == 0.
+            }
+            DType::Float64 => {
+                let x = f64::from_bits(bits);
+                if x.is_nan() {
+                    continue;
+                }
+                x == 0.
+            }
+            _ => bits == 0,
+        };
+        if result.valid == 0 || compare(bits, result.min_bits).is_lt() {
+            result.min_bits = bits;
+        }
+        if result.valid == 0 || compare(bits, result.max_bits).is_gt() {
+            result.max_bits = bits;
+        }
+        result.valid += 1;
+        result.nonzero += u64::from(!zero);
+    }
+}
+
+enum Sink<'a> {
+    Plain(&'a mut [u8]),
+    Summary {
+        result: &'a mut BlockSummary,
+        scratch: &'a mut [u8],
+        dtype: DType,
+    },
+}
+
+impl Sink<'_> {
+    fn next(&mut self, n: usize) -> &mut [u8] {
+        match self {
+            Self::Plain(dst) => {
+                let (head, rest) = std::mem::take(dst).split_at_mut(n);
+                *dst = rest;
+                head
+            }
+            Self::Summary { scratch, .. } => &mut scratch[..n],
+        }
+    }
+    fn commit(&mut self, n: usize) {
+        if let Self::Summary {
+            result,
+            scratch,
+            dtype,
+        } = self
+        {
+            accumulate(result, &scratch[..n], *dtype);
+        }
+    }
+}
+
+fn process(
+    block: &[u8],
+    dtype: DType,
+    size: usize,
+    sink: &mut Sink<'_>,
+) -> Result<(), TensorError> {
     let mut reader = Reader(block);
     let method = reader.u8()?;
-    if reader.u32()? as usize != block.len() || reader.u32()? as usize != output.len() {
+    if reader.u32()? as usize != block.len() || reader.u32()? as usize != size {
         return Err(corrupted("the header has other sizes than the block"));
     }
     match method {
-        ALP => decode_alp(reader, dtype, output),
-        T64 => decode_t64(reader, dtype, output),
+        ALP => decode_alp(reader, dtype, size, sink),
+        T64 => decode_t64(reader, dtype, size, sink),
         _ => Err(TensorError::new(
             ErrorCode::InvalidBuffer,
             format!("no decoder for blocks of the method {method:#x}"),
@@ -140,26 +270,34 @@ impl<'a> Packed<'a> {
     }
 }
 
-fn decode_alp(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result<(), TensorError> {
+fn decode_alp(
+    mut reader: Reader<'_>,
+    dtype: DType,
+    size: usize,
+    sink: &mut Sink<'_>,
+) -> Result<(), TensorError> {
     let meta = reader.u8()?;
     let width = reader.u8()? as usize;
     if meta & !0x10 != 1
         || !matches!(width, 4 | 8)
         || reader.u16()? as usize != VECTOR
-        || !output.len().is_multiple_of(width)
+        || !size.is_multiple_of(width)
     {
         return Err(corrupted("the header of ALP"));
     }
     check_dtype(ALP, width, dtype)?;
     if meta & 0x10 != 0 {
-        return decode_alp_split(reader, output, width);
+        return decode_alp_split(reader, size, sink, width);
     }
 
     let exponents = if width == 4 { 10 } else { 19 };
-    for values in output.chunks_mut(VECTOR * width) {
+    for start in (0..size).step_by(VECTOR * width) {
+        let n = (size - start).min(VECTOR * width);
+        let values = sink.next(n);
         let exponent = reader.u8()?;
         if exponent == u8::MAX {
-            values.copy_from_slice(reader.bytes(values.len())?);
+            values.copy_from_slice(reader.bytes(n)?);
+            sink.commit(n);
             continue;
         }
         let fraction = reader.u8()?;
@@ -182,13 +320,15 @@ fn decode_alp(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result
             }
         }
         patch(&mut reader, values, width, exceptions)?;
+        sink.commit(n);
     }
     finish(&reader)
 }
 
 fn decode_alp_split(
     mut reader: Reader<'_>,
-    output: &mut [u8],
+    size: usize,
+    sink: &mut Sink<'_>,
     width: usize,
 ) -> Result<(), TensorError> {
     let left_bits = u32::from(reader.u8()?);
@@ -207,10 +347,13 @@ fn decode_alp_split(
     let index_bits = (entries - 1).checked_ilog2().map_or(0, |log| log + 1);
     let right_bits = 8 * width as u32 - left_bits;
 
-    for values in output.chunks_mut(VECTOR * width) {
+    for start in (0..size).step_by(VECTOR * width) {
+        let n = (size - start).min(VECTOR * width);
+        let values = sink.next(n);
         let exceptions = reader.u16()?;
         if exceptions == u16::MAX {
-            values.copy_from_slice(reader.bytes(values.len())?);
+            values.copy_from_slice(reader.bytes(n)?);
+            sink.commit(n);
             continue;
         }
         let indices = Packed::read(&mut reader, 2, index_bits)?;
@@ -222,6 +365,7 @@ fn decode_alp_split(
             store(value, left << right_bits | right.get(i));
         }
         patch(&mut reader, values, width, exceptions)?;
+        sink.commit(n);
     }
     finish(&reader)
 }
@@ -295,7 +439,12 @@ fn deposit(mut value: u64, mut mask: u64) -> u64 {
     result
 }
 
-fn decode_t64(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result<(), TensorError> {
+fn decode_t64(
+    mut reader: Reader<'_>,
+    dtype: DType,
+    size: usize,
+    sink: &mut Sink<'_>,
+) -> Result<(), TensorError> {
     let cookie = reader.u8()?;
     let by_bits = cookie & 0x80 != 0;
     let layout = T64Layout::of(cookie & 0x3f).ok_or_else(|| corrupted("the type of the values"))?;
@@ -303,9 +452,10 @@ fn decode_t64(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result
     check_dtype(T64, width, dtype)?;
 
     // Bytes before the first value, if the block has a part of one.
-    let (prefix, output) = output.split_at_mut(output.len() % width);
+    let prefix = sink.next(size % width);
+    let size = size - prefix.len();
     prefix.copy_from_slice(reader.bytes(prefix.len())?);
-    if output.is_empty() {
+    if size == 0 {
         return finish(&reader);
     }
 
@@ -314,7 +464,9 @@ fn decode_t64(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result
     } else {
         range(&mut reader, width, signed)?
     };
-    for values in output.chunks_mut(MATRIX * width) {
+    for start in (0..size).step_by(MATRIX * width) {
+        let n = (size - start).min(MATRIX * width);
+        let values = sink.next(n);
         let matrix = reader.bytes(8 * bits as usize)?;
         // Of the values, the lowest bytes are stored as they are, unless the
         // variant stores all by bits.
@@ -329,6 +481,7 @@ fn decode_t64(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result
             }
             store(value, restore.value(stored));
         }
+        sink.commit(n);
     }
     finish(&reader)
 }

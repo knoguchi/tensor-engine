@@ -6622,3 +6622,61 @@ target/release/examples/joint --resident="$prices" | gzip -c > "$out/black.csv.g
 target/release/examples/joint --resident="$prices" --reuse | gzip -c > "$out/reuse.csv.gz"
 python3 -B benchmarks/performance/resident_joint.py
 ```
+
+## Direct column reductions
+
+On black (RTX 4070 Ti SUPER), #174 compares decoding first with computing
+min, max, valid count and nonzero count together from compressed ALP and T64
+blocks. [Column semantics](../../tensor-engine-core/docs/tensor-semantics.md#reduce-a-compressed-block)
+define the treatment of NaNs and incomplete values. All four fields matched
+the CPU reference exactly for every benchmark case. The codec tests also
+check all 334 ClickHouse fixtures, truncated input and partial tails.
+
+| Backend | Blocks | Median time change across 8 cases | Faster cases |
+| --- | ---: | ---: | ---: |
+| CPU | 1 | −0.83% | 7 |
+| CPU | 1,024 | −1.45% | 6 |
+| CUDA | 1 | −4.65% | 8 |
+| CUDA | 1,024 | −2.72% | 7 |
+
+CUDA results for 1,024 copies of each block follow. Pairs show explicit
+decode first and direct reduction second. Both paths return 36,864 bytes
+per batch (32 bytes of summary and 4 bytes of status per block).
+
+| Fixture | Time (µs) | Change | Upload (bytes) | Peak device buffers (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| ALP RD Float32 exceptions | 407.30 / 409.81 | +0.62% | 5,102,592 | 11,512,832 / 5,368,832 |
+| ALP RD Float64 | 988.02 / 978.84 | −0.93% | 14,130,176 | 31,943,680 / 14,740,480 |
+| ALP Float32 exceptions | 304.99 / 294.80 | −3.34% | 3,189,760 | 9,600,000 / 3,456,000 |
+| ALP Float64 decimal | 313.80 / 307.18 | −2.11% | 3,137,536 | 20,951,040 / 3,747,840 |
+| T64 bit Int32 | 55.71 / 47.27 | −15.14% | 206,848 | 1,189,888 / 358,400 |
+| T64 bit mask UInt64 | 121.24 / 113.05 | −6.75% | 518,144 | 14,129,152 / 1,013,760 |
+| T64 byte Int64 | 116.38 / 103.86 | −10.76% | 501,760 | 14,112,768 / 997,376 |
+| T64 byte mask UInt8 | 343.53 / 338.14 | −1.57% | 2,373,632 | 11,971,584 / 2,754,560 |
+
+Both CUDA paths upload compressed bytes padded to eight bytes per batch
+and 48 bytes of metadata per block. Host traffic is identical. Direct
+reduction removes the decoded column allocation and its global write and
+reread. Peak is the sum of live application device buffers, including
+scratch and outputs. It excludes driver overhead and on-chip memory.
+Transfer counts are payload sizes. Physical DRAM traffic was not measured.
+
+CPU uses no device transfers. Its peak column staging payload falls from
+6,000 to 4,096 bytes for Float32, 16,800 to 8,192 for Float64 and
+812–12,808 to 512 for T64. Both CPU paths reuse storage across blocks.
+This excludes parser state, dictionaries and process overhead. CPU batch
+changes ranged from −2.19% to +1.12%. Small differences may reflect noise.
+
+Each case uses the median of 18 wall times, reversing order in round two
+and discarding one warmup per mode per round. CUDA includes upload, parsing,
+optional decode, reduction, download and synchronization with preallocated
+buffers. Results are checked after each round. CPU checks every block inside
+the timed loop. Repeating one fixture tests batching with a hot host input.
+
+Reproduce on Linux with CUDA or inspect [saved trials](history/codec-reduce/black.csv.gz)
+with the second command.
+
+```sh
+cargo run --locked --release -p tensor-engine-cuda --example codec_reduce > reduce.csv
+python3 benchmarks/performance/codec_reduce.py
+```

@@ -37,7 +37,7 @@ struct Block {
     uint64_t first_part;
     // What the values are read as.
     uint32_t width;
-    uint32_t is_float;
+    uint32_t category; // 0 unsigned, 1 floating point, 2 signed
 };
 
 // T64_LAYOUTS in tensor-engine-core: for each type number of T64 the bytes of a
@@ -158,7 +158,7 @@ __device__ bool split_alp(Reader in, const Block &block, Part part, Part *parts)
     if ((meta & ~0x10) != 1 || (part.width != 4 && part.width != 8) ||
         in.read<uint16_t>() != vector_values || block.output_bytes % part.width != 0)
         return false;
-    if (part.width != block.width || !block.is_float)
+    if (part.width != block.width || block.category != 1)
         return false;
 
     const bool is_split = meta & 0x10;
@@ -215,7 +215,7 @@ __device__ bool split_alp(Reader in, const Block &block, Part part, Part *parts)
         part.from = in.from;
         in.from += bytes;
         *parts++ = part;
-        part.to += size_t{part.values} * part.width;
+        if (part.to) part.to += size_t{part.values} * part.width;
     }
     return in.left() == 0;
 }
@@ -228,14 +228,17 @@ __device__ bool split_t64(Reader in, const Block &block, const Layouts &layouts,
     const uint8_t layout = layouts.of[cookie & 0x3f];
     const bool is_signed = layout & 0x80;
     part.width = layout & 0x7f;
-    if (part.width == 0 || part.width != block.width || block.is_float)
+    if (part.width == 0 || part.width != block.width || block.category == 1)
         return false;
 
     const size_t prefix = block.output_bytes % part.width;
     if (in.left() < prefix)
         return false;
-    for (size_t i = 0; i < prefix; ++i)
-        *part.to++ = *in.from++;
+    if (part.to) {
+        for (size_t i = 0; i < prefix; ++i) *part.to++ = *in.from++;
+    } else {
+        in.from += prefix;
+    }
     size_t values = (block.output_bytes - prefix) / part.width;
     if (values == 0)
         return in.left() == 0;
@@ -289,7 +292,7 @@ __device__ bool split_t64(Reader in, const Block &block, const Layouts &layouts,
         part.from = in.from;
         *parts++ = part;
         in.from += part_values / matrix_values * matrix_bytes;
-        part.to += part_output_bytes;
+        if (part.to) part.to += part_output_bytes;
     }
     return true;
 }
@@ -422,6 +425,7 @@ extern "C" __global__ void codec_split(const Block *blocks, uint32_t count, Part
 // A block of threads for each part.
 extern "C" __global__ void codec_decode(const Part *parts, uint32_t *failures) {
     const Part part = parts[blockIdx.x];
+    if (!part.to) return;
     bool is_correct = true;
     switch (part.kind) {
     case Kind::None:
@@ -443,4 +447,126 @@ extern "C" __global__ void codec_decode(const Part *parts, uint32_t *failures) {
     }
     if (!is_correct)
         failures[part.block] = 1;
+}
+
+// The first two fields hold sortable keys until the final merge.
+// Unsigned comparison keeps all 64 integer bits, including UInt64::MAX.
+namespace {
+struct Summary {
+    uint64_t lo, hi, valid, nonzero;
+
+    __device__ void add(uint64_t key, uint64_t count, uint64_t nz, uint64_t upper) {
+        if (!count) return;
+        if (!valid || key < lo) lo = key;
+        if (!valid || upper > hi) hi = upper;
+        valid += count;
+        nonzero += nz;
+    }
+
+    __device__ void consume(uint64_t bits, const Block &b) {
+        const uint64_t mask = low_bits(b.width * 8);
+        const uint64_t sign = uint64_t{1} << (b.width * 8 - 1);
+        bits &= mask;
+        uint64_t key = bits, magnitude = bits;
+        if (b.category == 1) {
+            magnitude &= ~sign;
+            if (magnitude > (b.width == 4 ? 0x7f800000ULL : 0x7ff0000000000000ULL)) return;
+            key ^= bits & sign ? mask : sign;
+        } else if (b.category == 2) {
+            key ^= sign;
+        }
+        add(key, 1, magnitude != 0, key);
+    }
+};
+static_assert(sizeof(Summary) == 32);
+
+__device__ uint64_t original(uint64_t key, const Block &b) {
+    const uint64_t sign = uint64_t{1} << (b.width * 8 - 1);
+    if (b.category == 1) return key ^ (key & sign ? sign : low_bits(b.width * 8));
+    return b.category == 2 ? key ^ sign : key;
+}
+
+__device__ Summary warp_reduce(Summary v) {
+    for (int delta = 16; delta; delta /= 2) {
+        Summary other{__shfl_down_sync(0xffffffff, v.lo, delta),
+                      __shfl_down_sync(0xffffffff, v.hi, delta),
+                      __shfl_down_sync(0xffffffff, v.valid, delta),
+                      __shfl_down_sync(0xffffffff, v.nonzero, delta)};
+        if ((threadIdx.x & 31) + delta < 32)
+            v.add(other.lo, other.valid, other.nonzero, other.hi);
+    }
+    return v;
+}
+} // namespace
+
+// A decoded column may end on any byte, with no padding.
+template <typename T> __device__ uint64_t read_value(const char *ptr) {
+    if (reinterpret_cast<uintptr_t>(ptr) % sizeof(T) == 0)
+        return *reinterpret_cast<const T *>(ptr);
+    uint64_t result = 0;
+    for (unsigned i = 0; i < sizeof(T); ++i)
+        result |= uint64_t(byte_at(ptr + i)) << (i * CHAR_BIT);
+    return result;
+}
+
+__device__ uint64_t read_value(const char *ptr, unsigned width) {
+    switch (width) {
+    case 1: return byte_at(ptr);
+    case 2: return read_value<uint16_t>(ptr);
+    case 4: return read_value<uint32_t>(ptr);
+    default: return read_value<uint64_t>(ptr);
+    }
+}
+
+extern "C" __global__ void codec_reduce(const Block *blocks, const Part *parts,
+                                         Summary *partials, uint32_t *failures) {
+    Part p = parts[blockIdx.x];
+    if (p.kind == Kind::None) {
+        if (!threadIdx.x) partials[blockIdx.x] = {};
+        return;
+    }
+    const Block &b = blocks[p.block];
+    // ALP exceptions overwrite earlier values. Patch a single vector in
+    // shared memory before any lane consumes it. T64 needs no staging.
+    __shared__ uint64_t vector[vector_values];
+    if (!p.to && b.category == 1) {
+        p.to = reinterpret_cast<char *>(vector);
+        const bool ok = p.width == 4 ? decode_floats<uint32_t, float>(p)
+                                     : decode_floats<uint64_t, double>(p);
+        if (!ok) atomicExch(failures + p.block, 1u);
+        __syncthreads();
+    }
+    Summary local{};
+    for (size_t i = threadIdx.x; i < p.values; i += blockDim.x) {
+        const auto bits = p.to ? read_value(p.to + i * p.width, p.width) : t64_value(p, i);
+        local.consume(bits, b);
+    }
+    __shared__ Summary warps[32];
+    local = warp_reduce(local);
+    if (!(threadIdx.x & 31)) warps[threadIdx.x / 32] = local;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const auto total = warp_reduce(threadIdx.x < blockDim.x / 32 ? warps[threadIdx.x] : Summary{});
+        if (!threadIdx.x) partials[blockIdx.x] = total;
+    }
+}
+
+// One warp per original column block, including empty and short blocks.
+extern "C" __global__ void codec_merge(const Block *blocks, const Summary *partials,
+                                        Summary *out) {
+    const auto &b = blocks[blockIdx.x];
+    Summary local{};
+    const auto count = (b.output_bytes + part_output_bytes - 1) / part_output_bytes;
+    for (size_t i = threadIdx.x; i < count; i += 32) {
+        const auto &v = partials[b.first_part + i];
+        local.add(v.lo, v.valid, v.nonzero, v.hi);
+    }
+    local = warp_reduce(local);
+    if (!threadIdx.x) {
+        if (local.valid) {
+            local.lo = original(local.lo, b);
+            local.hi = original(local.hi, b);
+        }
+        out[blockIdx.x] = local;
+    }
 }

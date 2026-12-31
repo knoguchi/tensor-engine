@@ -132,3 +132,63 @@ fn same(block: &[u8], cpu: &[u8], gpu: &[u8]) -> bool {
     let different = cpu.iter().zip(gpu).filter(|(a, b)| a != b).count();
     different == 0 || block[0] == 0x9c && different <= 8
 }
+
+#[path = "../examples/codec/runner.rs"]
+mod runner;
+#[test]
+#[ignore = "requires CUDA"]
+fn compressed_summaries() {
+    use tensor_engine_cpu::codec::summarize_plain;
+    let mut cases = Vec::new();
+    for b in blocks() {
+        let ty = b.dtype();
+        if b.name.contains("Int64") {
+            cases.push((
+                with_prefix(&b.block, b.decoded_bytes, &[7, 8, 9]),
+                ty,
+                b.decoded_bytes + 3,
+            ));
+        }
+        cases.push((b.block[..b.block.len() - 1].to_vec(), ty, b.decoded_bytes));
+        cases.push((b.block, ty, b.decoded_bytes));
+    }
+    for values in [
+        vec![],
+        vec![f64::NAN],
+        vec![0., -0., f64::NAN],
+        vec![f64::NEG_INFINITY, f64::INFINITY],
+    ] {
+        let bytes = values.len() * 8;
+        let mut block = vec![0x9c, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 0, 4];
+        if bytes > 0 {
+            block.push(255);
+        }
+        for v in values {
+            block.extend(v.to_le_bytes());
+        }
+        let len = block.len() as u32;
+        block[1..5].copy_from_slice(&len.to_le_bytes());
+        block[5..9].copy_from_slice(&(bytes as u32).to_le_bytes());
+        cases.push((block, DType::Float64, bytes));
+    }
+    let input: Vec<_> = cases
+        .iter()
+        .map(|(b, t, n)| (b.as_slice(), *t, *n))
+        .collect();
+    let expected: Vec<_> = input
+        .iter()
+        .map(|&(b, t, n)| {
+            let mut plain = vec![0; n];
+            tensor_engine_cpu::codec::decode(b, t, &mut plain)
+                .ok()
+                .map(|()| summarize_plain(&plain, t))
+        })
+        .collect();
+    let decoder = Decoder::new(0).unwrap();
+    for direct in [false, true] {
+        let got = runner::run(&decoder, &input, direct, 1, |_, _, _, _, _| {});
+        for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "block {i} direct={direct}");
+        }
+    }
+}

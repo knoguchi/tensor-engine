@@ -19,7 +19,7 @@ saturates. Keep the physical CUDA peer experiment on hold.
 | S | [Implemented in #171](../benchmarks/performance/README.md#graph-tiles-on-arbitrary-axes) | Plan graph tiles on arbitrary axes | Propagate ranges through transposes, broadcasts, branches and reductions. Check outputs, traffic and both memory budgets |
 | S | [Implemented in #172](../benchmarks/performance/README.md#shared-weights-from-storage) | Stream shared weights larger than host RAM from storage | Read only requested panels, bound staging space, and check cancellation and retry against a reproducible source |
 | A | [Implemented in #173](../benchmarks/performance/README.md#resident-weights-in-joint-search) | Include resident keyed weights in joint placement and fusion | Compare cold, warm and evicted states against exhaustive planning on small graphs |
-| A | Open | Consume ALP and T64 blocks directly in operators | Compare against explicit decoding for correctness, temporary bytes and time on partial blocks |
+| A | [Implemented in #174](../benchmarks/performance/README.md#direct-column-reductions) | Consume ALP and T64 blocks directly in operators | Compare against explicit decoding for correctness, temporary bytes and time on partial blocks |
 | A | Open | Close CPU, CUDA and Metal operator coverage gaps | Test the type and operator matrix with placement assertions and publish any required fallbacks |
 
 #170 uses three 64-bit words for a dot product. This preserves cancellation
@@ -195,7 +195,7 @@ Three rules hold for every operator:
 | Widen arithmetic for `add`, `mul`, `reduce_sum` and same-type `matmul` | [Implemented and verified in #167](../benchmarks/performance/README.md#widened-arithmetic) |
 | Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators, `reduce_sum` and eligible dense `matmul` on CUDA |
 | Add `Float64` kernels for graphs on CUDA | [Implemented and measured](../benchmarks/performance/README.md#float64-graphs-on-cuda) |
-| Decode the ClickHouse codecs `ALP` and `T64` | Implemented on the CPU and CUDA |
+| Decode or directly reduce ClickHouse `ALP` and `T64` blocks | Implemented on the CPU and CUDA |
 | Test every operator with every type from one table, and compare it with the documentation | Implemented |
 
 The device must not change what a user can write, only where it runs.
