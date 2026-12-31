@@ -20,6 +20,11 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 - [Link the C library](tensor-engine/README.md) or [call it from ClickHouse](docs/clickhouse-integration.md).
 - [Choose a backend](docs/backends.md) for your data types and memory budget.
 
+## Examples
+
+- [Standalone Tensor Engine](examples/README.md) — watch a Kármán vortex street, compare three wing angles or simulate rainfall.
+- [ClickHouse integration](examples/clickhouse.md) — step the same graphs from SQL and inspect intermediate results.
+
 ## Crates
 
 | Crate | Purpose |

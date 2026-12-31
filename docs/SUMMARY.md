@@ -30,10 +30,14 @@
 - [CUDA](../tensor-engine-cuda/README.md)
 - [Metal](../tensor-engine-metal/README.md)
 
-# Applications
+# Examples
 
-- [Rainfall nowcast in ClickHouse](../examples/mrms/README.md)
-- [A warm bubble in Tensor Engine](../examples/weather/README.md)
+- [Standalone Tensor Engine](../examples/README.md)
+  - [Wind tunnel on CUDA](../examples/lbm/README.md)
+  - [Moist convection and rainfall](../examples/weather/README.md)
+- [ClickHouse integration examples](../examples/clickhouse.md)
+  - [Wind tunnel in SQL](../examples/lbm/clickhouse.md)
+  - [Rainfall nowcast in SQL](../examples/mrms/README.md)
 
 # Performance
 
