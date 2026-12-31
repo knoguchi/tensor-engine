@@ -1,4 +1,8 @@
 //! AMD GPU backend using HIP code objects and rocBLAS.
+//!
+//! **Experimental.** This backend has only been tested in PantheonSim.
+//! It has never been tested on a physical AMD GPU.
+//!
 //! The dispatch, cache, graph and pipeline code is shared with CUDA.
 //! Only the driver, BLAS bindings and architecture-specific kernels differ.
 extern crate self as cudarc;

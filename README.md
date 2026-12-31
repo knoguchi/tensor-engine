@@ -2,6 +2,9 @@
 
 [![Build](https://github.com/knoguchi/tensor-engine/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/knoguchi/tensor-engine/actions/workflows/build.yml)
 
+> **ROCm support is experimental.** We have tested this backend only in
+> PantheonSim. We have never tested it on a physical AMD GPU.
+
 Tensor Engine evaluates dense tensors in batches. Multiply rows by a shared
 matrix or describe a computation as a typed graph. The caller supplies input
 and output buffers and schedules synchronous calls. A graph can use the CPU and

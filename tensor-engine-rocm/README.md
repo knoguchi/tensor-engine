@@ -1,5 +1,8 @@
 # tensor-engine-rocm
 
+> **ROCm support is experimental.** We have tested this backend only in
+> PantheonSim. We have never tested it on a physical AMD GPU.
+
 Run products, computation graphs and column decoders on an AMD GPU on Linux.
 This crate shares the Rust dispatch, graph planner integration, caches and
 pipeline implementations with the CUDA backend. It uses HIP streams,

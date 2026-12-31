@@ -34,7 +34,7 @@ use the same software multiply-add in direct and graph calls.
 |---|---|---|---|
 | CPU | Linux, macOS | x86-64 (AVX2, AVX-512, AVX-VNNI) and ARM64 (NEON), others portable | Linux x86-64 and ARM64 in CI, macOS locally |
 | CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda`; compile kernels with nvcc | Linux x86-64, GeForce RTX 4070 Ti SUPER |
-| ROCm | Linux | AMD GPU with HIP, optional rocBLAS | PantheonSim MI300X profile, hardware validation pending |
+| ROCm **(experimental)** | Linux | AMD GPU with HIP, optional rocBLAS | PantheonSim only (MI300X and RX 6900 XT). Never tested on a physical AMD GPU. |
 | Metal | macOS | GPU with Metal support | Apple M4 Pro |
 
 ## Graph execution
