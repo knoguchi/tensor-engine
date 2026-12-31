@@ -1,5 +1,7 @@
 //! Synchronous execution with a single optional device and CPU fallback.
 mod admission;
+mod replay;
+pub use replay::PlanCache;
 pub(crate) mod inputs;
 mod shared;
 mod stream;
@@ -534,6 +536,7 @@ pub struct DeviceSession<'d, D: Device> {
     shared_aliases: Option<Vec<(ValueId, ValueId)>>,
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
+    replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
     pub(super) age: Option<u32>,
@@ -566,6 +569,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         Self {
             device,
             fusion: None,
+            replay: None,
             shared_aliases: None,
             query: None,
             cache,
@@ -609,7 +613,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
 
     /// Install optional replacement kernels for subsequent executions.
     pub fn set_fusion(&mut self, fusion: impl Fusion<D> + 'd) {
+        self.replay = None;
         self.fusion = Some(Box::new(fusion));
+    }
+
+    /// Reuse the most recent plan across sessions with the same device and
+    /// fixed fusion policy. Use a separate cache for each provider and reset
+    /// it when changing policy. Calibrated and host-pinned plans bypass it.
+    pub fn set_plan_cache(&mut self, cache: &'d mut PlanCache) {
+        self.replay = Some(cache);
     }
 
     /// Keep these graph input positions on the host on subsequent calls.
@@ -1161,15 +1173,28 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             self.resources.matched_weight_bytes = self.cache.bytes;
             return super::execute(graph, inputs, outputs);
         }
-        let mut plan = self.build_plan(
-            graph,
-            inputs,
+        let mode = replay::Mode {
+            graph: ir.identity(),
             rows,
             budget,
-            resident.is_some(),
-            regions,
-            choice,
-        )?;
+            resident: resident.is_some(),
+            converts: self.device.converts_matrices(),
+            fused: self.fusion.is_some(),
+        };
+        let cacheable = self.replay.is_some()
+            && self.costs.is_none()
+            && self.host_inputs.is_empty()
+            && self.shared_aliases.is_none()
+            && regions.is_none()
+            && choice.is_none();
+        let mut plan = if cacheable {
+            match self.replay.as_mut().and_then(|c| c.take(mode, inputs)) {
+                Some(tables) => tables.bind(graph),
+                None => self.build_plan(graph, inputs, rows, budget, mode.resident, None, None)?,
+            }
+        } else {
+            self.build_plan(graph, inputs, rows, budget, mode.resident, regions, choice)?
+        };
         // Collapse equal immutable inputs and all their views before computing readers.
         if let Some(aliases) = &self.shared_aliases {
             for &(alias, source) in aliases {
@@ -1183,9 +1208,16 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             }
         }
         self.choice = choice;
-        self.run_plan(
+        let result = self.run_plan(
             &plan, inputs, cache_keys, outputs, resident, rows, budget, None,
-        )
+        );
+        if cacheable
+            && result.is_ok()
+            && let Some(cache) = self.replay.as_mut()
+        {
+            cache.store(mode, inputs, plan.bind(()));
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]

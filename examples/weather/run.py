@@ -1,11 +1,13 @@
 """One TE call per RK stage, then one for Kessler physics."""
 
 import argparse
+import sys
 import time
+from collections.abc import Mapping
 
 import numpy as np
 from dynamics import BASE, STATE, initial, stage
-from graph import Runner
+from graph import Field, Runner
 from kessler import physics
 
 
@@ -16,13 +18,41 @@ def inventory(a, dz):
     )
 
 
-def simulate(a, steps, dt, dx, dz, gpu=False, *, observe=None, metrics=None):
+class Snapshot(Mapping):
+    """Read back only fields requested by an observer or a stability check."""
+
+    def __init__(self, values):
+        self.values_by_name = values
+
+    def __getitem__(self, name):
+        value = self.values_by_name[name]
+        return value.read() if isinstance(value, Field) else value
+
+    def __iter__(self):
+        return iter(self.values_by_name)
+
+    def __len__(self):
+        return len(self.values_by_name)
+
+
+def simulate(
+    a, steps, dt, dx, dz, gpu=False, *, observe=None, metrics=None, resident=None
+):
+    if resident is None:
+        resident = gpu and sys.platform == "darwin"
+    if resident and not gpu:
+        raise ValueError("resident execution requires a GPU")
+    constants = (
+        ("background", "basegas", "basepi", "basep", "top", "bottom")
+        if resident
+        else ()
+    )
     start = time.perf_counter()
     plans = []
     try:
         for i in (3, 2, 1):
-            plans.append(Runner(stage(dt / i, dx, dz), a, gpu))
-        micro = Runner(physics(dt, dz), a, gpu)
+            plans.append(Runner(stage(dt / i, dx, dz), a, gpu, constants=constants))
+        micro = Runner(physics(dt, dz), a, gpu, constants=constants)
     except Exception:
         for plan in plans:
             plan.close()
@@ -31,28 +61,35 @@ def simulate(a, steps, dt, dx, dz, gpu=False, *, observe=None, metrics=None):
     before = inventory(a, dz)
     start = time.perf_counter()
     try:
+        values = a
+        if resident:
+            values = dict(a)
+            for k in STATE + ["total"]:
+                values[k] = Field.create(plans[0], a[k])
+        view = Snapshot(values) if resident else a
         for step in range(steps):
-            a.update({old: a[k] for old, k in zip(BASE, STATE)})
-            for plan in plans:
-                a.update(plan(a))
-            a.update(micro(a))
-            if not a["courant"].max() < 0.75:
+            values.update({old: values[k] for old, k in zip(BASE, STATE)})
+            for plan in (*plans, micro):
+                values.update(plan.resident(values) if resident else plan(values))
+            if not view["courant"].max() < 0.75:
                 raise ValueError("sedimentation needs substeps; reduce dt")
             if observe is not None:
-                observe(step + 1, a)
+                observe(step + 1, view)
             if (step + 1) % 100 == 0 or step == steps - 1:
-                if not all(np.isfinite(a[k]).all() for k in STATE + ["pi", "total"]):
+                if not all(np.isfinite(view[k]).all() for k in STATE + ["pi", "total"]):
                     raise ValueError("nonfinite state")
                 if (
-                    a["rho"].min() <= 0
-                    or min(a[k].min() for k in ["rain", "vapor", "cloud"]) < 0
+                    view["rho"].min() <= 0
+                    or min(view[k].min() for k in ["rain", "vapor", "cloud"]) < 0
                 ):
                     raise ValueError("invalid density or water")
                 print(
-                    f"t={(step + 1) * dt:g}s max w={a['w'].max():.4f} m/s "
-                    f"cloud={a['cloud'].max() * 1000:.4f} g/kg rain={a['total'].max():.7g} mm",
+                    f"t={(step + 1) * dt:g}s max w={view['w'].max():.4f} m/s "
+                    f"cloud={view['cloud'].max() * 1000:.4f} g/kg rain={view['total'].max():.7g} mm",
                     flush=True,
                 )
+        if resident:
+            a.update(view)
         elapsed = time.perf_counter() - start
         peak = np.max([list(r.peak) for r in plans + [micro]], axis=0)
         if metrics is not None:

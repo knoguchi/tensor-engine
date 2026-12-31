@@ -60,7 +60,9 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
-        self.graph_buffer_with(data.as_slice::<i8>()?)
+        let buffer = self.graph_buffer_with(data.as_slice::<i8>()?)?;
+        self.pool.upload(buffer.len);
+        Ok(buffer)
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
@@ -221,6 +223,7 @@ impl Device {
     }
 
     fn graph_value(&self, buffer: SharedBuffer, len: usize) -> GraphBuffer {
+        self.pool.allocate(len);
         GraphBuffer {
             buffer,
             len,
@@ -272,6 +275,19 @@ impl GraphBuffer {
             std::slice::from_raw_parts(self.buffer.contents().as_ptr().cast::<u8>(), data.len())
         };
         data.copy_from_slice(bytes);
+        self.pool.download(data.len());
         Ok(())
+    }
+}
+
+impl Device {
+    /// Enable before creating graph buffers. Tracks logical copies in shared
+    /// memory and live graph bytes, including retained results and weights.
+    pub fn trace_graph_memory(&mut self) {
+        self.pool.enable_trace();
+    }
+    /// Cumulative uploads, downloads and high-water mark since tracing began.
+    pub fn graph_memory(&self) -> (u64, u64, usize) {
+        self.pool.stats()
     }
 }

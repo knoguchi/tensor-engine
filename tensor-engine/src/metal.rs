@@ -7,7 +7,7 @@ use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_metal::Expressions;
 pub(crate) use tensor_engine_metal::GraphBuffer;
 use tensor_engine_metal::{Device, DeviceMatrix};
-use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache};
+use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, PlanCache};
 
 const LIMIT: usize = 4 << 30;
 
@@ -15,7 +15,7 @@ pub(crate) struct Gpu {
     device: Device,
     trace: Option<HashMap<u64, (u64, u64)>>,
     weights: ModelCache<GraphBuffer>,
-    expressions: HashMap<u64, Expressions>,
+    expressions: HashMap<u64, (Expressions, PlanCache)>,
     // Direct products have no model lifetime. Keep the most recent RHS.
     matrix: Option<([u8; 16], DeviceMatrix, usize)>,
 }
@@ -34,9 +34,14 @@ impl Gpu {
                 "Metal supports only the default device (index 0)",
             ));
         }
+        let mut device = Device::new()?;
+        let trace = std::env::var_os("TE_METAL_TRACE").map(|_| HashMap::new());
+        if trace.is_some() {
+            device.trace_graph_memory();
+        }
         Ok(Self {
-            device: Device::new()?,
-            trace: std::env::var_os("TE_METAL_TRACE").map(|_| HashMap::new()),
+            device,
+            trace,
             weights: ModelCache::new(LIMIT, EvictionPolicy::Lru),
             matrix: None,
             expressions: HashMap::new(),
@@ -47,9 +52,13 @@ impl Gpu {
     }
     pub fn release(&mut self, model: u64) {
         self.weights.release(model);
-        self.expressions.remove(&model);
+        let entry = self.expressions.remove(&model);
         if let Some((calls, dispatches)) = self.trace.as_mut().and_then(|t| t.remove(&model)) {
-            eprintln!("metal,model={model},calls={calls},dispatches={dispatches}");
+            let hits = entry.map_or(0, |(_, cache)| cache.hits());
+            let (up, down, peak) = self.device.graph_memory();
+            eprintln!(
+                "metal,model={model},calls={calls},dispatches={dispatches},plan_hits={hits},device_up={up},device_down={down},device_peak={peak}"
+            );
         }
     }
     pub fn execute(
@@ -87,12 +96,13 @@ impl Gpu {
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
         let rows = inputs.first().map_or(1, |input| input.rows);
-        let expressions = self
+        let (expressions, plans) = self
             .expressions
             .entry(model)
-            .or_insert_with(|| Expressions::new(graph, rows));
+            .or_insert_with(|| (Expressions::new(graph, rows), PlanCache::default()));
         if !expressions.matches(graph, rows) {
             *expressions = Expressions::new(graph, rows);
+            plans.invalidate();
         }
         let start = self.device.dispatch_count();
         let result = self.weights.with_session(
@@ -101,6 +111,7 @@ impl Gpu {
             working_set(inputs, keys),
             |s, budget| {
                 s.set_fusion(&*expressions);
+                s.set_plan_cache(plans);
                 run(s, budget)
             },
         );

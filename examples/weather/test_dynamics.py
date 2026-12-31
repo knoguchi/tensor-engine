@@ -1,15 +1,34 @@
 """Independent checks of the pressure force, walls, hydrostatic rest and water budget."""
 
+import os
 import unittest
 
 import numpy as np
-
 from dynamics import BASE, CP, RD, STATE, initial, stage
 from graph import Runner
 from run import simulate
 
 
 class Dynamics(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("TE_TEST_METAL"), "needs a Metal device")
+    def test_resident(self):
+        def run(resident):
+            state = initial((8, 8, 16), 1000, 500)
+            observed = []
+
+            def observe(tick, view):
+                if tick == 2:
+                    observed.append(view["theta"].copy())
+
+            simulate(state, 5, 0.5, 1000, 500, True, resident=resident, observe=observe)
+            return [
+                *observed,
+                *(state[k] for k in STATE + BASE + ["pi", "total", "courant"]),
+            ]
+
+        for expected, actual in zip(run(False), run(True), strict=True):
+            np.testing.assert_array_equal(actual, expected)
+
     def test_pressure(self):
         a = initial((8, 8, 16), 1000, 500, False)
         # At rest, changing theta at fixed density changes pressure by a
