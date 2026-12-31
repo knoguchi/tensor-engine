@@ -2,10 +2,10 @@
 use super::*;
 use crate::placement::Schedule;
 
-pub(super) struct Next {
+pub(crate) struct Next {
     pub reads: Vec<ValueId>,
-    output: usize,
-    workspace: usize,
+    pub(crate) output: usize,
+    pub(crate) workspace: usize,
 }
 
 pub(super) fn lookahead<B>(
@@ -62,7 +62,7 @@ impl<B> Placement<'_, B> {
     /// Move only inevitable clean evictions forward. A live operand of the
     /// current call stays protected even if its last use is about to end.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn make_input_room(
+    pub(crate) fn make_input_room(
         &mut self,
         next: &Next,
         missing: usize,

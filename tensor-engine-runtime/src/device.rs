@@ -1,5 +1,5 @@
 //! Synchronous execution with a single optional device and CPU fallback.
-mod inputs;
+pub(crate) mod inputs;
 mod stream;
 use super::{
     FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
@@ -460,6 +460,7 @@ pub struct DeviceSession<'d, D: Device> {
     resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
     branch_overlap: bool,
+    branch_costs: Option<Arc<super::CostModel>>,
     tile_overlap: bool,
     prefetch_limit: usize,
     input_prefetch_limit: usize,
@@ -491,6 +492,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             resources: Default::default(),
             host_inputs: Default::default(),
             branch_overlap: false,
+            branch_costs: None,
             tile_overlap: false,
             prefetch_limit: 0,
             input_prefetch_limit: 0,
@@ -541,6 +543,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// Profiling and resident calls always retain graph order.
     pub fn set_branch_overlap(&mut self, enabled: bool) {
         self.branch_overlap = enabled;
+    }
+
+    /// Rank ready branches by their remaining compute and transfer path.
+    /// Used only with branch overlap enabled. This calibration affects
+    /// scheduling alone, leaving the device assignment unchanged. Missing
+    /// operator samples retain the ordinary branch order.
+    pub fn set_branch_cost_model(&mut self, costs: Option<Arc<super::CostModel>>) {
+        self.branch_costs = costs;
     }
 
     /// With branch overlap enabled, let a scoped CPU worker consume the
@@ -1126,6 +1136,21 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 |v| weight_key(v).is_some(),
                 &mut prefetch,
                 transfer.as_ref().map_or(&[], |t| t.consumer),
+                self.branch_costs
+                    .as_deref()
+                    .filter(|_| transfer.is_none() && !self.matmul_tiling && !self.k_tiling)
+                    .and_then(|costs| {
+                        super::placement::Prices::new(
+                            plan,
+                            costs,
+                            self.input_prefetch_limit,
+                            |id, node| {
+                                let operands =
+                                    operands_of(graph, plan, inputs, node.operands(), None);
+                                costs.lookup(&operation(graph, id, &operands, rows).ok()?)
+                            },
+                        )
+                    }),
                 classify,
             )?
         } else {

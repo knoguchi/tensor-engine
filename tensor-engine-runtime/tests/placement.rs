@@ -3167,3 +3167,111 @@ fn failed_input_prefetch_drains_the_producer_and_releases_storage() {
     assert_eq!(gpu.live.get(), 0);
     assert_eq!(gpu.drains, 1);
 }
+
+#[test]
+fn critical_path_accounts_for_upload_fences_and_keeps_placement() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let graph: Graph = "(graph (per_row x Float32) (per_row y Float32) (per_row h Float32)
+        (output (add x x) (add y y) (add h h)))"
+        .parse()
+        .unwrap();
+    let args = [
+        batch(&[2.; 4], 1, false),
+        batch(&[4.], 1, false),
+        batch(&[3.; 2], 1, false),
+    ];
+    let g = graph
+        .resolve(&args.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    for (complete, prefetch) in [(false, false), (true, false), (true, true)] {
+        let mut costs = CostModel::default();
+        costs.operation(Operation::Add, (1, 4, 4), 500, 100);
+        costs.operation(Operation::Add, (1, 1, 1), 500, 1);
+        if complete {
+            costs.operation(Operation::Add, (1, 2, 2), 50, 500);
+        }
+        costs.upload(4, 10);
+        costs.upload(16, 10);
+        costs.download(4, 5);
+        costs.download(16, 5);
+        let mut mock = Mock::default();
+        let mut session = DeviceSession::new(&mut mock);
+        session.set_branch_overlap(true);
+        session.set_branch_cost_model(Some(std::sync::Arc::new(costs)));
+        session.set_host_inputs([2]);
+        if prefetch {
+            session.set_input_prefetch_limit(4);
+        }
+        let mut values = [vec![0f32; 4], vec![0.; 1], vec![0.; 2]];
+        let mut outputs = values
+            .iter_mut()
+            .zip(&args)
+            .map(|(v, a)| TensorBatchOutput {
+                descriptor: a.descriptor.clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(v),
+            })
+            .collect::<Vec<_>>();
+        session.execute(&g, &args, &[], &mut outputs, 64).unwrap();
+        let stats = session.resources();
+        // Demand: X upload 10 + GPU 100 + Y upload 10 + max(GPU 1,
+        // CPU 50) + two exports 10. Drain Y first to overlap X with CPU.
+        // With early upload both kernels can already overlap the CPU.
+        assert_eq!(
+            stats.branch_ns,
+            complete.then_some(if prefetch { (121, 121) } else { (180, 131) })
+        );
+        assert_eq!((stats.uploaded_bytes, stats.downloaded_bytes), (20, 20));
+        assert_eq!(stats.prefetched_input_bytes, if prefetch { 4 } else { 0 });
+        let first = if complete && !prefetch {
+            vec![4.]
+        } else {
+            vec![2.; 4]
+        };
+        assert_eq!(session.device().events[0], Upload(first));
+        assert_eq!(session.device().queued, 2);
+        assert_eq!(values, [vec![4.; 4], vec![8.], vec![6.; 2]]);
+    }
+}
+
+#[test]
+fn critical_path_fences_both_directions_once_per_owner() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+    let graph: Graph = "(graph (per_row x Float32) (per_row h Float32)
+        (let* ((a (add x x)) (b (add a h))) (output (add b b) a)))"
+        .parse()
+        .unwrap();
+    let args = [batch(&[1.], 1, false), batch(&[3.], 1, false)];
+    let g = graph
+        .resolve(&args.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    let mut costs = CostModel::default();
+    costs.operation(Operation::Add, (1, 1, 1), 11, 17);
+    costs.upload(4, 7);
+    costs.download(4, 5);
+    let mut mock = Mock::default();
+    let mut session = DeviceSession::new(&mut mock);
+    session.set_branch_overlap(true);
+    session.set_host_inputs([1]);
+    session.set_branch_cost_model(Some(std::sync::Arc::new(costs)));
+    for budget in [8, 12] {
+        let mut values = [[0f32]; 2];
+        let mut outputs = values.each_mut().map(|v| TensorBatchOutput {
+            descriptor: args[0].descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(v),
+        });
+        session
+            .execute(&g, &args, &[], &mut outputs, budget)
+            .unwrap();
+        assert_eq!(values, [[10.], [2.]]);
+        let s = session.resources();
+        // The CPU downloads a once. Re-exporting a and reading b twice
+        // do not incur extra transfers, even when the GPU copy of a spills.
+        assert_eq!(s.branch_ns, Some((69, 69)));
+        assert_eq!((s.uploaded_bytes, s.downloaded_bytes), (8, 8));
+        assert_eq!(s.evictions, usize::from(budget == 8));
+        assert_eq!(s.spill_bytes, 0);
+        assert!(s.peak_bytes <= budget);
+    }
+}

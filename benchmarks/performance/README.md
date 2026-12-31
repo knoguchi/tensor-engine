@@ -5118,6 +5118,96 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
 python3 -B benchmarks/performance/branch_prefetch.py "$out"
 ```
 
+## Critical path branch scheduling
+
+On black (RTX 4070 Ti SUPER, i7-14700KF, CPU affinity 2), compare graph
+order, the existing device-first branch scheduler and the opt-in
+[critical-path scheduler](../../tensor-engine-runtime/docs/memory-management.md#critical-paths-at-fixed-placements).
+Reuse the saved #81 calibration for scheduling only. Force the branch
+reading H onto the CPU in every mode. The benchmark records every GPU
+operation ID and checks identical placements and exact output equality.
+The two prefetch options are off. Each call starts with an empty session
+cache and uses the same output memory. Timing includes planning, transfers,
+execution and export. Rotate the three modes, discard three warmup rounds
+and report the median of 21 rounds per mode.
+
+For rows M and matrix shape K×N, A = XW and B = Y + Y. X is M×K,
+W is shared and Y and H are M×N. The five graphs exercise different edges.
+
+- **fork** returns A, B and H + H.
+- **join** returns (A + B) + (H + H).
+- **cross** returns (A + H) + B, with a GPU to CPU to GPU round trip.
+- **fanout** returns A, B, Y × Y elementwise and H + H.
+- **chain** multiplies A by W three more times and returns that result,
+  B and H + H. This requires K = N.
+
+The selected order changed in 31 of 42 cases. Relative to the existing
+scheduler, median time change across cases was +0.15%. The 4096-row
+chain at 32 MiB saved 7.48%, with peak device storage rising by 1 MiB.
+The 1024-row join at 32 MiB took 5.21% longer despite a predicted gain.
+The estimates omit planning and assume isolated operation costs compose.
+These data do not support enabling the policy by default.
+
+Each triple below gives graph order / legacy / critical. A single counter
+means all three matched. Change compares critical with legacy. Transfer
+bytes, spills, reloads and eviction counts matched between those two
+policies in every case. Peak is logical device memory including workspace.
+
+| Graph | Rows × K × N | Budget MiB | Graph / legacy / critical µs | Change | H2D MiB | D2H MiB | Evictions | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fork | 256×512×512 | 2 | 361.9 / 360.6 / 365.6 | +1.39% | 2 | 1 | 0 | 2 |
+| fork | 256×512×512 | 2.5 | 362.1 / 361.0 / 359.5 | -0.43% | 2 | 1 | 0 | 2 / 2 / 2.5 |
+| fork | 256×512×512 | 128 | 361.8 / 360.8 / 357.8 | -0.85% | 2 | 1 | 0 | 2 / 2 / 2.5 |
+| fork | 1024×512×2048 | 24 | 3139.4 / 3199.1 / 3153.7 | -1.42% | 14 | 16 | 0 | 24 / 24 / 22 |
+| fork | 1024×512×2048 | 32 | 3113.0 / 3099.6 / 3091.8 | -0.25% | 14 | 16 | 0 | 24 / 24 / 22 |
+| fork | 1024×512×2048 | 128 | 3085.6 / 3083.9 / 3108.0 | +0.78% | 14 | 16 | 0 | 24 / 24 / 22 |
+| fork | 4096×512×512 | 24 | 3363.5 / 3401.2 / 3380.1 | -0.62% | 17 | 16 | 0 | 24 |
+| fork | 4096×512×512 | 32 | 3404.7 / 3462.3 / 3478.7 | +0.47% | 17 | 16 | 0 | 24 / 24 / 25 |
+| fork | 4096×512×512 | 128 | 3373.0 / 3400.9 / 3382.1 | -0.55% | 17 | 16 | 0 | 24 / 24 / 25 |
+| join | 256×512×512 | 2 | 322.9 / 327.9 / 332.5 | +1.41% | 2.5 | 0.5 | 0 | 2 |
+| join | 256×512×512 | 2.5 | 320.3 / 326.3 / 330.8 | +1.38% | 2.5 | 0.5 | 0 | 2 / 2 / 2.5 |
+| join | 256×512×512 | 128 | 318.7 / 320.0 / 317.6 | -0.75% | 2.5 | 0.5 | 0 | 2 / 2 / 2.5 |
+| join | 1024×512×2048 | 24 | 2973.2 / 2977.9 / 3132.9 | +5.20% | 22 | 8 | 0 | 24 |
+| join | 1024×512×2048 | 32 | 2953.2 / 2951.7 / 3105.4 | +5.21% | 22 | 8 | 0 | 24 |
+| join | 1024×512×2048 | 128 | 2981.4 / 2970.9 / 3107.9 | +4.61% | 22 | 8 | 0 | 24 |
+| join | 4096×512×512 | 24 | 3255.0 / 3242.9 / 3230.3 | -0.39% | 25 | 8 | 0 | 24 |
+| join | 4096×512×512 | 32 | 3250.7 / 3234.5 / 3222.9 | -0.36% | 25 | 8 | 0 | 24 / 24 / 25 |
+| join | 4096×512×512 | 128 | 3337.9 / 3339.3 / 3339.7 | +0.01% | 25 | 8 | 0 | 24 / 24 / 25 |
+| cross | 256×512×512 | 2 | 386.8 / 382.7 / 392.0 | +2.42% | 2.5 | 1 | 0 | 2 |
+| cross | 256×512×512 | 2.5 | 381.2 / 377.9 / 386.3 | +2.23% | 2.5 | 1 | 0 | 2 |
+| cross | 256×512×512 | 128 | 378.4 / 378.5 / 382.0 | +0.92% | 2.5 | 1 | 0 | 2 |
+| cross | 1024×512×2048 | 24 | 7133.9 / 7082.5 / 7112.7 | +0.43% | 22 | 16 | 0 | 24 |
+| cross | 1024×512×2048 | 32 | 7118.7 / 7159.6 / 7122.0 | -0.52% | 22 | 16 | 0 | 24 |
+| cross | 1024×512×2048 | 128 | 7128.7 / 7147.2 / 7108.0 | -0.55% | 22 | 16 | 0 | 24 |
+| cross | 4096×512×512 | 24 | 7823.1 / 7823.2 / 7832.6 | +0.12% | 25 | 16 | 0 | 24 |
+| cross | 4096×512×512 | 32 | 7846.4 / 7796.6 / 7848.5 | +0.67% | 25 | 16 | 0 | 24 |
+| cross | 4096×512×512 | 128 | 7758.1 / 7738.7 / 7753.1 | +0.19% | 25 | 16 | 0 | 24 |
+| fanout | 256×512×512 | 2 | 365.3 / 365.0 / 371.0 | +1.65% | 2 | 1.5 | 0 | 2 |
+| fanout | 256×512×512 | 2.5 | 361.2 / 361.2 / 367.9 | +1.85% | 2 | 1.5 | 0 | 2 |
+| fanout | 256×512×512 | 128 | 362.5 / 362.8 / 359.8 | -0.85% | 2 | 1.5 | 0 | 2 / 2 / 3 |
+| fanout | 1024×512×2048 | 24 | 4932.9 / 4917.7 / 4963.9 | +0.94% | 14 | 24 | 1 | 24 |
+| fanout | 1024×512×2048 | 32 | 3909.8 / 3907.3 / 3871.1 | -0.93% | 14 | 24 | 0 | 32 / 32 / 30 |
+| fanout | 1024×512×2048 | 128 | 3871.9 / 3905.5 / 3897.3 | -0.21% | 14 | 24 | 0 | 32 / 32 / 30 |
+| fanout | 4096×512×512 | 24 | 5184.3 / 5155.7 / 5182.8 | +0.53% | 17 | 24 | 1 | 24 |
+| fanout | 4096×512×512 | 32 | 4152.8 / 4152.6 / 4165.3 | +0.31% | 17 | 24 | 0 | 32 |
+| fanout | 4096×512×512 | 128 | 4193.0 / 4226.6 / 4180.6 | -1.09% | 17 | 24 | 0 | 32 / 32 / 33 |
+| chain | 256×512×512 | 2 | 464.4 / 351.8 / 353.3 | +0.43% | 3 / 2 / 2 | 1 | 2 / 0 / 0 | 2 |
+| chain | 256×512×512 | 2.5 | 337.2 / 352.9 / 345.5 | -2.12% | 2 | 1 | 0 | 2.5 / 2 / 2.5 |
+| chain | 256×512×512 | 128 | 334.5 / 334.4 / 343.0 | +2.58% | 2 | 1 | 0 | 2.5 |
+| chain | 4096×512×512 | 24 | 4606.3 / 3612.8 / 3613.1 | +0.01% | 18 / 17 / 17 | 16 | 2 / 0 / 0 | 24 |
+| chain | 4096×512×512 | 32 | 3334.0 / 3573.5 / 3306.1 | -7.48% | 17 | 16 | 0 | 25 / 24 / 25 |
+| chain | 4096×512×512 | 128 | 3289.5 / 3296.0 / 3266.8 | -0.89% | 17 | 16 | 0 | 25 |
+
+Run `python3 benchmarks/performance/critical_path.py` to verify the
+[saved trials](history/critical-path/black.csv). To reproduce on black:
+
+```sh
+python3 benchmarks/performance/placement.py > calibration.txt
+cargo build --release --locked -p tensor-engine-cuda --example critical_path
+taskset -c 2 target/release/examples/critical_path < calibration.txt > critical.csv
+python3 benchmarks/performance/critical_path.py critical.csv
+```
+
 ## Host input prefetch
 
 On black (RTX 4070 Ti SUPER, driver 595.112.07, i7-14700KF), three

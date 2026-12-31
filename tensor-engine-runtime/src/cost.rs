@@ -695,7 +695,17 @@ impl CostModel {
         self.downloads.insert(bytes, ns);
     }
 
-    fn lookup(&self, op: &DeviceOp<'_>) -> Option<(u64, u64)> {
+    pub(super) fn branch_transfers(&self, bytes: usize) -> Option<(u64, u64)> {
+        if self.uploads.is_empty() || self.downloads.is_empty() {
+            return None;
+        }
+        Some((
+            copy_ns(&self.uploads, bytes).round() as u64,
+            copy_ns(&self.downloads, bytes).round() as u64,
+        ))
+    }
+
+    pub(super) fn lookup(&self, op: &DeviceOp<'_>) -> Option<(u64, u64)> {
         let [n] = *op.output.shape.as_slice() else {
             return None;
         };
