@@ -1,6 +1,6 @@
 # Granite Metal operation profiles on M4 Pro
 
-See [paged Flash Attention](#paged-flash-attention-and-projection-reuse) for the latest timings and memory measurements.
+See [fused expert projections](#fused-expert-projections-on-metal) for the latest timings and memory measurements.
 
 These profiles explain the [#189 comparison](../metal-189.md). In the
 4,096-token traces, **expert matrix products** account for 6.53 s of the
@@ -308,5 +308,128 @@ python3 "$tools/grouped_run.py" target/profile/model target/sweep --trials 3 > f
 python3 "$tools/grouped_run.py" target/profile/model target/rest --trials 3 --rested-long > flash-rested.csv
 python3 "$tools/record.py" target/profile "$MODEL" target/profile/flash --te-only
 python3 "$tools/analyze.py" target/profile/flash --te-only > flash.csv
+python3 "$tools/test_analysis.py"
+```
+
+## Fused expert projections on Metal
+
+### Changes since #194
+
+- Four SIMD groups now compute a 64 × 64 tile. Each group accumulates
+  sixteen 8 × 8 fragments. The shared panels store each fragment contiguously.
+  A group without live output rows still stages its panel and joins the
+  barriers. It skips the matrix products.
+- One dispatch loads a normalized row for both gate and up, dequantizes
+  the Q8_0 codes and applies SiLU and multiplication in registers. Inputs,
+  products and accumulators remain Float32. The intermediate stays in
+  expert order until the down projection scatters it into route order.
+- This eliminates one write and one read of the raw gate tensor. For
+  4,096 rows, eight selected experts and 512 hidden values, that saves
+  128 MiB of logical traffic per full layer. Physical DRAM traffic depends
+  on caching. The same buffer still holds the GLU result.
+- Once the last layer has written every KV entry and completed attention,
+  only one FFN row per request contributes to greedy selection. Gather
+  those rows, run the FFN and add the residuals at their original positions.
+  A single remaining row uses the existing decode kernels. The prefill pass
+  count drops from 364 to 341 for one request.
+- Within each KV page, each head's 16 keys and 16 values are adjacent.
+  The attention kernel still evaluates eight queries per SIMD group.
+
+### Measurements
+
+The [new sweep](expert-times.csv) and [#194](flash-times.csv) each use
+three fresh processes per length on M4 Pro. We report medians across the
+three sweeps. The [llama.cpp controls](../metal-189.csv) are the saved
+single runs from #189. All columns use the same prompt and 16 fixed
+continuation inputs. Process startup and model loading are excluded.
+The 102 greedy predictions in each new sweep matched the CPU reference.
+The saved llama.cpp results matched 98 without FA and 101 with FA.
+
+Prefill / decode in tokens per second. The last column compares prefill
+to #194.
+
+| Prompt | TE #194 | TE fused | llama.cpp FA off | llama.cpp FA on | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 793.5 / 196.7 | 781.9 / 188.9 | 238.0 / 126.6 | 205.2 / 121.9 | -1.5% |
+| 128 | 2260.2 / 198.0 | 1919.4 / 189.3 | 2792.8 / 208.7 | 2407.6 / 176.6 | -15.1% |
+| 512 | 4368.6 / 189.3 | 4289.8 / 188.5 | 4909.0 / 109.1 | 5004.2 / 112.4 | -1.8% |
+| 1024 | 4726.5 / 167.8 | 5434.8 / 176.4 | 4813.0 / 146.5 | 4615.6 / 63.7 | +15.0% |
+| 2048 | 3010.2 / 120.5 | 5180.2 / 135.0 | 3089.6 / 83.2 | 4568.3 / 33.2 | +72.1% |
+| 4096 | 2569.0 / 113.9 | 3081.2 / 117.1 | 2055.3 / 65.5 | 3274.0 / 26.3 | +19.9% |
+
+At 1,024 and 2,048 tokens the median prefill rates exceed the faster
+llama.cpp configuration by 12.9% and 13.4%. At 4,096 the new rate is
+5.9% below FA on. At 128 the median fell 15.1% from #194, even though
+the sampled GPU passes fell from 56.53 to 47.20 ms. The cold measurements
+include first-use costs. One profile cannot identify the cause.
+
+Median peak process footprint / Metal buffers in MiB, then total time in
+ms for the prompt and 16 decode steps. Totals use the per-trial formula
+above. Metal buffer capacity changes by at most 8 KiB because there are
+fewer tile descriptors.
+
+| Prompt | #194 MiB | Fused MiB | #194 ms | Fused ms | FA off ms | FA on ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 1460 / 1362 | 1460 / 1362 | 123 | 128 | 261 | 287 |
+| 128 | 1477 / 1378 | 1477 / 1378 | 139 | 148 | 123 | 144 |
+| 512 | 1543 / 1445 | 1543 / 1445 | 202 | 205 | 251 | 245 |
+| 1024 | 1631 / 1533 | 1631 / 1533 | 312 | 279 | 322 | 473 |
+| 2048 | 1808 / 1709 | 1808 / 1709 | 813 | 514 | 855 | 931 |
+| 4096 | 2160 / 2061 | 2160 / 2061 | 1730 | 1466 | 2237 | 1859 |
+
+### GPU comparison
+
+Prefill milliseconds summed across 24 layers. The expert total includes
+gate, up, GLU and down. For TE it excludes building the routing permutation.
+For llama.cpp the expert mapping passes are part of the products. The
+[new profile](expert.csv) groups the fused dispatch under `gate_up`.
+The small separate GLU pass belongs to the last layer. The `baseline`
+column still points to #189.
+
+| Tokens | Engine | Gate + up | Separate GLU | Down | Expert total | Dense | Attention | All GPU passes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | TE #194 | 159.16 | 0.0 | 79.55 | 238.71 | 57.29 | 54.28 | 374.88 |
+| 2048 | TE fused | 193.87 | 0.01 | 95.7 | 289.58 | 73.98 | 64.32 | 458.03 |
+| 2048 | llama.cpp FA on | 236.07 | 11.48 | 124.42 | 371.97 | 81.35 | 81.02 | 582.81 |
+| 4096 | TE #194 | 580.88 | 0.0 | 300.9 | 881.78 | 207.86 | 393.92 | 1568.91 |
+| 4096 | TE fused | 470.2 | 0.01 | 227.25 | 697.45 | 181.13 | 304.2 | 1256.15 |
+| 4096 | llama.cpp FA on | 454.42 | 26.54 | 232.98 | 713.93 | 147.41 | 303.01 | 1266.96 |
+
+At 4,096 tokens, expert time fell 20.9% versus #194 and was 2.3% below
+llama.cpp FA on. Total sampled GPU time was 0.9% lower than llama.cpp.
+These are single instrumented runs, separate from the throughput sweep.
+At 2,048 the expert sample took 21.3% longer than #194 even as the
+uninstrumented median improved. The two measurements show substantial
+variation. They cannot attribute the full speedup to fusion alone.
+
+### Long prompts with a pause between runs
+
+We repeated the same [15-second spacing check](expert-rested.csv) as
+[#194](flash-rested.csv) with three processes per length. The new median
+prefill / decode rates were 4,070 / 91.4 at 2,048 and 2,997 / 116.4 at
+4,096. The previous medians were 3,268 / 107.9 and 2,693 / 115.8.
+Both prefill medians improved over #194. Neither exceeded the saved
+llama.cpp FA-on rate in this check. The decode median at 2,048 fell
+15.3% despite the unchanged single-token expert kernels. We have no
+clock or thermal measurements that explain the difference.
+
+### Validation and reproduction
+
+The Metal tests compare every fused output to an independent Float32
+calculation with distinct gate and up weights. They check exact down
+products, nonuniform routes, empty experts and 63, 64 and 65 row
+boundaries. The model tests cover reordered mixed requests, cancellation
+and page reuse.
+
+Use the instrumented build and packed export described above. Run timing
+commands from the regular checkout. The final command replays the archived
+profiles and verifies the predictions and actual dispatch counts.
+
+```sh
+tools=benchmarks/granite/metal-profile
+python3 "$tools/grouped_run.py" target/profile/model target/expert-sweep --trials 3 > expert-times.csv
+python3 "$tools/record.py" target/profile "$MODEL" target/profile/expert --te-only
+python3 "$tools/analyze.py" target/profile/expert --te-only > expert.csv
+python3 "$tools/grouped_run.py" target/profile/model target/expert-rest --trials 3 --rested-long > expert-rested.csv
 python3 "$tools/test_analysis.py"
 ```

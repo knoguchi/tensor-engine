@@ -16,7 +16,7 @@ kernel void embed(device const char *w, device const uint *meta, device float *x
     x[i] = float(w[j])*scale_at(w,p[1],j)*as_type<float>(p[2]);
 }
 
-// Gather the last row of each request only for the final normalization.
+// Gather only the last row per request for the final FFN and output norm.
 kernel void rms(device const float *x, device const float *w, device float *y,
                 device const uint *meta, PARAM, SIMD) {
     uint e=p[0], row=p[2] ? meta[3*p[2]+g] : g;
@@ -44,11 +44,13 @@ kernel void product(device const float *x, device const char *w, device float *y
     if(lane==0) y[g]=result;
 }
 
-inline uint location(device const uint *meta, uint row, uint pos) {
-    return 16*meta[meta[3*row+2]+pos/16]+pos%16;
+// A page keeps the 16 keys of one head adjacent, followed by the
+// corresponding values. The layer offset in p[2] is measured in tokens.
+inline uint key_row(device const uint *meta, uint row, uint pos, uint head, constant uint *p) {
+    uint page=p[2]/16+meta[meta[3*row+2]+pos/16];
+    return (page*p[1]+head)*32+pos%16;
 }
 
-// KV is [layer, physical token, key/value, kv head, 32 pairs].
 kernel void rotate_store(device float2 *q, device const float2 *k, device const float2 *v,
                          device float2 *kv, device const uint *meta, PARAM, SIMD) {
     uint row=g/p[0], h=g%p[0], pos=meta[3*row+1];
@@ -58,9 +60,9 @@ kernel void rotate_store(device float2 *q, device const float2 *k, device const 
     q[j]=q[j].x*a+q[j].y*float2(-a.y,a.x);
     if(h<p[1]) {
         uint src=(row*p[1]+h)*32+lane;
-        uint dst=((p[2]+location(meta,row,pos))*2*p[1]+h)*32+lane;
+        uint dst=key_row(meta,row,pos,h,p)*32+lane;
         kv[dst]=k[src].x*a+k[src].y*float2(-a.y,a.x);
-        kv[dst+p[1]*32]=v[src];
+        kv[dst+16*32]=v[src];
     }
 }
 
@@ -76,10 +78,10 @@ kernel void attend(device const float2 *q, device const float2 *kv, device const
     uint start=(len/parts)*part+min(part,len%parts);
     uint end=start+len/parts+uint(part<len%parts);
     for(uint t=start;t<end;++t) {
-        uint j=((p[2]+location(meta,row,t))*2*p[1]+h)*32+lane;
+        uint j=key_row(meta,row,t,h,p)*32+lane;
         float score=simd_sum(dot(query,kv[j]))*as_type<float>(p[3]);
         float next=max(score,peak), a=exp(peak-next), b=exp(score-next);
-        acc=a*acc+b*kv[j+p[1]*32];
+        acc=a*acc+b*kv[j+16*32];
         denom=a*denom+b;
         peak=next;
     }
@@ -139,13 +141,15 @@ kernel void glu(device float *gate, device const float *up, MAP) {
     gate[i]=gate[i]/(1.0f+exp(-gate[i]))*up[i];
 }
 
-kernel void residual(device float *x, device const float *y, device const float *prob, PARAM, MAP) {
+kernel void residual(device float *x, device const float *y, device const float *prob,
+                     device const uint *meta, PARAM, MAP) {
     float sum=0;
     for(uint j=0;j<p[1];++j) {
         uint r=(i/p[0])*p[1]+j;
         sum+=y[r*p[0]+i%p[0]]*(p[3] ? prob[r] : 1.0f);
     }
-    x[i]+=as_type<float>(p[2])*sum;
+    uint dst=p[4] ? meta[3*p[4]+i/p[0]]*p[0]+i%p[0] : i;
+    x[dst]+=as_type<float>(p[2])*sum;
 }
 
 kernel void greedy(device const float *scores, device uint *out, PARAM, SIMD) {
@@ -174,11 +178,11 @@ kernel void expert_tiles(device const uint *ids, device uint *order, device uint
     if (tid < 32) {
         uint rows=atomic_load_explicit(&counts[tid], memory_order_relaxed);
         uint first=simd_prefix_exclusive_sum(rows);
-        uint blocks=(rows+31)/32;
+        uint blocks=(rows+63)/64;
         uint start=simd_prefix_exclusive_sum(blocks);
         uint total=simd_sum(blocks);
         for (uint j=0; j<blocks; ++j)
-            tiles[start+j]=uint4(tid,first+j*32,min(32u,rows-j*32),total);
+            tiles[start+j]=uint4(tid,first+j*64,min(64u,rows-j*64),total);
         atomic_store_explicit(&counts[tid], first, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -188,80 +192,121 @@ kernel void expert_tiles(device const uint *ids, device uint *order, device uint
     }
 }
 
-// Four SIMD groups each accumulate a 16x32 quadrant. One K panel spans
+// Four SIMD groups each accumulate a 32x32 quadrant. One K panel spans
 // exactly one Q8_0 block per output column. Share the decoded panel and
 // activations across quadrants, retaining Float32 inputs and accumulators.
-kernel void tiled_mm(device const float *x, device const char *w, device float *y,
-                      device const uint *order, device const uint4 *tiles, PARAM,
-                      uint g [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]]) {
-    uint k=p[0], n=p[1], blocks=(n+63)/64, tile=g/blocks, col=g%blocks*64;
+// For GLU, the two 16-column halves hold gate and up for the same
+// output channels. The input panel is loaded once for both projections.
+template<bool glu>
+inline void project(device const float *x, device const char *w, device float *y,
+                    device const uint *order, device const uint4 *tiles, device const char *up,
+                    constant uint *p, uint g, uint tid, uint sg,
+                    threadgroup float *left, threadgroup float *right) {
+    constexpr uint cols=glu ? 32 : 64;
+    uint k=p[0], n=p[1], blocks=(n+cols-1)/cols, tile=g/blocks, col=g%blocks*cols;
     // A 32-column tail duplicates the valid weight panel and skips its store.
-    uint width=min(64u,n-col);
+    uint width=min(cols,n-col);
     // Dense Q/K/V and output projections use an implicit identity map.
     uint4 desc;
     if (p[3]==0) {
-        desc=uint4(0,tile*32,min(32u,p[4]-tile*32),0);
+        desc=uint4(0,tile*64,min(64u,p[4]-tile*64),0);
     } else {
         if (tile>=tiles[0].w) return;
         desc=tiles[tile];
     }
-    threadgroup float left[32*32], right[64*32];
-    uint row=tid/4, j=tid%4*8;
+
+    uint row=tid/2, j=tid%2*16;
+    // Keep intermediate GLU rows in expert order. Down reads them
+    // sequentially and scatters to the original token/route exactly once.
     uint route=0;
-    if (row<desc.z) route=p[3]==0 ? desc.y+row : order[desc.y+row];
-    uint src=((p[3]&1) ? route/p[4] : route)*k;
-    uint base=(desc.x*n+col+row)*k;
-    uint r=sg/2*16, c=sg%2*32;
-    simdgroup_float8x8 acc[2][4];
-    for (uint a=0;a<2;++a)
+    if (row<desc.z) route=glu ? order[desc.y+row] : desc.y+row;
+    uint src=(glu ? route/p[4] : route)*k;
+    uint base=(desc.x*n+col+(row%width))*k;
+    uint r=sg/2*32, c=sg%2*32;
+    simdgroup_float8x8 acc[4][4];
+    #pragma clang loop unroll(full)
+    for (uint a=0;a<4;++a)
+        #pragma clang loop unroll(full)
         for (uint b=0;b<4;++b) acc[a][b]=simdgroup_float8x8(0.0f);
-    uint other=base+(width-32)*k;
+
+    device const char *w2=glu && row>=32 ? up : w;
+    // Store each 8x8 fragment contiguously. Both threads covering a row
+    // contribute two fragments each, in the same order as the K loop.
+    uint slot=(row/8)*256+(row%8)*8;
     for (uint panel=0;panel<k;panel+=32) {
-        float scale=scale_at(w,p[2],base+panel);
-        float scale2=scale_at(w,p[2],other+panel);
-        for (uint t=j;t<j+8;t+=4) {
+        float scale=scale_at(w2,p[2],base+panel);
+
+        #pragma clang loop unroll(full)
+        for (uint t=j;t<j+16;t+=4) {
             float4 values=*reinterpret_cast<device const float4 *>(x+src+panel+t);
-            char4 codes=*reinterpret_cast<device const char4 *>(w+base+panel+t);
-            *reinterpret_cast<threadgroup float4 *>(left+row*32+t)=values;
-            *reinterpret_cast<threadgroup float4 *>(right+row*32+t)=float4(codes)*scale;
-            char4 codes2=*reinterpret_cast<device const char4 *>(w+other+panel+t);
-            *reinterpret_cast<threadgroup float4 *>(right+1024+row*32+t)=float4(codes2)*scale2;
+            char4 codes=*reinterpret_cast<device const char4 *>(w2+base+panel+t);
+            *reinterpret_cast<threadgroup float4 *>(left+slot+(t/8)*64+(t%8))=values;
+            *reinterpret_cast<threadgroup float4 *>(right+slot+(t/8)*64+(t%8))=float4(codes)*scale;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint t=0;t<32;t+=8) {
-            simdgroup_float8x8 a[2], b[4];
-            for (uint i=0;i<2;++i) {
-                simdgroup_load(a[i],left+(r+8*i)*32+t,32);
+        // Empty quadrants still help stage the panel and join both barriers.
+        if (r<desc.z) {
+            #pragma clang loop unroll(full)
+            for (uint t=0;t<32;t+=8) {
+                simdgroup_float8x8 a[4], b[4];
+                #pragma clang loop unroll(full)
+                for (uint i=0;i<4;++i) {
+                    simdgroup_load(a[i],left+(r+8*i)*32+t*8,8);
+                }
+                #pragma clang loop unroll(full)
+                for (uint i=0;i<4;++i) {
+                    uint channel=glu ? c/2+(i%2)*8+(i/2)*32 : c+8*i;
+                    simdgroup_load(b[i],right+channel*32+t*8,8,ulong2(0),true);
+                }
+                #pragma clang loop unroll(full)
+                for (uint i=0;i<4;++i)
+                    #pragma clang loop unroll(full)
+                    for (uint l=0;l<4;++l)
+                        simdgroup_multiply_accumulate(acc[i][l],a[i],b[l],acc[i][l]);
             }
-            for (uint i=0;i<4;++i) {
-                simdgroup_load(b[i],right+(c+8*i)*32+t,32,ulong2(0),true);
-            }
-            for (uint i=0;i<2;++i)
-                for (uint l=0;l<4;++l)
-                    simdgroup_multiply_accumulate(acc[i][l],a[i],b[l],acc[i][l]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // Reuse the weight panel to scatter rows back into the original route order.
-    for (uint a=0;a<2;++a)
-        for (uint b=0;b<4;++b)
-            simdgroup_store(acc[a][b],right+(r+8*a)*64+c+8*b,64);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (row<desc.z) {
-        for (uint t=j*2;t<j*2+16 && t<width;t+=4) {
-            device float4 *dst=reinterpret_cast<device float4 *>(y+route*n+col+t);
-            float4 value=*reinterpret_cast<threadgroup float4 *>(right+row*64+t);
-            // Mode 3 combines the up projection with the preceding gate.
-            // Each route owns a disjoint slice, including partial tiles.
-            if (p[3]==3) {
-                float4 gate=*dst;
-                value*=gate/(1.0f+exp(-gate));
+    // Apple 8x8 fragment layout, also used by flash_prefill below.
+    uint lane=tid%32;
+    uint localRow=((lane>>1)&3) | ((lane>>2)&4);
+    uint pair=((lane&1)<<1) | ((lane&8)>>1);
+    #pragma clang loop unroll(full)
+    for (uint a=0;a<4;++a) {
+        uint m=r+8*a+localRow;
+        if (m>=desc.z) continue;
+        uint dst=glu || p[3]==0 ? desc.y+m : order[desc.y+m];
+        #pragma clang loop unroll(full)
+        for (uint b=0;b<cols/16;++b) {
+            uint column=(sg%2)*(cols/2)+8*b+pair;
+            if (column>=width) continue;
+            float2 val=float2(acc[a][b].thread_elements()[0],acc[a][b].thread_elements()[1]);
+            if (glu) {
+                float2 other=float2(acc[a][b+2].thread_elements()[0],acc[a][b+2].thread_elements()[1]);
+                val=val/(1.0f+exp(-val))*other;
             }
-            *dst=value;
+            *reinterpret_cast<device float2 *>(y+dst*n+col+column)=val;
         }
     }
+}
+
+kernel void tiled_mm(device const float *x, device const char *w, device float *y,
+                      device const uint *order, device const uint4 *tiles,
+                      PARAM, uint g [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float left[64*32], right[64*32];
+    project<false>(x,w,y,order,tiles,w,p,g,tid,sg,left,right);
+}
+
+kernel void expert_glu(device const float *x, device const char *w, device float *y,
+                      device const uint *order, device const uint4 *tiles,
+                      device const char *up,
+                      PARAM, uint g [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float left[64*32], right[64*32];
+    project<true>(x,w,y,order,tiles,up,p,g,tid,sg,left,right);
 }
 
 // One SIMD group evaluates eight consecutive queries of one head. On Apple
@@ -274,7 +319,8 @@ kernel void flash_prefill(device const float2 *q, device const float *kv,
     uint c=((lane&1)<<1) | ((lane&8)>>1);
     uint row=min(first+r,p[4]-1), pos=meta[3*row+1];
     uint last=meta[3*min(first+7,p[4]-1)+1];
-    uint stride=2*p[1]*64, h=head/(p[0]/p[1]);
+    constexpr uint stride=64;
+    uint h=head/(p[0]/p[1]);
     uint offset=(row*p[0]+head)*32+c/2;
     // Unroll fixed fragment indices to avoid dynamically indexed private
     // arrays. The variable-length page loop stays rolled.
@@ -290,7 +336,7 @@ kernel void flash_prefill(device const float2 *q, device const float *kv,
     // Each key tile is exactly one physical KV page. Carry the online
     // softmax state across arbitrary page order without materializing scores.
     for (uint t=0;t<=last;t+=16) {
-        uint base=(p[2]+location(meta,first,t))*stride+h*64;
+        uint base=key_row(meta,first,t,h,p)*64;
         simdgroup_float8x8 scores[2];
         float next=peak;
         #pragma clang loop unroll(full)
@@ -332,7 +378,7 @@ kernel void flash_prefill(device const float2 *q, device const float *kv,
             #pragma clang loop unroll(full)
             for (uint j=0;j<2;++j) {
                 simdgroup_float8x8 value;
-                simdgroup_load(value,kv+base+p[1]*64+j*8*stride+d*8,stride);
+                simdgroup_load(value,kv+base+16*64+j*8*stride+d*8,stride);
                 // A recycled page can contain stale values beyond the prefix.
                 if (t+j*8+r>last) {
                     value.thread_elements()[0]=0;

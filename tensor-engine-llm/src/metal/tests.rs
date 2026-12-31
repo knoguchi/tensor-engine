@@ -71,7 +71,7 @@ impl Fixture {
 }
 
 // Compare every scattered value, including tiles with only one valid row.
-// Integer inputs and power-of-two scales make the reference exact.
+// Dyadic inputs and scales make the dot products exact. GLU also uses exp.
 #[test]
 fn grouped_products_preserve_route_order() {
     let gpu = Fixture::new();
@@ -87,14 +87,19 @@ fn grouped_products_preserve_route_order() {
         weights.extend(if block % 2 == 0 { 0x3c00u16 } else { 0x3800u16 }.to_le_bytes());
     }
     let w = gpu.upload(&weights);
-    for rows in [2, 31, 32, 33, 65] {
+    let mut up = weights.clone();
+    up[..size].rotate_left(53);
+    let up_buffer = gpu.upload(&up);
+    for rows in [2, 31, 32, 33, 63, 64, 65, 129] {
         // A hot expert and two alternating experts leave 29 empty buckets.
         let ids: Vec<u32> = (0..rows).flat_map(|r| [31, (r % 2) as u32]).collect();
         let routes = ids.len();
         let id_buffer = gpu.upload(&ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
         let order = gpu.allocate(routes * 4);
         let tiles = gpu.allocate(tile_bound(routes) * 16);
-        let x: Vec<f32> = (0..routes * k).map(|i| (i % 13) as f32 - 6.).collect();
+        let x: Vec<f32> = (0..routes * k)
+            .map(|i| ((i % 13) as f32 - 6.) / 64.)
+            .collect();
         let input = gpu.upload(&x.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
         let y = gpu.allocate(4 * routes * n);
         for mode in [1, 2] {
@@ -107,13 +112,24 @@ fn grouped_products_preserve_route_order() {
                 &[&id_buffer, &order, &tiles],
                 [routes as u32, 0, 0, 0, 0],
             );
-            gpu.launch(
-                &enc,
-                "tiled_mm",
-                tile_bound(routes) * n.div_ceil(64),
-                &[&input, &w, &y, &order, &tiles],
-                [k as u32, n as u32, size as u32, mode, used as u32],
-            );
+            let params = [k as u32, n as u32, size as u32, mode, used as u32];
+            if mode == 1 {
+                gpu.launch(
+                    &enc,
+                    "expert_glu",
+                    tile_bound(routes) * (n / 32),
+                    &[&input, &w, &y, &order, &tiles, &up_buffer],
+                    params,
+                );
+            } else {
+                gpu.launch(
+                    &enc,
+                    "tiled_mm",
+                    tile_bound(routes) * n.div_ceil(64),
+                    &[&input, &w, &y, &order, &tiles],
+                    params,
+                );
+            }
             enc.endEncoding();
             cmd.commit();
             cmd.waitUntilCompleted();
@@ -122,20 +138,46 @@ fn grouped_products_preserve_route_order() {
             let result = unsafe {
                 std::slice::from_raw_parts(y.contents().cast::<f32>().as_ptr(), routes * n)
             };
-            for (route, &id) in ids.iter().enumerate() {
-                let src = if mode == 1 { route / used } else { route };
+            // SAFETY: expert_tiles wrote one original route index per packed row.
+            let packed = unsafe {
+                std::slice::from_raw_parts(order.contents().cast::<u32>().as_ptr(), routes)
+            };
+            let mut permutation = packed.to_vec();
+            permutation.sort_unstable();
+            assert_eq!(permutation, (0..routes as u32).collect::<Vec<_>>());
+            for (index, &route) in packed.iter().enumerate() {
+                let route = route as usize;
+                let id = ids[route] as usize;
+                let (src, dst) = if mode == 1 {
+                    (route / used, index)
+                } else {
+                    (index, route)
+                };
                 for col in 0..n {
-                    let base = (id as usize * n + col) * k;
-                    let expected: f32 = (0..k)
-                        .map(|j| {
-                            let scale = if j < 32 { 1. } else { 0.5 };
-                            x[src * k + j] * (weights[base + j] as i8 as f32) * scale
-                        })
-                        .sum();
-                    assert_eq!(
-                        result[route * n + col],
-                        expected,
-                        "rows={rows} mode={mode} route={route} col={col}"
+                    let base = (id * n + col) * k;
+                    let dot = |codes: &[u8]| -> f32 {
+                        (0..k)
+                            .map(|j| {
+                                let scale = if j < 32 { 1. } else { 0.5 };
+                                x[src * k + j] * (codes[base + j] as i8 as f32) * scale
+                            })
+                            .sum()
+                    };
+                    let gate = dot(&weights);
+                    let expected = if mode == 1 {
+                        gate / (1. + (-gate).exp()) * dot(&up)
+                    } else {
+                        gate
+                    };
+                    let actual = result[dst * n + col];
+                    let tolerance = if mode == 1 {
+                        1e-5 * (1. + expected.abs())
+                    } else {
+                        0.
+                    };
+                    assert!(
+                        (actual - expected).abs() <= tolerance,
+                        "rows={rows} mode={mode} route={route} col={col} {actual} vs {expected}"
                     );
                 }
             }
@@ -158,6 +200,9 @@ fn paged_attention_matches_serial_scan() {
         (7, 13),
         (8, 8),
         (9, 15),
+        (15, 7),
+        (16, 0),
+        (17, 1),
         (33, 16),
         (1, 16),
         (1, 1030),
