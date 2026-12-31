@@ -56,6 +56,7 @@ pub struct DeviceResources {
 }
 
 pub(super) struct Placement<'a, B> {
+    pinned: Vec<bool>,
     sizes: &'a [usize],
     budget: usize,
     used: usize,
@@ -85,6 +86,7 @@ impl<'a, B> Placement<'a, B> {
             uses.reverse();
         }
         Self {
+            pinned: Vec::new(),
             sizes: &plan.byte_len,
             budget,
             used: 0,
@@ -98,9 +100,15 @@ impl<'a, B> Placement<'a, B> {
         }
     }
 
+    pub fn pin(&mut self, id: ValueId) {
+        self.pinned.resize(self.sizes.len(), false);
+        self.pinned[id.index()] = true;
+    }
+
     /// Copy only bookkeeping. Planning must never retain or move real buffers.
     pub fn snapshot(&self) -> Placement<'a, ()> {
         Placement {
+            pinned: self.pinned.clone(),
             sizes: self.sizes,
             budget: self.budget,
             used: self.used,
@@ -583,7 +591,9 @@ impl<'a, B> Placement<'a, B> {
             .resident
             .values()
             .map(|resident| resident.id)
-            .filter(|id| !reads.contains(id))
+            .filter(|id| {
+                !reads.contains(id) && !self.pinned.get(id.index()).copied().unwrap_or(false)
+            })
             .collect();
         candidates.sort_by_key(|&id| {
             let next = self.readers[id.index()]
@@ -605,7 +615,7 @@ impl<'a, B> Placement<'a, B> {
                 break;
             }
         }
-        Some(victims)
+        (other <= room).then_some(victims)
     }
 }
 

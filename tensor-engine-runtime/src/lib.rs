@@ -9,7 +9,7 @@ mod packed;
 mod placement;
 mod plan;
 mod query;
-pub use query::{Query, QueryQueue, QueryReport, QueueStats};
+pub use query::{ModelRequest, Query, QueryQueue, QueryReport, QueueStats};
 mod scratch;
 pub mod strided;
 mod tiles;
@@ -21,7 +21,7 @@ pub use buffer::{Allocation, BufferPlan};
 pub use cost::{CostModel, FusionChoice, FusionCosts, MatmulSharing, MatmulWorkload, Operation};
 pub use device::{
     Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate, OpProfile, Operand,
-    PreparedRegions, Replacement, StreamStats, execute_on, rows_per_batch,
+    PreparedRegions, Replacement, SharedModelCache, StreamStats, execute_on, rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;

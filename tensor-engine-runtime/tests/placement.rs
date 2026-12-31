@@ -3275,3 +3275,111 @@ fn critical_path_fences_both_directions_once_per_owner() {
         assert!(s.peak_bytes <= budget);
     }
 }
+
+#[test]
+fn shared_model_identity_aliases_and_ownership() {
+    use tensor_engine_runtime::{ModelRequest, SharedModelCache};
+    let device = Mock::default();
+    let live = device.live.clone();
+    let mut pool = SharedModelCache::new(device, 128);
+    let graph:Graph="(graph (per_row x Float32) (shared w Float32) (shared v Float32) (output (add x (add w v))))".parse().unwrap();
+    let run = |pool: &mut SharedModelCache<Mock>,
+               id,
+               n,
+               keys: [Option<[u8; 16]>; 2],
+               request: &ModelRequest| {
+        let inputs = [
+            batch(&[1.; 4][..n], 1, false),
+            batch(&[2.; 4][..n], 1, true),
+            batch(&[2.; 4][..n], 1, true),
+        ];
+        let types = inputs.each_ref().map(|b| b.descriptor.clone());
+        let g = graph.resolve(&types).unwrap();
+        let mut out = vec![0f32; n];
+        let stats = pool.execute_cancellable(
+            id,
+            n * 16,
+            &g,
+            &inputs,
+            &[Some([1; 16]), keys[0], keys[1]],
+            &mut [TensorBatchOutput {
+                descriptor: types[0].clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(&mut out),
+            }],
+            request,
+        )?;
+        assert_eq!(out, vec![5.; n]);
+        Ok::<_, TensorError>(stats)
+    };
+    let k = Some([1; 16]);
+    let call = |p: &mut SharedModelCache<Mock>, id, n, keys| {
+        run(p, id, n, keys, &ModelRequest::default()).unwrap()
+    };
+    assert_eq!(call(&mut pool, 1, 4, [k, k]).uploaded_bytes, 32);
+    assert_eq!(live.get(), 16);
+    assert_eq!(call(&mut pool, 2, 4, [None, k]).matched_weight_bytes, 16);
+    assert_eq!(call(&mut pool, 3, 2, [k, k]).matched_weight_bytes, 0);
+    assert_eq!(live.get(), 24);
+    let request = ModelRequest::default();
+    assert!(request.cancel());
+    assert_eq!(
+        run(&mut pool, 2, 4, [None, None], &request)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Cancelled
+    );
+    pool.release(1);
+    assert_eq!(live.get(), 24);
+    pool.release(2);
+    assert_eq!(live.get(), 8);
+    pool.set_budget(0);
+    assert_eq!(live.get(), 0);
+    assert_eq!(call(&mut pool, 3, 2, [k, k]).uploaded_bytes, 0);
+    assert_eq!(pool.bytes(), 0);
+}
+
+#[test]
+fn shared_model_hits_cannot_be_evicted_to_make_phantom_room() {
+    use tensor_engine_runtime::SharedModelCache;
+    let device = Mock::default();
+    let live = device.live.clone();
+    let mut pool = SharedModelCache::new(device, 64);
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (output (add (add x x) w)))"
+        .parse()
+        .unwrap();
+    let inputs = [batch(&[1.; 4], 1, false), batch(&[2.; 4], 1, true)];
+    let types = inputs.each_ref().map(|i| i.descriptor.clone());
+    let g = graph.resolve(&types).unwrap();
+    let call = |pool: &mut SharedModelCache<Mock>, id, key| {
+        let mut out = [0f32; 4];
+        let stats = pool
+            .execute(
+                id,
+                64,
+                &g,
+                &inputs,
+                &[None, key],
+                &mut [TensorBatchOutput {
+                    descriptor: types[0].clone(),
+                    data: MutableBufferView::from_slice(&mut out),
+                    rows: 1,
+                }],
+            )
+            .unwrap();
+        assert_eq!(out, [4.; 4]);
+        stats
+    };
+    let key = Some([42; 16]);
+    call(&mut pool, 1, key);
+    pool.set_budget(32);
+    let stats = call(&mut pool, 2, key);
+    assert_eq!(stats.matched_weight_bytes, 16);
+    assert_eq!(stats.uploaded_bytes, 0);
+    assert!(stats.peak_bytes <= 32);
+    pool.release(1);
+    assert_eq!(live.get(), 16);
+    pool.set_budget(64);
+    call(&mut pool, 2, None);
+    assert_eq!(live.get(), 0);
+}

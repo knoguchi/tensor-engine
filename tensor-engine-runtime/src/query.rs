@@ -22,6 +22,7 @@ struct Memory {
     peak: AtomicUsize,
 }
 
+#[derive(Default)]
 pub(crate) struct Signal {
     // Transitions are serialized by the queue lock. Workers check without it.
     phase: AtomicU8,
@@ -298,5 +299,46 @@ impl<D: Device> Query<'_, D> {
         } else {
             result
         }
+    }
+}
+
+/// One-shot cancellation handle for a shared model execution. May be
+/// cancelled from a different thread without locking the cache.
+#[derive(Default)]
+pub struct ModelRequest {
+    signal: Arc<Signal>,
+}
+
+impl ModelRequest {
+    /// True if cancellation won the race with completion.
+    pub fn cancel(&self) -> bool {
+        [NEW, RUNNING].into_iter().any(|phase| {
+            self.signal
+                .phase
+                .compare_exchange(phase, CANCEL, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+    }
+
+    pub(crate) fn run<T>(
+        &self,
+        f: impl FnOnce(Arc<Signal>) -> Result<T, TensorError>,
+    ) -> Result<T, TensorError> {
+        self.signal
+            .phase
+            .compare_exchange(NEW, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|p| {
+                if p == CANCEL {
+                    cancelled()
+                } else {
+                    TensorError::new(ErrorCode::InvalidBuffer, "model request already used")
+                }
+            })?;
+        let result = f(self.signal.clone());
+        self.signal.resize(0);
+        if self.signal.phase.swap(DONE, Ordering::AcqRel) == CANCEL && result.is_ok() {
+            return Err(cancelled());
+        }
+        result
     }
 }

@@ -719,3 +719,118 @@ fn host_input_events_order_changing_inputs_across_budgets() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn shared_weights_cancel_after_submission_and_release_last_owner() {
+    use std::{cell::Cell, rc::Rc};
+    use tensor_engine_core::{ErrorCode, TensorError};
+    use tensor_engine_cuda::GraphBuffer;
+    use tensor_engine_ir::Graph;
+    use tensor_engine_runtime::{Device, DeviceOp, ModelRequest, SharedModelCache};
+
+    // Count actual live backend handles independently of pool accounting.
+    struct Tracked(GraphBuffer, Rc<()>);
+    struct Probe<'a> {
+        gpu: tensor_engine_cuda::Device,
+        handles: Rc<()>,
+        submissions: usize,
+        drains: Rc<Cell<usize>>,
+        request: &'a ModelRequest,
+    }
+    impl Device for Probe<'_> {
+        type Buffer = Tracked;
+        fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+            self.gpu.workspace(op)
+        }
+        fn upload(&mut self, data: BufferView<'_>) -> Result<Tracked, TensorError> {
+            Ok(Tracked(
+                Device::upload(&mut self.gpu, data)?,
+                self.handles.clone(),
+            ))
+        }
+        fn download(&mut self, b: &Tracked, data: &mut [u8]) -> Result<(), TensorError> {
+            assert!(Rc::ptr_eq(&b.1, &self.handles));
+            Device::download(&mut self.gpu, &b.0, data)
+        }
+        fn compute(
+            &mut self,
+            op: &DeviceOp<'_>,
+            inputs: &[&Tracked],
+        ) -> Result<Tracked, TensorError> {
+            let buffers = inputs.iter().map(|b| &b.0).collect::<Vec<_>>();
+            let output = self.gpu.enqueue(op, &buffers)?;
+            self.submissions += 1;
+            if self.submissions == 4 {
+                assert!(self.request.cancel());
+            }
+            Ok(Tracked(output, self.handles.clone()))
+        }
+        fn finish(&mut self) -> Result<(), TensorError> {
+            self.drains.set(self.drains.get() + 1);
+            self.gpu.finish()
+        }
+    }
+    let handles = Rc::new(());
+    let drains = Rc::new(Cell::new(0));
+    let cancel = ModelRequest::default();
+    let device = Probe {
+        gpu: tensor_engine_cuda::Device::new().unwrap(),
+        handles: handles.clone(),
+        drains: drains.clone(),
+        submissions: 0,
+        request: &cancel,
+    };
+    let mut pool = SharedModelCache::new(device, 4096);
+    let graph:Graph="(graph (per_row x Float32) (shared w Float32) (shared v Float32) (output (add (add x w) v)))".parse().unwrap();
+    let types = [0; 3].map(|_| TensorDescriptor::new(DType::Float32, [64]));
+    let g = graph.resolve(&types).unwrap();
+    let mut call = |id: u8, request: &ModelRequest| {
+        let values = [[1f32; 64], [2.; 64], [id as f32; 64]];
+        let inputs = std::array::from_fn::<_, 3, _>(|i| TensorBatch {
+            descriptor: types[i].clone(),
+            rows: 1,
+            is_constant: i != 0,
+            data: BufferView::from_slice(&values[i]),
+        });
+        let mut out = [0f32; 64];
+        let stats = pool.execute_cancellable(
+            id.into(),
+            1024,
+            &g,
+            &inputs,
+            &[None, Some([0; 16]), Some([id; 16])],
+            &mut [TensorBatchOutput {
+                descriptor: types[0].clone(),
+                data: MutableBufferView::from_slice(&mut out),
+                rows: 1,
+            }],
+            request,
+        )?;
+        assert_eq!(out, [3. + id as f32; 64]);
+        Ok::<_, TensorError>(stats)
+    };
+    let first = ModelRequest::default();
+    assert_eq!(call(1, &first).unwrap().uploaded_bytes, 768);
+    assert!(!first.cancel());
+    assert_eq!(call(2, &cancel).unwrap_err().code(), ErrorCode::Cancelled);
+    assert_eq!(drains.get(), 2);
+    assert_eq!(Rc::strong_count(&handles), 4); // observer, probe and two weights
+    assert_eq!(
+        call(1, &ModelRequest::default())
+            .unwrap()
+            .matched_weight_bytes,
+        512
+    );
+    assert_eq!(
+        call(3, &ModelRequest::default()).unwrap().uploaded_bytes,
+        512
+    );
+    assert_eq!(pool.bytes(), 768);
+    pool.release(1);
+    assert_eq!(pool.bytes(), 512);
+    assert_eq!(Rc::strong_count(&handles), 4);
+    pool.release(3);
+    assert_eq!(pool.bytes(), 0);
+    assert_eq!(Rc::strong_count(&handles), 2);
+}

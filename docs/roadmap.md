@@ -59,8 +59,8 @@ storage plan as the source of truth for aliases, consumers and exports.
    Track tail latency as well as throughput.
 3. **Share resources.** The [bounded GPU query queue](../tensor-engine-runtime/docs/memory-management.md#scheduling-concurrent-queries)
    enforces admission and cancellation for host-output graph requests.
-   Share immutable weights across models and extend the allocator to
-   multiple devices. Measure
+   [Shared weights](../benchmarks/performance/README.md#shared-model-weights)
+   now span model IDs on one device. Extend the allocator to multiple devices. Measure
    throughput, tail latency, transfer volume and peak bytes per device.
 4. **Validate applications.** Exercise these paths in Granite. Keep paged KV
    allocation, continuous batching and specialized kernels in the LLM crate.
@@ -68,7 +68,7 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, sixteen are implemented and three have a prototype
+Of the 19 items in the review, seventeen are implemented and two have a prototype
 or partial coverage. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
@@ -89,7 +89,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
 | Scheduling concurrent queries | S | Implemented | #145 [Bounded FIFO, memory admission and cancellation](../benchmarks/performance/README.md#gpu-query-queue) |
-| Sharing weights between models and requests | A | Partial | #90–93 share capacity. Model IDs still partition cached inputs |
+| Sharing weights between models and requests | A | Implemented | #90–93 share capacity. #159 shares keyed immutable buffers across serialized requests on one device |
 | General execution infrastructure in Granite | A | Partial | #22, #57–58 use device sessions and common products. Evaluate general replay with model-specific kernels |
 | Paged KV cache | A | Implemented | #146 [Granite CUDA Q8 page allocation, cancellation and reuse](../benchmarks/granite/README.md#paged-kv-cache) |
 | Continuous batching | A | Implemented | #147 [Packed prefill and decode with per-request KV pages](../benchmarks/granite/README.md#continuous-batching) |
@@ -98,7 +98,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Six remain open.
+deliverable and the evidence needed to close it. Five remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
@@ -107,7 +107,7 @@ deliverable and the evidence needed to close it. Six remain open.
 | Transfers | S | Give the branch scheduler tile lifetimes. Test eviction during overlapping producer and consumer tiles. | [Implemented and measured](../benchmarks/performance/README.md#overlapping-producer-and-consumer-tiles) |
 | Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | [Implemented and measured](../benchmarks/performance/README.md#host-input-prefetch) |
 | Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | [Implemented and measured](../benchmarks/performance/README.md#critical-path-branch-scheduling) |
-| Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | Open |
+| Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | [Implemented and measured](../benchmarks/performance/README.md#shared-model-weights) |
 | Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | Open |
 | Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | Open |
 | Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | Open |

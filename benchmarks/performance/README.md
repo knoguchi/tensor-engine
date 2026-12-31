@@ -5118,6 +5118,63 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
 python3 -B benchmarks/performance/branch_prefetch.py "$out"
 ```
 
+## Shared model weights
+
+Run on a CUDA host with the same device for both modes.
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example shared_weights > weights.csv
+python3 benchmarks/performance/shared_weights.py weights.csv
+```
+
+On black (RTX 4070 Ti SUPER), each synthetic model computes `(x W) V`
+with 32 rows, width 1024 and two Float32 matrices of 4 MiB each.
+All models share W and each has a different V. Compare isolated
+`ModelCache` with WeightCost against `SharedModelCache` with allocation
+LRU. This measures both policies end to end. It includes admission,
+transfers, execution and readback. Each trial starts with empty weight
+caches on a warmed device and sums 16 serialized round-robin calls.
+Alternate mode order, discard two warmup trials per mode and report the
+median of ten. Every output matched the first result for that model exactly.
+
+[Saved traces](history/shared-weights/black.csv) show isolated → shared.
+Traffic is cumulative. Peak counts live tensor and workspace bytes including
+idle weights, excluding allocator reserves, context and host staging.
+
+| Models | Budget MiB | Time ms | Change | H2D MiB | D2H MiB | Peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8.25 | 1.627 → 1.633 | +0.32% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 12.25 | 1.619 → 1.636 | +1.02% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 20.25 | 1.609 → 1.618 | +0.54% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 36.25 | 1.618 → 1.628 | +0.60% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 64.25 | 1.615 → 1.618 | +0.19% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 2 | 8.25 | 9.889 → 5.729 | -42.06% | 130 → 70 | 2 → 2 | 8.25 → 8.25 |
+| 2 | 12.25 | 6.066 → 1.875 | -69.08% | 74 → 14 | 2 → 2 | 12.25 → 12.25 |
+| 2 | 20.25 | 2.134 → 1.873 | -12.23% | 18 → 14 | 2 → 2 | 16.25 → 12.25 |
+| 2 | 36.25 | 2.137 → 1.876 | -12.23% | 18 → 14 | 2 → 2 | 16.25 → 12.25 |
+| 2 | 64.25 | 2.149 → 1.877 | -12.67% | 18 → 14 | 2 → 2 | 16.25 → 12.25 |
+| 4 | 8.25 | 10.068 → 5.855 | -41.85% | 130 → 70 | 2 → 2 | 8.25 → 8.25 |
+| 4 | 12.25 | 10.055 → 5.825 | -42.07% | 130 → 70 | 2 → 2 | 12.25 → 12.25 |
+| 4 | 20.25 | 10.006 → 2.460 | -75.41% | 130 → 22 | 2 → 2 | 20.25 → 20.25 |
+| 4 | 36.25 | 3.616 → 2.743 | -24.13% | 34 → 22 | 2 → 2 | 32.25 → 20.25 |
+| 4 | 64.25 | 3.602 → 2.756 | -23.49% | 34 → 22 | 2 → 2 | 32.25 → 20.25 |
+| 8 | 8.25 | 10.608 → 6.302 | -40.59% | 130 → 70 | 2 → 2 | 8.25 → 8.25 |
+| 8 | 12.25 | 10.603 → 6.324 | -40.36% | 130 → 70 | 2 → 2 | 12.25 → 12.25 |
+| 8 | 20.25 | 10.508 → 6.274 | -40.30% | 130 → 70 | 2 → 2 | 20.25 → 20.25 |
+| 8 | 36.25 | 11.224 → 4.454 | -60.32% | 130 → 38 | 2 → 2 | 36.25 → 36.25 |
+| 8 | 64.25 | 6.786 → 4.713 | -30.55% | 66 → 38 | 2 → 2 | 64.25 → 36.25 |
+
+Four models fit at 20.25 MiB with sharing, eliminating repeated weight
+uploads after the first round. Eight models need 36.25 MiB instead of
+64.25 MiB. At the tightest budget only the common weight survives a model
+switch. One model has no duplicate weight and takes 0.19–1.02% longer.
+These gains depend on the fraction of shared weights and the access order.
+
+The CUDA runtime test `shared_weights_cancel_after_submission_and_release_last_owner`
+cancels after the second kernel submission, verifies a drain and reuse by
+the original model, then counts live CUDA buffers after each release.
+Compute Sanitizer memcheck reported zero errors on black.
+
 ## Critical path branch scheduling
 
 On black (RTX 4070 Ti SUPER, i7-14700KF, CPU affinity 2), compare graph

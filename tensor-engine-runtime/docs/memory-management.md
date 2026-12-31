@@ -730,6 +730,40 @@ automatic placement.
 
 ## Share a budget across models
 
+For serialized host-output graphs on one device, choose the scope of
+the content keys. Keep model-local keys isolated with `ModelCache`.
+When all callers agree on a global key namespace, use
+`SharedModelCache::new(device, budget)` and call
+`execute(id, working_set, graph, inputs, keys, outputs)`. Both interfaces
+take a working set estimate including weights and transient storage.
+
+### Sharing immutable weights
+
+Equal 16-byte keys **must** identify equal immutable bytes across models.
+Change the key when content changes. The runtime checks the full descriptor
+(type, shape and encoding) and trusts the supplied key without scanning data.
+Only required keyed Shared inputs participate. Repeated input slots and
+different model IDs can reference one allocation. Per-row and unkeyed
+inputs never enter this cache. The C API continues to use isolated keys.
+
+The pool reserves space for the working set after subtracting hits. It
+evicts idle allocations in least-recently-used order, removing all claims
+on an evicted weight. Active hits stay charged once through completion.
+If memory runs short the session can fall back to host computation.
+`set_budget` trims immediately. `bytes()` counts unique retained bytes,
+and the reported peak includes idle weights and the entry footprint.
+Backend allocator reserves and device context memory are excluded.
+
+Each successful nonempty call replaces that model's claims. Call
+`release(id)` when retiring a model. The last owner releases the buffer.
+For cancellation, pass a fresh `ModelRequest::default()` as the final
+argument to `execute_cancellable`. A different thread can call `cancel()`.
+Cancellation is cooperative at operation boundaries. Submitted work drains
+before return. Discard outputs on error. No new claims are published and
+admission evictions are not rolled back.
+
+### Isolated model caches
+
 Use one `ModelCache::new(bytes, policy)` per device for serialized requests.
 Give each model a stable numeric ID. Continue to supply content keys for each
 weight. Call `pool.with_session(device, id, working_set, |session, available|
