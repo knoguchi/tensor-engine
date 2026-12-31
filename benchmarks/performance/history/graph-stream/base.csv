@@ -1,0 +1,2 @@
+case,rows,m,n,budget,mode,trial,ns,tiles,h2d,d2h,device_peak,host_peak
+wide,1,262145,16384,268435456,0,0,9034691333,1,0,0,0,17180000256

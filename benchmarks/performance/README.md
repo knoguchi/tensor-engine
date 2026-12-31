@@ -5071,3 +5071,73 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
     -o "$out/dag" "$bin" --trace
 python3 -B benchmarks/performance/branch_prefetch.py "$out"
 ```
+
+## Whole-graph streaming
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB physical VRAM), compare
+`DeviceSession::execute` with `execute_streaming` at the same device
+budget. Both start with an empty session and pass one immutable weight
+key. Each timed call includes planning, transfers, compute and host outputs.
+Check every element against its exact integer-valued result.
+
+- **fork** expands one scalar per logical row to N columns by matrix
+  multiplication. Two branches double and square that intermediate.
+  Return the sum of the joined vector and the sum of the original vector.
+- **wide** uses one logical row. Multiply an M×1 input by a 1×N weight,
+  then reduce the N columns. At M = 262,145 and N = 16,384 the single
+  intermediate contains 4,294,983,680 Float32 elements (16,384.0625 MiB).
+  Neither the inputs nor the reduced output approach VRAM capacity.
+
+The small cases alternate order across four pairs. Report medians after
+discarding the first pair. For the largest graph the whole execution
+falls back to CPU and consumes over 16 GiB of host scratch. Run it once
+at 256 MiB to limit system memory pressure. For streaming show medians
+of three subsequent calls after one warmup at each budget. The 256 MiB
+first call took 404.09 ms. The 1,024 MiB run has no paired whole sample.
+
+Transfer counters include final exports. Peak GPU and host columns report
+logical device storage including retained weights, and tracked host scratch,
+respectively. They exclude caller buffers, driver pools, CUDA context,
+host staging and library-private allocations. A zero host peak means no
+tracked scratch. A zero GPU peak here indicates CPU fallback.
+
+| Graph | Rows | M | N | Budget MiB | Mode | Tiles | ms | H2D KiB | D2H KiB | GPU MiB | Host MiB |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fork | 4097 | 1 | 4096 | 32 | Whole | 1 | 95.59 | 0.00 | 0.00 | 0.000 | 256.062 |
+| fork | 4097 | 1 | 4096 | 32 | Stream | 9 | 5.02 | 32.00 | 32.01 | 31.953 | 0.000 |
+| fork | 4097 | 1 | 4096 | 128 | Whole | 1 | 140.64 | 131136.00 | 65584.01 | 64.047 | 256.062 |
+| fork | 4097 | 1 | 4096 | 128 | Stream | 3 | 6.15 | 32.00 | 32.01 | 127.953 | 0.000 |
+| fork | 8193 | 1 | 8192 | 32 | Whole | 1 | 590.64 | 0.00 | 0.00 | 0.000 | 1024.125 |
+| fork | 8193 | 1 | 8192 | 32 | Stream | 33 | 21.34 | 64.00 | 64.01 | 31.906 | 0.000 |
+| fork | 8193 | 1 | 8192 | 128 | Whole | 1 | 594.90 | 0.00 | 0.00 | 0.000 | 1024.125 |
+| fork | 8193 | 1 | 8192 | 128 | Stream | 9 | 24.22 | 64.00 | 64.01 | 127.906 | 0.000 |
+| wide | 1 | 16385 | 4096 | 32 | Whole | 1 | 153.16 | 0.00 | 0.00 | 0.000 | 256.031 |
+| wide | 1 | 16385 | 4096 | 32 | Stream | 9 | 5.49 | 80.00 | 64.00 | 31.992 | 0.000 |
+| wide | 1 | 16385 | 4096 | 128 | Whole | 1 | 152.57 | 0.00 | 0.00 | 0.000 | 256.031 |
+| wide | 1 | 16385 | 4096 | 128 | Stream | 3 | 6.13 | 80.00 | 64.00 | 128.000 | 0.000 |
+| wide | 1 | 262145 | 16384 | 256 | Whole | 1 | 9034.69 | 0.00 | 0.00 | 0.000 | 16384.125 |
+| wide | 1 | 262145 | 16384 | 256 | Stream | 65 | 355.36 | 1088.00 | 1024.00 | 255.953 | 0.000 |
+| wide | 1 | 262145 | 16384 | 1024 | Stream | 17 | 346.66 | 1088.00 | 1024.00 | 1024.000 | 0.000 |
+
+The wide case at 256 MiB takes 355.36 ms across 65 tiles, compared with
+9,034.69 ms for the single CPU fallback. H2D consists of the input and
+one shared weight upload. D2H contains only the reduced result. The speed
+ratio reflects a change of execution device and the avoidance of a full
+host intermediate. It does not estimate a kernel speedup. In the 4,097-row
+fork at 128 MiB, whole execution uses both devices and transfers over
+192 MiB. Streaming keeps both branches on the GPU with about 64 KiB
+of total transfers.
+
+Replay the archive with `python3 -B benchmarks/performance/graph_stream.py`.
+To collect new timings on Linux with CUDA, ensure the host has at least
+19 GiB available before running the large baseline.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example graph_stream
+bin=target/release/examples/graph_stream
+"$bin" > "$out/small.csv"
+"$bin" --large > "$out/wide.csv"
+nice -n 10 "$bin" --large --baseline > "$out/base.csv"
+python3 -B benchmarks/performance/graph_stream.py "$out"
+```

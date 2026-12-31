@@ -2265,3 +2265,112 @@ fn failed_prefetch_drains_the_producer_and_releases_its_allocation() {
     assert_eq!(session.device().drains, 1);
     assert_eq!(session.device().live.get(), 0);
 }
+
+#[test]
+fn streaming_keeps_shared_inputs_and_reassembles_odd_multiple_outputs() {
+    use tensor_engine_runtime::DeviceSession;
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32)
+        (let* ((a (add x w)) (b (add a a))) (output a b)))"
+        .parse()
+        .unwrap();
+    let args = [
+        batch(&[1., 2., 3., 4., 5.], 5, false),
+        batch(&[10.], 5, true),
+    ];
+    let types = args.each_ref().map(|b| b.descriptor.clone());
+    let graph = graph.resolve(&types).unwrap();
+    let mut mock = Mock::default();
+    let mut session = DeviceSession::new(&mut mock);
+    let mut data = [[0f32; 5]; 2];
+    let mut outputs = data.each_mut().map(|d| TensorBatchOutput {
+        descriptor: types[0].clone(),
+        rows: 5,
+        data: MutableBufferView::from_slice(d),
+    });
+    let stats = session
+        .execute_streaming(&graph, &args, &[None, Some([7; 16])], &mut outputs, 20)
+        .unwrap();
+    assert_eq!((stats.tile_rows, stats.tiles), (2, 3));
+    assert_eq!((stats.uploaded_bytes, stats.downloaded_bytes), (24, 40));
+    assert_eq!(stats.peak_bytes, 20);
+    assert_eq!(data, [[11., 12., 13., 14., 15.], [22., 24., 26., 28., 30.]]);
+}
+
+#[test]
+fn leading_tiles_rewrite_fixed_reshape_preserve_rows_and_allow_cpu_consumers() {
+    let mut g = GraphBuilder::new();
+    let x = g.input(
+        TensorType {
+            dtype: DType::Float32,
+            shape: ShapeConstraint::Fixed(vec![5, 2]),
+        },
+        Cardinality::PerRow,
+    );
+    let y = g.binary(Add, x, x).unwrap();
+    let z = g
+        .reshape(y, [Dim::Fixed(5), Dim::Fixed(1), Dim::Fixed(2)])
+        .unwrap();
+    let sum = g.reduce_sum(z, 2).unwrap();
+    let g = g.finish([sum]).unwrap();
+    let values = (0..20).map(|i| i as f32).collect::<Vec<_>>();
+    let arg = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float32, [5, 2]),
+        rows: 2,
+        data: BufferView::from_slice(&values),
+        is_constant: false,
+    };
+    let g = g.resolve(std::slice::from_ref(&arg.descriptor)).unwrap();
+    let mut data = [std::mem::MaybeUninit::<f32>::uninit(); 10];
+    let mut out = [TensorBatchOutput {
+        descriptor: g.output_descriptors()[0].clone(),
+        rows: 2,
+        data: MutableBufferView::from_uninit_slice(&mut data),
+    }];
+    let mut gpu = Mock::default();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    let stats = session
+        .execute_streaming(&g, &[arg], &[], &mut out, 32)
+        .unwrap();
+    assert_eq!(stats.tile_extent, Some(2));
+    assert_eq!(
+        (stats.tiles, stats.uploaded_bytes, stats.downloaded_bytes),
+        (6, 80, 80)
+    );
+    for (i, v) in data.into_iter().enumerate() {
+        // SAFETY: successful execution initializes every output element.
+        assert_eq!(unsafe { v.assume_init() }, (8 * i + 2) as f32);
+    }
+}
+
+#[test]
+fn streaming_keeps_normalization_domains_intact_and_checks_inputs_first() {
+    let g: Graph = "(graph (per_row x Float32) (output (softmax x)))"
+        .parse()
+        .unwrap();
+    let arg = batch(&[1., 1., 1., 1.], 1, false);
+    let g = g.resolve(std::slice::from_ref(&arg.descriptor)).unwrap();
+    assert!(g.leading_tiles().is_none());
+    let mut result = [0f32; 4];
+    let mut gpu = Mock::default();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    let mut out = [TensorBatchOutput {
+        descriptor: arg.descriptor.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut result),
+    }];
+    let mut wrong = arg.clone();
+    wrong.rows = 2;
+    assert_eq!(
+        session
+            .execute_streaming(&g, &[wrong], &[], &mut out, 8)
+            .unwrap_err()
+            .code(),
+        ErrorCode::RowCountMismatch
+    );
+    assert_eq!(session.device().drains, 0);
+    let stats = session
+        .execute_streaming(&g, &[arg], &[], &mut out, 8)
+        .unwrap();
+    assert_eq!(stats.tile_extent, None);
+    assert_eq!(result, [0.25; 4]);
+}

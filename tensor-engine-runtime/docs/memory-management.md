@@ -727,3 +727,35 @@ final output export. Graph resolution, initial placement, output export and
 other work outside the node loop are outside these times. A zero budget
 profiles the host path. The next call or disabling profiling discards the
 events. Profiling defaults to off.
+
+## Streaming a graph
+
+Call `session.execute_streaming(graph, inputs, keys, outputs, budget)` with
+the same host bindings as `execute`. The call completes the whole graph for
+each tile before advancing. It borrows input and output ranges in place.
+Callers still provide the full host inputs and outputs. No intermediate
+needs to span tiles. A stable content key for a shared input permits reuse
+on the device across tiles and later calls.
+
+The planner searches logical row counts using storage ownership, last
+readers, shared inputs and backend workspace. Logical rows are independent
+for every IR operation, including reductions, views and index operations.
+Each tile uses ordinary placement, so a host-only operation, fusion or
+eviction can change the measured footprint. The device budget still applies.
+A zero budget selects ordinary CPU execution.
+
+When even one row is too large, the IR can build a new graph for slices of
+the leading tensor axis. All required varying values must preserve that
+axis. Matrix products can split the left operand with a shared 2-D right
+operand. Elementwise operations must preserve alignment. A reshape must
+preserve the leading extent. Reductions, normalization, concatenation and
+slices must stay inside each tile. Fixed input shapes are checked before
+specialization. Tail tiles are resolved separately. The planner declines
+unproven cases such as a transpose moving the leading axis, a gather or
+a reduction across that axis. Ordinary per-row execution and CPU fallback
+remain available and may require a large host allocation.
+
+`StreamStats` reports tile count, maximum rows, optional leading extent,
+total logical transfer bytes including exports and maximum device bytes.
+Session profiling and `resources()` describe the last tile. On any error
+discard every output, including completed prefixes.
