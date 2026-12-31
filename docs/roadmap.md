@@ -33,8 +33,11 @@ storage plan as the source of truth for aliases, consumers and exports.
    overlap weight uploads with CUDA accumulation.
    [Automatic K panel scheduling](../benchmarks/performance/README.md#automatic-k-panel-scheduling)
    prices host staging, DMA contention and extra launches. It selected
-   the faster recorded path in eight cases on black. Cold pinned-memory
-   allocation and simultaneous users of the copy engines remain unpriced.
+   the faster recorded path in eight cases on black.
+   [Pinned memory and concurrent K panels](../benchmarks/performance/README.md#pinned-memory-and-concurrent-k-panels)
+   account for slot capacity and per-session bandwidth under contention.
+   Single-call decisions can defer an allocation to a later request.
+   Future work should assess the cost over a sequence of requests.
    [Branch prefetch](../benchmarks/performance/README.md#branch-prefetch)
    starts GPU-to-CPU transfers at the producer across graph branches.
    Next, schedule input uploads from dependency and lifetime information.

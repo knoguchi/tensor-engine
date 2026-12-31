@@ -27,6 +27,11 @@ struct Block {
 }
 
 impl Pipeline {
+    pub(super) fn capacities(&self) -> [usize; 5] {
+        self.host
+            .each_ref()
+            .map(|s| s.as_ref().map_or(0, |v| v.len() * size_of::<f32>()))
+    }
     fn reserve(&mut self, index: usize, len: usize) -> Result<(), TensorError> {
         if self.host[index].as_ref().is_none_or(|p| p.len() < len) {
             // SAFETY: initialize the allocation before using any slice.

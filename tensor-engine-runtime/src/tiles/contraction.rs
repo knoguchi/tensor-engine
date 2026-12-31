@@ -85,8 +85,13 @@ impl Contraction {
         best
     }
 
-    pub(crate) fn pipeline(&self, model: &CostModel) -> bool {
-        model.k_schedule(self.shape, self.tile)
+    pub(crate) fn pipeline(
+        &self,
+        model: &CostModel,
+        sessions: usize,
+        capacity: [usize; 5],
+    ) -> bool {
+        model.k_schedule(self.shape, self.tile, sessions, capacity)
     }
     pub(crate) fn run<D: Device>(
         &self,

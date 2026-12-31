@@ -11,6 +11,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         s.strip_prefix("--auto=")
             .map(|path| std::sync::Arc::new(calibration(path)))
     });
+    let pressure = std::env::args().any(|a| a == "--pressure");
     let trace = std::env::args().any(|a| a == "--trace");
     let graph: tensor_engine_ir::Graph =
         "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))".parse()?;
@@ -19,7 +20,13 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     } else {
         &[(1, 65537, 257), (8, 8193, 1024), (128, 4097, 2048)]
     };
-    println!("m,k,n,budget,trial,mode,ns,h2d,d2h,peak,error");
+    if pressure {
+        println!(
+            "m,k,n,budget,sessions,worker,tid,trial,active,mode,ns,h2d,d2h,peak,pinned_before,pinned_after,error"
+        );
+    } else {
+        println!("m,k,n,budget,trial,mode,ns,h2d,d2h,peak,error");
+    }
     for &(m, k, n) in shapes {
         let types = [vec![k], vec![k, n]].map(|s| TensorDescriptor::new(DType::Float32, s));
         let g = graph.resolve(&types)?;
@@ -44,6 +51,28 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                     *value += x[i * k + p] as i32 * (((p + j) % 7) as i32 - 3);
                 }
             }
+        }
+        if pressure {
+            let model = auto.as_ref().expect("--pressure requires --auto=path");
+            let pair = std::env::args().any(|a| a == "--pair");
+            for mib in if large { [512, 1024] } else { [4, 16] } {
+                run_group(
+                    model,
+                    [m, k, n],
+                    mib << 20,
+                    if pair { 2 } else { 1 },
+                    if large && pair && mib == 1024 {
+                        4
+                    } else if large || trace {
+                        2
+                    } else {
+                        7
+                    },
+                    [&x, &w],
+                    &expected,
+                );
+            }
+            continue;
         }
         let inputs = [&x, &w].map(|v| BufferView::from_slice(v));
         let inputs = std::array::from_fn::<_, 2, _>(|i| TensorBatch {
@@ -139,5 +168,141 @@ fn calibration(path: &str) -> tensor_engine_runtime::CostModel {
         }
     }
     model.k_panel_compute(rows[&("gemm", 1)], 1024u64.pow(3), rows[&("gemm", 1024)]);
+    if let Some(path) =
+        std::env::args().find_map(|a| a.strip_prefix("--allocation=").map(str::to_owned))
+    {
+        for line in std::fs::read_to_string(path).unwrap().lines().skip(1) {
+            let f: Vec<_> = line.split(',').collect();
+            assert_eq!(f[0], "allocation");
+            model.k_panel_allocation(f[1].parse().unwrap(), f[3].parse().unwrap());
+        }
+    }
+    if let Some(path) =
+        std::env::args().find_map(|a| a.strip_prefix("--contended=").map(str::to_owned))
+    {
+        let data = std::fs::read_to_string(path).unwrap();
+        let mut pair = BTreeMap::new();
+        for line in data.lines().skip(1) {
+            let f: Vec<_> = line.split(',').collect();
+            let bytes = f[1].parse::<usize>().unwrap();
+            let time = f[if f[0] == "pageable" { 2 } else { 4 }]
+                .parse::<u64>()
+                .unwrap();
+            let entry = pair.entry((f[0], bytes)).or_insert((0u64, 0));
+            entry.0 += time;
+            entry.1 += 1;
+        }
+        let avg = |key| {
+            let (sum, count) = pair[&key];
+            assert_eq!(count, 2);
+            sum / count
+        };
+        for &(kind, size) in pair.keys() {
+            match kind {
+                "pageable" => model.k_panel_upload_at(2, size, avg((kind, size))),
+                "stage" => model.k_panel_staging_at(
+                    2,
+                    size,
+                    avg((kind, size)),
+                    avg(("pinned", size)),
+                    avg(("joint", size)),
+                ),
+                _ => {}
+            }
+        }
+    }
     model
+}
+
+#[cfg(target_os = "linux")]
+fn run_group(
+    model: &std::sync::Arc<tensor_engine_runtime::CostModel>,
+    [m, k, n]: [usize; 3],
+    budget: usize,
+    sessions: usize,
+    trials: usize,
+    data: [&[f32]; 2],
+    expected: &[[i32; 7]],
+) {
+    use tensor_engine_core::{
+        BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    };
+    use tensor_engine_runtime::{Device, DeviceSession};
+    let barrier = std::sync::Barrier::new(sessions);
+    let worker_call = |worker: usize| {
+        let tid = std::fs::read_link("/proc/thread-self").unwrap();
+        let tid = tid.file_name().unwrap().to_str().unwrap();
+        let graph: tensor_engine_ir::Graph =
+            "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))"
+                .parse()
+                .unwrap();
+        let types = [vec![k], vec![k, n]].map(|s| TensorDescriptor::new(DType::Float32, s));
+        let g = graph.resolve(&types).unwrap();
+        let inputs = std::array::from_fn::<_, 2, _>(|i| TensorBatch {
+            descriptor: types[i].clone(),
+            rows: m,
+            is_constant: i == 1,
+            data: BufferView::from_slice(data[i]),
+        });
+        let mut result = vec![0f32; m * n];
+        let owner = (sessions > 1).then(|| {
+            cudarc::driver::CudaContext::new(0)
+                .unwrap()
+                .new_stream()
+                .unwrap()
+        });
+        let mut gpu = if let Some(s) = &owner {
+            // SAFETY: independent primary-context stream outlives this device.
+            unsafe { tensor_engine_cuda::Device::with_external_stream(0, s.cu_stream()) }.unwrap()
+        } else {
+            tensor_engine_cuda::Device::new().unwrap()
+        };
+        assert!(gpu.has_cublas());
+        let mut session = DeviceSession::new(&mut gpu);
+        session.set_k_tiling(true);
+        session.set_cost_model(Some(model.clone()));
+        let pinned = |s: &DeviceSession<'_, tensor_engine_cuda::Device>| {
+            s.device().k_pinned_capacity().iter().sum::<usize>()
+        };
+        for trial in 0..trials {
+            result.fill(f32::NAN);
+            let mut out = [TensorBatchOutput {
+                descriptor: g.output_descriptors()[0].clone(),
+                rows: m,
+                data: MutableBufferView::from_slice(&mut result),
+            }];
+            let before = pinned(&session);
+            barrier.wait();
+            let start = std::time::Instant::now();
+            session.execute(&g, &inputs, &[], &mut out, budget).unwrap();
+            let ns = start.elapsed().as_nanos();
+            let s = session.resources();
+            let after = pinned(&session);
+            barrier.wait();
+            assert_eq!(s.uploaded_bytes, 4 * (m + n) * k);
+            assert_eq!(s.downloaded_bytes, 4 * m * n);
+            assert!(s.peak_bytes <= budget);
+            for (i, &v) in result.iter().enumerate() {
+                assert_eq!(v, expected[i / n][i % n % 7] as f32);
+            }
+            println!(
+                "{m},{k},{n},{budget},{sessions},{worker},{tid},{trial},{},{},{ns},{},{},{},{before},{after},0",
+                s.k_sessions,
+                1 + s.k_pipelines,
+                s.uploaded_bytes,
+                s.downloaded_bytes,
+                s.peak_bytes
+            );
+        }
+    };
+    if sessions == 1 {
+        worker_call(0);
+    } else {
+        std::thread::scope(|scope| {
+            let call = &worker_call;
+            for worker in 0..sessions {
+                scope.spawn(move || call(worker));
+            }
+        });
+    }
 }

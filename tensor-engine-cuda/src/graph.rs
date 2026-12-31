@@ -611,6 +611,11 @@ impl tensor_engine_runtime::Device for Device {
         Ok(true)
     }
 
+    fn k_pinned_capacity(&self) -> [usize; 5] {
+        self.tile_pipeline
+            .as_ref()
+            .map_or([0; 5], |p| p.capacities())
+    }
     fn pipeline_contraction(
         &mut self,
         shape: [usize; 3],

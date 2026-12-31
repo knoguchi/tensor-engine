@@ -26,6 +26,8 @@ struct Resident<B> {
 pub struct DeviceResources {
     /// K-tiled products actually executed using double buffering.
     pub k_pipelines: usize,
+    /// Maximum active K products sharing this model at a scheduling decision.
+    pub k_sessions: usize,
     /// High water mark including retained inputs, outputs and operation workspace.
     pub peak_bytes: usize,
     /// Logical device-to-host bytes queued ahead of CPU readers.
