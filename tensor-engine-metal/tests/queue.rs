@@ -163,3 +163,57 @@ fn lookahead_respects_staging_limit_and_uses_new_inputs() {
         assert!(session.resources().peak_bytes <= budget);
     }
 }
+
+#[test]
+fn resident_chain_reports_bad_index_once_and_replays_with_fresh_inputs() {
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let mut pipeline = ResidentPipeline::new(Device::new().unwrap(), 4096, EvictionPolicy::Lru, 2);
+    let gather = "(graph (per_row x Float32) (per_row i UInt32) (output (gather x i 0)))";
+    let add = "(graph (per_row x Float32) (output (add x x)))";
+    for index in [42u32, 1, 0] {
+        let arg = |dtype, n, data| TensorBatch {
+            descriptor: TensorDescriptor::new(dtype, [n]),
+            data,
+            rows: 1,
+            is_constant: false,
+        };
+        let ids = [index];
+        let inputs = [
+            arg(DType::Float32, 2, BufferView::from_slice(&[2f32, 3.])),
+            arg(DType::UInt32, 1, BufferView::from_slice(&ids)),
+        ];
+        let mut x = pipeline
+            .submit(
+                1,
+                gather.parse().unwrap(),
+                &inputs,
+                &[None, None],
+                &[],
+                1,
+                4096,
+            )
+            .unwrap()
+            .buffers
+            .remove(0);
+        for _ in 0..12 {
+            let empty = arg(DType::Float32, 1, BufferView::from_bytes(&[]));
+            x = pipeline
+                .submit(2, add.parse().unwrap(), &[empty], &[Some(x)], &[], 1, 4096)
+                .unwrap()
+                .buffers
+                .remove(0);
+        }
+        let mut out = [0f32];
+        let read = pipeline.download_output(&x, &mut MutableBufferView::from_slice(&mut out));
+        if index == 42 {
+            assert_eq!(
+                read.unwrap_err().code(),
+                tensor_engine_core::ErrorCode::IndexOutOfRange
+            );
+        } else {
+            read.unwrap();
+            assert_eq!(out[0], (2. + index as f32) * 4096.);
+        }
+    }
+    assert_eq!(pipeline.plan_hits(), 37);
+}

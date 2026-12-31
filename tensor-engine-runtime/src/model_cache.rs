@@ -70,6 +70,11 @@ impl<B> ModelCache<B> {
         self.evictions
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.queue.clear();
+        self.bytes = 0;
+    }
+
     fn take(&mut self, id: u64) -> Option<Entry<B>> {
         let i = self.queue.iter().position(|entry| entry.id == id)?;
         let entry = self.queue.remove(i)?;

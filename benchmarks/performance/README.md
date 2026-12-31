@@ -148,6 +148,71 @@ for cpus in 8,10 16,17; do
 done
 ```
 
+## Resident graph chains on Metal
+
+The [runtime pipeline](../../tensor-engine-runtime/docs/memory-management.md#chaining-resident-graphs)
+lets a token's graphs share a queue and replay structural plans. This Mac
+M4 Pro experiment uses a local two-layer synthetic Qwen4 Wide checkpoint
+with 1,024 hidden units, eight experts and two active experts per layer.
+It fits in memory. The figures do not predict full-size model throughput.
+
+| Prompt | Metal path | Prefill tok/s | Decode tok/s | Prefill wait ms | Decode wait ms/token |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32 | TE saved | 148.9 | 128.2 | — | — |
+| 32 | TE before | 137.2 | 121.5 | 92.74 | 3.581 |
+| 32 | TE pipeline | 217.5 | 197.0 | 18.82 | 0.941 |
+| 32 | llama.cpp saved | 11,653 | 838.6 | — | — |
+| 128 | TE saved | 144.9 | 125.3 | — | — |
+| 128 | TE before | 139.0 | 120.3 | 377.44 | 3.512 |
+| 128 | TE pipeline | 215.7 | 182.6 | 106.92 | 0.660 |
+| 128 | llama.cpp saved | 33,127 | 844.6 | — | — |
+
+All [runs](resident-pipeline/wide.csv) agree on the prompt prediction and
+all 16 fixed-continuation predictions for each length. At 128 tokens the
+pipeline reused 15,088 of 15,960 plans across six runs. The two TE binaries
+uploaded the same 423,262,976 logical bytes and downloaded 408 bytes each.
+The combined changes improved throughput by 55.2% and 51.8% versus the
+fresh baseline. TE still processes prompts token by token. llama.cpp batches
+the prompt and remains 154 times faster on prefill and 4.6 times on decode.
+
+Speed uses median durations from runs 2–6. Wait uses separate traces from
+runs 2–4, summing host time inside Metal command buffer completion calls
+for each phase before taking the median. One queue drain can check several
+command buffers. The saved 5df4a24 sweeps have no wait intervals. Blank
+values mean unmeasured. The fresh baseline uses f76079d with the same
+wait instrumentation as the pipeline.
+
+### Reproducing the Wide comparison
+
+The Qwen4 client was local work outside develop. The checkpoint and the
+client are prerequisites. The SHA-256 of test.safetensors was
+`9e8b1c2e385989f245d2112fbdd09c8660554ebeb80cfc1dcb25ae60d5b9b77f`.
+Use a scratch copy of that client with the runtime in #204. Both variants
+use the same timed regions, release build, 512 MiB budget and input IDs.
+The [timing patch](resident-pipeline/timing.patch) marks phase boundaries
+after timing each result. The [client patch](resident-pipeline/qwen4.patch)
+changes submission and finalization only. It retains the existing graph
+builder, operations, weights and cache keys.
+
+```sh
+bench=$PWD/benchmarks/performance/resident-pipeline
+out=$(mktemp -d)
+git apply "$bench/timing.patch"
+cargo build --release --locked -p tensor-engine-llm --features qwen4 --example qwen4
+cp target/release/examples/qwen4 "$out/before"
+git apply "$bench/qwen4.patch"
+cargo build --release --locked -p tensor-engine-llm --features qwen4 --example qwen4
+cp target/release/examples/qwen4 "$out/after"
+(cd "$out" && sh "$bench/run.sh" "$WIDE_MODEL")
+python3 "$bench/collect.py" "$out" "$SAVED_SWEEP" > "$out/wide.csv"
+```
+
+Set WIDE_MODEL to the absolute checkpoint directory and SAVED_SWEEP
+to the original metal-5df4a24.csv. The [runner](resident-pipeline/run.sh)
+enables TE_METAL_TIMELINE only for wait measurements. The
+[collector](resident-pipeline/collect.py) checks predictions and preserves
+cold runs. Graph and plan counts are process totals repeated for each row.
+
 ## Grouped Q8 products
 
 [PR #58 samples](history/grouped-pr58/grouped.csv) on black compare two CUDA paths

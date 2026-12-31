@@ -6,6 +6,10 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel, strided::Call};
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn supports_resident_queue(&self) -> bool {
+        true
+    }
+
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         if super::double::scalar(op).is_some()
             || super::double::select(op).is_some()

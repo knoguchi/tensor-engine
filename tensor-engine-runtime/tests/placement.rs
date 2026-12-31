@@ -63,6 +63,9 @@ impl Mock {
 }
 
 impl Device for Mock {
+    fn supports_resident_queue(&self) -> bool {
+        true
+    }
     type Buffer = Allocation;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
@@ -3949,4 +3952,81 @@ fn storage_panels() {
     };
     storage::check(&mut d);
     assert_eq!(d.live.get(), 0);
+}
+
+#[test]
+fn resident_plans_recheck_shape_topology_and_capacity() {
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let mut p = ResidentPipeline::new(Mock::default(), 128, EvictionPolicy::Lru, 1);
+    let add = "(graph (per_row x Float32) (output (add x x)))";
+    let triple = "(graph (per_row x Float32) (output (add (add x x) x)))";
+    for (id, graph, width, hits, factor) in [
+        (1, add, 1, 0, 2.),
+        (1, add, 1, 1, 2.),
+        (1, add, 2, 1, 2.),
+        (1, triple, 2, 1, 3.),
+        (2, add, 2, 1, 2.),
+        (1, triple, 2, 1, 3.),
+        (1, triple, 2, 2, 3.),
+    ] {
+        let values = vec![id as f32; width];
+        let result = p
+            .submit(
+                id,
+                graph.parse().unwrap(),
+                &[batch(&values, 1, false)],
+                &[None],
+                &[],
+                1,
+                128,
+            )
+            .unwrap();
+        assert_eq!(result.buffers[0].values, vec![factor * id as f32; width]);
+        assert_eq!(p.plan_hits(), hits);
+    }
+    p.finish().unwrap();
+    p.set_budget(1);
+    assert!(
+        p.submit(
+            1,
+            triple.parse().unwrap(),
+            &[batch(&[1., 2.], 1, false)],
+            &[None],
+            &[],
+            1,
+            128
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn resident_finish_discards_weights_across_slots_on_deferred_failure() {
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let device = Mock {
+        fail: Some("finish"),
+        ..Mock::default()
+    };
+    let live = device.live.clone();
+    let mut p = ResidentPipeline::new(device, 128, EvictionPolicy::Lru, 2);
+    for id in [1, 2] {
+        let mut g = GraphBuilder::new();
+        let x = input(&mut g, Cardinality::PerRow);
+        let w = input(&mut g, Cardinality::Shared);
+        let sum = g.binary(Add, x, w).unwrap();
+        p.submit(
+            id,
+            g.finish([sum]).unwrap(),
+            &[batch(&[1.], 1, false), batch(&[2.], 1, true)],
+            &[None, None],
+            &[None, Some([1; 16])],
+            1,
+            32,
+        )
+        .unwrap();
+    }
+    assert_eq!(p.cached_bytes(), 8);
+    assert_eq!(p.finish().unwrap_err().message(), "finish");
+    assert_eq!(live.get(), 0);
+    p.finish().unwrap();
 }
