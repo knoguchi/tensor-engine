@@ -18,7 +18,7 @@ saturates. Keep the physical CUDA peer experiment on hold.
 | S | [Implemented in #170](../benchmarks/performance/README.md#integer-products-across-k-panels) | Split same-type integer matrix products along K | Compare all eight types against full products, including cancellation beyond 128 bits, final saturation and operands larger than VRAM |
 | S | [Implemented in #171](../benchmarks/performance/README.md#graph-tiles-on-arbitrary-axes) | Plan graph tiles on arbitrary axes | Propagate ranges through transposes, broadcasts, branches and reductions. Check outputs, traffic and both memory budgets |
 | S | [Implemented in #172](../benchmarks/performance/README.md#shared-weights-from-storage) | Stream shared weights larger than host RAM from storage | Read only requested panels, bound staging space, and check cancellation and retry against a reproducible source |
-| A | Open | Include resident keyed weights in joint placement and fusion | Compare cold, warm and evicted states against exhaustive planning on small graphs |
+| A | [Implemented in #173](../benchmarks/performance/README.md#resident-weights-in-joint-search) | Include resident keyed weights in joint placement and fusion | Compare cold, warm and evicted states against exhaustive planning on small graphs |
 | A | Open | Consume ALP and T64 blocks directly in operators | Compare against explicit decoding for correctness, temporary bytes and time on partial blocks |
 | A | Open | Close CPU, CUDA and Metal operator coverage gaps | Test the type and operator matrix with placement assertions and publish any required fallbacks |
 
@@ -228,7 +228,7 @@ uses the CPU for `Float64` operations.
    [Comparison with #111](../benchmarks/performance/README.md#comparison-with-111)
    covers the original placement suite and later fork/join graphs.
    Track one-row CPU overhead at matched weight offsets. Joint placement now prices
-   spills and reloads across region boundaries for prepared host calls.
+   resident shared inputs, spills and reloads across region boundaries for prepared host calls.
 2. **CPU and GPU cooperation.** The opt-in [branch scheduler](../tensor-engine-runtime/docs/memory-management.md#independent-branches)
    submits ready device work before independent CPU work and delays
    CPU reads of device results. Under pressure it compares live buffers,

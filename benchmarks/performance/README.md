@@ -6551,3 +6551,74 @@ for pair in "1025 32" "4097 128" "131072 128"; do
     "$bin" stream "$@" weight.bin
 done
 ```
+
+## Resident weights in joint search
+
+#173 reuses the [#165 compute and transfer prices](history/joint/prices.csv)
+on black (RTX 4070 Ti SUPER). The test covers fork, join and multiple
+exports, 8, 64 and 512 rows, and 64 × 64, 128 × 512 and 512 × 128
+matrices. The two budgets are enough for one projection
+(`4 × (rows × K + K × N + N + rows × N)` bytes) and 128 MiB.
+The bounded search proved and matched the exhaustive minimum for all
+162 combinations of graph, shape, budget and initial cache state.
+Resident weights changed CPU/GPU or fusion counts in 13 of 54 cases,
+including 12 changes in fusion count. The maximum absolute error against
+CPU across both experiments was 7.46e-9 or less.
+
+### Controlled initial state
+
+The baseline uses #165's saved per-region fusion flags with keyed
+execution. Both policies start empty, with the same resident set, or
+after eviction. To start resident, prime shared slots in input order
+while they fit, skipping any that exceed remaining space. A one-byte
+budget on an intervening call forces a full cache drop for the evicted
+state. Priming and eviction are outside the timer. For each case, discard
+one warm-up and take nine samples, alternating order. Planning and host
+execution are timed separately. The oracle runs once per state.
+
+Arrows show region decisions → keyed joint search. Times and logical
+GPU peaks are medians of 54 per-case medians. Traffic sums one median
+H2D and D2H count per case. Changes are medians of paired percentages.
+The last column includes preparing a fresh plan on each call.
+
+| State | Plan µs | Execute µs | Traffic MiB | GPU peak KiB | Execution change | With planning |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold | 2.18 → 30.76 | 116.10 → 108.85 | 49.38 → 37.99 | 416.75 → 272.25 | −19.14% | −6.90% |
+| Resident | 2.08 → 33.76 | 85.67 → 80.05 | 36.99 → 29.88 | 418 → 418 | −12.77% | +18.55% |
+| Evicted | 1.97 → 32.84 | 116.83 → 108.22 | 49.38 → 37.99 | 416.75 → 272.25 | −17.72% | −2.65% |
+
+The largest execution regression was +61.32% for the resident 64-row
+128 × 512 fork at 128 MiB. Both paths uploaded 32 KiB and downloaded
+256 KiB. The joint optimum used five CPU operations, two GPU operations
+and no fusion. It reduced peak storage from 922,112 to 692,736 bytes.
+The additive estimate was 75.38 µs. Agreement with exhaustive search
+only validates the minimum of that estimate. The older unkeyed joint
+planner is also recorded for cold starts (paired change −0.46%).
+
+### Reusing a prepared plan
+
+Start empty and let each policy populate its own cache for 12 calls.
+Compare calls 4–12, including any automatic replanning inside execution.
+The unkeyed joint planner cannot retain weights. It ran in 107.54 µs
+versus 84.14 µs for keyed search, with a paired median change of −1.27%
+and 40 wins in 54 cases. Aggregate transfers fell from 37.99 to
+29.52 MiB. Both median GPU peaks were 272.25 KiB. In the 26 cases with
+nonzero median matched bytes, the paired median change was −15.73%.
+Against region decisions the paired median was −14.33% with 38 wins.
+These are blocked runs with a different cache history from the controlled
+comparison.
+
+[Controlled observations](history/resident-joint/black.csv.gz) and
+[reuse observations](history/resident-joint/reuse.csv.gz) include
+directional bytes, matched bytes, evictions, reloads and logical device
+peaks. In the summary, each baseline row compares keyed execution with
+that baseline. Run from the repository root on a CUDA host.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example joint
+prices=benchmarks/performance/history/joint/prices.csv
+out=benchmarks/performance/history/resident-joint
+target/release/examples/joint --resident="$prices" | gzip -c > "$out/black.csv.gz"
+target/release/examples/joint --resident="$prices" --reuse | gzip -c > "$out/reuse.csv.gz"
+python3 -B benchmarks/performance/resident_joint.py
+```

@@ -1,7 +1,7 @@
 //! Compare fusion layouts using a device cut as a lower bound. Replay
 //! placements against the same storage owners and victims as execution.
 use super::*;
-use crate::device::{operands_of, operation};
+use crate::device::{JointWeight, operands_of, operation};
 use tensor_engine_core::TensorError;
 
 /// Measurements for one resolved graph, backend and logical row count.
@@ -97,6 +97,7 @@ impl JointCosts {
         model: &CostModel,
         budget: usize,
         mode: JointSearch,
+        weights: &[JointWeight],
     ) -> Result<Option<Plan<'g>>, TensorError> {
         let graph = base.graph;
         let ir = graph.graph();
@@ -152,7 +153,21 @@ impl JointCosts {
                 continue;
             }
             stats.layouts += 1;
-            let state = Placement::<()>::new(ir, &plan, budget);
+            let mut state = Placement::<()>::new(ir, &plan, budget);
+            for (&id, &status) in ir.inputs().iter().zip(weights) {
+                if status == JointWeight::Resident {
+                    state.insert_kept(id, ());
+                }
+            }
+            // A newly uploaded keyed weight can outlive its final reader
+            // and compete with later results, just like an initial hit.
+            let retained = |id| match ir.node(id) {
+                Node::Input { index } => matches!(
+                    weights.get(*index),
+                    Some(JointWeight::Resident | JointWeight::Missing)
+                ),
+                _ => false,
+            };
             let n = plan.storage.len();
             let mut readers = vec![Vec::new(); n];
             let mut cut = Cut::new(3 * n + 2);
@@ -208,7 +223,7 @@ impl JointCosts {
             let mut winner = None;
             let mut score = |choices: &[bool]| {
                 stats.simulations += 1;
-                let ns = model.estimate(ir, &plan, &state, &steps, choices, &|_| false)?;
+                let ns = model.estimate(ir, &plan, &state, &steps, choices, &retained)?;
                 if ns < best_ns {
                     best_ns = ns;
                     winner = Some(choices.to_vec());

@@ -685,7 +685,33 @@ stay fixed. If preparation returns `None`, use ordinary execution.
 Missing operation prices, incompatible kernel names and missing required
 copy prices can cause this fallback. Branch overlap, input prefetch,
 tiling, selected or implicitly converted products and shared model pools
-are outside this path. Use ordinary execution for persistent weight keys.
+are outside this path.
+
+For shared weights use
+`session.prepare_joint_keyed(graph, inputs, keys, rows, budget, &costs, mode)`.
+Pass the keys to `execute` on the returned plan. A key promises immutable
+contents. Change it whenever the data changes. A hit requires the same
+input slot, key and descriptor. Per-row inputs and missing keys are
+transient. An over-budget cache is treated as empty, matching the session
+reset on the next call. Preparation leaves the cache untouched.
+
+The cut omits the initial upload for hits. Replay charges their device
+memory immediately and retains keyed weights past their last read until
+pressure evicts them. A clean copy can be dropped without a download.
+If another reader needs it on the GPU, the estimate includes a fresh
+upload. The objective covers this call only. It does not pay to prefetch
+weights for speculative future calls.
+
+When reusing a prepared plan, execution checks the current status of each
+slot. A transition between transient, missing and resident triggers a
+new search before computation. This includes key changes that turn hits
+into misses. Replacing one missing key with another has no effect on
+prices. Supply upload prices even for resident weights to cover future
+evictions. If a refreshed search lacks required prices, execution returns
+`InputMismatch`. Use ordinary execution as the fallback. Read
+`joint_stats()` after execution for the latest decisions and
+`resources().matched_weight_bytes` for the initial hits.
+See [measurements with and without plan reuse](../../benchmarks/performance/README.md#resident-weights-in-joint-search).
 
 For each subset of priced replacements, the storage plan removes absorbed
 operations and recalculates last readers. A minimum cut charges each

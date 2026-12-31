@@ -390,6 +390,12 @@ struct Weight<B> {
     buffer: Arc<B>,
 }
 
+impl<B> Weight<B> {
+    fn matches(&self, key: &[u8; 16], descriptor: &TensorDescriptor) -> bool {
+        self.key == *key && self.descriptor == *descriptor
+    }
+}
+
 /// Values of a call that do not leave the device.
 struct Resident<'a, B> {
     inputs: &'a [Option<Arc<B>>],
@@ -407,11 +413,27 @@ pub struct FusionCandidate {
     pub default_fused: bool,
 }
 
+// Only the cost-relevant state matters. Two different absent keys
+// for one slot incur identical transfer costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JointWeight {
+    Transient,
+    Missing,
+    Resident,
+}
+
+struct KeyedSearch<'s> {
+    costs: &'s crate::JointCosts,
+    mode: crate::JointSearch,
+    weights: Vec<JointWeight>,
+}
+
 /// A priced host-output plan for a fixed batch. The exclusive session
 /// borrow keeps the selected backend programs, budget and policy stable.
 /// Input buffers and weight keys are supplied afresh on every execution.
 pub struct PreparedRegions<'s, 'g, 'd, D: Device> {
     session: &'s mut DeviceSession<'d, D>,
+    keyed: Option<KeyedSearch<'s>>,
     plan: Plan<'g>,
     rows: usize,
     budget: usize,
@@ -435,7 +457,10 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
         cache_keys: &[Option<[u8; 16]>],
         outputs: &mut [TensorBatchOutput<'_>],
     ) -> Result<(), TensorError> {
-        if self.plan.joint.is_some() && cache_keys.iter().any(Option::is_some) {
+        if self.keyed.is_none()
+            && self.plan.joint.is_some()
+            && cache_keys.iter().any(Option::is_some)
+        {
             return Err(TensorError::new(
                 ErrorCode::InputMismatch,
                 "joint plans require unkeyed inputs",
@@ -456,6 +481,28 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
                     ErrorCode::InputMismatch,
                     "input cardinality changed after preparation",
                 ));
+            }
+            if let Some(search) = &mut self.keyed {
+                let weights = s.joint_weights(graph, inputs, cache_keys, self.budget);
+                if weights != search.weights {
+                    self.plan = s
+                        .joint_plan(
+                            graph,
+                            inputs,
+                            self.rows,
+                            self.budget,
+                            search.costs,
+                            search.mode,
+                            &weights,
+                        )?
+                        .ok_or_else(|| {
+                            TensorError::new(
+                                ErrorCode::InputMismatch,
+                                "missing joint costs after weight residency changed",
+                            )
+                        })?;
+                    search.weights = weights;
+                }
             }
             s.run_plan(
                 &self.plan,
@@ -745,8 +792,99 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         costs: &crate::JointCosts,
         mode: crate::JointSearch,
     ) -> Result<Option<PreparedRegions<'s, 'g, 'd, D>>, TensorError> {
-        check_inputs::<()>(graph, inputs, &[], rows)?;
         let budget = budget.min(self.budget_limit);
+        let Some(plan) = self.joint_plan(graph, inputs, rows, budget, costs, mode, &[])? else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedRegions {
+            session: self,
+            keyed: None,
+            plan,
+            rows,
+            budget,
+        }))
+    }
+
+    /// Price shared immutable weights using the same slot, key and descriptor
+    /// contract as [Self::execute]. On reuse the prepared plan refreshes when
+    /// a slot changes between transient, absent and resident.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_joint_keyed<'s, 'g>(
+        &'s mut self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        keys: &[Option<[u8; 16]>],
+        rows: usize,
+        budget: usize,
+        costs: &'s crate::JointCosts,
+        mode: crate::JointSearch,
+    ) -> Result<Option<PreparedRegions<'s, 'g, 'd, D>>, TensorError> {
+        let budget = budget.min(self.budget_limit);
+        let weights = self.joint_weights(graph, inputs, keys, budget);
+        let Some(plan) = self.joint_plan(graph, inputs, rows, budget, costs, mode, &weights)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedRegions {
+            session: self,
+            keyed: Some(KeyedSearch {
+                costs,
+                mode,
+                weights,
+            }),
+            plan,
+            rows,
+            budget,
+        }))
+    }
+
+    fn joint_weights(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        keys: &[Option<[u8; 16]>],
+        budget: usize,
+    ) -> Vec<JointWeight> {
+        let ir = graph.graph();
+        ir.inputs()
+            .iter()
+            .zip(inputs)
+            .enumerate()
+            .map(|(index, (&id, x))| {
+                let Some(Some(key)) = keys.get(index) else {
+                    return JointWeight::Transient;
+                };
+                if !ir.is_required(id) || ir.cardinality(id) != Cardinality::Shared {
+                    return JointWeight::Transient;
+                }
+                // begin_host drops the entire cache on a budget reduction.
+                if self.cache.bytes <= budget
+                    && self
+                        .cache
+                        .weights
+                        .get(&index)
+                        .is_some_and(|old| old.matches(key, &x.descriptor))
+                {
+                    JointWeight::Resident
+                } else {
+                    JointWeight::Missing
+                }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn joint_plan<'g>(
+        &self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+        costs: &crate::JointCosts,
+        mode: crate::JointSearch,
+        weights: &[JointWeight],
+    ) -> Result<Option<Plan<'g>>, TensorError> {
+        check_inputs::<()>(graph, inputs, &[], rows)?;
         let (Some(model), Some(fusion)) = (&self.costs, &self.fusion) else {
             return Ok(None);
         };
@@ -764,16 +902,16 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             return Ok(None);
         }
         let base = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
-        let Some(plan) = costs.search(base, inputs, self.device, &**fusion, model, budget, mode)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(PreparedRegions {
-            session: self,
-            plan,
-            rows,
+        costs.search(
+            base,
+            inputs,
+            self.device,
+            &**fusion,
+            model,
             budget,
-        }))
+            mode,
+            weights,
+        )
     }
 
     /// Resolve calibrated region choices and liveness once. None means
@@ -796,6 +934,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let plan = self.build_plan(graph, inputs, rows, budget, false, Some(regions), None)?;
         Ok(Some(PreparedRegions {
             session: self,
+            keyed: None,
             plan,
             rows,
             budget,
@@ -1146,8 +1285,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         for (id, index, key) in weights() {
             if ir.is_required(id)
                 && let Some(old) = self.cache.weights.remove(&index)
-                && old.key == key
-                && old.descriptor == inputs[index].descriptor
+                && old.matches(&key, &inputs[index].descriptor)
             {
                 if let Some(shift) = age {
                     recent.insert(index, old.recent.checked_shl(shift).unwrap_or(0));

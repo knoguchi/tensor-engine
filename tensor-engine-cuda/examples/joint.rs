@@ -1,4 +1,8 @@
-//! Paired comparison of prepared regions and joint placement on unkeyed calls.
+//! Compare prepared regions and joint placement. Pass --resident=prices.csv
+//! to reuse saved prices for keyed weight experiments.
+#[cfg(target_os = "linux")]
+#[path = "joint/resident.rs"]
+mod resident;
 #[cfg(not(target_os = "linux"))]
 fn main() {}
 #[cfg(target_os = "linux")]
@@ -17,10 +21,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         v[v.len() / 2]
     }
     let mut gpu = Cuda::new()?;
-    eprintln!("graph,rows,k,n,budget,kind,index,ns");
-    println!(
-        "graph,rows,k,n,budget,mode,plan_ns,execute_ns,upload,download,evictions,peak,cpu,gpu,fused,estimated_ns,simulations,complete,max_abs"
-    );
+    let prices = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--resident=").map(std::fs::read_to_string))
+        .transpose()?;
+    if prices.is_some() {
+        println!("{}", resident::HEADER);
+    } else {
+        eprintln!("graph,rows,k,n,budget,kind,index,ns");
+        println!(
+            "graph,rows,k,n,budget,mode,plan_ns,execute_ns,upload,download,evictions,peak,cpu,gpu,fused,estimated_ns,simulations,complete,max_abs"
+        );
+    }
     for (kind, body) in [
         ("fork", "a b"),
         ("join", "(add (softmax a) (softmax b))"),
@@ -73,6 +84,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .collect::<Vec<_>>()
                 }
                 execute(&g, &inputs, &mut outputs(&g, rows, &mut reference))?;
+                if let Some(prices) = &prices {
+                    let mut s = DeviceSession::new(&mut gpu);
+                    s.set_fusion(Expressions::new(&cones));
+                    resident::run(prices, kind, [rows, k, n], &mut s, &g, &inputs, &reference)?;
+                    continue;
+                }
                 let mut result = reference.clone();
                 let mut out = outputs(&g, rows, &mut result);
                 let large = 128 << 20;
