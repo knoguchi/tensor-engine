@@ -120,3 +120,70 @@ python3 "$tools/analyze.py" target/profile/traces > target/profile/summary.csv
 
 Replay the saved profiles without a GPU or model with
 `python3 benchmarks/granite/metal-profile/analyze.py benchmarks/granite/metal-profile/m4-pro`.
+
+## Grouped Q8_0 expert products
+
+The [Metal implementation](../../../tensor-engine-llm/kernels/granite.metal)
+now groups the selected routes once per layer whenever the batch has more
+than one input row. A GPU histogram and prefix sums give each expert a
+contiguous list of route indices. Gate, up and down reuse that list.
+Four SIMD groups accumulate a 32 × 32 output tile in Float32. For every
+32 values along K they share 8 KiB of threadgroup storage for activations
+and decoded Q8_0 weights. The final scatter reuses the activation panel and
+restores the original top-k slot order. Single-row decode keeps the previous
+dot-product kernel.
+
+### Comparison with the saved controls
+
+All pairs below show [#189](../metal-189.csv) followed by the
+[grouped run](grouped-times.csv) on M4 Pro. Times exclude model setup.
+Each first trial uses a fresh process and the same 16 fixed decode inputs.
+All 102 predictions matched #189. Input and output byte counts were unchanged.
+
+| Prompt | Prefill tok/s | Speedup | Decode tok/s | Peak process MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 361.67 → 463.13 | 1.28× | 77.36 → 78.32 | 1452.70 → 1452.78 |
+| 128 | 587.81 → 1542.56 | 2.62× | 67.88 → 69.59 | 1470.80 → 1470.77 |
+| 512 | 478.44 → 1886.41 | 3.94× | 51.32 → 45.55 | 1542.86 → 1542.91 |
+| 1024 | 333.96 → 1230.21 | 3.68× | 36.35 → 38.76 | 1653.70 → 1639.03 |
+| 2048 | 455.04 → 1142.22 | 2.51× | 28.29 → 28.35 | 1846.13 → 1831.05 |
+| 4096 | 399.62 → 842.92 | 2.11× | 17.92 → 17.62 | 2249.33 → 2219.22 |
+
+The first 512-token decode was 11.26% slower. Four additional grouped
+trials gave 56.89, 56.70, 54.46 and 51.78 tok/s. The five-run median was
+54.46 tok/s. The single saved control cannot establish a steady-state
+decode improvement or regression. The measured macOS process footprint
+varied across runs. The additional persistent Metal buffers cost 147,952
+bytes at 4,096 tokens, including the route permutation and tile descriptors.
+
+### Expert GPU time
+
+The [original profile](summary.csv) was published as GitHub PR #191.
+The [new profile](grouped.csv) uses the same overlap accounting. Times
+are milliseconds per prompt across all 24 layers. New totals include the
+cost of grouping. The baseline column in both CSVs refers to the ordinary
+#189 call times.
+
+| Prompt | Original products | Build tiles | New gate + up | New down | New total | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 47.41 | 0.12 | 15.97 | 7.31 | 23.40 | 2.03× |
+| 128 | 174.32 | 0.16 | 18.25 | 9.23 | 27.64 | 6.31× |
+| 512 | 600.57 | 0.54 | 46.51 | 23.29 | 70.34 | 8.54× |
+| 1024 | 1687.15 | 0.75 | 81.94 | 40.75 | 123.44 | 13.67× |
+| 2048 | 3487.88 | 2.04 | 252.01 | 126.66 | 380.71 | 9.16× |
+| 4096 | 7213.53 | 4.37 | 576.39 | 290.83 | 871.59 | 8.28× |
+
+At 4,096 tokens attention now accounts for 2,454 ms and dense projections
+for 1,424 ms of the 4,891 ms sampled GPU time. Expert products plus grouping
+account for 17.8%, down from 64.4%. The new trace contains 388 prefill
+passes and 364 per single-token decode. Each prefill layer adds one pass.
+
+To reproduce from a clean checkout, use the build and packed export above.
+Record to a new directory. The TE-only mode reuses the saved llama.cpp results.
+
+```sh
+tools=benchmarks/granite/metal-profile
+python3 "$tools/grouped_run.py" target/profile/model target/timings > timings.csv
+python3 "$tools/record.py" target/profile "$MODEL" target/profile/grouped --te-only
+python3 "$tools/analyze.py" target/profile/grouped --te-only > grouped.csv
+```

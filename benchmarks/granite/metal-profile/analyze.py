@@ -60,21 +60,23 @@ def step(rows):
             del active[key]
         prev = tick
     gpu = result.total()
-    if not 0 < gpu <= wall or result.keys() - set(GROUPS):
+    if not 0 < gpu <= wall or result.keys() - set(GROUPS) - {'expert_tiles'}:
         raise ValueError((gpu, wall, result))
     result.update(wall=wall, gpu=gpu, outside=wall-gpu, passes=len(events)//2)
     return result
 
 
-def analyze(folder):
+def analyze(folder, te_only=False):
     writer = csv.writer(sys.stdout, lineterminator='\n')
     keys = ('wall','gpu','outside','passes',*GROUPS)
+    if te_only:
+        keys += ('expert_tiles',)
     writer.writerow(['mode','prompt','phase','baseline',*keys])
     with (HERE.parent/'metal-189.csv').open() as f:
         controls = list(csv.DictReader(f))
     for row in controls:
         mode, n = row['backend'], int(row['prompt'])
-        if mode == 'cpu':
+        if mode == 'cpu' or (te_only and mode != 'metal'):
             continue
         steps = defaultdict(list)
         with gzip.open(folder/f'{mode}-{n}.csv.gz', 'rt') as f:
@@ -89,4 +91,4 @@ def analyze(folder):
 
 
 if __name__ == '__main__':
-    analyze(Path(sys.argv[1]))
+    analyze(Path(sys.argv[1]), te_only="--te-only" in sys.argv)

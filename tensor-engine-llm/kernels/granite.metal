@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Each dispatch uses 32 threads per group. Metadata starts with triples
+// Scalar kernels use 32 threads per group. Metadata starts with triples
 // (token, absolute position, page table offset), then last rows and tables.
 #define PARAM constant uint *p [[buffer(8)]]
 #define SIMD uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
@@ -118,4 +118,84 @@ kernel void greedy(device const float *scores, device uint *out, PARAM, SIMD) {
     float peak=simd_max(best);
     uint winner=simd_min(best==peak ? id : UINT_MAX);
     if(lane==0) out[g]=winner;
+}
+
+// A route is the flattened (token, top-k slot) index. Build the permutation
+// and the nonempty tiles once per layer for all three expert projections.
+// Only the first SIMD group computes the two exclusive prefix sums.
+kernel void expert_tiles(device const uint *ids, device uint *order, device uint4 *tiles,
+                         PARAM, uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint counts[32];
+    if (tid < 32) atomic_store_explicit(&counts[tid], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=tid; i<p[0]; i+=128)
+        atomic_fetch_add_explicit(&counts[ids[i]], 1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        uint rows=atomic_load_explicit(&counts[tid], memory_order_relaxed);
+        uint first=simd_prefix_exclusive_sum(rows);
+        uint blocks=(rows+31)/32;
+        uint start=simd_prefix_exclusive_sum(blocks);
+        uint total=simd_sum(blocks);
+        for (uint j=0; j<blocks; ++j)
+            tiles[start+j]=uint4(tid,first+j*32,min(32u,rows-j*32),total);
+        atomic_store_explicit(&counts[tid], first, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=tid; i<p[0]; i+=128) {
+        uint slot=atomic_fetch_add_explicit(&counts[ids[i]], 1, memory_order_relaxed);
+        order[slot]=i;
+    }
+}
+
+// Four SIMD groups each accumulate a 16x16 quadrant. One K panel spans
+// exactly one Q8_0 block per output column. Share the decoded panel and
+// activations across quadrants, retaining Float32 inputs and accumulators.
+kernel void expert_mm(device const float *x, device const char *w, device float *y,
+                      device const uint *order, device const uint4 *tiles, PARAM,
+                      uint g [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint k=p[0], n=p[1], tile=g/(n/32), col=g%(n/32)*32;
+    if (tile>=tiles[0].w) return;
+    uint4 desc=tiles[tile];
+    threadgroup float left[32*32], right[32*32];
+    uint row=tid/4, j=tid%4*8;
+    uint route=row<desc.z ? order[desc.y+row] : 0;
+    uint src=(p[3]==1 ? route/p[4] : route)*k;
+    uint base=(desc.x*n+col+row)*k;
+    uint r=sg/2*16, c=sg%2*16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint a=0;a<2;++a)
+        for (uint b=0;b<2;++b) acc[a][b]=simdgroup_float8x8(0.0f);
+    for (uint panel=0;panel<k;panel+=32) {
+        float scale=scale_at(w,p[2],base+panel);
+        for (uint t=j;t<j+8;t+=4) {
+            float4 values=*reinterpret_cast<device const float4 *>(x+src+panel+t);
+            char4 codes=*reinterpret_cast<device const char4 *>(w+base+panel+t);
+            *reinterpret_cast<threadgroup float4 *>(left+row*32+t)=values;
+            *reinterpret_cast<threadgroup float4 *>(right+row*32+t)=float4(codes)*scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t=0;t<32;t+=8) {
+            simdgroup_float8x8 a[2], b[2];
+            for (uint i=0;i<2;++i) {
+                simdgroup_load(a[i],left+(r+8*i)*32+t,32);
+                simdgroup_load(b[i],right+(c+8*i)*32+t,32,ulong2(0),true);
+            }
+            for (uint i=0;i<2;++i)
+                for (uint l=0;l<2;++l)
+                    simdgroup_multiply_accumulate(acc[i][l],a[i],b[l],acc[i][l]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Reuse the input panel to scatter rows back into the original route order.
+    for (uint a=0;a<2;++a)
+        for (uint b=0;b<2;++b)
+            simdgroup_store(acc[a][b],left+(r+8*a)*32+c+8*b,32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row<desc.z)
+        for (uint t=j;t<j+8;t+=4)
+            *reinterpret_cast<device float4 *>(y+route*n+col+t)=
+                *reinterpret_cast<threadgroup float4 *>(left+row*32+t);
 }
