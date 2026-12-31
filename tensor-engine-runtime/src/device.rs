@@ -69,7 +69,7 @@ pub trait Device {
         false
     }
 
-    /// Multiply packed [rows,K] and [K,N] integer panels. Initialize the
+    /// Multiply packed `[rows,K]` and `[K,N]` integer panels. Initialize the
     /// accumulator on the first call, then add without narrowing. Return
     /// three native u64 words per output, least significant word first.
     fn integer_panel(
