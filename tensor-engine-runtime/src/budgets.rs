@@ -1,7 +1,8 @@
 //! Atomic admission across a caller-defined set of physical devices.
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 use tensor_engine_core::{ErrorCode, TensorError};
 
@@ -16,7 +17,20 @@ pub struct DeviceUsage {
 /// Clones share limits. Use the same handle for all cooperating sessions.
 /// IDs must be stable and unique in this pool, e.g. CUDA device ordinals.
 #[derive(Clone, Debug)]
-pub struct DeviceBudgets(Arc<Mutex<BTreeMap<usize, DeviceUsage>>>);
+pub struct DeviceBudgets(Arc<Accounts>);
+
+#[derive(Debug)]
+struct Accounts {
+    devices: Mutex<BTreeMap<usize, Account>>,
+    wake: Condvar,
+}
+
+#[derive(Default, Debug)]
+struct Account {
+    usage: DeviceUsage,
+    next: u64,
+    serving: u64,
+}
 
 /// Exclusive ownership of a set of byte reservations. Store this after the
 /// resources it covers so their destructors run before capacity is returned.
@@ -44,8 +58,11 @@ impl DeviceBudgets {
             if devices
                 .insert(
                     id,
-                    DeviceUsage {
-                        limit,
+                    Account {
+                        usage: DeviceUsage {
+                            limit,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 )
@@ -54,30 +71,81 @@ impl DeviceBudgets {
                 return Err(invalid());
             }
         }
-        Ok(Self(Arc::new(Mutex::new(devices))))
+        Ok(Self(Arc::new(Accounts {
+            devices: Mutex::new(devices),
+            wake: Condvar::new(),
+        })))
     }
 
     pub fn usage(&self, id: usize) -> Result<DeviceUsage, TensorError> {
-        self.0.lock().unwrap().get(&id).copied().ok_or_else(invalid)
+        self.0
+            .devices
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|a| a.usage)
+            .ok_or_else(invalid)
+    }
+
+    // Wait only for a single device. Atomic group reservations remain
+    // nonblocking and never jump ahead of a queued session.
+    pub(crate) fn reserve_fifo(
+        &self,
+        id: usize,
+        bytes: usize,
+    ) -> Result<(DeviceLease, Duration), TensorError> {
+        let mut devices = self.0.devices.lock().unwrap();
+        let account = devices.get_mut(&id).ok_or_else(invalid)?;
+        if bytes > account.usage.limit {
+            return Err(exhausted());
+        }
+        let ticket = account.next;
+        account.next = account.next.wrapping_add(1);
+        let mut start = None;
+        loop {
+            let a = devices.get_mut(&id).unwrap();
+            if ticket == a.serving && bytes <= a.usage.limit - a.usage.reserved {
+                a.usage.reserved += bytes;
+                a.usage.peak = a.usage.peak.max(a.usage.reserved);
+                a.serving = a.serving.wrapping_add(1);
+                self.0.wake.notify_all();
+                break;
+            }
+            start.get_or_insert_with(Instant::now);
+            devices = self.0.wake.wait(devices).unwrap();
+        }
+        Ok((
+            DeviceLease {
+                pool: self.clone(),
+                charges: BTreeMap::from([(id, bytes)]),
+            },
+            start.map_or(Duration::ZERO, |t| t.elapsed()),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn issued(&self, id: usize) -> u64 {
+        self.0.devices.lock().unwrap()[&id].next
     }
 
     /// Reserve (device ID, bytes) pairs together. Ranks on one device
-    /// compete for the same limit. Rejection leaves even peaks unchanged.
+    /// compete for the same limit. Positive requests fail while an earlier
+    /// session is waiting on any requested device. Rejection leaves peaks unchanged.
     pub fn reserve(&self, requests: &[(usize, usize)]) -> Result<DeviceLease, TensorError> {
         let mut charges = BTreeMap::new();
         for &(id, bytes) in requests {
             let total = charges.entry(id).or_insert(0usize);
             *total = total.checked_add(bytes).ok_or_else(exhausted)?;
         }
-        let mut devices = self.0.lock().unwrap();
+        let mut devices = self.0.devices.lock().unwrap();
         for (id, &bytes) in &charges {
             let d = devices.get(id).ok_or_else(invalid)?;
-            if bytes > d.limit - d.reserved {
+            if bytes > 0 && (d.next != d.serving || bytes > d.usage.limit - d.usage.reserved) {
                 return Err(exhausted());
             }
         }
         for (id, &bytes) in &charges {
-            let d = devices.get_mut(id).unwrap();
+            let d = &mut devices.get_mut(id).unwrap().usage;
             d.reserved += bytes;
             d.peak = d.peak.max(d.reserved);
         }
@@ -96,10 +164,11 @@ impl DeviceLease {
 
 impl Drop for DeviceLease {
     fn drop(&mut self) {
-        let mut devices = self.pool.0.lock().unwrap();
+        let mut devices = self.pool.0.devices.lock().unwrap();
         for (id, &bytes) in &self.charges {
-            devices.get_mut(id).unwrap().reserved -= bytes;
+            devices.get_mut(id).unwrap().usage.reserved -= bytes;
         }
+        self.pool.0.wake.notify_all();
     }
 }
 

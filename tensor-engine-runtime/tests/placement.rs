@@ -2190,6 +2190,7 @@ fn matmul_worker_reuses_only_identical_keyed_weights() {
     let mut session = DeviceSession::new(&mut mock);
     session.set_matmul_tiling(true);
     session.set_cost_model(Some(std::sync::Arc::new(costs)));
+    let pool = tensor_engine_runtime::SharedDeviceBudget::new(budget);
     for (i, (id, value)) in [
         (Some(1), 1.),
         (Some(1), 1.),
@@ -2215,14 +2216,16 @@ fn matmul_worker_reuses_only_identical_keyed_weights() {
             data: MutableBufferView::from_slice(&mut result),
         }];
         session
-            .execute(
+            .execute_shared(
                 &resolved,
                 &args,
                 &[None, id.map(|b| [b; 16])],
                 &mut out,
                 budget,
+                &pool,
             )
             .unwrap();
+        assert_eq!(pool.usage(), (0, budget));
         assert!(result.iter().all(|&v| v == value * (k * (i + 1)) as f32));
         let stats = session.worker_stats();
         assert_eq!((stats.starts, stats.calls), (1, i + 1));
@@ -2313,6 +2316,47 @@ fn matmul_setup_costs_follow_session_and_weight_identity() {
             .unwrap();
         assert_eq!(session.profile()[0].shared_cpu_rows, expected);
         assert!(result.iter().all(|&v| v == 16.));
+    }
+}
+
+#[test]
+fn shared_execution_returns_weights_and_budget_even_on_failure() {
+    let mut g = GraphBuilder::new();
+    let w = input(&mut g, Cardinality::Shared);
+    let twice = g.binary(Add, w, w).unwrap();
+    let graph = g.finish([twice]).unwrap();
+    let arg = batch(&[2.], 1, true);
+    let resolved = graph
+        .resolve(std::slice::from_ref(&arg.descriptor))
+        .unwrap();
+    let pool = tensor_engine_runtime::SharedDeviceBudget::new(16);
+    let mut gpu = Mock::default();
+    for fail in [true, false] {
+        gpu.fail = fail.then_some("finish");
+        let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+        let mut out = [0f32];
+        let mut outputs = [TensorBatchOutput {
+            descriptor: arg.descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut out),
+        }];
+        let result = session.execute_shared(
+            &resolved,
+            std::slice::from_ref(&arg),
+            &[Some([1; 16])],
+            &mut outputs,
+            16,
+            &pool,
+        );
+        if fail {
+            assert_eq!(result.unwrap_err().message(), "finish");
+        } else {
+            assert_eq!(result.unwrap().bytes, 16);
+            assert_eq!(out, [4.]);
+        }
+        assert_eq!(pool.usage(), (0, 16));
+        assert_eq!(session.cached_bytes(), 0);
+        assert_eq!(session.device().live.get(), 0);
     }
 }
 

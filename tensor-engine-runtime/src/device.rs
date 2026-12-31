@@ -1,4 +1,5 @@
 //! Synchronous execution with a single optional device and CPU fallback.
+mod admission;
 pub(crate) mod inputs;
 mod shared;
 mod stream;
@@ -6,6 +7,7 @@ use super::{
     FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
     placement::Placement,
 };
+pub use admission::{Admission, SharedDeviceBudget};
 pub use shared::SharedModelCache;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

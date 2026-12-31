@@ -5070,6 +5070,81 @@ separate from the `evaluation` timings and extracted CUDA intervals.
 To repeat the complete experiment on a CUDA host from the repository
 root run `bash benchmarks/performance/run_mixed.sh "$(mktemp -d)"`.
 
+## Shared device budgets
+
+These measurements cover the original #136 experiment based on #133.
+The integrated version shares accounting with `DeviceBudgets`. The
+historical timings do not measure the revised implementation.
+
+On black, reuse the [mixed-shape pairs](#mixed-shape-contention),
+calibration and independent-session results from #133. Keep each
+session's request fixed. Full reserves from the sum of all requests.
+Limited sets capacity to half that sum or the largest single request,
+whichever is greater. With two clients this serializes execution.
+A smaller active set can change CPU placement and transfer volume.
+
+Across 24 cases, median throughput changes by −0.18% with full capacity
+and −13.48% under pressure. The limited pool costs most with two clients.
+For eight clients in pair 1 Low, peak reservations fall from 32 to 16 MiB.
+A's p95 rises from 13.93 to 27.13 ms compared with independent sessions,
+while B's falls from 45.11 to 37.77 ms. A FIFO queue bounds memory but
+does not guarantee similar slowdowns. Historical comparisons include
+run-to-run variation.
+
+Triples give independent / full / limited. The last two columns give
+full / limited only. Peak reservations include warmup and bound aggregate
+logical usage. Call peak is the maximum logical device footprint of one
+timed call. Neither measures process VRAM. The archive for independent
+sessions lacks aggregate peak measurements.
+
+Use four processes per mode, full then limited each round. Report median
+aggregate calls/s, pooled nearest-rank p95 including queue time, mean
+upload plus download per call and separate five-call Nsight Systems
+kernel coverage (Active). Each session checks its last output against
+CPU. The second table takes medians of per-case changes versus #133.
+
+Replay with `python3 -B benchmarks/performance/shared_budget.py` using
+`history/shared-budget`. Repeat on CUDA with
+`bash benchmarks/performance/run_shared_budget.sh "$(mktemp -d)"`.
+
+| Clients | Pair | Room | Calls/s | A p95 ms | B p95 ms | DMA MiB | Call peak MiB | Active % | Reserved peak MiB | Wait p95 ms |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 | Low | 252.12 / 257.22 / 199.49 | 4.57 / 4.42 / 10.29 | 10.01 / 9.65 / 10.30 | 34.97 / 34.75 / 38.70 | 4.00 / 4.00 / 4.00 | 20.49 / 19.20 / 17.22 | 8.00 / 4.00 | 0.00 / 7.63 |
+| 2 | 1 | High | 557.22 / 561.31 / 469.40 | 3.51 / 3.55 / 4.37 | 4.89 / 4.46 / 4.35 | 23.00 / 23.00 / 23.00 | 20.00 / 20.00 / 20.00 | 12.71 / 11.79 / 10.27 | 31.00 / 20.00 | 0.00 / 3.11 |
+| 2 | 2 | Low | 820.76 / 804.20 / 512.02 | 3.32 / 2.47 / 5.10 | 2.58 / 2.67 / 5.24 | 15.87 / 15.87 / 15.87 | 3.80 / 3.80 / 3.80 | 34.08 / 28.15 / 19.30 | 6.00 / 4.00 | 0.00 / 2.84 |
+| 2 | 2 | High | 1180.03 / 1163.67 / 965.73 | 2.17 / 2.25 / 2.51 | 2.62 / 2.00 / 2.52 | 11.00 / 11.00 / 11.00 | 11.00 / 11.00 / 11.00 | 9.75 / 10.29 / 7.26 | 17.00 / 11.00 | 0.00 / 1.32 |
+| 2 | 3 | Low | 269.68 / 270.18 / 221.21 | 2.57 / 3.69 / 9.26 | 8.39 / 8.53 / 10.01 | 34.17 / 34.17 / 34.17 | 4.00 / 4.00 / 4.00 | 32.77 / 28.79 / 27.39 | 6.00 / 4.00 | 0.00 / 7.56 |
+| 2 | 3 | High | 623.62 / 622.15 / 535.38 | 2.22 / 2.45 / 3.91 | 3.71 / 3.72 / 3.87 | 20.00 / 20.00 / 20.00 | 20.00 / 20.00 / 20.00 | 12.84 / 12.80 / 10.20 | 26.00 / 20.00 | 0.00 / 3.03 |
+| 2 | 4 | Low | 393.81 / 391.71 / 291.70 | 2.93 / 5.44 / 10.86 | 7.72 / 7.62 / 10.74 | 25.77 / 25.77 / 25.77 | 3.80 / 3.80 / 3.80 | 30.40 / 31.38 / 24.35 | 6.00 / 4.00 | 0.00 / 4.34 |
+| 2 | 4 | High | 762.11 / 757.01 / 605.78 | 2.87 / 2.89 / 4.64 | 3.08 / 3.16 / 4.65 | 17.00 / 17.00 / 17.00 | 12.00 / 12.00 / 12.00 | 12.01 / 9.37 / 9.59 | 23.00 / 12.00 | 0.00 / 3.28 |
+| 4 | 1 | Low | 323.70 / 333.89 / 271.22 | 7.96 / 7.64 / 16.03 | 18.07 / 17.88 / 19.51 | 35.08 / 34.91 / 36.20 | 4.00 / 4.00 / 4.00 | 39.12 / 36.72 / 32.17 | 16.00 / 8.00 | 0.00 / 11.05 |
+| 4 | 1 | High | 579.80 / 581.96 / 509.56 | 8.65 / 7.86 / 7.40 | 9.13 / 9.26 / 9.87 | 23.00 / 23.00 / 23.00 | 20.00 / 20.00 / 20.00 | 14.45 / 12.55 / 11.62 | 62.00 / 31.00 | 0.00 / 5.08 |
+| 4 | 2 | Low | 881.89 / 869.25 / 681.13 | 5.42 / 5.62 / 5.70 | 6.96 / 6.34 / 7.48 | 13.91 / 14.09 / 15.87 | 3.80 / 3.80 / 3.80 | 35.39 / 33.53 / 30.87 | 12.00 / 6.00 | 0.00 / 3.27 |
+| 4 | 2 | High | 1065.65 / 1068.96 / 1097.61 | 5.26 / 5.13 / 5.36 | 5.30 / 5.75 / 4.28 | 11.00 / 11.00 / 11.00 | 11.00 / 11.00 / 11.00 | 9.77 / 8.69 / 8.49 | 34.00 / 17.00 | 0.00 / 2.74 |
+| 4 | 3 | Low | 341.34 / 344.85 / 248.87 | 5.55 / 5.34 / 10.27 | 18.27 / 17.55 / 17.72 | 34.73 / 34.79 / 34.17 | 4.00 / 4.00 / 4.00 | 40.56 / 40.18 / 30.44 | 12.00 / 6.00 | 0.00 / 8.68 |
+| 4 | 3 | High | 676.13 / 682.53 / 589.53 | 7.42 / 5.85 / 6.26 | 7.52 / 8.07 / 7.91 | 20.00 / 20.00 / 20.00 | 20.00 / 20.00 / 20.00 | 14.16 / 14.14 / 12.23 | 52.00 / 26.00 | 0.00 / 4.03 |
+| 4 | 4 | Low | 499.18 / 498.60 / 394.20 | 7.40 / 5.53 / 10.73 | 12.54 / 12.01 / 13.45 | 22.09 / 22.03 / 25.77 | 3.99 / 3.99 / 3.80 | 46.13 / 45.50 / 34.71 | 12.00 / 6.00 | 0.00 / 7.55 |
+| 4 | 4 | High | 770.16 / 760.27 / 703.78 | 6.29 / 6.95 / 6.76 | 6.85 / 6.53 / 6.65 | 17.00 / 17.00 / 17.00 | 12.00 / 12.00 / 12.00 | 11.04 / 12.07 / 10.51 | 46.00 / 23.00 | 0.00 / 3.78 |
+| 8 | 1 | Low | 329.86 / 333.19 / 308.39 | 13.93 / 13.44 / 27.13 | 45.11 / 44.20 / 37.77 | 31.93 / 31.49 / 31.75 | 4.00 / 4.00 / 4.00 | 42.83 / 41.71 / 39.90 | 32.00 / 16.00 | 0.00 / 18.03 |
+| 8 | 1 | High | 560.44 / 544.87 / 536.81 | 17.91 / 19.19 / 16.54 | 19.15 / 19.72 / 18.22 | 23.00 / 23.00 / 23.00 | 20.00 / 20.00 / 20.00 | 12.80 / 12.71 / 11.70 | 124.00 / 62.00 | 0.00 / 9.83 |
+| 8 | 2 | Low | 898.13 / 880.10 / 797.74 | 11.83 / 11.42 / 11.82 | 11.54 / 11.49 / 12.32 | 12.14 / 12.11 / 14.48 | 3.99 / 3.99 / 4.00 | 37.16 / 30.39 / 29.25 | 24.00 / 12.00 | 0.00 / 6.58 |
+| 8 | 2 | High | 1045.32 / 1039.02 / 1008.73 | 11.07 / 10.99 / 10.09 | 11.45 / 10.08 / 9.93 | 11.00 / 11.00 / 11.00 | 11.00 / 11.00 / 11.00 | 11.45 / 10.71 / 8.00 | 68.00 / 34.00 | 0.00 / 5.91 |
+| 8 | 3 | Low | 354.69 / 354.40 / 341.24 | 12.28 / 11.85 / 23.29 | 33.67 / 33.96 / 32.05 | 30.90 / 30.76 / 34.69 | 4.00 / 4.00 / 4.00 | 43.21 / 39.17 / 40.03 | 24.00 / 12.00 | 0.00 / 16.90 |
+| 8 | 3 | High | 645.73 / 630.59 / 650.15 | 16.41 / 15.57 / 15.12 | 16.15 / 17.14 / 17.26 | 20.00 / 20.00 / 20.00 | 20.00 / 20.00 / 20.00 | 11.99 / 12.07 / 12.39 | 104.00 / 52.00 | 0.00 / 8.76 |
+| 8 | 4 | Low | 522.31 / 529.39 / 480.17 | 11.75 / 12.04 / 19.02 | 31.12 / 26.86 / 22.35 | 21.92 / 21.84 / 22.94 | 3.99 / 3.99 / 4.00 | 44.79 / 45.17 / 40.98 | 24.00 / 12.00 | 0.00 / 11.96 |
+| 8 | 4 | High | 707.89 / 675.34 / 700.26 | 14.68 / 14.78 / 13.30 | 15.57 / 16.46 / 14.07 | 17.00 / 17.00 / 17.00 | 12.00 / 12.00 / 12.00 | 11.50 / 9.82 / 9.27 | 92.00 / 46.00 | 0.00 / 8.26 |
+
+| Pool | Clients | Calls/s Δ | A p95 Δ | B p95 Δ | DMA Δ | Call peak Δ | Active Δ (pp) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | 2 | -0.38% | +2.36% | -0.42% | +0.00% | +0.00% | -1.11 |
+| Full | 4 | +0.34% | -3.93% | -2.49% | +0.00% | +0.00% | -0.85 |
+| Full | 8 | -1.30% | -2.07% | +0.23% | -0.11% | +0.00% | -0.92 |
+| Full | All | -0.18% | -1.56% | -0.73% | +0.00% | +0.00% | -1.00 |
+| Limited | 2 | -19.34% | +68.92% | +11.78% | +0.00% | +0.00% | -2.95 |
+| Limited | 4 | -14.51% | +6.41% | +6.18% | +0.00% | +0.00% | -3.68 |
+| Limited | 8 | -4.00% | -3.86% | -7.26% | +0.00% | +0.00% | -3.05 |
+| Limited | All | -13.48% | +34.71% | +3.54% | +0.00% | +0.00% | -3.05 |
+
 ## Branch prefetch
 
 A GPU add feeds both a CPU matrix product and a chain of GPU matrix
