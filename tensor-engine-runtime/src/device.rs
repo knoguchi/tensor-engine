@@ -417,6 +417,7 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
                 None,
                 self.rows,
                 self.budget,
+                None,
             )
         })
     }
@@ -447,6 +448,7 @@ pub struct DeviceSession<'d, D: Device> {
     resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
     branch_overlap: bool,
+    tile_overlap: bool,
     prefetch_limit: usize,
     matmul_tiling: bool,
     k_tiling: bool,
@@ -476,6 +478,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             resources: Default::default(),
             host_inputs: Default::default(),
             branch_overlap: false,
+            tile_overlap: false,
             prefetch_limit: 0,
             matmul_tiling: false,
             k_tiling: false,
@@ -524,6 +527,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// Profiling and resident calls always retain graph order.
     pub fn set_branch_overlap(&mut self, enabled: bool) {
         self.branch_overlap = enabled;
+    }
+
+    /// With branch overlap enabled, let a scoped CPU worker consume the
+    /// terminal host region of a row tile while the next tile runs on the
+    /// device. Other graphs retain ordinary streaming. Off by default.
+    pub fn set_tile_overlap(&mut self, enabled: bool) {
+        self.tile_overlap = enabled;
     }
 
     /// Enable early device-to-host transfers for CPU edges during branch
@@ -910,7 +920,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             choice,
         )?;
         self.choice = choice;
-        self.run_plan(&plan, inputs, cache_keys, outputs, resident, rows, budget)
+        self.run_plan(
+            &plan, inputs, cache_keys, outputs, resident, rows, budget, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -967,6 +979,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         resident: Option<Resident<'_, D::Buffer>>,
         rows: usize,
         budget: usize,
+        mut transfer: Option<&mut stream::Handoff<'_>>,
     ) -> Result<(), TensorError> {
         let graph = plan.graph;
         let ir = graph.graph();
@@ -977,6 +990,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let mut host = State::new(graph, inputs, &[], None, None, rows);
         host.is_on_device = on_device.iter().map(Option::is_some).collect();
         let mut pool = Pool::default();
+        if let Some(tile) = &mut transfer {
+            for result in tile.results.drain(..).flatten() {
+                pool.put(result);
+            }
+        }
         let mut placement = Placement::new(ir, plan, budget);
         placement.query = self.query.clone();
         let weight_key = |id: ValueId| {
@@ -1065,6 +1083,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 plan,
                 |v| weight_key(v).is_some(),
                 &mut prefetch,
+                transfer.as_ref().map_or(&[], |t| t.consumer),
                 |id, node, reads| {
                     if host_step(id, reads) {
                         return Ok(None);
@@ -1145,7 +1164,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             });
             let mut on_device = victims.is_some();
             let mut shared_cpu_rows = 0;
-            if let Some((victims, workspace)) = victims {
+            if let Some(tile) = transfer.as_ref().filter(|t| t.consumer[id.index()]) {
+                // The CPU reader moves to the next stage. Its backing
+                // allocation can leave the device after the last GPU read,
+                // but the host copy must survive until the worker reads it.
+                for &owner in &reads {
+                    if !tile.consumer[owner.index()] {
+                        downloaded += host.ensure(owner, plan, &mut pool, device, &placement)?;
+                    }
+                }
+                on_device = false;
+            } else if let Some((victims, workspace)) = victims {
                 for owner in victims {
                     let spill = host.ensure(owner, plan, &mut pool, device, &placement)?;
                     downloaded += spill;
@@ -1339,7 +1368,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     host.compute_host(id, plan, &mut pool, outputs)?;
                 }
             }
-            if let Some(query) = &self.query {
+            if let Some(query) = &self.query
+                && !transfer.as_ref().is_some_and(|t| t.consumer[id.index()])
+            {
                 query.submitted();
             }
             placement.stats.uploaded_bytes += uploaded;
@@ -1353,7 +1384,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         continue;
                     }
                     placement.remove(owner);
-                    host.release(owner, &mut pool);
+                    if !transfer.as_ref().is_some_and(|t| t.boundary[owner.index()]) {
+                        host.release(owner, &mut pool);
+                    }
                 }
             }
             if let (Some(start), Some(profile)) = (start, &mut self.profile) {
@@ -1433,6 +1466,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     },
                 );
             }
+        }
+        if let Some(tile) = transfer.take() {
+            tile.results = host.results;
         }
         self.resources = placement.stats;
         Ok(())

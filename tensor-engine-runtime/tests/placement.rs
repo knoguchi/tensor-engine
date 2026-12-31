@@ -2898,3 +2898,165 @@ fn double_panels_preserve_low_bits_and_respect_the_minimum_budget() {
         }
     }
 }
+
+#[test]
+fn overlapping_row_tiles_spill_once_for_multiple_cpu_readers() {
+    let graph: Graph = "(graph (per_row x Float32) (per_row z Float32)
+    (let* ((a (add x x)) (b (add a a)) (c (add b b)) (d (add a z)))
+    (output (add c z) (add d z) (add a z))))"
+        .parse()
+        .unwrap();
+    let rows = 19;
+    let x = (1..=rows).map(|i| i as f32).collect::<Vec<_>>();
+    let z = vec![3.; rows];
+    let inputs = [batch(&x, rows, false), batch(&z, rows, false)];
+    let g = graph
+        .resolve(&inputs.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    for budget in [32, 48, 256] {
+        let mut gpu = Mock::default();
+        let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+        session.set_branch_overlap(true);
+        session.set_tile_overlap(true);
+        session.set_host_inputs([1]);
+        let mut values = [vec![0f32; rows], vec![0f32; rows], vec![0f32; rows]];
+        let mut outputs = values
+            .iter_mut()
+            .map(|v| TensorBatchOutput {
+                descriptor: inputs[0].descriptor.clone(),
+                rows,
+                data: MutableBufferView::from_slice(v),
+            })
+            .collect::<Vec<_>>();
+        let s = session
+            .execute_streaming(&g, &inputs, &[], &mut outputs, budget)
+            .unwrap();
+        for (i, &v) in x.iter().enumerate() {
+            assert_eq!(values[0][i], 8. * v + 3.);
+            assert_eq!(values[1][i], 2. * v + 6.);
+            assert_eq!(values[2][i], 2. * v + 3.);
+        }
+        assert_eq!(s.uploaded_bytes, 4 * rows);
+        assert_eq!(s.downloaded_bytes, 8 * rows);
+        drop(session);
+        assert_eq!(s.peak_bytes, gpu.peak);
+        assert!(s.peak_bytes <= budget);
+        assert_eq!(gpu.live.get(), 0);
+        if budget == 256 {
+            assert_eq!(s.consumer_tiles, 0);
+        } else {
+            assert_eq!(s.consumer_tiles, s.tiles);
+            assert_eq!(s.tile_rows, budget / 8);
+            let spilled = rows / s.tile_rows + usize::from(3 * (rows % s.tile_rows) * 4 > budget);
+            assert_eq!(s.evictions, spilled);
+            assert_eq!(s.spill_bytes, rows.min(spilled * s.tile_rows) * 4);
+        }
+    }
+}
+
+#[test]
+fn tile_handoff_drains_after_either_stage_fails() {
+    let graph: Graph = "(graph (per_row x Float32) (per_row i UInt32)
+        (output (gather (add x x) i 0)))"
+        .parse()
+        .unwrap();
+    let rows = 17;
+    let x = vec![1f32; rows];
+    let mut indices = vec![0u32; rows];
+    indices[5] = 3;
+    let inputs = [
+        batch(&x, rows, false),
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::UInt32, [1]),
+            data: BufferView::from_slice(&indices),
+            rows,
+            is_constant: false,
+        },
+    ];
+    let g = graph
+        .resolve(&inputs.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    for fail in [None, Some("download"), Some("finish")] {
+        let mut gpu = Mock {
+            fail,
+            ..Default::default()
+        };
+        let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+        session.set_branch_overlap(true);
+        session.set_tile_overlap(true);
+        let mut values = vec![0f32; rows];
+        let error = session
+            .execute_streaming(
+                &g,
+                &inputs,
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: g.output_descriptors()[0].clone(),
+                    rows,
+                    data: MutableBufferView::from_slice(&mut values),
+                }],
+                32,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            if fail.is_some() {
+                ErrorCode::Internal
+            } else {
+                ErrorCode::IndexOutOfRange
+            }
+        );
+        assert_eq!(session.resources(), Default::default());
+        assert_eq!(session.cached_bytes(), 0);
+        drop(session);
+        assert!(gpu.drains > 0);
+        assert_eq!(gpu.live.get(), 0);
+    }
+}
+
+#[test]
+fn consumer_only_tile_is_exported_before_a_reusable_weight() {
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (per_row z Float32)
+    (let* ((a (matmul x w)) (b (add a a)) (c (add b b)))
+    (output (add a z) (add c z))))"
+        .parse()
+        .unwrap();
+    let rows = 13;
+    let x = vec![2f32; rows];
+    let mut w = batch(&[3.], rows, true);
+    w.descriptor.shape = vec![1, 1];
+    let inputs = [batch(&x, rows, false), w, batch(&x, rows, false)];
+    let g = graph
+        .resolve(&inputs.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    let mut gpu = Mock {
+        matmul: true,
+        ..Default::default()
+    };
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_host_inputs([2]);
+    session.set_branch_overlap(true);
+    session.set_tile_overlap(true);
+    for expected_weight_bytes in [4, 0] {
+        let mut values = [vec![0f32; rows], vec![0f32; rows]];
+        let mut outputs = values
+            .iter_mut()
+            .map(|v| TensorBatchOutput {
+                descriptor: inputs[0].descriptor.clone(),
+                rows,
+                data: MutableBufferView::from_slice(v),
+            })
+            .collect::<Vec<_>>();
+        let s = session
+            .execute_streaming(&g, &inputs, &[None, Some([3; 16]), None], &mut outputs, 36)
+            .unwrap();
+        assert_eq!(s.consumer_tiles, 4);
+        assert_eq!(s.uploaded_bytes, rows * 4 + expected_weight_bytes);
+        assert_eq!(s.downloaded_bytes, rows * 8);
+        assert_eq!(s.evictions, 3);
+        assert_eq!(s.spill_bytes, 48);
+        assert_eq!(s.peak_bytes, 36);
+        assert_eq!(session.cached_bytes(), 4);
+        assert_eq!(values, [vec![8.; rows], vec![26.; rows]]);
+    }
+}

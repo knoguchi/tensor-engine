@@ -863,6 +863,40 @@ Resident calls and per-operation profiling keep graph order. The scheduler
 does not split an operation or predict concurrent elapsed time. Planning
 runs on each enabled call, so compare both modes on representative inputs.
 
+### Overlapping row tiles
+
+Enable both `set_branch_overlap(true)` and `set_tile_overlap(true)` on a
+session before `execute_streaming`. A device producer can then work on
+tile *i+1* while a scoped CPU worker consumes tile *i*. A synchronous
+handoff bounds the pipeline to one tile in each stage. Each stage owns
+its host buffers until it finishes. The worker writes disjoint output
+rows in order and returns storage for reuse. The device stays on the
+calling thread. On error the session drains both stages and clears the cache.
+
+For each tile shape, the planner traces storage owners backwards from
+device readers. CPU operators feeding a device call stay on the producer.
+The remaining terminal CPU operators run on the worker. Only the last
+device reader has to finish before an intermediate can move to host
+storage. Under pressure the scheduler first exports allocations whose
+remaining readers are all on the worker. This export counts as a spill
+and can replace a later download. Repeated reads reuse one host copy.
+
+The planner reserves keyed shared inputs and the working set of each
+producer operation, allowing other live tiles to spill. It checks the
+short final tile separately. This can admit wider tiles and raise peak
+device usage within the specified budget. Host buffers are separate.
+
+This path requires multiple independent row tiles, a crossing into a CPU
+region containing all outputs, and enough full tiles to reuse a handoff
+buffer after filling both stages. Smaller calls, inner-axis splits,
+profiling, calibrated placement, fusion and MatMul tiling keep ordinary
+streaming. Both switches default to off.
+
+`StreamStats` aggregates evictions, spills and reloads across all tiles.
+`consumer_tiles` counts handoffs. `concurrent_time` measures the intersection
+of each producer call with the previous CPU consumption interval, including
+copies and host overhead. See the [CUDA comparison](../../benchmarks/performance/README.md#overlapping-producer-and-consumer-tiles).
+
 ## Register fused device kernels
 
 `DeviceSession::set_fusion` accepts a graph-specific `Fusion` implementation.

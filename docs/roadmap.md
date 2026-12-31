@@ -26,8 +26,8 @@ storage plan as the source of truth for aliases, consumers and exports.
    streams dense Float32 shared weights larger than physical VRAM and
    accumulates partial products on CUDA. [Quantized panels](../benchmarks/performance/README.md#streaming-quantized-weights)
    preserve Q8_0 blocks and Int8 activation groups. Float64 panels use
-   double precision throughout the reduction. Next, expose tile
-   lifetimes to the branch scheduler for eviction and overlap.
+   double precision throughout the reduction. The [branch scheduler](../benchmarks/performance/README.md#overlapping-producer-and-consumer-tiles)
+   can export row tiles for CPU readers while retaining shared weights.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy
    engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
@@ -97,13 +97,13 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Nine remain open.
+deliverable and the evidence needed to close it. Eight remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
 | Oversized products | S | Plan panels by encoding and stream Q8_0 and Int8 shared matrices. Compare with CPU fallback above physical VRAM. | [Implemented and measured](../benchmarks/performance/README.md#streaming-quantized-weights) |
 | Oversized products | S | Stream Float64 panels with double accumulation. Check against CPU across memory budgets. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#streaming-a-shared-matrix-along-k) |
-| Transfers | S | Give the branch scheduler tile lifetimes. Test eviction during overlapping producer and consumer tiles. | Open |
+| Transfers | S | Give the branch scheduler tile lifetimes. Test eviction during overlapping producer and consumer tiles. | [Implemented and measured](../benchmarks/performance/README.md#overlapping-producer-and-consumer-tiles) |
 | Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | Open |
 | Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | Open |
 | Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | Open |
