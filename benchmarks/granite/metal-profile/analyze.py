@@ -12,7 +12,7 @@ GROUPS = ('gate_up', 'down', 'dense', 'attention', 'kv_copy', 'rope_store',
 
 def group(op, node):
     if op.islower():
-        return dict(attend='attention', rotate_store='rope_store', rms='norm',
+        return dict(merge_attention='attention', flash_prefill='attention', attend='attention', rotate_store='rope_store', rms='norm',
                     greedy='output', embed='other').get(node, node)
     if op == 'MUL_MAT_ID':
         return 'down' if node.startswith('ffn_moe_down') else 'gate_up'

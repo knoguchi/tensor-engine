@@ -1,5 +1,7 @@
 # Granite Metal operation profiles on M4 Pro
 
+See [paged Flash Attention](#paged-flash-attention-and-projection-reuse) for the latest timings and memory measurements.
+
 These profiles explain the [#189 comparison](../metal-189.md). In the
 4,096-token traces, **expert matrix products** account for 6.53 s of the
 9.90 s prefill gap against llama.cpp with Flash Attention (FA). For decode,
@@ -178,7 +180,7 @@ for 1,424 ms of the 4,891 ms sampled GPU time. Expert products plus grouping
 account for 17.8%, down from 64.4%. The new trace contains 388 prefill
 passes and 364 per single-token decode. Each prefill layer adds one pass.
 
-To reproduce from a clean checkout, use the build and packed export above.
+To reproduce #193, check out `08d7495` and use the build and packed export above.
 Record to a new directory. The TE-only mode reuses the saved llama.cpp results.
 
 ```sh
@@ -186,4 +188,125 @@ tools=benchmarks/granite/metal-profile
 python3 "$tools/grouped_run.py" target/profile/model target/timings > timings.csv
 python3 "$tools/record.py" target/profile "$MODEL" target/profile/grouped --te-only
 python3 "$tools/analyze.py" target/profile/grouped --te-only > grouped.csv
+```
+
+## Paged Flash Attention and projection reuse
+
+On the M4 Pro the new path beats both saved llama.cpp decode rates at
+five of six lengths. At 128 tokens llama.cpp with FA off remains faster.
+Prefill comes within 2% of the faster llama.cpp result at 1,024 tokens.
+At 4,096 tokens the back-to-back sweep still trails llama.cpp FA by 21.5%.
+
+For a single request, one SIMD group reads eight queries and advances by
+one 16-token KV page at a time. It updates the maximum, denominator and
+weighted values in Float32 without a global score matrix. A partial last
+page masks recycled values. Mixed requests keep independent scans. For
+one new token, up to 64 groups per head scan disjoint prefix ranges and
+merge at a common softmax maximum.
+
+The speed changes also include parallel router logits, 32 × 64 tiles for
+dense and routed projections, and an in-place SiLU and multiply in the up
+projection. This removes one full routed activation buffer during prefill.
+The shader unrolls the fixed-size fragment loops to avoid dynamic indexing.
+Only the KV page count varies inside the attention scan.
+
+### End-to-end results
+
+Prefill / decode in tokens per second. Each new cell uses the medians of
+[three fresh processes](flash-times.csv) per length, run in ascending order
+for three sweeps. [#193](grouped-times.csv) has one sample per length and
+five at 512, where we use the median. Both llama.cpp columns reuse the
+[single runs from #189](../metal-189.md). These are cold calls without
+warm-up. Short calls include first-use costs. The runs were recorded at
+different times and small differences may reflect system conditions.
+
+| Prompt | TE #193 | TE new | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 463.1 / 78.3 | 793.5 / 196.7 | 238.0 / 126.6 | 205.2 / 121.9 |
+| 128 | 1542.6 / 69.6 | 2260.2 / 198.0 | 2792.8 / 208.7 | 2407.6 / 176.6 |
+| 512 | 2030.6 / 54.5 | 4368.6 / 189.3 | 4909.0 / 109.1 | 5004.2 / 112.4 |
+| 1024 | 1230.2 / 38.8 | 4726.5 / 167.8 | 4813.0 / 146.5 | 4615.6 / 63.7 |
+| 2048 | 1142.2 / 28.3 | 3010.2 / 120.5 | 3089.6 / 83.2 | 4568.3 / 33.2 |
+| 4096 | 842.9 / 17.6 | 2569.0 / 113.9 | 2055.3 / 65.5 | 3274.0 / 26.3 |
+
+All three sweeps matched 102/102 CPU greedy predictions each, as did
+#193. The saved llama.cpp predictions match 98/102 with FA off and
+101/102 with FA on. Each prompt contributes one prediction plus 16
+teacher-forced steps. The Metal unit test separately checks every output
+element against a serial scan at absolute tolerance 0.0001, including
+reversed physical pages, non-aligned prefixes and uneven partitions.
+
+### Prompt plus 16 decode steps
+
+The following totals in milliseconds combine the two measured phases.
+Compute `1000 × (prompt / prefill_rate + 16 / decode_rate)` per trial,
+then take the median. Each llama.cpp column keeps one FA setting for the
+whole request. The new TE total is below both saved totals in five cases.
+The 128-token prompt is the exception.
+
+| Prompt | TE #193 | TE new | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 273 | 123 | 261 | 287 |
+| 128 | 313 | 139 | 123 | 144 |
+| 512 | 546 | 202 | 251 | 245 |
+| 1024 | 1245 | 312 | 322 | 473 |
+| 2048 | 2357 | 813 | 855 | 931 |
+| 4096 | 5768 | 1730 | 2237 | 1859 |
+
+### Memory
+
+Median peak process footprint / allocated Metal buffers in MiB.
+The process measurement can omit llama.cpp's 1,354.69 MiB file-backed
+weights. Compare the second numbers for buffer capacity.
+
+| Prompt | TE #193 | TE new | llama.cpp FA off | llama.cpp FA on |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 1453 / 1362 | 1460 / 1362 | 203 / 1385 | 189 / 1385 |
+| 128 | 1471 / 1380 | 1477 / 1378 | 191 / 1405 | 190 / 1405 |
+| 512 | 1543 / 1452 | 1543 / 1445 | 248 / 1534 | 242 / 1531 |
+| 1024 | 1639 / 1549 | 1631 / 1533 | 307 / 1692 | 296 / 1685 |
+| 2048 | 1831 / 1741 | 1808 / 1709 | 446 / 2013 | 414 / 1996 |
+| 4096 | 2219 / 2125 | 2160 / 2061 | 771 / 2999 | 671 / 2629 |
+
+### GPU timestamps
+
+Milliseconds across all layers at 4,096 tokens. Decode is per token.
+[New traces](flash.csv) and [#193](grouped.csv) use the same pass
+accounting as [the original traces](summary.csv). The baseline column
+in each CSV refers to #189. Profiled passes have instrumentation overhead.
+
+| Operation | TE #193 | TE new | llama.cpp FA off | llama.cpp FA on |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill attention | 2454.37 | 393.92 | 890.85 | 303.01 |
+| Prefill KV conversion | 0 | 0 | 0 | 31.29 |
+| Dense projections | 1424.33 | 207.86 | 159.00 | 147.41 |
+| Gate, up, GLU and down | 920.67 | 881.78 | 775.37 | 713.93 |
+| All prefill GPU passes | 4890.94 | 1568.91 | 1906.24 | 1266.96 |
+| Decode attention including merge | 43.65 | 2.47 | 7.29 | 1.35 |
+| Decode KV conversion | 0 | 0 | 0 | 28.64 |
+| Decode routing | 8.14 | 0.43 | 0.29 | 0.26 |
+| All decode GPU passes | 56.35 | 7.88 | 13.30 | 35.17 |
+
+Prefill attention became 6.23× faster at 4,096 tokens. At 32 tokens its
+cost increased from 0.46 to 0.53 ms. The largest remaining prefill gap
+against llama.cpp FA is in the expert projections and GLU, about 168 ms
+of the 302 ms GPU gap at 4,096. The TE tile builder adds 4.53 ms.
+
+### Sensitivity to run spacing
+
+A [separate check](flash-rested.csv) paused 15 seconds before each of
+three fresh processes per long prompt. Median prefill / decode reached
+3,268 / 108 at 2,048 and 2,693 / 116 at 4,096. The prefill gap to the
+saved FA-on run persisted. We did not measure GPU clocks or temperature.
+
+Use the packed model and instrumented build described above. Run timings
+from an uninstrumented checkout and use fresh output directories.
+
+```sh
+tools=benchmarks/granite/metal-profile
+python3 "$tools/grouped_run.py" target/profile/model target/sweep --trials 3 > flash-times.csv
+python3 "$tools/grouped_run.py" target/profile/model target/rest --trials 3 --rested-long > flash-rested.csv
+python3 "$tools/record.py" target/profile "$MODEL" target/profile/flash --te-only
+python3 "$tools/analyze.py" target/profile/flash --te-only > flash.csv
+python3 "$tools/test_analysis.py"
 ```

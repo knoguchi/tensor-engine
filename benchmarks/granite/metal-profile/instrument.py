@@ -57,10 +57,10 @@ edit(te, '''        let enc = cmd
             .computeCommandEncoder()
             .ok_or_else(|| Error::other("no compute encoder"))?;''', '''        unsafe { trace_begin() };''')
 edit(te, "            enc.setComputePipelineState", '''            let label = match name {
-                "product" | "expert_mm" if params[3] == 1 => "gate_up",
-                "product" | "expert_mm" if params[3] == 2 => "down",
+                "product" | "tiled_mm" if params[3] == 1 || params[3] == 3 => "gate_up",
+                "product" | "tiled_mm" if params[3] == 2 => "down",
                 "product" if params[1] == self.vocab => "output",
-                "product" => "dense",
+                "product" | "tiled_mm" => "dense",
                 _ => name,
             };
             let op = std::ffi::CString::new(name).unwrap();
