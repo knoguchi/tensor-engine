@@ -3,7 +3,7 @@
 The goal is one execution plan for a graph that spans the CPU and one or
 more GPUs, even when a single tensor exceeds a device budget. Today one
 session can move live values, schedule independent branches and optionally
-[tile a Float32 product with plain or quantized weights](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
+[tile Float32 and Float64 products](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](backends.md) lists supported operations and types.
 
 ## Implementation sequence
@@ -25,7 +25,8 @@ storage plan as the source of truth for aliases, consumers and exports.
    [K tiling](../benchmarks/performance/README.md#streaming-shared-weights-along-k)
    streams dense Float32 shared weights larger than physical VRAM and
    accumulates partial products on CUDA. [Quantized panels](../benchmarks/performance/README.md#streaming-quantized-weights)
-   preserve Q8_0 blocks and Int8 activation groups. Next, expose tile
+   preserve Q8_0 blocks and Int8 activation groups. Float64 panels use
+   double precision throughout the reduction. Next, expose tile
    lifetimes to the branch scheduler for eviction and overlap.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy
@@ -66,7 +67,7 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, thirteen are implemented and six have a prototype
+Of the 19 items in the review, fourteen are implemented and five have a prototype
 or partial coverage. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
@@ -82,7 +83,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Branch prefetch covers intermediate GPU-to-CPU edges. Plan uploads and eviction together |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
-| Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verified oversized intermediates and [shared Float32 weights](../benchmarks/performance/README.md#streaming-shared-weights-along-k). [Q8_0 and Int8](../benchmarks/performance/README.md#streaming-quantized-weights) also stream. Float64 remains |
+| Products exceeding GPU capacity | S | Implemented | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verified oversized intermediates and [shared Float32 weights](../benchmarks/performance/README.md#streaming-shared-weights-along-k). [Q8_0 and Int8](../benchmarks/performance/README.md#streaming-quantized-weights) also stream. Float64 uses double accumulation |
 | CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
@@ -96,12 +97,12 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Ten remain open.
+deliverable and the evidence needed to close it. Nine remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
 | Oversized products | S | Plan panels by encoding and stream Q8_0 and Int8 shared matrices. Compare with CPU fallback above physical VRAM. | [Implemented and measured](../benchmarks/performance/README.md#streaming-quantized-weights) |
-| Oversized products | S | Stream Float64 panels with double accumulation. Check against CPU across memory budgets. | Open |
+| Oversized products | S | Stream Float64 panels with double accumulation. Check against CPU across memory budgets. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#streaming-a-shared-matrix-along-k) |
 | Transfers | S | Give the branch scheduler tile lifetimes. Test eviction during overlapping producer and consumer tiles. | Open |
 | Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | Open |
 | Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | Open |

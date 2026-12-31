@@ -2782,3 +2782,119 @@ fn unsupported_encoded_panels_stay_on_host() {
         }
     }
 }
+
+/// An FP64 device without an accumulation primitive exercises host merging.
+#[test]
+fn double_panels_preserve_low_bits_and_respect_the_minimum_budget() {
+    struct Double;
+    impl Device for Double {
+        type Buffer = Vec<f64>;
+        fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+            (matches!(op.node, Node::MatMul { .. })
+                && op.output.plain() == Some(DType::Float64)
+                && op
+                    .operands
+                    .iter()
+                    .all(|v| v.descriptor.plain() == Some(DType::Float64)))
+            .then_some(0)
+        }
+        fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError> {
+            Ok(data.as_slice::<f64>()?.to_vec())
+        }
+        fn download(&mut self, buffer: &Self::Buffer, data: &mut [u8]) -> Result<(), TensorError> {
+            assert_eq!(buffer.len() * 8, data.len());
+            for (word, &v) in data.as_chunks_mut::<8>().0.iter_mut().zip(buffer) {
+                *word = v.to_ne_bytes();
+            }
+            Ok(())
+        }
+        fn compute(
+            &mut self,
+            op: &DeviceOp<'_>,
+            inputs: &[&Self::Buffer],
+        ) -> Result<Self::Buffer, TensorError> {
+            let k = op.operands[0].descriptor.shape[0];
+            let n = op.output.shape[0];
+            let mut y = vec![0.; op.rows * n];
+            for (x, row) in inputs[0].chunks_exact(k).zip(y.chunks_exact_mut(n)) {
+                for (&v, w) in x.iter().zip(inputs[1].chunks_exact(n)) {
+                    for (dst, &weight) in row.iter_mut().zip(w) {
+                        *dst += v * weight;
+                    }
+                }
+            }
+            Ok(y)
+        }
+    }
+    let graph: Graph = "(graph (per_row x Float64) (shared w Float64) (output (matmul x w)))"
+        .parse()
+        .unwrap();
+    let (rows, k, n) = (3, 13, 7);
+    let low = 2f64.powi(-40);
+    let x: Vec<_> = (0..rows * k).map(|i| (i % 5) as f64 + low).collect();
+    let w: Vec<_> = (0..k * n).map(|i| (i % 11) as f64 - 5.).collect();
+    let args = [
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float64, [k]),
+            rows,
+            is_constant: false,
+            data: BufferView::from_slice(&x),
+        },
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float64, [k, n]),
+            rows,
+            is_constant: true,
+            data: BufferView::from_slice(&w),
+        },
+    ];
+    let g = graph
+        .resolve(&args.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    let expected: Vec<_> = (0..rows * n)
+        .map(|i| {
+            (0..k)
+                .map(|p| x[i / n * k + p] * w[p * n + i % n])
+                .sum::<f64>()
+        })
+        .collect();
+    assert!(expected.iter().any(|&v| v != f64::from(v as f32)));
+    for (split_k, budget) in [
+        (true, 23),
+        (true, 24),
+        (true, 88),
+        (true, 256),
+        (false, 216),
+        (false, 400),
+    ] {
+        let mut device = Double;
+        let mut session = tensor_engine_runtime::DeviceSession::new(&mut device);
+        session.set_matmul_tiling(true);
+        session.set_k_tiling(split_k);
+        session.set_k_pipeline(true);
+        let mut actual = vec![f64::NAN; rows * n];
+        session
+            .execute(
+                &g,
+                &args,
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: g.output_descriptors()[0].clone(),
+                    rows,
+                    data: MutableBufferView::from_slice(&mut actual),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
+        let stats = session.resources();
+        assert!(stats.peak_bytes <= budget);
+        assert_eq!(stats.uploaded_bytes > 0, budget >= 24);
+        if budget == 24 {
+            assert_eq!(stats.peak_bytes, 24);
+            assert_eq!(stats.downloaded_bytes, 8 * rows * k * n);
+        }
+        if !split_k {
+            assert_eq!(stats.downloaded_bytes, 8 * rows * n);
+        }
+    }
+}
