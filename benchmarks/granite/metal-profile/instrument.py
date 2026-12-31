@@ -57,7 +57,8 @@ edit(te, '''        let enc = cmd
             .computeCommandEncoder()
             .ok_or_else(|| Error::other("no compute encoder"))?;''', '''        unsafe { trace_begin() };''')
 edit(te, "            enc.setComputePipelineState", '''            let label = match name {
-                "product" | "tiled_mm" if params[3] == 1 || params[3] == 3 => "gate_up",
+                "expert_glu" => "gate_up",
+                "product" if params[3] == 1 => "gate_up",
                 "product" | "tiled_mm" if params[3] == 2 => "down",
                 "product" if params[1] == self.vocab => "output",
                 "product" | "tiled_mm" => "dense",

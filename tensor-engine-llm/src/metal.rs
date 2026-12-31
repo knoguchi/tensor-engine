@@ -75,12 +75,12 @@ fn count(dims: &[usize]) -> Result<usize> {
 // Rounding up the 32 separate route counts can cost at most 31 extra tiles.
 // The GPU checks the actual count, avoiding a host readback.
 fn tile_bound(routes: usize) -> usize {
-    routes.div_ceil(32) + 31
+    routes.div_ceil(64) + 31
 }
 
 fn threads(name: &str) -> usize {
     match name {
-        "expert_tiles" | "tiled_mm" => 128,
+        "expert_tiles" | "tiled_mm" | "expert_glu" => 128,
         "route" => 256,
         _ => 32,
     }
@@ -139,6 +139,7 @@ impl MetalGranite {
             "embed",
             "expert_tiles",
             "tiled_mm",
+            "expert_glu",
             "rms",
             "product",
             "rotate_store",
@@ -356,7 +357,7 @@ impl MetalGranite {
                 if rows > 1 {
                     dispatch(
                         "tiled_mm",
-                        rows.div_ceil(32) * n.div_ceil(64),
+                        rows.div_ceil(64) * n.div_ceil(64),
                         &[x, weight, y, &self.order, &self.tiles],
                         &[e, n, e * n, 0, rows],
                     );
@@ -435,14 +436,19 @@ impl MetalGranite {
             dispatch(
                 "residual",
                 rows * e / 32,
-                &[&self.x, &self.q, &self.prob],
+                &[&self.x, &self.q, &self.prob, &self.meta],
                 &[e, 1, scale, 0],
             );
+            // The last KV writes are complete. No later layer consumes
+            // the other FFN rows, so route just the requested logits.
+            let last = layer + 1 == m.size("layers") && batch < rows;
+            let gather = if last { rows } else { 0 };
+            let rows = if last { batch } else { rows };
             dispatch(
                 "rms",
                 rows,
                 &[&self.x, w("ffn_norm"), &self.norm, &self.meta],
-                &[e, eps, 0],
+                &[e, eps, gather],
             );
             dispatch(
                 "route",
@@ -459,40 +465,53 @@ impl MetalGranite {
                     &[&self.ids, &self.order, &self.tiles],
                     &[routes],
                 );
-            }
-            for (key, x, y, k, n, mode) in [
-                ("ffn_gate_exps", &self.norm, &self.gate, e, h, 1),
-                // Multi-row up applies SiLU to gate and multiplies in place.
-                (
-                    "ffn_up_exps",
-                    &self.norm,
-                    if grouped { &self.gate } else { &self.up },
-                    e,
-                    h,
-                    if grouped { 3 } else { 1 },
-                ),
-                ("ffn_down_exps", &self.gate, &self.down, h, e, 2),
-            ] {
-                if mode == 2 && !grouped {
-                    dispatch("glu", routes * h / 32, &[&self.gate, &self.up], &[]);
-                }
-                let params = [k, n, 32 * e * h, mode, used];
-                if grouped {
+                dispatch(
+                    "expert_glu",
+                    tile_bound(routes) * (h / 32),
+                    &[
+                        &self.norm,
+                        w("ffn_gate_exps"),
+                        &self.gate,
+                        &self.order,
+                        &self.tiles,
+                        w("ffn_up_exps"),
+                    ],
+                    &[e, h, 32 * e * h, 1, used],
+                );
+                dispatch(
+                    "tiled_mm",
+                    tile_bound(routes) * e.div_ceil(64),
+                    &[
+                        &self.gate,
+                        w("ffn_down_exps"),
+                        &self.down,
+                        &self.order,
+                        &self.tiles,
+                    ],
+                    &[h, e, 32 * e * h, 2, used],
+                );
+            } else {
+                for (key, y) in [("ffn_gate_exps", &self.gate), ("ffn_up_exps", &self.up)] {
                     dispatch(
-                        "tiled_mm",
-                        tile_bound(routes) * n.div_ceil(64),
-                        &[x, w(key), y, &self.order, &self.tiles],
-                        &params,
+                        "product",
+                        routes * h,
+                        &[&self.norm, w(key), y, &self.ids],
+                        &[e, h, 32 * e * h, 1, used],
                     );
-                } else {
-                    dispatch("product", routes * n, &[x, w(key), y, &self.ids], &params);
                 }
+                dispatch("glu", routes * h / 32, &[&self.gate, &self.up], &[]);
+                dispatch(
+                    "product",
+                    routes * e,
+                    &[&self.gate, w("ffn_down_exps"), &self.down, &self.ids],
+                    &[h, e, 32 * e * h, 2, used],
+                );
             }
             dispatch(
                 "residual",
                 rows * e / 32,
-                &[&self.x, &self.down, &self.prob],
-                &[e, used, scale, 1],
+                &[&self.x, &self.down, &self.prob, &self.meta],
+                &[e, used, scale, 1, gather],
             );
         }
         dispatch(

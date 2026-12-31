@@ -123,5 +123,19 @@ parameter logit_scale 1
     }
     assert_eq!(gpu.stats().weight_bytes, packed.len());
     assert_eq!(gpu.stats().live_pages, 2);
+    // The last FFN gathers from two nonadjacent rows, then scatters
+    // residuals to those same rows. Reorder the requests during decode.
+    assert!(gpu.cancel(0));
+    let mut a = cpu.session();
+    let mut b = cpu.session();
+    let (first, second) = (&[4, 7, 3][..], &[9, 1, 2, 8, 5][..]);
+    assert_eq!(
+        gpu.batch(&[(1, first), (2, second)])?,
+        [a.step(first)?, b.step(second)?]
+    );
+    assert_eq!(
+        gpu.batch(&[(2, &[14]), (1, &[5, 6])])?,
+        [b.step(&[14])?, a.step(&[5, 6])?]
+    );
     Ok(())
 }
