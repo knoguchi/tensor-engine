@@ -1,5 +1,61 @@
 # Cross-platform validation
 
+## Graph transformations
+
+The [Float32 fixtures](../tensor-engine/tests/common/transforms.rs) use
+1, 3, 4, 5 and 9 logical rows. Each row contains a 7×31, 8×32, 9×33 or
+13×33 matrix. The last shape uses a shared permutation matrix. An independent
+calculation checks the unpartitioned CPU result, including a Float64 sum.
+The tests compare four output slots in order, including two different branches
+of the same shape and one repeated output. Only the reduction allows a
+difference, up to `1e-5 * (1 + abs(reference))`.
+
+[CPU tests](../tensor-engine/tests/transforms.rs) split batches at 1, 2 and
+4 rows and reuse packed inputs. [Hardware tests](../tensor-engine/tests/gpu_graph.rs)
+verify the session profile for every call. Fusion replaces Add, Mul and
+ReduceSum with one operation, reducing five GPU operations to three. For
+5 and 9 rows, the tests also rebuild the fused plan for the short final batch.
+
+A separate streaming test sets budgets for four logical rows or four or
+five lines within each row. It records GPU submissions for every tile. At
+each budget it first allows all operations on the GPU, then disables GPU
+ReduceSum in the test adapter to force a CPU reduction. For example, 9 rows
+of 13×33 at 6,088 bytes produce 36 tiles. The GPU executes 180 operations
+in the first run and 144 in the second, with 36 reductions on CPU. These
+are runtime operations, not hardware kernel launch counts.
+
+### Results on Apple M4 Pro and Linux RTX 4070 Ti SUPER
+
+Each host passed 243 comparisons against its own unpartitioned CPU.
+Comparing 1,016,104 corresponding output elements between hosts gave the
+same error bounds. There were no row or output permutations.
+
+| Execution | Cases per host | Metal host max absolute error | Metal host max relative error | CUDA host max absolute error |
+| --- | ---: | ---: | ---: | ---: |
+| CPU row partitions and packed inputs | 75 | 0 | 0 | 0 |
+| GPU without fusion | 20 | 0 | 0 | 0 |
+| GPU with fusion | 28 | 4.883e-4 | 2.454e-7 | 0 |
+| GPU streaming | 60 | 0 | 0 | 0 |
+| GPU streaming with CPU reduction | 60 | 0 | 0 | 0 |
+
+Run from the workspace root. Use a fresh output directory on each host.
+The tests also run without `TE_TRANSFORM_DIR` when no snapshot is needed.
+
+```sh
+# Apple silicon
+mkdir -p target/m4
+TE_TRANSFORM_DIR="$PWD/target/m4" cargo test --locked --release -p tensor-engine \
+  --test gpu_graph --test transforms -- --nocapture --test-threads=1
+
+# Linux with CUDA
+mkdir -p target/black
+TE_TRANSFORM_DIR="$PWD/target/black" cargo test --locked --release -p tensor-engine \
+  --features cuda --test gpu_graph --test transforms -- --include-ignored --nocapture --test-threads=1
+
+# After copying both snapshots to one machine
+python3 ci/compare_transforms.py target/m4 target/black
+```
+
 ## CPU operator comparison
 
 The [CPU test](../tensor-engine-runtime/tests/cross_arch.rs) runs every

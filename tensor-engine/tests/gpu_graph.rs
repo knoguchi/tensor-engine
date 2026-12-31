@@ -23,10 +23,23 @@ use tensor_engine_rocm::Device as Gpu;
 use tensor_engine_runtime::{Device, DeviceOp, execute, execute_on};
 
 struct Trace {
+    host_reduce: bool,
     gpu: Gpu,
     uploads: usize,
     downloads: usize,
     kernels: Vec<ValueId>,
+}
+
+impl Trace {
+    fn new() -> Self {
+        Self {
+            gpu: Gpu::new().unwrap(),
+            host_reduce: true,
+            uploads: 0,
+            downloads: 0,
+            kernels: vec![],
+        }
+    }
 }
 
 impl Device for Trace {
@@ -34,7 +47,7 @@ impl Device for Trace {
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         // Not every device has a kernel for it.
-        if matches!(op.node, Node::ReduceSum { .. }) {
+        if self.host_reduce && matches!(op.node, Node::ReduceSum { .. }) {
             return None;
         }
         self.gpu.workspace(op)
@@ -79,12 +92,7 @@ fn batch<'a>(shape: &[usize], data: &'a [f32], shared: bool) -> TensorBatch<'a> 
 fn compare(graph: &Graph, inputs: &[TensorBatch<'_>], budget: usize) -> Trace {
     let types: Vec<_> = inputs.iter().map(|i| i.descriptor.clone()).collect();
     let resolved = graph.resolve(&types).unwrap();
-    let mut trace = Trace {
-        gpu: Gpu::new().unwrap(),
-        uploads: 0,
-        downloads: 0,
-        kernels: vec![],
-    };
+    let mut trace = Trace::new();
     let mut run = |gpu: bool| {
         let descriptor = resolved.output_descriptors()[0].clone();
         let rows = inputs[0].rows;
@@ -213,12 +221,7 @@ fn shared_matrix_stays_within_the_graph_budget() {
     let w = input(&mut g, Cardinality::Shared);
     let y = g.matmul(x, w).unwrap();
     let graph = g.finish([y]).unwrap();
-    let mut trace = Trace {
-        gpu: Gpu::new().unwrap(),
-        uploads: 0,
-        downloads: 0,
-        kernels: vec![],
-    };
+    let mut trace = Trace::new();
     let mut session = tensor_engine_runtime::DeviceSession::new(&mut trace);
     let x = batch(&[2], &[1., 2., 3., 4., 5., 6.], false);
     let w = batch(&[2, 1], &[1., 2.], true);
@@ -425,12 +428,7 @@ fn inspect_actual_kernel_placement_and_transfers() {
 #[cfg_attr(target_os = "linux", ignore = "needs a CUDA GPU")]
 fn reject_late_fallback_without_device_work() {
     use tensor_engine_runtime::DeviceSession;
-    let mut trace = Trace {
-        gpu: Gpu::new().unwrap(),
-        uploads: 0,
-        downloads: 0,
-        kernels: vec![],
-    };
+    let mut trace = Trace::new();
     let graph:Graph="(graph (per_row x Float32) (per_row y Float32) (let* ((a (add x x)) (b (add y y)) (c (mul b b)) (d (mul a a))) (output (add c d))))".parse().unwrap();
     let inputs = [
         batch(&[1], &[1., 2., 3.], false),
@@ -460,6 +458,114 @@ fn reject_late_fallback_without_device_work() {
             result.unwrap();
             assert_eq!(session.resources(), resources);
             assert_eq!(data, [68., 116., 180.]);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "rocm")))]
+#[path = "common/transforms.rs"]
+mod transforms;
+
+#[cfg(not(all(target_os = "linux", feature = "rocm")))]
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "needs a CUDA GPU")]
+fn graph_transforms() {
+    use tensor_engine_runtime::DeviceSession;
+    let mut trace = Trace::new();
+    for case in transforms::cases() {
+        let expected = case.reference();
+        for (tile, fuse) in [(case.rows, false), (case.rows, true)]
+            .into_iter()
+            .chain((case.rows > 4).then_some((4, true)))
+        {
+            let mut calls = 0;
+            let actual = case.run(tile, |g, inputs, out| {
+                let rows = inputs[0].rows;
+                #[cfg(target_os = "macos")]
+                let cache = tensor_engine_metal::Expressions::new(g, rows);
+                #[cfg(target_os = "linux")]
+                let cones = tensor_engine_cuda::Cones::new(g.graph());
+                let mut session = DeviceSession::new(&mut trace.gpu);
+                if fuse {
+                    #[cfg(target_os = "macos")]
+                    session.set_fusion(&cache);
+                    #[cfg(target_os = "linux")]
+                    session.set_fusion(tensor_engine_cuda::Expressions::new(&cones));
+                }
+                session.set_profiling(true);
+                session.execute(g, inputs, &[], out, 1 << 24).unwrap();
+                let p = session.profile();
+                assert!(
+                    p.iter().all(|op| op.on_device && op.shared_cpu_rows == 0),
+                    "{p:?}"
+                );
+                assert_eq!(p.len(), if fuse { 3 } else { 5 }, "rows={rows} {p:?}");
+                assert_eq!(
+                    p.iter().filter(|op| op.fused.is_some()).count(),
+                    usize::from(fuse)
+                );
+                if fuse {
+                    let reduction = g.graph().outputs()[1];
+                    assert!(p.iter().any(|op| op.id == reduction && op.fused.is_some()));
+                }
+                calls += p.len();
+            });
+            case.compare(
+                &format!("gpu tile={tile} fusion={fuse} gpu_ops={calls}"),
+                &expected,
+                &actual,
+            );
+        }
+
+        // Repeat the same budgets with and without ReduceSum support.
+        for host_reduce in [false, true] {
+            trace.host_reduce = host_reduce;
+            for lines in [4 * case.height, 4, 5] {
+                // Peak at the last branch: x, two full outputs, one reduced
+                // column per line and the retained shared inputs.
+                let budget = 4 * (case.weights.len() + case.width + lines * (3 * case.width + 1));
+                trace.kernels.clear();
+                let mut mode = String::new();
+                let actual = case.run(case.rows, |g, inputs, out| {
+                    let mut session = DeviceSession::new(&mut trace);
+                    session.set_profiling(true);
+                    let s = session
+                        .execute_streaming(g, inputs, &[], out, budget)
+                        .unwrap();
+                    let p = session.profile();
+                    let mut gpu = vec![];
+                    for op in p {
+                        if host_reduce && matches!(g.node(op.id), Node::ReduceSum { .. }) {
+                            assert!(!op.on_device);
+                        } else {
+                            assert!(op.on_device);
+                            gpu.push(op.id);
+                        }
+                    }
+                    assert_eq!(p.len(), 5);
+                    assert_eq!(gpu.len(), 5 - usize::from(host_reduce));
+                    // A session profile only retains the final tile. Verify that
+                    // each tile submitted the same operations to the backend.
+                    assert_eq!(session.device().kernels, gpu.repeat(s.tiles));
+                    if lines >= case.height {
+                        assert_eq!(s.tile_rows, case.rows.min(4));
+                        assert_eq!(s.tiles, case.rows.div_ceil(4));
+                    } else {
+                        assert_eq!(s.tile_extent, Some(lines));
+                        assert_eq!(s.tiles, case.rows * case.height.div_ceil(lines));
+                    }
+                    let tiles = s.tiles;
+                    let extent = s.tile_extent.unwrap_or(case.height);
+                    let ops = session.device().kernels.len();
+                    let placement = if host_reduce { "mixed" } else { "gpu-stream" };
+                    let cpu = usize::from(host_reduce) * tiles;
+                    mode = format!(
+                        "{placement} budget={budget} extent={extent} tiles={tiles} gpu_ops={ops} \
+                     cpu_reduce={cpu}"
+                    );
+                });
+                case.compare(&mode, &expected, &actual);
+            }
         }
     }
 }
