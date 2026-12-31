@@ -2570,3 +2570,50 @@ memcheck with full leak checking reported zero errors and zero leaked bytes.
 
 The runtime tests use two distinct logical device IDs and eight concurrent
 callers. Physical multi-GPU transfers remain unverified on this single-GPU host.
+
+## Partitioned attention
+
+Run the [comparison](../../tensor-engine-llm/examples/partitioned_attention.rs)
+on a Linux CUDA host with GPU 0 available.
+
+```sh
+cargo run --release --locked -p tensor-engine-llm --features cuda --example partitioned_attention
+```
+
+On black (one RTX 4070 Ti SUPER), each partition owned a separate KV
+allocation and stream on GPU 0. The complete cache used one stream and
+normalized directly. Both paths used Float32 for Q, K, V, scores, softmax
+and accumulation. An independent two-pass CPU implementation checked both.
+
+Across [40 cases](history/partitioned-attention/black.csv), the largest
+absolute difference between CUDA outputs was 1.1921e-7 and the largest
+relative L2 difference was 1.2675e-6. Against CPU, the maximum absolute
+errors were 1.3411e-7 (complete) and 1.4902e-7 (partitioned). All were
+below the absolute tolerance of 2e-5. The masks exposed all keys, growing
+prefixes, sparse subsets, only the last key or no keys. Fully hidden
+rows and empty caches returned exact zeros. A separate test checked
+scores of ±10000 and masked NaNs. Cancellation after the first submission
+and a denied scratch reservation both allowed retry with the same KV.
+
+Each call processed four query rows with eight query heads. Times below
+are medians of seven calls after one warmup with all keys visible. They
+include scratch allocation, query and mask uploads, computation, copies,
+result download and synchronization. Initial KV upload is excluded.
+
+| KV lengths | Width | KV heads | Complete µs | Split µs | Complete peak B | Split peak B | Partial B/query |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 + 0 | 32 | 1 | 12.72 | 31.50 | 8201 | 29714 | 1088 |
+| 0 + 1 + 0 | 64 | 2 | 22.93 | 53.01 | 17412 | 84502 | 4224 |
+| 1 + 29 + 2 + 33 | 32 | 8 | 21.64 | 54.23 | 141572 | 188676 | 3264 |
+| 64 + 64 | 64 | 2 | 31.54 | 41.69 | 147968 | 189952 | 2112 |
+| 1 + 31 + 0 + 225 | 128 | 4 | 49.27 | 84.81 | 1086468 | 1268749 | 12480 |
+| 513 + 2 + 509 | 256 | 2 | 176.92 | 127.01 | 4263936 | 4527616 | 16512 |
+| 1 + 255 + 768 + 3072 | 64 | 4 | 409.26 | 344.32 | 8421376 | 8513536 | 6336 |
+| 32 × 128 | 64 | 2 | 402.47 | 440.43 | 4227072 | 5021696 | 65472 |
+
+Peaks are separate device budget high-water marks for KV and working
+buffers, excluding driver and allocator overhead. Partial bytes count the
+records from other ranks per query token, (ranks − 1) × heads × (width + 2)
+× 4. Host transfers also include one query per rank, the partitioned byte
+mask and one output. All rank copies were local. These measurements do
+not establish physical peer bandwidth or multi-GPU scaling.

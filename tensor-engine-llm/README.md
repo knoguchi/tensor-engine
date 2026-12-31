@@ -643,6 +643,27 @@ for retry. Cancel requests to release those reservations immediately.
 Dropping the batch also releases its rank and scratch reservations.
 See the [CUDA ownership checks](../benchmarks/granite/README.md#device-ownership-and-retry).
 
+## Partitioned attention
+
+On Linux with the CUDA feature, construct `PartitionedAttention` with an
+`AttentionShape`, 1–32 ordered `KvShard` slices and shared `DeviceBudgets`.
+Each shard uploads Float32 keys and values once to its CUDA ordinal.
+Shards may have different lengths, including zero. Query heads must be
+a multiple of KV heads. Supported head widths are 32, 64, 128 and 256.
+
+Pass position-encoded queries and a byte mask to `run`. Keys must already
+include positional encoding. The mask covers all KV tokens in shard order
+for each query row. Zero hides a token across all heads. A fully masked
+row produces zeros. Each shard returns a local maximum, shifted weight
+sum and unnormalized weighted values. The first rank rescales these
+records to a common maximum and normalizes once. KV stays on its owner.
+
+`run_cancellable` drains submitted work before returning cancellation.
+Retry with the same resident cache or drop the plan to release it.
+This standalone operator takes a fixed KV snapshot. Granite generation
+continues to use its existing cache. See the
+[comparison and example](../benchmarks/granite/README.md#partitioned-attention).
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)

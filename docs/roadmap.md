@@ -97,7 +97,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Two remain open.
+deliverable and the evidence needed to close it. One remains open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
@@ -111,7 +111,7 @@ deliverable and the evidence needed to close it. Two remain open.
 | Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#ownership-across-devices) |
 | Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | Open |
 | Multiple devices | B | Trace the differing greedy prediction in #149 to the first divergent operation. | [Traced and reproduced](../benchmarks/granite/history/hybrid/README.md#first-divergence) |
-| Multiple devices | B | Compare partitioned attention with a complete KV cache at equal precision, including uneven and fully masked partitions. | Open |
+| Multiple devices | B | Compare partitioned attention with a complete KV cache at equal precision, including uneven and fully masked partitions. | [Implemented and measured](../benchmarks/granite/README.md#partitioned-attention) |
 
 ## Element types
 
@@ -192,10 +192,9 @@ uses the CPU for `Float64` operations.
    20 greedy predictions. #162 reproduced the flip by changing a single
    layer-zero Down output by one ULP. #161 tracks device ownership and
    budgets. Test #148 on separate CUDA devices to measure peer traffic
-   and scaling. For distributed attention compare partitioned and complete
-   KV caches at the same precision. Test uneven and fully masked partitions,
-   cancellation and retries. Record communication per token, peak bytes
-   per device and latency as context grows.
+   and scaling. #163 compared [partitioned attention](../benchmarks/granite/README.md#partitioned-attention)
+   with complete Float32 caches on one CUDA device. All 40 cases passed,
+   including empty and uneven shards and fully masked rows.
 
 Application-specific tuning and query scheduling are deferred while the
 general runtime advances. Keep [Granite](../benchmarks/granite/README.md)
