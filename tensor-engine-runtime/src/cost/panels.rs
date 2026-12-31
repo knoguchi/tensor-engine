@@ -1,32 +1,79 @@
-//! Compare warm K schedules. Panel costs stay separate from ordinary
+//! Compare K schedules. Panel costs stay separate from ordinary
 //! placement because synchronous K uploads include buffer retirement.
-use super::{BTreeMap, CostModel, copy_ns};
+use super::{AtomicUsize, BTreeMap, CostModel, InFlight, Ordering, copy_ns};
 
 #[derive(Default)]
 pub(super) struct PanelCosts {
+    active: AtomicUsize,
+    levels: BTreeMap<usize, Transfers>,
+    allocation: BTreeMap<usize, u64>,
+    compute: Option<(f64, f64)>,
+}
+
+#[derive(Default)]
+struct Transfers {
     pageable: BTreeMap<usize, u64>,
     host: BTreeMap<usize, u64>,
     pinned: BTreeMap<usize, u64>,
     joint: BTreeMap<usize, u64>,
-    compute: Option<(f64, f64)>,
 }
 
 impl CostModel {
+    /// Time to allocate and initialize one pinned host slot of this size.
+    /// The CUDA backend replaces an undersized slot in full.
+    pub fn k_panel_allocation(&mut self, bytes: usize, ns: u64) {
+        if bytes > 0 && ns > 0 {
+            self.panels.allocation.insert(bytes, ns);
+        }
+    }
+
+    // One shared model per device. Keep even forced choices visible to
+    // sessions joining while this product runs. Drop releases on errors.
+    pub(crate) fn enter_panels(&self) -> (usize, InFlight<'_>) {
+        let active = &self.panels.active;
+        let count = active.fetch_add(1, Ordering::Relaxed) + 1;
+        (count, InFlight::Count(active))
+    }
+
     /// Synchronous upload with allocation and release. Use the lower
     /// quartile in ns for a conservative switch to double buffering.
     pub fn k_panel_upload(&mut self, bytes: usize, ns: u64) {
-        if bytes > 0 && ns > 0 {
-            self.panels.pageable.insert(bytes, ns);
+        self.k_panel_upload_at(1, bytes, ns);
+    }
+
+    /// Per-session upload time measured with concurrent K products.
+    pub fn k_panel_upload_at(&mut self, sessions: usize, bytes: usize, ns: u64) {
+        if sessions > 0 && bytes > 0 && ns > 0 {
+            self.panels
+                .levels
+                .entry(sessions)
+                .or_default()
+                .pageable
+                .insert(bytes, ns);
         }
     }
 
     /// Upper quartile times in ns for staging, pinned DMA, and concurrent
     /// staging of the next buffer while uploading the current buffer.
     pub fn k_panel_staging(&mut self, bytes: usize, host: u64, pinned: u64, joint: u64) {
-        if bytes > 0 && host > 0 && pinned > 0 && joint > 0 {
-            self.panels.host.insert(bytes, host);
-            self.panels.pinned.insert(bytes, pinned);
-            self.panels.joint.insert(bytes, joint);
+        self.k_panel_staging_at(1, bytes, host, pinned, joint);
+    }
+
+    /// Per-session staging, DMA and simultaneous staging plus DMA costs
+    /// measured with the specified number of sessions sharing one GPU.
+    pub fn k_panel_staging_at(
+        &mut self,
+        sessions: usize,
+        bytes: usize,
+        host: u64,
+        pinned: u64,
+        joint: u64,
+    ) {
+        if sessions > 0 && bytes > 0 && host > 0 && pinned > 0 && joint > 0 {
+            let rates = self.panels.levels.entry(sessions).or_default();
+            rates.host.insert(bytes, host);
+            rates.pinned.insert(bytes, pinned);
+            rates.joint.insert(bytes, joint);
         }
     }
 
@@ -47,15 +94,36 @@ impl CostModel {
         &self,
         [m, k, n]: [usize; 3],
         [rows, depth, cols]: [usize; 3],
+        sessions: usize,
+        capacity: [usize; 5],
     ) -> bool {
-        let costs = &self.panels;
-        let Some((launch, rate)) = costs.compute else {
+        let Some((launch, rate)) = self.panels.compute else {
             return false;
         };
-        if depth < 2 || depth >= k || costs.pageable.is_empty() || costs.host.is_empty() {
+        let Some((_, costs)) = self
+            .panels
+            .levels
+            .range(..=sessions)
+            .rev()
+            .find(|(_, v)| !v.pageable.is_empty() && !v.host.is_empty())
+        else {
+            return false;
+        };
+        if depth < 2 || depth >= k {
             return false;
         }
         let (mut sync, mut pipe) = (0., 0.);
+        // Reserve once at the maximum tile shape, even for ragged output.
+        if !self.panels.allocation.is_empty() {
+            let d = depth / 2;
+            let (w, x) = (4 * d * cols, 4 * d * rows);
+            let out = if cols < n { 4 * rows * cols } else { 0 };
+            for (needed, have) in [w, w, x, x, out].into_iter().zip(capacity) {
+                if needed > have {
+                    pipe += copy_ns(&self.panels.allocation, needed);
+                }
+            }
+        }
         for (r, h) in crate::tiles::parts(m, rows) {
             for (c, w) in crate::tiles::parts(n, cols) {
                 let repeats = h as f64 * w as f64;
@@ -111,7 +179,7 @@ impl CostModel {
 #[test]
 fn staging_contention_and_launch_cost_can_each_reject_pipelining() {
     let mut model = CostModel::default();
-    let choose = |m: &CostModel| m.k_schedule([1, 33, 4], [1, 8, 4]);
+    let choose = |m: &CostModel| m.k_schedule([1, 33, 4], [1, 8, 4], 1, [0; 5]);
     model.k_panel_upload(1024, 100);
     model.k_panel_staging(1024, 10, 20, 25);
     assert!(!choose(&model));
@@ -125,7 +193,35 @@ fn staging_contention_and_launch_cost_can_each_reject_pipelining() {
     model.k_panel_compute(500, 100, 500);
     assert!(!choose(&model));
     model.k_panel_compute(1, 100, 1);
-    assert!(model.k_schedule([3, 33, 7], [2, 7, 4]));
-    assert!(!model.k_schedule([3, 33, 7], [2, 1, 4]));
-    assert!(!model.k_schedule([3, 33, 7], [2, 33, 4]));
+    assert!(model.k_schedule([3, 33, 7], [2, 7, 4], 1, [0; 5]));
+    assert!(!model.k_schedule([3, 33, 7], [2, 1, 4], 1, [0; 5]));
+    assert!(!model.k_schedule([3, 33, 7], [2, 33, 4], 1, [0; 5]));
+}
+
+#[test]
+fn price_only_missing_slots_and_release_active_registration() {
+    let mut model = CostModel::default();
+    model.k_panel_compute(1, 100, 1);
+    model.k_panel_upload(1024, 100);
+    model.k_panel_staging(1024, 10, 20, 25);
+    model.k_panel_allocation(1024, 1000);
+    model.k_panel_upload_at(2, 1024, 125);
+    model.k_panel_staging_at(2, 1024, 10, 20, 500);
+    let choose = |sessions, slots| model.k_schedule([1, 33, 4], [1, 8, 4], sessions, slots);
+    let ready = [64, 64, 16, 16, 0];
+    assert!(!choose(1, [0; 5]));
+    assert!(!choose(1, [63, 64, 16, 16, 0]));
+    assert!(choose(1, ready));
+    let (one, first) = model.enter_panels();
+    assert_eq!(one, 1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (two, _second) = model.enter_panels();
+            assert_eq!(two, 2);
+            assert!(!choose(two, ready));
+            assert!(!choose(3, ready));
+        });
+    });
+    drop(first);
+    assert_eq!(model.enter_panels().0, 1);
 }

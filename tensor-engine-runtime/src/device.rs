@@ -124,6 +124,12 @@ pub trait Device {
         Ok(false)
     }
 
+    /// Reusable pinned byte capacities for two weight slots, two input
+    /// slots and the optional output staging slot, in that order.
+    fn k_pinned_capacity(&self) -> [usize; 5] {
+        [0; 5]
+    }
+
     /// Stream dense Float32 (M,K,N) with a single output tile and two
     /// input slots sharing the planned tile depth. Return actual upload
     /// and peak device bytes, or None before submission to run synchronously.
@@ -1187,8 +1193,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 {
                     let x = host.operand(lhs, plan, rows)?;
                     let w = host.operand(rhs, plan, rows)?;
+                    let active = self.costs.as_ref().map(|model| model.enter_panels());
+                    let sessions = active.as_ref().map_or(1, |v| v.0);
+                    placement.stats.k_sessions = placement.stats.k_sessions.max(sessions);
                     let pipeline = self.k_pipeline.unwrap_or_else(|| {
-                        self.costs.as_deref().is_some_and(|model| p.pipeline(model))
+                        self.costs.as_deref().is_some_and(|model| {
+                            p.pipeline(model, sessions, device.k_pinned_capacity())
+                        })
                     });
                     let mut actual_peak = p.peak;
                     let run = |out: &mut [u8]| {

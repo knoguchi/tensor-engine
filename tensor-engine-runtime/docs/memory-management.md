@@ -269,9 +269,34 @@ buffering charges initial staging and final compute separately. The
 middle steps take the longest of concurrent staging and DMA, individual
 stage times and the previous GEMM. Equal-depth panels are counted in
 bulk, with separate prices for ragged edges. Both paths export the
-same result. The comparison omits this shared cost and assumes reusable
-pinned memory. First-use allocation, contention between sessions and
-shape-specific kernel efficiency can change the outcome.
+same result. The comparison omits this shared cost.
+
+### Pinned capacity and concurrent transfers
+
+Use `CostModel::k_panel_allocation(bytes, ns)` for the time to allocate
+and initialize a pinned slot. The planner compares required bytes with
+`Device::k_pinned_capacity()` for each of the two weights, two inputs
+and optional output. An undersized slot needs a full replacement.
+The charge applies once per product, independent of the number of
+panels. Each CUDA device instance owns its own cache. Other sessions
+cannot borrow its slots. A synchronous choice leaves capacity unchanged,
+so later calls may still need to pay for allocation.
+
+Share one `Arc<CostModel>` among sessions using the same GPU.
+`k_panel_upload_at` and `k_panel_staging_at` register per-session
+timings at a given concurrency. Register both for each measured level.
+A K product counts itself and other active K products using this model,
+including explicit overrides, until completion or error. It chooses the
+largest complete calibration level at or below that count. Each call
+decides independently at entry. A later arrival can see more contention
+than the first one. `DeviceResources::k_sessions` reports the maximum
+count observed at entry. The counter excludes unrelated processes,
+separate models and other types of GPU work.
+
+Without these additional measurements, the original single-session
+calibration applies with zero allocation charge. See the
+[comparison on black](../../benchmarks/performance/README.md#pinned-memory-and-concurrent-k-panels)
+for an example of allocation moving to a later call.
 
 ### Overlapping tile transfers
 

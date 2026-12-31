@@ -509,19 +509,21 @@ fn contraction_keeps_partial_results_on_device() {
     model.k_panel_compute(1, 100, 2);
     model.k_panel_staging(1024, 1, 1, 1);
     model.k_panel_upload(1024, 100);
+    model.k_panel_allocation(1024, 10000);
     session.set_cost_model(Some(std::sync::Arc::new(model)));
-    for (budget, preference) in [
-        (1024, Some(false)),
-        (1024, None),
-        (96, Some(true)),
-        (1024, Some(true)),
+    for (budget, preference, pipeline) in [
+        (1024, None, false),
+        (1024, Some(true), true),
+        (1024, None, true),
+        (1024, Some(false), false),
+        (96, Some(true), true),
     ] {
         if let Some(enabled) = preference {
             session.set_k_pipeline(enabled);
         } else {
             session.set_k_pipeline_auto();
         }
-        let pipeline = preference.unwrap_or(true);
+
         let mut result = vec![0f32; m * n];
         let s = session
             .execute_streaming(

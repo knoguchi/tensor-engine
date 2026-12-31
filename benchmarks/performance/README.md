@@ -5481,3 +5481,118 @@ for size in small large; do
 done
 python3 -B benchmarks/performance/k_panel_cost.py "$out"
 ```
+
+## Pinned memory and concurrent K panels
+
+On black, compare the warm-only cost model from #143 with a model
+that charges for missing pinned slots and concurrent transfers.
+Both use the [same single-session calibration](history/k-panel-cost/calibration.csv).
+New probes measure [allocation and initialization](history/k-panel-pressure/allocation.csv)
+and [two concurrent sessions](history/k-panel-pressure/pair.csv).
+The median for one 256 MiB allocation was 57.55 ms. For 512 MiB it
+was 111.09 ms. Each allocation sample excludes freeing the buffer.
+The concurrent probe starts both workers together for each measured
+copy and averages their respective quartiles. See the
+[runtime guide](../../tensor-engine-runtime/docs/memory-management.md#pinned-capacity-and-concurrent-transfers)
+for the selection rule.
+
+Single-session references use the saved #143 CSVs and traces. #143
+only profiled the first call, so its repeat overlap is unknown.
+No paired results were saved in #143. The paired control uses the
+same binary with only the #143 calibration, disabling the new charges.
+Workers share a read-only weight and a cost model. Each has a separate
+CUDA stream, device instance, pinned cache and GPU budget. Start and
+end barriers are outside the measured interval. Every output element
+is checked against the same integer reference.
+
+Time and GPU peak show old / new per session. Time is median latency
+and peak is maximum logical live device storage. All sizes are in MiB.
+H2D / D2H traffic is identical in both versions. Pinned is the maximum
+new retained host capacity after a call, separate from GPU peak and the
+caller-owned weight. S means synchronous and A means asynchronous.
+A/S indicates that different workers used different schedules.
+
+For small cases repeat latency covers calls 2–7. The oversized weight
+occupies 16,384.25 MiB against 16,376 MiB physical VRAM. Its repeat is
+call 2. The paired 1 GiB case shows four individual calls to expose
+deferred allocation. Nsight Systems captures run separately. The two
+overlap percentages are the intersection divided by weight DMA duration
+and by kernel duration, respectively. Match activities to the submitting
+thread before intersecting intervals. Report the median across workers
+for each traced call. Small repeat traces cover call 2 only. Scheduling
+order can differ between timing and tracing.
+
+If a separate trace used a different mix of modes, the trace modes
+appear in parentheses. Repeat means the same session was called again.
+A worker can still allocate its first pinned slots on that call.
+
+### 1 concurrent session
+
+| M×K×N | Budget | Call | Mode | Time ms | Change | H2D / D2H | GPU peak | Pinned | Old overlap % | New overlap % |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1×65537×257 | 4 | first | S | 33.643 / 33.671 | +0.08% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 4 | repeat | S | 5.517 / 5.548 | +0.56% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | — | 0.00 / 0.00 |
+| 1×65537×257 | 16 | first | S | 4.806 / 4.769 | -0.78% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 16 | repeat | S | 4.679 / 4.696 | +0.37% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | — | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | first | S | 4.564 / 4.622 | +1.28% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | repeat | S | 2.667 / 2.659 | -0.27% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | — | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | first | S | 2.397 / 2.416 | +0.82% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | repeat | S | 2.273 / 2.284 | +0.48% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | — | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | first | S | 6.376 / 6.036 | -5.33% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | 7.18 / 91.48 | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | repeat | S | 3.240 / 3.380 | +4.33% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | — | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | first | S | 3.735 / 3.679 | -1.50% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | repeat | S | 2.795 / 2.795 | +0.02% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | — | 0.00 / 0.00 |
+| 4×65537×65536 | 512 | first | A | 1241.070 / 1235.664 | -0.44% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | 2.64 / 98.24 | 2.64 / 98.24 |
+| 4×65537×65536 | 512 | repeat | A | 1104.807 / 1109.804 | +0.45% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | — | 2.67 / 99.71 |
+| 4×65537×65536 | 1024 | first | A | 1377.118 / 1357.779 | -1.40% | 16385.250 / 1.000 | 1023.562 / 1023.562 | 1022.562 | 2.52 / 96.87 | 2.51 / 96.87 |
+| 4×65537×65536 | 1024 | repeat | A | 1145.489 / 1150.310 | +0.42% | 16385.250 / 1.000 | 1023.562 / 1023.562 | 1022.562 | — | 2.59 / 99.85 |
+
+### 2 concurrent sessions
+
+| M×K×N | Budget | Call | Mode | Time ms | Change | H2D / D2H | GPU peak | Pinned | Old overlap % | New overlap % |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1×65537×257 | 4 | first | S | 39.935 / 37.683 | -5.64% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 4 | repeat | S | 8.836 / 8.728 | -1.23% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 16 | first | S | 12.017 / 14.178 | +17.98% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 16 | repeat | S | 9.521 / 9.454 | -0.71% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | first | S | 7.471 / 7.304 | -2.24% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | repeat | S | 5.319 / 4.267 | -19.76% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | first | S | 6.461 / 4.592 | -28.94% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | repeat | S | 4.952 / 4.848 | -2.11% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | first | S | 12.023 / 8.354 | -30.52% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | 0.18 / 2.22 | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | repeat | S | 5.497 / 5.681 | +3.36% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | first | S | 8.558 / 8.196 | -4.23% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | repeat | S | 5.453 / 5.884 | +7.91% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 4×65537×65536 | 512 | first | A | 2416.771 / 2408.502 | -0.34% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | 0.03 / 1.13 | 0.02 / 0.82 |
+| 4×65537×65536 | 512 | repeat | A | 2200.405 / 2199.306 | -0.05% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 4×65537×65536 | 1024 | 1 | A/S | 2701.846 / 2401.322 | -11.12% | 16385.250 / 1.000 | 1023.562 / 1023.812 | 1022.562 | 0.04 / 1.59 | 1.21 / 49.92 |
+| 4×65537×65536 | 1024 | 2 | A/S | 2284.053 / 2237.538 | -2.04% | 16385.250 / 1.000 | 1023.562 / 1023.812 | 1022.562 | 0.00 / 0.00 | 1.16 / 49.13 |
+| 4×65537×65536 | 1024 | 3 | A/S | 2281.877 / 2218.597 | -2.77% | 16385.250 / 1.000 | 1023.562 / 1023.812 | 1022.562 | 0.00 / 0.00 | 1.16 / 49.93 |
+| 4×65537×65536 | 1024 | 4 | A | 2282.192 / 2468.090 | +8.15% | 16385.250 / 1.000 | 1023.562 / 1023.562 | 1022.562 | 0.00 / 0.00 | 0.06 / 2.47 |
+
+At 1 GiB per session, mean latency over eight calls changed from 2387.492 to 2331.387 ms (-2.35%). The sum of the slower worker times across four rounds changed from 9586.323 to 10152.125 ms (+5.90%).
+
+For the 128-row case at 4 MiB, the new model avoided pinned allocation.
+First-call latency fell 5.33% alone and 30.52% in the pair, but repeat
+latency rose 4.33% and 3.36% respectively. Changes with the same schedule
+can be substantial in one-shot samples. For example both policies ran
+synchronously for the paired single-row 16 MiB case, yet first latency
+rose 17.98%. Treat these comparisons as observations on one host.
+
+At 1 GiB per session the paired workers initially diverged. One worker
+ran synchronously for three rounds. In round four it entered first,
+saw no contention and allocated 1,022.56 MiB of pinned memory. The
+other worker reused its existing slots. The per-call model can defer
+setup and increase the time to finish a batch. The slower-worker sum
+above approximates lockstep completion and excludes barrier overhead.
+
+Replay [timings](history/k-panel-pressure/large-pair.csv),
+[trace metadata](history/k-panel-pressure/large-pair-trace.csv) and
+the compressed kernel and transfer intervals with
+`python3 -B benchmarks/performance/k_pressure.py`. To repeat on black
+with the same #143 calibration, use the following from the repository
+root with at least 22 GiB available RAM, CUDA and Nsight Systems.
+
+```bash
+bash benchmarks/performance/run_k_pressure.sh "$(mktemp -d)/results"
+```
