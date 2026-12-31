@@ -99,6 +99,23 @@ of the table, and decoding fails if its width differs from that of the block.
 `codec::T64_LAYOUTS` in this crate is the only list of the type numbers. The CPU
 reads it, and the CUDA kernel gets it as an argument.
 
+### Reduce a compressed block
+
+The Rust column APIs return a `BlockSummary` per block. The minimum and
+maximum retain the exact low bits of the declared type. The two counts
+are the number of valid values and the number of nonzero values. NaNs are
+ignored. Both zeros count as zero and negative zero sorts first. With no
+valid values all fields are zero. An incomplete leading T64 value is skipped.
+
+On CPU, `tensor_engine_cpu::codec::summarize` consumes one ALP vector or
+T64 matrix at a time. On CUDA, pass zero as `EncodedBlock.output` to
+`Decoder::summarize` and keep the original `output_bytes`. Allocate scratch
+with `Decoder::summary_scratch_bytes` and check each failure flag after
+stream completion. ALP applies exceptions in shared memory before reduction.
+T64 feeds reconstructed integers directly to the reduction. A nonzero
+output pointer also requests a decoded column for subsequent use.
+These are column operations outside the tensor graph.
+
 ## Plan a direct product
 
 `infer_matmul` accepts `[n] × [n, m] → [m]` and

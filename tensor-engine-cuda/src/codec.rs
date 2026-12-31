@@ -7,7 +7,7 @@ use cudarc::driver::{
     sys::{CUdeviceptr, CUstream},
 };
 use cudarc::nvrtc::Ptx;
-use tensor_engine_core::codec::T64_LAYOUTS;
+use tensor_engine_core::codec::{BlockSummary, T64_LAYOUTS};
 use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 use super::{driver_error, error, open_context, overflow, to_u32};
@@ -42,7 +42,7 @@ struct Block {
     output_bytes: u64,
     first_part: u64,
     width: u32,
-    is_float: u32,
+    category: u32,
 }
 
 /// `Layouts` in kernels/codec.cu.
@@ -59,6 +59,8 @@ pub struct Decoder {
     context: Arc<CudaContext>,
     split: CudaFunction,
     decode: CudaFunction,
+    reduce: CudaFunction,
+    merge: CudaFunction,
 }
 
 fn part_count(blocks: &[EncodedBlock]) -> Result<usize, TensorError> {
@@ -70,6 +72,9 @@ fn part_count(blocks: &[EncodedBlock]) -> Result<usize, TensorError> {
 }
 
 impl Decoder {
+    /// Host-to-device metadata bytes per column block in either path.
+    pub const BLOCK_DESCRIPTOR_BYTES: usize = size_of::<Block>();
+
     /// Compiles the kernels for the device with the given ordinal, from 0.
     pub fn new(ordinal: usize) -> Result<Self, TensorError> {
         let context = open_context(ordinal)?;
@@ -90,6 +95,8 @@ impl Decoder {
         Ok(Self {
             split: function("codec_split")?,
             decode: function("codec_decode")?,
+            reduce: function("codec_reduce")?,
+            merge: function("codec_merge")?,
             context,
         })
     }
@@ -118,6 +125,52 @@ impl Decoder {
         blocks: &[EncodedBlock],
         scratch: CUdeviceptr,
         failures: CUdeviceptr,
+        stream: CUstream,
+    ) -> Result<(), TensorError> {
+        // SAFETY: the caller supplies the buffers and stream for decoding.
+        unsafe { self.submit(blocks, scratch, failures, None, stream) }
+    }
+
+    /// Temporary bytes for [Self::summarize], excluding output and failures.
+    pub fn summary_scratch_bytes(blocks: &[EncodedBlock]) -> Result<usize, TensorError> {
+        part_count(blocks)?
+            .checked_mul(size_of::<BlockSummary>())
+            .and_then(|n| Self::scratch_bytes(blocks).ok()?.checked_add(n))
+            .ok_or_else(overflow)
+    }
+
+    /// Queue min, max and counts for each block. Set an input's
+    /// `output` to zero to consume compressed values directly. A nonzero
+    /// pointer requests ordinary decoding followed by the same reduction.
+    /// In both cases `output_bytes` is the original decoded byte count.
+    /// Ignore results whose corresponding failure flag is nonzero.
+    ///
+    /// # Safety
+    /// The stream and buffers follow [Self::decode], except that zero
+    /// output pointers require no decoded allocation. Scratch must have
+    /// [Self::summary_scratch_bytes] bytes. The additional disjoint output
+    /// holds one aligned [BlockSummary] per block until completion.
+    pub unsafe fn summarize(
+        &self,
+        blocks: &[EncodedBlock],
+        scratch: CUdeviceptr,
+        failures: CUdeviceptr,
+        summaries: CUdeviceptr,
+        stream: CUstream,
+    ) -> Result<(), TensorError> {
+        if !blocks.is_empty() && (summaries == 0 || !summaries.is_multiple_of(8)) {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid summary address"));
+        }
+        // SAFETY: the caller guarantees the extended scratch and output ranges.
+        unsafe { self.submit(blocks, scratch, failures, Some(summaries), stream) }
+    }
+
+    unsafe fn submit(
+        &self,
+        blocks: &[EncodedBlock],
+        scratch: CUdeviceptr,
+        failures: CUdeviceptr,
+        summaries: Option<CUdeviceptr>,
         stream: CUstream,
     ) -> Result<(), TensorError> {
         if blocks.is_empty() {
@@ -170,12 +223,31 @@ impl Decoder {
         // `parts` has room for the parts of all blocks.
         unsafe { split.launch(threads(count.div_ceil(SPLIT_THREADS), SPLIT_THREADS)) }
             .map_err(|e| driver_error("launch the decoder", &e))?;
-        if grid != 0 {
+        if grid != 0 && (summaries.is_none() || blocks.iter().any(|b| b.output != 0)) {
             let mut decode = stream.launch_builder(&self.decode);
             decode.arg(&parts).arg(&failures);
             // SAFETY: as above. The grid has a block for each part.
             unsafe { decode.launch(threads(grid, DECODE_THREADS)) }
                 .map_err(|e| driver_error("launch the decoder", &e))?;
+        }
+        if let Some(out) = summaries {
+            let partials = parts + (parts_count * PART_BYTES) as CUdeviceptr;
+            if grid != 0 {
+                let mut reduce = stream.launch_builder(&self.reduce);
+                reduce
+                    .arg(&scratch)
+                    .arg(&parts)
+                    .arg(&partials)
+                    .arg(&failures);
+                // SAFETY: one partial per part in the extended scratch range.
+                unsafe { reduce.launch(threads(grid, DECODE_THREADS)) }
+                    .map_err(|e| driver_error("reduce compressed parts", &e))?;
+            }
+            let mut merge = stream.launch_builder(&self.merge);
+            merge.arg(&scratch).arg(&partials).arg(&out);
+            // SAFETY: one warp and one output per input block.
+            unsafe { merge.launch(threads(count, 32)) }
+                .map_err(|e| driver_error("merge block summaries", &e))?;
         }
         Ok(())
     }
@@ -193,7 +265,11 @@ fn blocks_of(blocks: &[EncodedBlock]) -> Vec<Block> {
                 output_bytes: block.output_bytes as u64,
                 first_part,
                 width: block.dtype.width() as u32,
-                is_float: block.dtype.is_float().into(),
+                category: match block.dtype {
+                    DType::Float32 | DType::Float64 => 1,
+                    DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => 2,
+                    _ => 0,
+                },
             };
             first_part += block.output_bytes.div_ceil(PART_OUTPUT_BYTES) as u64;
             result

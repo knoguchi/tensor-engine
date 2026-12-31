@@ -89,3 +89,41 @@ fn every_type_number_is_tested() {
         assert!(known || result.is_err());
     }
 }
+
+#[test]
+fn compressed_summaries_match_plain() {
+    use tensor_engine_cpu::codec::{summarize, summarize_plain};
+    for encoded in blocks() {
+        let mut plain = vec![0; encoded.decoded_bytes];
+        let ty = encoded.dtype();
+        decode(&encoded.block, ty, &mut plain).unwrap();
+        assert_eq!(
+            summarize(&encoded.block, ty, plain.len()).unwrap(),
+            summarize_plain(&plain, ty),
+            "{}",
+            encoded.name
+        );
+        for bad in corrupt(&encoded.block) {
+            let expected = decode(&bad, ty, &mut plain).map(|()| summarize_plain(&plain, ty));
+            assert_eq!(summarize(&bad, ty, plain.len()), expected);
+        }
+    }
+}
+#[test]
+fn extrema_keep_integer_precision_and_float_zero_sign() {
+    use tensor_engine_core::codec::BlockSummary;
+    use tensor_engine_cpu::codec::summarize_plain;
+    let ints = [u64::MAX, u64::MAX - 1].map(u64::to_le_bytes).concat();
+    let s = summarize_plain(&ints, DType::UInt64);
+    assert_eq!((s.min_bits, s.max_bits), (u64::MAX - 1, u64::MAX));
+    let floats = [0., f64::NAN, -0.].map(f64::to_le_bytes).concat();
+    assert_eq!(
+        summarize_plain(&floats, DType::Float64),
+        BlockSummary {
+            min_bits: 1 << 63,
+            max_bits: 0,
+            valid: 2,
+            nonzero: 0
+        }
+    );
+}

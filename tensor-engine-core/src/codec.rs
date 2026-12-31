@@ -1,7 +1,7 @@
 //! What all decoders of the column codecs `ALP` and `T64` have in common.
 //!
 //! These codecs belong to blocks of a column, not to tensors: the size of a
-//! block depends on its values, so a block is decoded to a plain tensor first.
+//! block depends on its values, so it can be decoded or reduced directly by a column operator.
 use crate::{DType, ErrorCode, TensorError};
 
 /// The first byte of a block of `ALP`, which stores floats.
@@ -77,4 +77,17 @@ pub fn check_dtype(method: u8, width: usize, dtype: DType) -> Result<(), TensorE
         ErrorCode::DTypeMismatch,
         format!("a block of the method {method:#x} with {width} bytes per value is not {dtype:?}"),
     ))
+}
+
+/// One block's extrema and counts over complete, non-NaN values.
+/// Extrema are the original low bits of the requested dtype, zero-extended.
+/// Both are zero when valid is zero. Negative zero sorts below positive
+/// zero, but neither contributes to nonzero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockSummary {
+    pub min_bits: u64,
+    pub max_bits: u64,
+    pub valid: u64,
+    pub nonzero: u64,
 }
