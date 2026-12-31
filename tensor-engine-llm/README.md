@@ -238,6 +238,32 @@ uses the portable graph expansion. The C graph keeps its original nodes.
 See the [transfer and timing comparison](../benchmarks/granite/README.md#expert-weighting-and-residual-addition)
 for the effect on a full Granite sequence.
 
+## Resident Granite on Metal
+
+Enable the `metal` feature on Apple silicon. Use the same packed export as
+the CUDA example below. The Metal path supports tied embeddings, 64 values
+per head, 32 experts and hidden widths divisible by 32. Unsupported shapes
+return an error. All transformer layers and greedy selection run on Metal.
+The host manages request IDs and physical page lists.
+
+```rust,ignore
+use tensor_engine_llm::MetalGranite;
+let meta = std::fs::read_to_string("granite-q8/model.txt")?;
+let weights = std::fs::File::open("granite-q8/weights.bin")?;
+// 64 shared KV pages of 16 tokens, at most 128 new tokens per batch.
+let mut gpu = MetalGranite::read(&meta, weights, 64, 128)?;
+let first = gpu.batch(&[(7, &[40, 1318, 18926])])?;
+// Decode request 7 alongside a new prompt. Outputs follow request order.
+let next = gpu.batch(&[(7, &[first[0]]), (9, &[432, 971])])?;
+gpu.cancel(7);
+gpu.cancel(9);
+```
+
+Append long prompts in chunks that fit the batch capacity. Each call waits
+for completion. Cancel between calls to return pages to the pool. If the
+pool fills, retry after releasing another request. Check `gpu.stats()` for
+the current page count, allocation sizes and cumulative logical I/O.
+
 ## Resident Q8_0 weights
 
 On Linux with CUDA, export a Granite MoE model with tied embeddings,
