@@ -6498,3 +6498,56 @@ cargo run --release -p tensor-engine-cuda --example axis_tiles > axis.csv
 cargo run --release -p tensor-engine-cuda --example axis_tiles -- --strided > axis-strided.csv
 python3 benchmarks/performance/axis-tiles/summarize.py
 ```
+
+## Shared weights from storage
+
+#172 on black used an RTX 4070 Ti SUPER and 32,092,368 KiB of physical
+RAM (30.61 GiB). The Float32 weight file contains 32 GiB of nonzero
+values written and synced to disk. Two opposite input rows multiply
+K × 65536 weights. Every output was checked exactly. #171 read the same
+file through a read-only mapping with synchronous K tiling. #172 used
+positional reads into a bounded staging buffer. The host tensor budget
+was the GPU budget plus 8 MiB. All sizes below are MiB except K and time.
+
+| K | GPU budget | #171 ms | #172 ms | Process peak RSS #171 → #172 | Host scratch #171 → #172 | GPU peak both | H2D both |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1025 | 32 | 179.03 | 197.81 | 656.3 → 431.2 | 0.50 → 32.26 | 31.75 | 256.26 |
+| 4097 | 128 | 617.09 | 682.46 | 1423.0 → 527.4 | 0.50 → 128.29 | 127.75 | 1024.28 |
+| 131072 | 128 | 31979.12 | 22265.59 | 10482.3 → 528.1 | 0.50 → 129.25 | 127.75 | 32769 |
+
+D2H was 0.5 MiB throughout. Both methods consumed all 32 GiB in the
+largest run. Explicit staging adds tracked scratch but keeps mapped
+weight pages out of process RSS. Linux VmHWM includes CUDA setup and
+resident mapped pages. It excludes unmapped filesystem cache. GPU peak
+is the runtime's logical panel bound. [Raw data](storage-panels/results.csv)
+includes Linux process disk reads and the reserved host bound.
+
+Each mode ran once in a fresh process per size, mapped first, with a
+file-specific DONTNEED hint before the timer. Time includes execution
+and mapping or positional reads, excluding CUDA startup and validation.
+The largest call took 30.4% less time, while the smaller calls took
+10.5–10.6% more. System swap usage rose during the mapped run. Cache
+and memory pressure make these single observations unsuitable for
+predicting a general speedup.
+
+The retry row times a fresh call in the same session after cancellation
+on the second weight read. No output or live tracked tensor bytes remained.
+Tests also inject a short read, verify a fresh read at offset zero and
+check results after retry, including noncontiguous panels.
+
+Copy [the example](../../tensor-engine-cuda/examples/storage_panels.rs)
+to #171 for the mapped binary. Use a private immutable file and sufficient
+disk and RAM headroom for the mapped baseline. From the repository root:
+
+```sh
+python3 benchmarks/performance/storage-panels/prepare.py weight.bin
+cargo build --release -p tensor-engine-cuda --example storage_panels
+# Save the #171 executable as ./mapped, then build on #172.
+bin=target/release/examples/storage_panels
+"$bin" retry 1025 32 weight.bin
+for pair in "1025 32" "4097 128" "131072 128"; do
+    set -- $pair
+    ./mapped mapped "$@" weight.bin
+    "$bin" stream "$@" weight.bin
+done
+```

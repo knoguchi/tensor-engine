@@ -1,4 +1,5 @@
 //! Host-bounded input and output. All byte offsets are relative to one slot.
+mod storage;
 use super::*;
 use tensor_engine_core::MutableBufferView;
 
@@ -546,6 +547,9 @@ impl<D: Device> DeviceSession<'_, D> {
         run.check()?;
         let append = vec![TileMerge::Append; graph.output_descriptors().len()];
         let mut width = largest(rows, |n| run.fits(graph, n, &append))?;
+        if width == 0 && self.k_tiling && run.gpu > 0 && run.product(self, graph, rows)? {
+            return Ok(run.stats);
+        }
         if width > 0 {
             if run.gpu > 0 {
                 let args = ir

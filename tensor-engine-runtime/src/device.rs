@@ -1480,8 +1480,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     });
                     let mut actual_peak = p.peak;
                     let run = |out: &mut [u8]| {
-                        let (up, down, peak, used) =
-                            p.run(device, &op, x.data, w.data, out, pipeline)?;
+                        let (up, down, peak, used) = p.run(
+                            device,
+                            &op,
+                            x.data,
+                            super::tiles::Weights::Resident(w.data),
+                            out,
+                            pipeline,
+                        )?;
                         placement.stats.k_pipelines += usize::from(used);
                         actual_peak = peak;
                         uploaded += up;
