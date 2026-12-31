@@ -1229,33 +1229,199 @@ fn frequency_is_per_weight_and_expires_after_four_calls() {
     }
 }
 
+struct TwicePlusBias(ValueId, ValueId, ValueId);
+impl tensor_engine_runtime::Fusion<Mock> for TwicePlusBias {
+    fn select(
+        &self,
+        _: &tensor_engine_ir::ResolvedGraph<'_>,
+        id: ValueId,
+    ) -> Option<tensor_engine_runtime::Replacement> {
+        (id == self.2).then(|| tensor_engine_runtime::Replacement {
+            name: "twice_plus_bias",
+            inputs: vec![self.0, self.1],
+        })
+    }
+    fn compute(
+        &self,
+        d: &mut Mock,
+        _: &DeviceOp<'_>,
+        b: &[&Allocation],
+    ) -> Result<Allocation, TensorError> {
+        Ok(d.allocate(vec![2. * b[0].values[0] + b[1].values[0]], 0))
+    }
+}
+
+#[test]
+fn joint_residency_changes_the_optimum_and_refreshes_on_reuse() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, JointCosts, JointSearch};
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let b = input(&mut g, Cardinality::Shared);
+    let twice = g.binary(Add, x, x).unwrap();
+    let y = g.binary(Add, twice, b).unwrap();
+    let graph = g.finish([y]).unwrap();
+    let inputs = [batch(&[2.], 1, false), batch(&[3.], 1, true)];
+    let changed = [batch(&[2.], 1, false), batch(&[5.], 1, true)];
+    let resolved = graph
+        .resolve(&inputs.clone().map(|v| v.descriptor))
+        .unwrap();
+    let mut transfers = CostModel::default();
+    transfers.upload(4, 10);
+    transfers.download(4, 5);
+    let keys = [None, Some([7; 16])];
+    let other = [None, Some([8; 16])];
+    let mut costs = JointCosts::new(&resolved, 1);
+    costs.record(twice, 11, Some(100), None);
+    let model = std::sync::Arc::new(transfers);
+    for mode in [JointSearch::Bounded, JointSearch::Exhaustive] {
+        let mut device = Mock::default();
+        let mut s = DeviceSession::new(&mut device);
+        s.set_fusion(TwicePlusBias(x, b, y));
+        s.set_cost_model(Some(model.clone()));
+        for cpu in [30, 11] {
+            costs.record(y, cpu, Some(100), Some(("twice_plus_bias", 2)));
+            let mut plan = s
+                .prepare_joint_keyed(&resolved, &inputs, &keys, 1, 12, &costs, mode)
+                .unwrap()
+                .unwrap();
+            // First pass prefers the fused kernel even when cold, and
+            // leaves key 7 resident. Second pass needs a hit to beat CPU.
+            for (args, key, hit, expected) in [
+                (&inputs, &keys, cpu == 11, 7.),
+                (&inputs, &keys, true, 7.),
+                (&changed, &other, false, 9.),
+                (&inputs, &keys, false, 7.),
+            ] {
+                let mut data = [0.0f32];
+                plan.execute(
+                    args,
+                    key,
+                    &mut [TensorBatchOutput {
+                        descriptor: inputs[0].descriptor.clone(),
+                        rows: 1,
+                        data: MutableBufferView::from_slice(&mut data),
+                    }],
+                )
+                .unwrap();
+                let r = plan.resources();
+                let stats = plan.joint_stats().unwrap();
+                let gpu = cpu == 30 || hit;
+                assert!(stats.complete);
+                assert_eq!(data, [expected]);
+                assert_eq!(stats.fused, usize::from(gpu));
+                assert_eq!(
+                    stats.estimated_ns,
+                    if hit {
+                        17
+                    } else if gpu {
+                        27
+                    } else {
+                        22
+                    }
+                );
+                assert_eq!(r.matched_weight_bytes, if hit { 4 } else { 0 });
+                assert_eq!(
+                    r.uploaded_bytes,
+                    if hit {
+                        4
+                    } else if gpu {
+                        8
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(r.downloaded_bytes, if gpu { 4 } else { 0 });
+                assert_eq!(r.peak_bytes, if gpu { 12 } else { 0 });
+            }
+        }
+    }
+}
+
+#[test]
+fn joint_search_charges_for_eviction_and_reload_of_a_live_weight() {
+    use tensor_engine_runtime::{CostModel, DeviceSession, JointCosts, JointSearch};
+    let mut g = GraphBuilder::new();
+    let x = input(&mut g, Cardinality::PerRow);
+    let b = input(&mut g, Cardinality::Shared);
+    let c = input(&mut g, Cardinality::Shared);
+    let twice = g.binary(Add, x, x).unwrap();
+    let y = g.binary(Add, twice, b).unwrap();
+    let t = g.binary(Add, y, c).unwrap();
+    let u = g.binary(Add, t, b).unwrap();
+    let graph = g.finish([u]).unwrap();
+    let inputs = [
+        batch(&[2.], 1, false),
+        batch(&[3.], 1, true),
+        batch(&[5.], 1, true),
+    ];
+    let resolved = graph
+        .resolve(&inputs.clone().map(|v| v.descriptor))
+        .unwrap();
+    let keys = [None, Some([7; 16]), Some([8; 16])];
+    let mut costs = JointCosts::new(&resolved, 1);
+    for id in [twice, t, u] {
+        costs.record(id, 1000, Some(30), None);
+    }
+    costs.record(y, 1000, Some(30), Some(("twice_plus_bias", 2)));
+    for mode in [JointSearch::Bounded, JointSearch::Exhaustive] {
+        let mut transfers = CostModel::default();
+        transfers.upload(4, 10);
+        transfers.download(4, 5);
+        let mut device = Mock::default();
+        let mut s = DeviceSession::new(&mut device);
+        s.set_fusion(TwicePlusBias(x, b, y));
+        s.set_cost_model(Some(std::sync::Arc::new(transfers)));
+        for budget in [12, 16] {
+            s.clear();
+            let mut plan = s
+                .prepare_joint_keyed(&resolved, &inputs, &keys, 1, budget, &costs, mode)
+                .unwrap()
+                .unwrap();
+            for warm in [false, true] {
+                let mut data = [0.0f32];
+                plan.execute(
+                    &inputs,
+                    &keys,
+                    &mut [TensorBatchOutput {
+                        descriptor: inputs[0].descriptor.clone(),
+                        rows: 1,
+                        data: MutableBufferView::from_slice(&mut data),
+                    }],
+                )
+                .unwrap();
+                assert_eq!(data, [15.]);
+                let r = plan.resources();
+                let stats = plan.joint_stats().unwrap();
+                assert!(stats.complete);
+                assert_eq!((stats.fused, stats.gpu), (1, 3));
+                // With just three words the middle operation evicts b.
+                // The final operation must evict c to reload b.
+                let (hits, uploads, evictions, reload) = match (budget, warm) {
+                    (12, false) => (0, 16, 2, 4),
+                    (12, true) => (4, 12, 2, 4),
+                    (_, false) => (0, 12, 0, 0),
+                    (_, true) => (8, 4, 0, 0),
+                };
+                assert_eq!(
+                    (
+                        r.matched_weight_bytes,
+                        r.uploaded_bytes,
+                        r.evictions,
+                        r.reload_bytes
+                    ),
+                    (hits, uploads, evictions, reload)
+                );
+                assert_eq!(stats.estimated_ns, 62 + 10 * (uploads / 4) as u128 + 5);
+                assert_eq!(r.peak_bytes, budget);
+            }
+        }
+    }
+}
+
 #[test]
 fn calibrated_fusion_prices_transfers_cache_and_budget() {
     use std::sync::Arc;
-    use tensor_engine_runtime::{
-        CostModel, DeviceSession, Fusion, FusionChoice::*, FusionCosts, Replacement,
-    };
-    struct TwicePlusBias(ValueId, ValueId, ValueId);
-    impl Fusion<Mock> for TwicePlusBias {
-        fn select(
-            &self,
-            _: &tensor_engine_ir::ResolvedGraph<'_>,
-            id: ValueId,
-        ) -> Option<Replacement> {
-            (id == self.2).then(|| Replacement {
-                name: "twice_plus_bias",
-                inputs: vec![self.0, self.1],
-            })
-        }
-        fn compute(
-            &self,
-            d: &mut Mock,
-            _: &DeviceOp<'_>,
-            b: &[&Allocation],
-        ) -> Result<Allocation, TensorError> {
-            Ok(d.allocate(vec![2. * b[0].values[0] + b[1].values[0]], 0))
-        }
-    }
+    use tensor_engine_runtime::{CostModel, DeviceSession, FusionChoice::*, FusionCosts};
     let mut g = GraphBuilder::new();
     let x = input(&mut g, Cardinality::PerRow);
     let b = input(&mut g, Cardinality::Shared);
