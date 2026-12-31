@@ -59,6 +59,7 @@
 - [Granite inference](../tensor-engine-llm/README.md)
 - [Benchmark against llama.cpp](../benchmarks/granite/README.md)
   - [Granite on Apple M4 Pro](../benchmarks/granite/metal-189.md)
+  - [Metal operation profiles](../benchmarks/granite/metal-profile/README.md)
 - [Metal and CUDA expert split](../benchmarks/granite/history/hybrid/README.md)
 
 # Development
