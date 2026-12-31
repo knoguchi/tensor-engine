@@ -482,3 +482,57 @@ fn softmax_weighted_sum_streams_through_odd_weight_strips() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs CUDA and cuBLAS"]
+fn contraction_keeps_partial_results_on_device() {
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    assert!(gpu.has_cublas());
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_k_tiling(true);
+    let graph: tensor_engine_ir::Graph =
+        "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))"
+            .parse()
+            .unwrap();
+    let (m, k, n) = (3, 37, 19);
+    let types = [vec![k], vec![k, n]].map(|s| TensorDescriptor::new(DType::Float32, s));
+    let g = graph.resolve(&types).unwrap();
+    let values =
+        [m * k, k * n].map(|len| (0..len).map(|v| (v % 13) as f32 - 6.).collect::<Vec<_>>());
+    let inputs = std::array::from_fn::<_, 2, _>(|i| TensorBatch {
+        descriptor: types[i].clone(),
+        rows: m,
+        is_constant: i == 1,
+        data: BufferView::from_slice(&values[i]),
+    });
+    for budget in [1024, 96] {
+        let mut result = vec![0f32; m * n];
+        let s = session
+            .execute_streaming(
+                &g,
+                &inputs,
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: g.output_descriptors()[0].clone(),
+                    rows: m,
+                    data: MutableBufferView::from_slice(&mut result),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert!(s.peak_bytes <= budget);
+        assert_eq!(s.downloaded_bytes, m * n * 4);
+        if budget == 1024 {
+            assert_eq!(s.tiles, 1);
+            assert_eq!(s.uploaded_bytes, 4 * (m * k + k * n));
+        }
+        for (i, v) in result.iter().enumerate() {
+            assert_eq!(
+                *v,
+                (0..k)
+                    .map(|p| values[0][i / n * k + p] * values[1][p * n + i % n])
+                    .sum::<f32>()
+            );
+        }
+    }
+}

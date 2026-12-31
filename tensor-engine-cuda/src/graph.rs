@@ -567,6 +567,50 @@ impl tensor_engine_runtime::Device for Device {
             .or_else(|| Call::select(op).map(|call| call.workspace()))
     }
 
+    fn accumulate_matmul(
+        &mut self,
+        (m, k, n): (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        use cudarc::cublas::Gemm;
+        let Some(blas) = &self.blas else {
+            return Ok(false);
+        };
+        if self.recording.is_some()
+            || out.pending.is_some()
+            || [m, k, n].iter().any(|&v| v == 0 || v > i32::MAX as usize)
+        {
+            return Ok(false);
+        }
+        for (buf, r, c) in [(x, m, k), (w, k, n), (&*out, m, n)] {
+            if !buf.is_on(self)
+                || r.checked_mul(c).and_then(|v| v.checked_mul(4)) != Some(buf.byte_len())
+            {
+                return Err(error(
+                    ErrorCode::InvalidBuffer,
+                    "invalid CUDA accumulation buffer",
+                ));
+            }
+        }
+        let shape = super::product::Shape {
+            rows: m as u32,
+            k: k as u32,
+            n: n as u32,
+            period: 0,
+        };
+        let Some(cfg) = shape.dense_config(1.) else {
+            return Ok(false);
+        };
+        // SAFETY: dense sizes, stream and integer ranges checked above.
+        // The previous partial initialized the unique output allocation.
+        unsafe { blas.gemm(cfg, w.values(), x.values(), out.values_mut()) }
+            .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS accumulation: {e:?}")))?;
+        self.finish_graph_step()?;
+        Ok(true)
+    }
+
     fn pipeline_matmul(
         &mut self,
         plan: &tensor_engine_runtime::MatmulTiles,

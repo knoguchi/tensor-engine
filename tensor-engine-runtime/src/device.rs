@@ -111,6 +111,19 @@ pub trait Device {
         self.compute(op, inputs)
     }
 
+    /// Optionally add a dense Float32 product into an initialized output
+    /// with no extra workspace. Return false without modifying the output
+    /// to request host accumulation. Dimensions are (M,K,N).
+    fn accumulate_matmul(
+        &mut self,
+        _shape: (usize, usize, usize),
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<bool, TensorError> {
+        Ok(false)
+    }
+
     /// Optionally execute a host-backed tiled Float32 product. Return the
     /// actual upload bytes after completing all output writes. Decline with
     /// None before submission. Stay within the plan's device peak.
@@ -379,6 +392,7 @@ pub struct DeviceSession<'d, D: Device> {
     branch_overlap: bool,
     prefetch_limit: usize,
     matmul_tiling: bool,
+    k_tiling: bool,
     tile_pipeline: bool,
     worker: crate::worker::Worker,
 }
@@ -405,6 +419,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             branch_overlap: false,
             prefetch_limit: 0,
             matmul_tiling: false,
+            k_tiling: false,
             tile_pipeline: false,
             worker: Default::default(),
         }
@@ -462,6 +477,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// free capacity and never evict other live buffers.
     pub fn set_matmul_tiling(&mut self, enabled: bool) {
         self.matmul_tiling = enabled;
+    }
+
+    /// Stream oversized Float32 products with a shared matrix along K,
+    /// optionally also splitting rows and columns. Takes precedence over
+    /// M/N tiling. Off by default. Requires host-backed execution.
+    pub fn set_k_tiling(&mut self, enabled: bool) {
+        self.k_tiling = enabled;
     }
 
     /// Allow the backend to overlap transfers and computation for tiled
@@ -1112,7 +1134,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 for &owner in &reads {
                     downloaded += host.ensure(owner, plan, &mut pool, device, &placement)?;
                 }
-                if self.matmul_tiling
+                let tiled = (self.matmul_tiling || self.k_tiling)
                     && resident.is_none()
                     && schedule.is_none()
                     && fused.is_none()
@@ -1120,12 +1142,49 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     && !cpu
                     && budget > 0
                     && !reads.iter().any(host_only)
-                    && let Node::MatMul { lhs, rhs } = *node
+                    && matches!(node, Node::MatMul { .. })
                     // A whole-product CPU decision can only be reconsidered
                     // when capacity ruled out the ordinary device product.
-                    && (!host_step(id, &reads) || device.workspace(&op).is_some_and(|w| {
+                    && (!host_step(id, &reads)
+                        || (self.k_tiling && placement.room(&reads, plan.byte_len[id.index()], 0).is_none())
+                        || device.workspace(&op).is_some_and(|w| {
                         placement.room(&reads, plan.byte_len[id.index()], w).is_none()
-                    }))
+                    }));
+                if tiled
+                    && self.k_tiling
+                    && let Node::MatMul { lhs, rhs } = *node
+                    && let Some(p) =
+                        super::tiles::Contraction::plan(device, &op, placement.remaining())
+                {
+                    let x = host.operand(lhs, plan, rows)?;
+                    let w = host.operand(rhs, plan, rows)?;
+                    let run = |out: &mut [u8]| {
+                        let (up, down) = p.run(
+                            device,
+                            &op,
+                            x.data.as_slice::<f32>()?,
+                            w.data.as_slice::<f32>()?,
+                            out,
+                        )?;
+                        uploaded += up;
+                        downloaded += down;
+                        Ok(())
+                    };
+                    if let Some(index) = plan.direct_output[id.index()] {
+                        let mut run = run;
+                        run(outputs[index].data.overwrite_bytes()?)?;
+                    } else {
+                        host.results[id.index()] = Some(Scratch::download(
+                            &mut pool,
+                            plan.byte_len[id.index()],
+                            run,
+                        )?);
+                    }
+                    placement.account_workspace(p.peak);
+                    on_device = true;
+                } else if tiled
+                    && self.matmul_tiling
+                    && let Node::MatMul { lhs, rhs } = *node
                     && let Some(tiles) = super::tiles::Tiles::plan(
                         device,
                         &op,

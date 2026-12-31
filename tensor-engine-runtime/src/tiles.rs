@@ -1,6 +1,7 @@
-//! Host-backed F32 matrix products. Keep K intact so tiles never need
-//! cross-device accumulation or partial sums.
+//! Host-backed Float32 matrix products.
+mod contraction;
 use crate::{CostModel, Device, DeviceOp, Operand, cost::TileCosts};
+pub(crate) use contraction::Contraction;
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
@@ -28,11 +29,12 @@ fn product<T>(
     cols: usize,
     apply: impl FnOnce(&DeviceOp<'_>) -> T,
 ) -> T {
+    let input = TensorDescriptor::new(DType::Float32, [k]);
     let weight = TensorDescriptor::new(DType::Float32, [k, cols]);
     let output = TensorDescriptor::new(DType::Float32, [cols]);
     let operands = [
         Operand {
-            descriptor: op.operands[0].descriptor,
+            descriptor: &input,
             offset: 0,
             is_constant: false,
             is_converted: false,

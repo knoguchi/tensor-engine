@@ -45,6 +45,7 @@ fn fits<D: Device>(
     inputs: &[TensorBatch<'_>],
     rows: usize,
     budget: usize,
+    k_tiling: bool,
 ) -> Result<bool, TensorError> {
     let plan = match Plan::new(graph, rows, inputs, device.converts_matrices()) {
         Err(e) if e.code() == ErrorCode::SizeOverflow => return Ok(false),
@@ -59,6 +60,20 @@ fn fits<D: Device>(
             continue;
         }
         if plan.skip[i] && !matches!(node, Node::Input { .. }) {
+            continue;
+        }
+        // A shared host matrix streamed along K never needs to fit as
+        // a whole. Keep independent rows together to amortize its upload.
+        if k_tiling
+            && kept(id)
+            && plan.byte_len[i] >= budget
+            && graph.descriptor(id).is_some_and(|d| {
+                d.dtype == tensor_engine_core::DType::Float32 && d.shape.len() == 2
+            })
+            && ir
+                .nodes()
+                .any(|(_, op)| matches!(op, Node::MatMul { rhs, .. } if *rhs == id))
+        {
             continue;
         }
         if plan.byte_len[i] > budget - live {
@@ -155,7 +170,9 @@ impl<D: Device> DeviceSession<'_, D> {
         let count = if budget == 0 {
             rows
         } else {
-            largest(rows, |n| fits(self.device, graph, inputs, n, budget))?
+            largest(rows, |n| {
+                fits(self.device, graph, inputs, n, budget, self.k_tiling)
+            })?
         };
         let mut stats = StreamStats {
             tile_rows: count.max(1),
@@ -175,7 +192,7 @@ impl<D: Device> DeviceSession<'_, D> {
                 for (&id, arg) in graph.graph().inputs().iter().zip(&mut args) {
                     arg.descriptor = g.descriptor(id).unwrap().clone();
                 }
-                fits(self.device, &g, &args, 1, budget)
+                fits(self.device, &g, &args, 1, budget, self.k_tiling)
             })?;
             if width > 0 && width < extent {
                 let full = narrow(&tile_graph, inputs, width).unwrap();
