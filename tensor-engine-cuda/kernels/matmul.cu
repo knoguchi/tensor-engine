@@ -131,7 +131,8 @@ extern "C" __global__ void matmul_i8(
 
 /// A warp computes 16 rows by 32 columns. Both matrix dimensions along
 /// the weight axes are multiples of 32. No packed copy of W is needed.
-extern "C" __global__ void matmul_i8_mma(
+template<bool accumulate>
+__device__ __forceinline__ void mma_i8(
     const signed char *q, const float *scales, const signed char *w, float *out,
     unsigned rows, unsigned n, unsigned m, unsigned blocks, unsigned lhs_period)
 {
@@ -147,6 +148,17 @@ extern "C" __global__ void matmul_i8_mma(
         src[i] = lhs_period ? r % lhs_period : r;
     }
     float sum[2][2][4] = {};
+    if (accumulate) {
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            if (row + i * 8 >= rows) continue;
+            const float *p = out + (size_t)(row + i * 8) * m + col + part * 8;
+            #pragma unroll
+            for (unsigned u = 0; u < 2; ++u)
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j) sum[i][u][j] = p[u * 4 + j];
+        }
+    }
     for (unsigned b = 0; b < blocks; ++b) {
         int dot[2][2][4] = {};
         #pragma unroll
@@ -193,6 +205,20 @@ extern "C" __global__ void matmul_i8_mma(
                 sum[i][u][0], sum[i][u][1], sum[i][u][2], sum[i][u][3]);
         }
     }
+}
+
+extern "C" __global__ void matmul_i8_mma(
+    const signed char *q, const float *scales, const signed char *w, float *out,
+    unsigned rows, unsigned n, unsigned m, unsigned blocks, unsigned lhs_period)
+{
+    mma_i8<false>(q, scales, w, out, rows, n, m, blocks, lhs_period);
+}
+
+extern "C" __global__ void matmul_i8_mma_add(
+    const signed char *q, const float *scales, const signed char *w, float *out,
+    unsigned rows, unsigned n, unsigned m, unsigned blocks, unsigned lhs_period)
+{
+    mma_i8<true>(q, scales, w, out, rows, n, m, blocks, lhs_period);
 }
 
 /// Products of quantized rows and `Q8_0` weights. Each column is a run of
@@ -1166,16 +1192,48 @@ __device__ __forceinline__ int group_product(const signed char *q, const signed 
     return sum;
 }
 
-/// Like matmul_i8 and matmul_q8, with 32 columns of one output row in a block,
-/// for a matrix that `indices` selects from a bank if `matrices` is not 0.
-/// Eight warps take a group each, and one adds the groups in order, so the
-/// result is the same.
+// A warp reads four contiguous Q8 blocks of one column. Eight lanes
+// reduce each exact integer dot product. Apply scales in K order,
+// continuing from the previous panel without rounding a partial sum.
+__device__ __forceinline__ void column_q8(
+    const signed char *q, const float *scales, const signed char *blocks,
+    unsigned groups, float *output, unsigned accumulate)
+{
+    const unsigned lane = threadIdx.x, part = lane % 8;
+    float acc = accumulate && lane == 0 ? *output : 0.0f;
+    for (unsigned first = 0; first < groups; first += 4) {
+        const unsigned group = first + lane / 8;
+        int dot = 0;
+        float scale = 0;
+        if (group < groups) {
+            // A 34-byte block guarantees only two-byte alignment.
+            const unsigned short *w = (const unsigned short *)(blocks + (size_t)group * 34);
+            const unsigned packed = w[1 + part * 2] | ((unsigned)w[2 + part * 2] << 16);
+            const int a = ((const int *)q)[group * 8 + part];
+            dot = __dp4a(a, (int)packed, 0);
+            scale = half_to_float(w[0]);
+        }
+        #pragma unroll
+        for (int step = 4; step > 0; step /= 2)
+            dot += __shfl_down_sync(0xffffffff, dot, step, 8);
+        const float product = (float)dot * scale;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const float v = __shfl_sync(0xffffffff, product, i * 8);
+            if (first + i < groups) acc = fmaf(v, scales[first + i], acc);
+        }
+    }
+    if (lane == 0) *output = acc;
+}
+
+// Each block covers 8 column-major Q8 columns or 32 row-major Int8
+// columns, optionally selected from a bank.
 template <bool is_q8>
 __device__ __forceinline__ void rows_8bit(
     const signed char *q, const float *scales, const signed char *bank,
     const unsigned int *indices, float *out, unsigned int *invalid,
     unsigned int k, unsigned int m, unsigned int groups, unsigned int matrices,
-    unsigned int repeat, unsigned int period, unsigned int first_row)
+    unsigned int repeat, unsigned int period, unsigned int first_row, unsigned int accumulate)
 {
     __shared__ float sums[8][32];
     const unsigned int row = first_row + blockIdx.y, lane = threadIdx.x, warp = threadIdx.y;
@@ -1191,17 +1249,21 @@ __device__ __forceinline__ void rows_8bit(
     const unsigned int stored = period == 0 ? row / repeat : row % period;
     q += (size_t)stored * k;
     scales += (size_t)stored * groups;
-    float acc = 0.0f;
+    if (is_q8) {
+        const unsigned column = blockIdx.x * 8 + warp;
+        if (column < m)
+            column_q8(q, scales, bank + (size_t)column * groups * 34, groups,
+                      out + (size_t)row * m + column, accumulate);
+        return;
+    }
+    // Only the reducing warp reads the preceding panel's accumulator.
+    float acc = accumulate && warp == 0 && col < m ? out[(size_t)row * m + col] : 0.0f;
     for (unsigned int first = 0; first < groups; first += 8) {
         const unsigned int group = first + warp;
         float product = 0.0f;
         if (group < groups && col < m) {
             const unsigned int start = group * GROUP;
-            if (is_q8) {
-                const signed char *block = bank + ((size_t)col * groups + group) * 34;
-                const unsigned int half = *(const unsigned short *)block;
-                product = (float)group_product(q + start, block + 2, 1) * half_to_float(half);
-            } else if (start + GROUP <= k) {
+            if (start + GROUP <= k) {
                 product = (float)group_product(q + start, bank + (size_t)start * m + col, m);
             } else {
                 int sum = 0;
@@ -1226,18 +1288,18 @@ extern "C" __global__ void rows_i8(
     const signed char *q, const float *scales, const signed char *bank,
     const unsigned int *indices, float *out, unsigned int *invalid,
     unsigned int k, unsigned int m, unsigned int groups, unsigned int matrices,
-    unsigned int repeat, unsigned int period, unsigned int first_row)
+    unsigned int repeat, unsigned int period, unsigned int first_row, unsigned int accumulate)
 {
-    rows_8bit<false>(q, scales, bank, indices, out, invalid, k, m, groups, matrices, repeat, period, first_row);
+    rows_8bit<false>(q, scales, bank, indices, out, invalid, k, m, groups, matrices, repeat, period, first_row, accumulate);
 }
 
 extern "C" __global__ void rows_q8(
     const signed char *q, const float *scales, const signed char *bank,
     const unsigned int *indices, float *out, unsigned int *invalid,
     unsigned int k, unsigned int m, unsigned int groups, unsigned int matrices,
-    unsigned int repeat, unsigned int period, unsigned int first_row)
+    unsigned int repeat, unsigned int period, unsigned int first_row, unsigned int accumulate)
 {
-    rows_8bit<true>(q, scales, bank, indices, out, invalid, k, m, groups, matrices, repeat, period, first_row);
+    rows_8bit<true>(q, scales, bank, indices, out, invalid, k, m, groups, matrices, repeat, period, first_row, accumulate);
 }
 
 // Expressions: chains of elementwise operations, evaluated in one launch.

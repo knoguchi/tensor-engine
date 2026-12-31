@@ -587,6 +587,42 @@ impl tensor_engine_runtime::Device for Device {
             .or_else(|| Call::select_with_float64(op).map(|call| call.workspace()))
     }
 
+    fn accumulate_quantized(
+        &mut self,
+        op: &DeviceOp<'_>,
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        use tensor_engine_core::DType;
+        let Some(Call::Bytes(call)) = Call::select_with_float64(op) else {
+            return Ok(false);
+        };
+        if call.matrices != 0 || self.recording.is_some() || out.pending.is_some() {
+            return Ok(false);
+        }
+        let [a, b] = op.operands else {
+            return Ok(false);
+        };
+        if a.descriptor.plain() != Some(DType::Float32)
+            || op.output.plain() != Some(DType::Float32)
+            || a.is_constant
+            || a.descriptor.shape != [call.k as usize]
+            || op.output.shape != [call.m as usize]
+            || op.rows != call.rows as usize
+            || op.rows == 0
+            || [x, w, &*out].iter().any(|buf| !buf.is_on(self))
+            || x.byte_len() != a.descriptor.byte_size(op.rows)?
+            || w.byte_len() != b.descriptor.byte_size(1)?
+            || out.byte_len() != op.output.byte_size(op.rows)?
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid quantized panel"));
+        }
+        self.byte_product(call, &[x, w], out, true)?;
+        self.finish_graph_step()?;
+        Ok(true)
+    }
+
     fn accumulate_matmul(
         &mut self,
         (m, k, n): (usize, usize, usize),
@@ -666,10 +702,26 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
+        self.upload_panel(None, data)
+    }
+
+    fn upload_panel(
+        &mut self,
+        previous: Option<GraphBuffer>,
+        data: BufferView<'_>,
+    ) -> Result<GraphBuffer, TensorError> {
         // Transfers preserve the bit pattern. The selected kernel reads
         // UInt32 indices with __float_as_uint.
         let bytes = data.as_slice::<i8>()?;
-        let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
+        let mut buffer = match previous.filter(|b| {
+            b.is_on(self)
+                && b.bytes == bytes.len()
+                && b.pending.is_none()
+                && matches!(b.storage, Storage::Owned)
+        }) {
+            Some(buffer) => buffer,
+            None => GraphBuffer::uninit(&self.stream, bytes.len())?,
+        };
         if !bytes.is_empty() {
             // SAFETY: the allocation has at least `bytes.len()` bytes.
             let mut target = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }

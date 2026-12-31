@@ -3,7 +3,7 @@
 The goal is one execution plan for a graph that spans the CPU and one or
 more GPUs, even when a single tensor exceeds a device budget. Today one
 session can move live values, schedule independent branches and optionally
-[tile a Float32 product](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
+[tile a Float32 product with plain or quantized weights](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](backends.md) lists supported operations and types.
 
 ## Implementation sequence
@@ -24,7 +24,9 @@ storage plan as the source of truth for aliases, consumers and exports.
    rows for a vector softmax product.
    [K tiling](../benchmarks/performance/README.md#streaming-shared-weights-along-k)
    streams dense Float32 shared weights larger than physical VRAM and
-   accumulates partial products on CUDA. Next, expose tile lifetimes to the branch scheduler for eviction and overlap.
+   accumulates partial products on CUDA. [Quantized panels](../benchmarks/performance/README.md#streaming-quantized-weights)
+   preserve Q8_0 blocks and Int8 activation groups. Next, expose tile
+   lifetimes to the branch scheduler for eviction and overlap.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy
    engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
@@ -80,7 +82,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Branch prefetch covers intermediate GPU-to-CPU edges. Plan uploads and eviction together |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
-| Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verified oversized intermediates and [shared Float32 weights](../benchmarks/performance/README.md#streaming-shared-weights-along-k). Extend to quantized panels |
+| Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verified oversized intermediates and [shared Float32 weights](../benchmarks/performance/README.md#streaming-shared-weights-along-k). [Q8_0 and Int8](../benchmarks/performance/README.md#streaming-quantized-weights) also stream. Float64 remains |
 | CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
@@ -90,6 +92,25 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Paged KV cache | A | Implemented | #146 [Granite CUDA Q8 page allocation, cancellation and reuse](../benchmarks/granite/README.md#paged-kv-cache) |
 | Continuous batching | A | Implemented | #147 [Packed prefill and decode with per-request KV pages](../benchmarks/granite/README.md#continuous-batching) |
 | Multi-GPU and expert parallelism | B | Partial | #148 [CUDA expert sharding](../benchmarks/granite/README.md#expert-parallelism) ran on separate streams of one GPU. #149 [Metal and CUDA over SSH](../benchmarks/granite/history/hybrid/README.md) split experts across two physical GPUs. CUDA peer transfers and scaling remain unverified |
+
+## Independent work from partial items
+
+The review table above tracks the original scope. Each row here names one
+deliverable and the evidence needed to close it. Ten remain open.
+
+| Original area | Priority | Deliverable and acceptance check | Status |
+| --- | :---: | --- | --- |
+| Oversized products | S | Plan panels by encoding and stream Q8_0 and Int8 shared matrices. Compare with CPU fallback above physical VRAM. | [Implemented and measured](../benchmarks/performance/README.md#streaming-quantized-weights) |
+| Oversized products | S | Stream Float64 panels with double accumulation. Check against CPU across memory budgets. | Open |
+| Transfers | S | Give the branch scheduler tile lifetimes. Test eviction during overlapping producer and consumer tiles. | Open |
+| Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | Open |
+| Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | Open |
+| Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | Open |
+| Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | Open |
+| Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | Open |
+| Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | Open |
+| Multiple devices | B | Trace the differing greedy prediction in #149 to the first divergent operation. | Open |
+| Multiple devices | B | Compare partitioned attention with a complete KV cache at equal precision, including uneven and fully masked partitions. | Open |
 
 ## Element types
 

@@ -240,27 +240,47 @@ budgets can still be expensive. Tiling is disabled by default.
 
 ### Streaming a shared matrix along K
 
-Enable `session.set_k_tiling(true)` to stream a host-backed dense
-Float32 product with per-row shape [..., K] and shared shape [K, N].
-Encoded weights such as Q8_0 are not split.
+Enable `session.set_k_tiling(true)` for host-backed Float32 rows of shape
+[..., K] and a shared [K, N] matrix stored as plain Float32, Int8 or Q8_0.
 This opt-in path precedes M/N tiling when ordinary device placement
 fails. It works with `execute` and `execute_streaming`. The latter
 can group logical rows even when the shared matrix exceeds the budget.
 The entire matrix must still fit in host memory.
 
 Leading dimensions become independent rows. For R rows, C columns and
-depth D, the runtime reserves 4(RC + RD + DC) device bytes plus backend
-workspace. It checks tail shapes, preferring fewer uploaded bytes, then
-fewer products and fewer column strips among the candidates. Full-width
-panels borrow contiguous weight rows. Smaller strips require packing.
-Splitting the output across rows or columns can repeat input transfers.
+depth D, the runtime reserves 4(RC + RD) bytes for the output and left
+panel, plus the weight panel rounded up to whole words and the backend
+workspace. Every tail must fit too.
 
-CUDA uses cuBLAS with beta = 1 after the first partial. Only the final
-tile returns to the host. Backends declining `Device::accumulate_matmul`
+| Weight storage | Panel bytes | Contiguous direction |
+| --- | ---: | --- |
+| Plain Float32 | 4DC | All columns of each row |
+| Plain Int8 | DC | All columns of each row |
+| Float32 with Q8_0 encoding | 34(D/32)C | All K blocks of each column |
+
+Direct Int8 and Q8_0 products quantize each activation row in groups of
+32. Each K panel starts on a group boundary. Only the final Int8 group
+can be short. The runtime copies complete Q8_0 blocks including their
+scales. An explicit dequantization has different rounding semantics and
+does not qualify for this direct 8-bit path.
+
+The planner minimizes transferred bytes plus Q8_0 staging bytes, then
+product count and column strips. At full depth, 8-bit products keep the
+activation on the device across column strips. Equal-sized CUDA panels
+reuse allocations. Smaller strips can require packing on the host.
+Multiple row tiles can repeat weight transfers.
+
+CUDA accumulates dense partials with cuBLAS beta = 1. For 8-bit weights
+the kernel starts from the previous Float32 result and applies the next
+scales in K order. Only the final tile returns to the host. Backends
+declining `Device::accumulate_matmul` or `Device::accumulate_quantized`
 download each partial for host accumulation. The addition order can
-change Float32 rounding. Without calibration K tiling uses synchronous transfers and has no
-calibrated CPU row split. It leaves enough space for other live buffers
-and falls back when no supported tile fits.
+change Float32 rounding. When no supported panel fits, ordinary CPU
+fallback remains available.
+
+8-bit panels use synchronous transfers even with `set_k_pipeline(true)`.
+There is no calibrated CPU row split for K tiling. See the
+[comparison with CPU fallback](../../benchmarks/performance/README.md#streaming-quantized-weights).
 
 ### Double buffering K panels
 

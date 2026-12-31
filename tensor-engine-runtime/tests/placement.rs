@@ -2710,10 +2710,10 @@ fn contraction_streams_batched_rows_and_merges_host_partials() {
     }
 }
 
-/// The blocks of an encoded matrix are not `Float32` elements in memory, so it
-/// cannot be split like a plain one.
+/// This mock accepts only plain panels. Preserve CPU fallback rather
+/// than interpreting Q8 blocks as an array of Float32 elements.
 #[test]
-fn encoded_weights_are_not_split() {
+fn unsupported_encoded_panels_stay_on_host() {
     use tensor_engine_runtime::DeviceSession;
     let (rows, k, n) = (2, 32, 16);
     let x: Vec<_> = (0..rows * k).map(|v| (v % 9) as f32 - 4.).collect();

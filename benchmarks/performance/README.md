@@ -5696,3 +5696,94 @@ Replay was 4.72 times as fast as the CPU on the largest pipeline.
 The CPU won all three sums and every single-row case. Replay also took
 longer than eager CUDA on the largest map and softmax. These measurements
 cover a single batch per call and do not measure overlap between batches.
+
+## Streaming quantized weights
+
+Compare the same host-backed graph on black before and after adding
+[encoding-aware K tiling](../../tensor-engine-runtime/docs/memory-management.md#streaming-a-shared-matrix-along-k).
+The CPU is an Intel Core i7-14700KF. The GeForce RTX 4070 Ti SUPER reports
+16,376 MiB of physical VRAM. The 32,768 × 532,480 weights alone take
+17.266 GiB in Q8_0 or 16.250 GiB in Int8. Both exceed physical VRAM in
+their stored form. The driver materializes one complete weight in host RAM
+at a time.
+
+Both revisions enable K and M/N tiling with no calibration or cache keys.
+In #152 (`5e2a62a`) the product runs on the CPU when the matrix exceeds
+the budget. Those rows have zero device transfers and zero device peak.
+The 32 MiB cases fit on the GPU in both revisions and exercise ordinary
+placement. In particular, their Q8_0 results include the change to a warp
+reading adjacent blocks of one column. The new tiled path remains opt-in.
+
+Each time covers a synchronous `DeviceSession::execute` call including
+planning, host packing, transfers and output assembly. It excludes data
+generation, graph resolution and device creation. After one warm-up per
+case, report the median of seven calls for small weights or three for
+oversized weights. Runs used separate release binaries on a shared host,
+without exclusive access. Treat small differences with caution.
+
+All sizes below are MiB. Arrows show #152 → current, with a single number
+when both are equal. The peak counts live device buffers and kernel
+workspace charged by Tensor Engine. It excludes CUDA context, allocator
+reserves and unrelated processes. [Raw trials](history/encoded-tiles/black.csv)
+also include tracked host scratch, excluding inputs and outputs.
+
+The oversized cases uploaded the physical weight once plus one copy of
+the activations. CUDA returned only the finished output. With eight rows
+the time fell by about 30% for Q8_0 and 76% for Int8. With four rows Q8_0
+took 12% longer than CPU fallback. A larger budget did not consistently
+improve performance. The one-row products at 1 and 4 MiB also favored the
+CPU. The worst case went from 0.184 ms to 1.296 ms because the streamed
+path transferred 8.531 MiB and launched multiple panels for a single row.
+The planner minimizes data movement among tile plans. It does not predict
+whether CPU fallback would finish sooner.
+
+| Storage | M × K × N | Budget | #152 ms | Stream ms | Change | H2D | D2H | GPU peak |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Q8_0 | 1 × 8192 × 1024 | 1 | 0.184 | 1.296 | +603.19% | 0.000 → 8.531 | 0.000 → 0.004 | 0.000 → 0.572 |
+| Q8_0 | 1 × 8192 × 1024 | 4 | 0.182 | 0.785 | +331.31% | 0.000 → 8.531 | 0.000 → 0.004 | 0.000 → 2.166 |
+| Q8_0 | 1 × 8192 × 1024 | 32 | 0.723 | 0.605 | -16.25% | 8.531 | 0.004 | 8.544 |
+| Q8_0 | 16 × 4096 × 4096 | 1 | 4.212 | 2.623 | -37.72% | 0.000 → 17.250 | 0.000 → 0.250 | 0.000 → 0.859 |
+| Q8_0 | 16 × 4096 × 4096 | 4 | 4.229 | 1.939 | -54.16% | 0.000 → 17.250 | 0.000 → 0.250 | 0.000 → 2.477 |
+| Q8_0 | 16 × 4096 × 4096 | 32 | 3.067 | 1.557 | -49.23% | 17.250 | 0.250 | 17.570 |
+| Q8_0 | 128 × 8192 × 2048 | 1 | 31.939 | 11.195 | -64.95% | 0.000 → 25.000 | 0.000 → 1.000 | 0.000 → 0.766 |
+| Q8_0 | 128 × 8192 × 2048 | 4 | 32.178 | 6.575 | -79.57% | 0.000 → 21.000 | 0.000 → 1.000 | 0.000 → 2.556 |
+| Q8_0 | 128 × 8192 × 2048 | 32 | 15.838 | 4.484 | -71.69% | 21.000 | 1.000 | 23.125 |
+| Int8 | 1 × 8192 × 1024 | 1 | 0.196 | 0.811 | +313.99% | 0.000 → 8.031 | 0.000 → 0.004 | 0.000 → 0.978 |
+| Int8 | 1 × 8192 × 1024 | 4 | 0.195 | 0.634 | +225.38% | 0.000 → 8.031 | 0.000 → 0.004 | 0.000 → 3.993 |
+| Int8 | 1 × 8192 × 1024 | 32 | 0.644 | 0.578 | -10.28% | 8.031 | 0.004 | 8.044 |
+| Int8 | 16 × 4096 × 4096 | 1 | 5.921 | 1.856 | -68.66% | 0.000 → 16.250 | 0.000 → 0.250 | 0.000 → 0.888 |
+| Int8 | 16 × 4096 × 4096 | 4 | 5.854 | 1.330 | -77.28% | 0.000 → 16.250 | 0.000 → 0.250 | 0.000 → 3.948 |
+| Int8 | 16 × 4096 × 4096 | 32 | 1.313 | 1.201 | -8.56% | 16.250 | 0.250 | 16.570 |
+| Int8 | 128 × 8192 × 2048 | 1 | 45.004 | 4.978 | -88.94% | 0.000 → 24.000 | 0.000 → 1.000 | 0.000 → 0.756 |
+| Int8 | 128 × 8192 × 2048 | 4 | 44.530 | 2.363 | -94.69% | 0.000 → 20.000 | 0.000 → 1.000 | 0.000 → 2.568 |
+| Int8 | 128 × 8192 × 2048 | 32 | 2.086 | 1.555 | -25.43% | 20.000 | 1.000 | 22.125 |
+| Q8_0 | 4 × 32768 × 532480 | 256 | 1236.616 | 1379.968 | +11.59% | 0.000 → 17680.500 | 0.000 → 8.125 | 0.000 → 138.829 |
+| Q8_0 | 4 × 32768 × 532480 | 1024 | 1230.153 | 1379.842 | +12.17% | 0.000 → 17680.500 | 0.000 → 8.125 | 0.000 → 553.395 |
+| Int8 | 4 × 32768 × 532480 | 256 | 2596.153 | 1260.688 | -51.44% | 0.000 → 16640.500 | 0.000 → 8.125 | 0.000 → 251.884 |
+| Int8 | 4 × 32768 × 532480 | 1024 | 2610.426 | 1498.335 | -42.60% | 0.000 → 16640.500 | 0.000 → 8.125 | 0.000 → 1015.664 |
+| Q8_0 | 8 × 32768 × 532480 | 256 | 2206.616 | 1541.263 | -30.15% | 0.000 → 17681.000 | 0.000 → 16.250 | 0.000 → 139.533 |
+| Q8_0 | 8 × 32768 × 532480 | 1024 | 2196.342 | 1542.409 | -29.77% | 0.000 → 17681.000 | 0.000 → 16.250 | 0.000 → 277.785 |
+| Int8 | 8 × 32768 × 532480 | 256 | 5096.555 | 1210.043 | -76.26% | 0.000 → 16641.000 | 0.000 → 16.250 | 0.000 → 243.768 |
+| Int8 | 8 × 32768 × 532480 | 1024 | 5107.527 | 1214.773 | -76.22% | 0.000 → 16641.000 | 0.000 → 16.250 | 0.000 → 520.039 |
+
+### Reproduce the comparison
+
+Copy `tensor-engine-cuda/examples/encoded_tiles.rs` into a checkout of
+`5e2a62a`. Run the following commands in both trees, adding `--baseline`
+after the argument separator only in the older tree. The flag identifies
+the reference and checks its fallback behavior. The two large runs each
+need about 21 GiB of available host memory.
+
+```sh
+cargo run --locked --release -p tensor-engine-cuda --example encoded_tiles --
+cargo run --locked --release -p tensor-engine-cuda --example encoded_tiles -- --large
+cargo run --locked --release -p tensor-engine-cuda --example encoded_tiles -- --large-eight
+```
+
+Combine standard output with one CSV header and run
+`python3 benchmarks/performance/encoded_tiles.py path/to/combined.csv`.
+Without an argument the script checks the saved measurements. Every
+activation group reaches 127 and all Q8_0 scales equal one. This permits
+an exact integer reference for all output elements across seven periodic
+columns. The hardware tests also use fractional inputs, varying scales,
+odd column counts and incomplete Int8 groups.

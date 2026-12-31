@@ -67,12 +67,18 @@ fn fits<D: Device>(
         if k_tiling
             && kept(id)
             && plan.byte_len[i] >= budget
-            && graph.descriptor(id).is_some_and(|d| {
-                d.plain() == Some(tensor_engine_core::DType::Float32) && d.shape.len() == 2
+            && ir.nodes().any(|(user, node)| {
+                if !ir.is_required(user) || !matches!(node, Node::MatMul { rhs, .. } if *rhs == id)
+                {
+                    return false;
+                }
+                // A device may support only plain panels. Ask about the
+                // actual tiled product, even if the whole weight exceeds
+                // the backend's index range.
+                let operands = operands_of(graph, &plan, inputs, node.operands(), None);
+                operation(graph, user, &operands, rows)
+                    .is_ok_and(|op| crate::tiles::Contraction::plan(device, &op, budget).is_some())
             })
-            && ir
-                .nodes()
-                .any(|(_, op)| matches!(op, Node::MatMul { rhs, .. } if *rhs == id))
         {
             continue;
         }

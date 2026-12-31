@@ -52,6 +52,7 @@ pub(super) struct Functions {
     top_k_join: CudaFunction,
     top_k_ranks: CudaFunction,
     top_1: CudaFunction,
+    mma_add: CudaFunction,
     rows_i8: CudaFunction,
     rows_q8: CudaFunction,
 }
@@ -94,6 +95,7 @@ impl Functions {
             top_k_join: function("top_k_join")?,
             top_k_ranks: function("top_k_ranks")?,
             top_1: function("top_1")?,
+            mma_add: function("matmul_i8_mma_add")?,
             rows_i8: function("rows_i8")?,
             rows_q8: function("rows_q8")?,
         })
@@ -761,78 +763,105 @@ impl Device {
                     launched(unsafe { launch.launch(blocks(lines)) })?;
                 }
             }
-            Call::Bytes(call) => {
-                let quantized = GraphBuffer::uninit(&self.stream, call.quantized_bytes())?;
-                // SAFETY: `quantize` writes every scale before it is read.
-                let scales: CudaSlice<f32> = unsafe { self.stream.alloc(call.scales()) }
-                    .map_err(|e| driver_error("allocate scales", &e))?;
-                let groups = call.groups();
-                let mut launch = stream.launch_builder(&self.quantize);
-                launch
-                    .arg(inputs[0].values())
-                    .arg(quantized.values())
-                    .arg(&scales)
-                    .arg(&call.stored)
-                    .arg(&call.k)
-                    .arg(&groups);
-                // SAFETY: a thread for each group of the stored rows.
-                launched(unsafe { launch.launch(threads(call.scales() as u32)) })?;
+            Call::Bytes(call) => self.byte_product(call, inputs, out, false)?,
+        }
+        Ok(())
+    }
 
-                if !call.is_q8
-                    && call.matrices == 0
-                    && let Some(grid) = super::int8_mma_grid(call.rows, call.k, call.m)
-                {
-                    let mut launch = stream.launch_builder(&self.kernel_i8_mma);
-                    launch
-                        .arg(quantized.values())
-                        .arg(&scales)
-                        .arg(inputs[1].values())
-                        .arg(out.values_mut())
-                        .arg(&call.rows)
-                        .arg(&call.k)
-                        .arg(&call.m)
-                        .arg(&groups)
-                        .arg(&call.period);
-                    // SAFETY: a single dense bank, whole aligned buffers,
-                    // and the same complete quantization groups as Device::matmul.
-                    launched(unsafe { launch.launch(grid) })?;
-                    self.graph_kernel = Some("Int8_MMA");
-                    return Ok(());
-                }
+    pub(super) fn byte_product(
+        &mut self,
+        call: tensor_engine_runtime::strided::Bytes,
+        inputs: &[&GraphBuffer],
+        out: &mut GraphBuffer,
+        accumulate: bool,
+    ) -> Result<(), TensorError> {
+        let stream = self.kernel_stream().clone();
+        let functions = &self.strided;
+        let add = u32::from(accumulate);
+        let launched = |result: Result<_, _>| {
+            result
+                .map(|_: Option<_>| ())
+                .map_err(|e| driver_error("launch a quantized product", &e))
+        };
 
-                self.check_status |= call.matrices != 0;
-                let indices = inputs[inputs.len() - 1];
-                let function = if call.is_q8 {
-                    &functions.rows_q8
-                } else {
-                    &functions.rows_i8
-                };
-                for first in (0..call.rows).step_by(MAX_GRID as usize) {
-                    let mut launch = stream.launch_builder(function);
-                    launch
-                        .arg(quantized.values())
-                        .arg(&scales)
-                        .arg(inputs[1].values())
-                        .arg(indices.values())
-                        .arg(out.values_mut())
-                        .arg(&mut self.status)
-                        .arg(&call.k)
-                        .arg(&call.m)
-                        .arg(&groups)
-                        .arg(&call.matrices)
-                        .arg(&call.repeat)
-                        .arg(&call.period)
-                        .arg(&first);
-                    let config = LaunchConfig {
-                        grid_dim: (call.m.div_ceil(32), MAX_GRID.min(call.rows - first), 1),
-                        block_dim: (32, 8, 1),
-                        shared_mem_bytes: 0,
-                    };
-                    // SAFETY: a block for 32 columns of each output row. The
-                    // kernel reads indices only to select, and checks them.
-                    launched(unsafe { launch.launch(config) })?;
-                }
-            }
+        let quantized = GraphBuffer::uninit(&self.stream, call.quantized_bytes())?;
+        // SAFETY: `quantize` writes every scale before it is read.
+        let scales: CudaSlice<f32> = unsafe { self.stream.alloc(call.scales()) }
+            .map_err(|e| driver_error("allocate scales", &e))?;
+        let groups = call.groups();
+        let mut launch = stream.launch_builder(&self.quantize);
+        launch
+            .arg(inputs[0].values())
+            .arg(quantized.values())
+            .arg(&scales)
+            .arg(&call.stored)
+            .arg(&call.k)
+            .arg(&groups);
+        // SAFETY: a thread for each group of the stored rows.
+        launched(unsafe { launch.launch(threads(call.scales() as u32)) })?;
+
+        if !call.is_q8
+            && call.matrices == 0
+            && let Some(grid) = super::int8_mma_grid(call.rows, call.k, call.m)
+        {
+            let mut launch = stream.launch_builder(if accumulate {
+                &functions.mma_add
+            } else {
+                &self.kernel_i8_mma
+            });
+            launch
+                .arg(quantized.values())
+                .arg(&scales)
+                .arg(inputs[1].values())
+                .arg(out.values_mut())
+                .arg(&call.rows)
+                .arg(&call.k)
+                .arg(&call.m)
+                .arg(&groups)
+                .arg(&call.period);
+            // SAFETY: a single dense bank, whole aligned buffers,
+            // and the same complete quantization groups as Device::matmul.
+            launched(unsafe { launch.launch(grid) })?;
+            self.graph_kernel = Some("Int8_MMA");
+            return Ok(());
+        }
+
+        self.check_status |= call.matrices != 0;
+        let indices = inputs[inputs.len() - 1];
+        let function = if call.is_q8 {
+            &functions.rows_q8
+        } else {
+            &functions.rows_i8
+        };
+        for first in (0..call.rows).step_by(MAX_GRID as usize) {
+            let mut launch = stream.launch_builder(function);
+            launch
+                .arg(quantized.values())
+                .arg(&scales)
+                .arg(inputs[1].values())
+                .arg(indices.values())
+                .arg(out.values_mut())
+                .arg(&mut self.status)
+                .arg(&call.k)
+                .arg(&call.m)
+                .arg(&groups)
+                .arg(&call.matrices)
+                .arg(&call.repeat)
+                .arg(&call.period)
+                .arg(&first)
+                .arg(&add);
+            let config = LaunchConfig {
+                grid_dim: (
+                    call.m.div_ceil(if call.is_q8 { 8 } else { 32 }),
+                    MAX_GRID.min(call.rows - first),
+                    1,
+                ),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: a block for 8 or 32 columns of each output row. The
+            // kernel reads indices only to select, and checks them.
+            launched(unsafe { launch.launch(config) })?;
         }
         Ok(())
     }

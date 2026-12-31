@@ -68,6 +68,17 @@ pub trait Device {
     }
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
+    /// Replace a completed panel, reusing its allocation when possible.
+    /// Release the previous allocation before growing or replacing it.
+    fn upload_panel(
+        &mut self,
+        previous: Option<Self::Buffer>,
+        data: BufferView<'_>,
+    ) -> Result<Self::Buffer, TensorError> {
+        drop(previous);
+        self.upload(data)
+    }
+
     /// Queue a varying input for ordered consumers. The caller can reuse
     /// its bytes immediately. Deferred backends must own any staging memory
     /// through completion. The default performs the normal blocking upload.
@@ -117,6 +128,19 @@ pub trait Device {
     fn accumulate_matmul(
         &mut self,
         _shape: (usize, usize, usize),
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<bool, TensorError> {
+        Ok(false)
+    }
+
+    /// Add a direct Int8 or Q8_0 panel product to a Float32 output using
+    /// at most the workspace of the same standalone operation. Decline
+    /// without modifying the accumulator to merge partials on the host.
+    fn accumulate_quantized(
+        &mut self,
+        _op: &DeviceOp<'_>,
         _x: &Self::Buffer,
         _w: &Self::Buffer,
         _out: &mut Self::Buffer,
@@ -503,7 +527,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.matmul_tiling = enabled;
     }
 
-    /// Stream oversized Float32 products with a shared matrix along K,
+    /// Stream Float32 rows with shared Float32, Int8 or Q8_0 weights along K,
     /// optionally also splitting rows and columns. Takes precedence over
     /// M/N tiling. Off by default. Requires host-backed execution.
     pub fn set_k_tiling(&mut self, enabled: bool) {
@@ -1213,7 +1237,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             device,
                             &op,
                             x.data.as_slice::<f32>()?,
-                            w.data.as_slice::<f32>()?,
+                            w.data,
                             out,
                             pipeline,
                         )?;

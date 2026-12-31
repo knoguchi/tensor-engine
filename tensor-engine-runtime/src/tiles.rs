@@ -21,7 +21,7 @@ pub struct Tiles {
     pub(crate) ns: Option<u128>,
 }
 
-// Rebuild the same operation with dense tile descriptors, including tails.
+// Preserve the physical format even for the last, shorter panel.
 fn product<T>(
     op: &DeviceOp<'_>,
     rows: usize,
@@ -30,7 +30,8 @@ fn product<T>(
     apply: impl FnOnce(&DeviceOp<'_>) -> T,
 ) -> T {
     let input = TensorDescriptor::new(DType::Float32, [k]);
-    let weight = TensorDescriptor::new(DType::Float32, [k, cols]);
+    let rhs = op.operands[1].descriptor;
+    let weight = TensorDescriptor::encoded(rhs.dtype, rhs.encoding, [k, cols]);
     let output = TensorDescriptor::new(DType::Float32, [cols]);
     let operands = [
         Operand {
