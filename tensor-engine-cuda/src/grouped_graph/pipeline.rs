@@ -150,9 +150,12 @@ impl Staging {
             .as_mut_slice()
             .map_err(|e| driver_error("stage input", &e))?[..n];
         x.copy_from_slice(batch.x);
-        self.stream
-            .memcpy_htod(&*x, dst.x.values_mut())
-            .map_err(|e| driver_error("prefetch grouped input", &e))?;
+        #[cfg(te_rocm)]
+        // SAFETY: the staging stream is drained before slot reuse and on error.
+        let sent = unsafe { self.stream.enqueue_staged(&*x, dst.x.values_mut()) };
+        #[cfg(not(te_rocm))]
+        let sent = self.stream.memcpy_htod(&*x, dst.x.values_mut());
+        sent.map_err(|e| driver_error("prefetch grouped input", &e))?;
         for ((src, host), id) in batch.ids.iter().zip(&mut self.ids).zip(&mut dst.ids) {
             let data = &mut host
                 .as_mut_slice()
@@ -160,9 +163,12 @@ impl Staging {
             data.copy_from_slice(src);
             // SAFETY: the plan bounds each aligned 32-bit ID prefix.
             let mut words = unsafe { id.values_mut().transmute_mut::<u32>(src.len()) }.unwrap();
-            self.stream
-                .memcpy_htod(&*data, &mut words)
-                .map_err(|e| driver_error("prefetch grouped IDs", &e))?;
+            #[cfg(te_rocm)]
+            // SAFETY: the ID slots follow the same drain protocol as the input.
+            let sent = unsafe { self.stream.enqueue_staged(&*data, &mut words) };
+            #[cfg(not(te_rocm))]
+            let sent = self.stream.memcpy_htod(&*data, &mut words);
+            sent.map_err(|e| driver_error("prefetch grouped IDs", &e))?;
         }
         Ok(())
     }

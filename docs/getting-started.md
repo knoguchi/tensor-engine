@@ -40,8 +40,9 @@ cargo test --workspace --locked
 cargo doc --workspace --no-deps --locked --open
 ```
 
-On macOS the workspace tests exercise Metal. For the CUDA test and
-platform requirements see [Choosing a backend](backends.md).
+On macOS the workspace tests exercise Metal. See [Choosing a backend](backends.md)
+for platform requirements and the [ROCm guide](../tensor-engine-rocm/README.md)
+for AMD GPU tests.
 To test the C ABI and compile the C examples, use a C and C++ toolchain
 with AddressSanitizer and UndefinedBehaviorSanitizer.
 

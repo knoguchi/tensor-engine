@@ -70,9 +70,14 @@ impl Pipeline {
             .unwrap()
             .as_slice()
             .map_err(cuda)?;
-        self.up
-            .memcpy_htod(&src[..len], &mut dst.slice_mut(..len))
-            .map_err(cuda)
+        let mut target = dst.slice_mut(..len);
+        #[cfg(te_rocm)]
+        // SAFETY: both tile loops drain the upload queue before reusing
+        // either staging slot and on every error path.
+        let sent = unsafe { self.up.enqueue_staged(&src[..len], &mut target) };
+        #[cfg(not(te_rocm))]
+        let sent = self.up.memcpy_htod(&src[..len], &mut target);
+        sent.map_err(cuda)
     }
     fn receive(
         &mut self,

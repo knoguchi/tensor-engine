@@ -1,11 +1,14 @@
 //! Calls the model functions of the C ABI from Rust, so that Miri can check
 //! them.
 
+#[cfg(feature = "rocm")]
+extern crate tensor_engine_rocm as cudarc;
+
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 use tensor_engine::te_gpu_set_device;
 use tensor_engine::{
     TE_UNKNOWN_DIM, te_batch, te_batch_output, te_descriptor, te_error, te_forget_constant,
@@ -15,14 +18,14 @@ use tensor_engine::{
     te_model_resolve, te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create,
     te_tensor_read, te_tensor_release, te_tensor_type,
 };
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 use tensor_engine::{
     te_device_constant_bytes, te_gpu_set_device, te_model_check_on_device,
     te_model_execute_on_device,
 };
 
 // GPU selection is process-wide, including calls that switch back to CPU.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 static CUDA_SELECTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The shared inputs surround an input, to test the order of binding:
@@ -339,7 +342,7 @@ fn use_errors_have_the_specified_codes() {
 }
 
 /// Executes the valid model on one row and returns its two outputs.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 fn execute_values(model: &Model) -> ([f32; 3], [u32; 1]) {
     let x = [1.0f32, 0.0];
     let mut sums = [f32::NAN; 3];
@@ -388,7 +391,7 @@ fn gpu_stream_rejects_a_missing_stream_or_index() {
 }
 
 /// The CUDA device gives the CPU's results, also when the shared inputs are reused.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn cuda_gives_the_cpu_results() {
@@ -425,7 +428,7 @@ fn forget_constant_rejects_a_null_identity() {
 }
 
 /// Without a GPU the request fails, and the models still run on the CPU.
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 #[test]
 fn gpu_request_falls_back_to_the_cpu() {
     let model = valid();
@@ -731,7 +734,7 @@ fn a_loop_can_be_cancelled() {
 }
 
 /// Tensors stay valid when the device is replaced, or when there is none.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn tensors_go_from_step_to_step_on_any_device() {
@@ -812,7 +815,7 @@ fn memory_of_a_loop_includes_its_states() {
     assert!(te_last_call_memory().host_bytes >= 18 << 10);
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn device_memory_is_reported() {
@@ -955,7 +958,7 @@ fn shapes_of_shared_inputs_come_from_the_graph() {
 
 /// Runs `graph` for `rows` rows with the values of the inputs in device memory,
 /// and compares with the CPU.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 fn compare_in_device_memory(
     graph: &str,
     shared: &[te_shared],
@@ -1066,7 +1069,7 @@ fn compare_in_device_memory(
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn graphs_in_device_memory_give_the_cpu_results() {
@@ -1092,7 +1095,7 @@ fn graphs_in_device_memory_give_the_cpu_results() {
     compare_in_device_memory(vector, &[], &[&[3], &[3, 5]], &[5], 777);
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn device_graph_rejects_mismatched_rows() {
@@ -1166,7 +1169,7 @@ fn device_graph_rejects_mismatched_rows() {
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 #[path = "model/device_io.rs"]
 mod device_io;
 

@@ -17,7 +17,7 @@ use crate::{
     SharedDevice, TE_MAX_RANK, catch, input, measure, report, size, te_batch, te_error, te_model,
     te_model_result,
 };
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 use crate::{gpu::Gpu, lock_device};
 
 /// One immutable tensor, in host memory or on the device that computed it.
@@ -28,8 +28,8 @@ pub struct te_tensor {
 
 enum Storage {
     Host(Memory),
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
-    Device(std::sync::Arc<tensor_engine_cuda::GraphBuffer>),
+    #[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
+    Device(std::sync::Arc<crate::accelerator::GraphBuffer>),
 }
 
 /// Initialized bytes, aligned for every element type.
@@ -81,7 +81,7 @@ impl te_tensor {
                 data.copy_from_slice(as_bytes(memory.view().as_slice()?));
                 Ok(())
             }
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            #[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
             Storage::Device(buffer) => buffer.read(data),
         }
     }
@@ -90,7 +90,7 @@ impl te_tensor {
     fn to_host(&self) -> Result<Option<Memory>, TensorError> {
         match &self.storage {
             Storage::Host(_) => Ok(None),
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            #[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
             Storage::Device(buffer) => {
                 let mut memory = Memory::zeroed(self.byte_len()?)?;
                 buffer.read(memory.bytes_mut())?;
@@ -103,7 +103,7 @@ impl te_tensor {
         let data = match (&self.storage, copy) {
             (_, Some(memory)) | (Storage::Host(memory), None) => memory.view(),
             // The device has the elements.
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            #[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
             (Storage::Device(_), None) => BufferView::from_slice::<u32>(&[]),
         };
         TensorBatch {
@@ -330,7 +330,7 @@ impl Kept {
     fn new(tensor: te_tensor) -> Result<Self, TensorError> {
         let space = match tensor.storage {
             Storage::Host(_) => Space::Host,
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            #[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
             Storage::Device(_) => Space::Device,
         };
         let held = hold(space, tensor.byte_len()?);
@@ -514,7 +514,7 @@ fn place_on_device<'a>(
     model: &te_model,
     values: Vec<Value<'a>>,
 ) -> Result<Vec<Value<'a>>, TensorError> {
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
     if model.runs_on_device() {
         let mut device = lock_device();
         if let Some(device) = device.as_mut() {
@@ -553,7 +553,7 @@ fn run(
         vec![None; inputs.len()],
     )?;
 
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
     if model.runs_on_device() {
         let mut device = lock_device();
         if let Some(device) = device.as_mut() {
@@ -611,14 +611,14 @@ fn run(
         .collect())
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 fn run_on_device(
     device: &mut Gpu,
     model: &te_model,
     graph: &tensor_engine_ir::ResolvedGraph<'_>,
     inputs: &[&te_tensor],
     cache_keys: &[Option<[u8; 16]>],
-) -> Result<Vec<std::sync::Arc<tensor_engine_cuda::GraphBuffer>>, TensorError> {
+) -> Result<Vec<std::sync::Arc<crate::accelerator::GraphBuffer>>, TensorError> {
     let mut buffers = Vec::with_capacity(inputs.len());
     let mut copies = Vec::with_capacity(inputs.len());
     for input in inputs {

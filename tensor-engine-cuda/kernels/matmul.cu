@@ -129,6 +129,9 @@ extern "C" __global__ void matmul_i8(
     out[(size_t)row * m + col] = acc;
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "int8.h"
+#else
 /// A warp computes 16 rows by 32 columns. Both matrix dimensions along
 /// the weight axes are multiples of 32. No packed copy of W is needed.
 template<bool accumulate>
@@ -206,6 +209,8 @@ __device__ __forceinline__ void mma_i8(
         }
     }
 }
+
+#endif
 
 extern "C" __global__ void matmul_i8_mma(
     const signed char *q, const float *scales, const signed char *w, float *out,
@@ -1532,7 +1537,9 @@ extern "C" __global__ void expression_join_sums(Expression e, const double *part
     if (threadIdx.x == 0) ((float *)e.out)[out] = sum;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda_fp16.h>
+#endif
 #include "q81_pack.cuh"
 #include "dense_mmq.cuh"
 #include "grouped.cu"

@@ -1,11 +1,14 @@
 //! Run the same graph and transfer assertions on both hardware backends.
-#![cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+#![cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(feature = "cuda", feature = "rocm"))
+))]
 
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     TensorError,
 };
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "rocm")))]
 use tensor_engine_cuda::Device as Gpu;
 use tensor_engine_ir::{
     BinaryOp::{Add, Mul},
@@ -15,6 +18,8 @@ use tensor_engine_ir::{
 };
 #[cfg(target_os = "macos")]
 use tensor_engine_metal::Device as Gpu;
+#[cfg(all(target_os = "linux", feature = "rocm"))]
+use tensor_engine_rocm::Device as Gpu;
 use tensor_engine_runtime::{Device, DeviceOp, execute, execute_on};
 
 struct Trace {

@@ -5,11 +5,11 @@
 Tensor Engine evaluates dense tensors in batches. Multiply rows by a shared
 matrix or describe a computation as a typed graph. The caller supplies input
 and output buffers and schedules synchronous calls. A graph can use the CPU and
-one GPU together: CUDA from Rust and C, or Metal from Rust.
+one GPU together. Rust and C support CUDA and ROCm. Rust also supports Metal.
 
 It is designed for ClickHouse. A call takes a block of rows, constant weights
 stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
-`T64` are decoded on CUDA as they are stored in a table.
+`T64` are decoded on CUDA or ROCm as they are stored in a table.
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
 
@@ -35,6 +35,7 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 | [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
 | [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations, and decoders of column codecs |
 | [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for matrix products and graphs (Linux) |
+| [`tensor-engine-rocm`](tensor-engine-rocm/README.md) | AMD GPU backend for products, graphs and column decoding (Linux) |
 | [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for matrix products and graphs (macOS) |
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
 | [`tensor-engine-llm`](tensor-engine-llm/README.md) | Optional language model operations and Granite inference |

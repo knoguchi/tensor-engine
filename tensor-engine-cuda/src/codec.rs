@@ -12,6 +12,9 @@ use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 use super::{driver_error, error, open_context, overflow, to_u32};
 
+#[cfg(te_rocm)]
+const PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/codec.hsaco"));
+#[cfg(not(te_rocm))]
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/codec.ptx"));
 
 /// `part_output_bytes` and `sizeof(Part)` in kernels/codec.cu.
@@ -81,7 +84,11 @@ impl Decoder {
         if PTX.is_empty() {
             return Err(error(
                 ErrorCode::Internal,
-                "the crate was built without nvcc, so it has no CUDA kernels",
+                if cfg!(te_rocm) {
+                    "rebuild tensor-engine-rocm with hipcc to enable HIP kernels"
+                } else {
+                    "the crate was built without nvcc, so it has no CUDA kernels"
+                },
             ));
         }
         let module = context

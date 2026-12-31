@@ -26,3 +26,6 @@ workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tensor-engine-metal.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tensor-engine-rocm.workspace = true

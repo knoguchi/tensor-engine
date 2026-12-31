@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 //! Compares CUDA products with the CPU backend.
 
 use tensor_engine_core::{

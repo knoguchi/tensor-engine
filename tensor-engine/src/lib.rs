@@ -2,8 +2,13 @@
 // The names match the C header.
 #![allow(non_camel_case_types)]
 
+#[cfg(all(not(feature = "rocm"), feature = "cuda", target_os = "linux"))]
+use tensor_engine_cuda as accelerator;
+#[cfg(feature = "rocm")]
+use tensor_engine_rocm as accelerator;
+
 mod codec;
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 mod gpu;
 mod model;
 mod tensor;
@@ -41,14 +46,14 @@ use tensor_engine_ir::ResolvedGraph;
 
 /// The device for graphs and products with constant inputs, set by `te_gpu_set_device`.
 /// `None` means the CPU computes everything.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 static DEVICE: Mutex<Option<gpu::Gpu>> = Mutex::new(None);
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 static DEVICE: Mutex<Option<NoDevice>> = Mutex::new(None);
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 type SelectedDevice = gpu::Gpu;
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 type SelectedDevice = NoDevice;
 
 /// What `te_device_constant_bytes` returns. Reading it does not wait for the
@@ -84,10 +89,10 @@ impl Drop for DeviceLock {
 }
 
 /// The device of a build without GPU support. It has no values.
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 pub(crate) enum NoDevice {}
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 impl MatmulAccelerator for NoDevice {
     fn forget(&mut self, _: &[u8; 16]) {
         match *self {}
@@ -104,7 +109,7 @@ impl MatmulAccelerator for NoDevice {
     }
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 impl NoDevice {
     fn constant_bytes(&self) -> usize {
         match *self {}
@@ -148,7 +153,7 @@ pub(crate) fn execute_on_device(
 /// # Safety
 ///
 /// As for `Gpu::execute_on_device`.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 pub(crate) unsafe fn execute_in_device_memory(
     model: u64,
     graph: &ResolvedGraph<'_>,
@@ -168,7 +173,7 @@ pub(crate) unsafe fn execute_in_device_memory(
     unsafe { device.execute_on_device(model, graph, inputs, cache_keys, outputs, cu_stream) }
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 pub(crate) unsafe fn execute_in_device_memory(
     _: u64,
     _: &ResolvedGraph<'_>,
@@ -184,7 +189,7 @@ pub(crate) unsafe fn execute_in_device_memory(
 }
 
 /// See `te_model_check_on_device`.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 pub(crate) fn check_graph_on_device(
     graph: &ResolvedGraph<'_>,
     inputs: &[TensorBatch<'_>],
@@ -199,7 +204,7 @@ pub(crate) fn check_graph_on_device(
     }
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 pub(crate) fn check_graph_on_device(
     _: &ResolvedGraph<'_>,
     _: &[TensorBatch<'_>],
@@ -248,20 +253,20 @@ impl MatmulAccelerator for SharedDevice {
 }
 
 /// Opens the device with the given ordinal, from 0.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 fn open_device(ordinal: usize) -> Result<gpu::Gpu, TensorError> {
-    tensor_engine_cuda::CachedDevice::with_ordinal(ordinal).map(gpu::Gpu::new)
+    crate::accelerator::CachedDevice::with_ordinal(ordinal).map(gpu::Gpu::new)
 }
 
 /// Opens the device with the given ordinal, from 0, on the caller's stream.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 fn open_device_on_stream(ordinal: usize, cu_stream: *mut c_void) -> Result<gpu::Gpu, TensorError> {
     // SAFETY: `te_gpu_set_stream` makes the caller guarantee that the stream belongs to the device and outlives it.
-    unsafe { tensor_engine_cuda::CachedDevice::with_external_stream(ordinal, cu_stream as _) }
+    unsafe { crate::accelerator::CachedDevice::with_external_stream(ordinal, cu_stream as _) }
         .map(gpu::Gpu::new)
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 fn open_device_on_stream(_: usize, _: *mut c_void) -> Result<NoDevice, TensorError> {
     Err(TensorError::new(
         tensor_engine_core::ErrorCode::ResourceExhausted,
@@ -269,7 +274,7 @@ fn open_device_on_stream(_: usize, _: *mut c_void) -> Result<NoDevice, TensorErr
     ))
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 fn open_device(_: usize) -> Result<NoDevice, TensorError> {
     Err(TensorError::new(
         tensor_engine_core::ErrorCode::ResourceExhausted,
@@ -326,7 +331,7 @@ pub struct te_error {
     pub message: [c_char; 256],
 }
 
-/// Uses the CUDA device with the given ordinal, from 0, for models with shared
+/// Uses the GPU with the given ordinal, from 0, for models with shared
 /// inputs and for products with constant inputs, or the CPU only if `index` is
 /// negative. The previous
 /// device, with its cached shared inputs, is dropped.
@@ -376,7 +381,7 @@ pub unsafe extern "C" fn te_forget_constant(identity: *const u8, error: *mut te_
     unsafe { report(&outcome, error) }
 }
 
-/// Like `te_gpu_set_device`, but the products run on `cu_stream`, a `CUstream` of the primary context of the device
+/// Like `te_gpu_set_device`, but the products run on `cu_stream`, a `CUstream` or `hipStream_t` of the primary context of the device
 /// `index`, which the caller owns. Work queued on the stream before a product runs before it, in stream order, and
 /// the products are queued on the stream, so the caller can order its own work after them.
 ///
@@ -592,7 +597,7 @@ pub unsafe extern "C" fn te_matmul_on_device(
 /// # Safety
 ///
 /// As for [`te_matmul_on_device`]. `rhs.cache_key` is not null.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
 unsafe fn matmul_on_device(
     lhs: &te_batch,
     rhs: &te_batch,
@@ -608,7 +613,7 @@ unsafe fn matmul_on_device(
             descriptor(&output.descriptor)?,
         )
     };
-    let product = tensor_engine_cuda::DeviceProduct {
+    let product = crate::accelerator::DeviceProduct {
         lhs: &lhs_type,
         lhs_data: lhs.data as u64,
         lhs_bytes: size(lhs.byte_len)?,
@@ -628,7 +633,7 @@ unsafe fn matmul_on_device(
     unsafe { device.matmul_on_device(&cache_key, &product, &matrix, cu_stream) }
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
 unsafe fn matmul_on_device(
     _: &te_batch,
     _: &te_batch,

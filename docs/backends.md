@@ -10,23 +10,23 @@ call finishes sooner, even when every step can run on the GPU.
 | Run a CPU graph | `execute` | Nothing |
 | Run consecutive operations on one GPU | `execute_on` | Live tensors within this call, subject to the byte budget |
 | Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
-| Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
-| Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
-| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode` or CUDA `Decoder` | The decoded column, in memory of the caller |
+| Accelerate selected matrix products | `execute_with` and CUDA or ROCm `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
+| Reuse one matrix directly | CUDA, ROCm or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
+| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode` or CUDA or ROCm `Decoder` | The decoded column, in memory of the caller |
 
 ## Direct matrix products
 
-| Left operand | Right operand | Result | [CPU](../tensor-engine-cpu/README.md) | [CUDA](../tensor-engine-cuda/README.md) (Linux, NVIDIA) | [Metal](../tensor-engine-metal/README.md) (macOS) |
-|---|---|---|:---:|:---:|:---:|
-| `Float32` | `Float32` | `Float32` | yes | yes | yes |
-| `Float32` | `Int8` | `Float32` | yes | yes | yes |
-| `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes |
-| `Float64` | `Float64` | `Float64` | yes | yes | no |
-| Any integer | Same integer | Same integer | yes | yes | yes |
+| Left operand | Right operand | Result | [CPU](../tensor-engine-cpu/README.md) | [CUDA](../tensor-engine-cuda/README.md) (Linux, NVIDIA) | [Metal](../tensor-engine-metal/README.md) (macOS) | [ROCm](../tensor-engine-rocm/README.md) (Linux, AMD) |
+|---|---|---|:---:|:---:|:---:|:---:|
+| `Float32` | `Float32` | `Float32` | yes | yes | yes | yes |
+| `Float32` | `Int8` | `Float32` | yes | yes | yes | yes |
+| `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes | yes |
+| `Float64` | `Float64` | `Float64` | yes | yes | no | yes |
+| Any integer | Same integer | Same integer | yes | yes | yes | yes |
 
 The direct API reuses the graph integer kernel with a 192-bit accumulator
 and saturates once at the end. A shared left input repeats across logical
-rows. Both GPUs matched CPU products for all eight integer types with
+rows. CUDA and Metal matched CPU products for all eight integer types with
 shared and per-row left inputs, including saturation. Direct Metal calls
 reject Float64. Use a graph session for automatic CPU fallback.
 
@@ -34,9 +34,16 @@ reject Float64. Use a graph session for automatic CPU fallback.
 |---|---|---|---|
 | CPU | Linux, macOS | x86-64 (AVX2, AVX-512, AVX-VNNI) and ARM64 (NEON), others portable | Linux x86-64 and ARM64 in CI, macOS locally |
 | CUDA | Linux | NVIDIA GPU with a driver that provides `libcuda`; compile kernels with nvcc | Linux x86-64, GeForce RTX 4070 Ti SUPER |
+| ROCm | Linux | AMD GPU with HIP, optional rocBLAS | PantheonSim MI300X profile, hardware validation pending |
 | Metal | macOS | GPU with Metal support | Apple M4 Pro |
 
 ## Graph execution
+
+[ROCm](../tensor-engine-rocm/README.md#graphs) uses the same graph
+dispatch as CUDA, including strided and quantized operations, expression
+fusion and selected products. The measured CUDA results below apply to
+NVIDIA hardware. See the [ROCm test instructions](../tensor-engine-rocm/README.md#validation)
+for the AMD hardware tests.
 
 CPU, CUDA and Metal graphs support same-type integer `add`, `mul`,
 `reduce_sum` and dense `matmul` with [widened intermediates](../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision).

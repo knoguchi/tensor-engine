@@ -124,7 +124,13 @@ Pass a function as `is_cancelled` to end a long loop early. The call then return
 
 ## Select a GPU
 
-On Linux, build the library with `--features cuda`. A model with shared inputs
+On Linux, build the library with `--features cuda` for NVIDIA or
+`--features rocm` for [AMD GPUs](../../tensor-engine-rocm/README.md).
+Choose one backend per library. If both features are enabled, ROCm takes
+precedence. Pass `hipStream_t` for `cu_stream` in ROCm builds and
+`CUstream` in CUDA builds. Use device addresses from the selected runtime.
+
+A model with shared inputs
 then runs on the device as a whole. Its shared inputs stay there until the
 model is released, or until other models need the space. This includes models with `Float64` shared
 inputs. Unsupported operations such as gathers from Q8_0 run on the CPU
@@ -145,7 +151,7 @@ copy when its contents are no longer needed.
 device, and leaves the result there. It queues the product on a stream of the
 caller and does not wait. The right operand is a constant with a cache key.
 
-`te_model_execute_on_device` runs a graph with caller-owned CUDA buffers.
+`te_model_execute_on_device` runs a graph with caller-owned device buffers.
 It waits for prior work on the caller stream and synchronizes the graph
 stream before returning direct results. Keep all buffers valid until the
 caller stream finishes. Outputs must be disjoint from inputs and each other.
@@ -163,9 +169,9 @@ Models use up to 4 GiB of device memory, and constants with a cache key another
 4 GiB.
 
 `te_gpu_set_device` chooses the device for the whole process. Pass a
-negative index to return to the CPU. Without CUDA support, or when the driver
+negative index to return to the CPU. Without GPU support, or when the driver
 is missing, the call fails and the device stays as it was, so the CPU path
-keeps working. `te_gpu_set_stream` does the same on a CUDA stream that the
+keeps working. `te_gpu_set_stream` does the same on a GPU stream that the
 caller owns. Its stream must outlive the device selection.
 
 Models and products on the device run one at a time. Work on the CPU runs on the
@@ -215,7 +221,7 @@ what stays for the next call.
 
 `te_device_constant_bytes` returns what stays on the device: the shared inputs
 of all models, and the constants with a cache key. Add both for the memory that
-the device needs. The CUDA context itself and unused memory in the pool of the
+the device needs. The GPU context itself and unused memory in the pool of the
 driver come on top, so tools like `nvidia-smi` show more.
 
 ## Memory and errors

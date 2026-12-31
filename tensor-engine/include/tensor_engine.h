@@ -155,9 +155,9 @@ typedef struct {
 uint32_t te_abi_version(void);
 
 /*
- * Uses the CUDA device with the given ordinal, from 0, for models with shared
+ * Uses the GPU with the given ordinal, from 0, for models with shared
  * inputs and for products with constant inputs, or the CPU only if `index` is
- * negative. Builds without CUDA support, and platforms other than Linux, fail.
+ * negative. Selecting a GPU requires a CUDA or ROCm build.
  * Returns 0 on success.
  *
  * Waits for a graph that is running on the previous device.
@@ -165,7 +165,7 @@ uint32_t te_abi_version(void);
 int32_t te_gpu_set_device(int32_t index, te_error *error);
 
 /*
- * Like te_gpu_set_device, but the work runs on `cu_stream`, a CUstream of the primary context of the device `index`, which
+ * Like te_gpu_set_device, but the work runs on `cu_stream`, a CUstream or hipStream_t of the primary context of the device `index`, which
  * the caller owns. Work queued on the stream before a product runs before it,
  * in stream order. The stream must stay valid until the device is replaced by
  * another call to te_gpu_set_device or te_gpu_set_stream, or until the process
@@ -246,7 +246,7 @@ int32_t te_matmul(const te_batch *lhs,
  * is a constant in host memory with a cache key, which is copied to the device
  * once. The elements are TE_FLOAT32 or TE_FLOAT64. `lhs` is not constant.
  *
- * The product is queued on `cu_stream`, a CUstream of the primary context of
+ * The product is queued on `cu_stream`, a CUstream or hipStream_t of the primary context of
  * the device. The call does not wait for it: the device memory must stay valid
  * until the stream is done with it. `rhs` is read only during the call.
  *
@@ -287,17 +287,17 @@ int32_t te_decode(const te_encoded_block *blocks,
 
 /*
  * The bytes of device memory that te_decode_on_device needs as `scratch`. Reads
- * none of that memory. 0 on failure, and without CUDA support.
+ * none of that memory. 0 on failure, and without GPU support.
  */
 uint64_t te_decode_scratch_bytes(const te_encoded_block *blocks,
                                  uint64_t count);
 
 /*
- * Like te_decode, but in the memory of the CUDA device with the ordinal `index`.
+ * Like te_decode, but in the memory of the GPU with the ordinal `index`.
  * `blocks` is an array in host memory, with addresses in device memory of any
  * alignment. `scratch` is device memory aligned to 8 bytes.
  *
- * The work is queued on `cu_stream`, a CUstream of the primary context of the
+ * The work is queued on `cu_stream`, a CUstream or hipStream_t of the primary context of the
  * device, and the call does not wait for it: the device memory must stay valid
  * until the stream is done with it. Work queued there before may still write the
  * blocks. `blocks` is read only during the call.
@@ -438,7 +438,7 @@ int32_t te_model_execute(const te_model *model,
  * All inputs (including constants) and outputs must have the same logical
  * row count. A mismatch returns TE_ROW_COUNT_MISMATCH before GPU work.
  *
- * The inputs are read after the work queued on `cu_stream`, a CUstream of the
+ * The inputs are read after the work queued on `cu_stream`, a CUstream or hipStream_t of the
  * primary context of the device, and the outputs are ready for the work queued
  * on it after the call. The device memory must stay valid until the stream is
  * done.

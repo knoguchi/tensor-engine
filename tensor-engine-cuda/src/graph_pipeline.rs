@@ -414,9 +414,12 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
             // CUDA allocations are aligned and cover this slot's full capacity.
             let mut dst = unsafe { words.transmute_mut::<T>(len) }
                 .ok_or_else(|| invalid("short input slot"))?;
-            self.upload
-                .memcpy_htod(&data[..len], &mut dst)
-                .map_err(|e| driver_error("upload graph input", &e))?;
+            #[cfg(te_rocm)]
+            // SAFETY: the pipeline owns both slots and drains before reuse or drop.
+            let sent = unsafe { self.upload.enqueue_staged(&data[..len], &mut dst) };
+            #[cfg(not(te_rocm))]
+            let sent = self.upload.memcpy_htod(&data[..len], &mut dst);
+            sent.map_err(|e| driver_error("upload graph input", &e))?;
         }
         Ok(())
     }

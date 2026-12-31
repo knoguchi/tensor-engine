@@ -19,7 +19,7 @@
 //! from the CPU, so floating-point results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 
 mod codec;
 pub use codec::{Decoder, EncodedBlock};
@@ -63,6 +63,9 @@ use tensor_engine_core::{
 /// `lhs_period` is 0 when the left operand has a row for every output row,
 /// and otherwise the number of rows it is stored with, since a constant
 /// operand repeats.
+#[cfg(te_rocm)]
+const PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmul.hsaco"));
+#[cfg(not(te_rocm))]
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/matmul.ptx"));
 
 const BLOCK: u32 = 16;
@@ -427,7 +430,11 @@ impl Device {
         if PTX.is_empty() {
             return Err(error(
                 ErrorCode::Internal,
-                "the crate was built without nvcc, so it has no CUDA kernels",
+                if cfg!(te_rocm) {
+                    "rebuild tensor-engine-rocm with hipcc to enable HIP kernels"
+                } else {
+                    "the crate was built without nvcc, so it has no CUDA kernels"
+                },
             ));
         }
         let module = context
@@ -795,6 +802,7 @@ fn write_output<T: Scalar>(
 }
 
 fn open_context(ordinal: usize) -> Result<Arc<CudaContext>, TensorError> {
+    #[cfg(not(te_rocm))]
     // Without the libraries, cudarc panics instead of returning an error.
     // Check first, so that callers without a GPU get an error.
     // SAFETY: the checks only try to load the libraries.
@@ -823,10 +831,14 @@ fn error(code: ErrorCode, message: impl Into<String>) -> TensorError {
 }
 
 fn driver_error(context: &str, e: &DriverError) -> TensorError {
-    error(ErrorCode::Internal, format!("cannot {context}: {e:?}"))
+    #[cfg(te_rocm)]
+    let code = e.code();
+    #[cfg(not(te_rocm))]
+    let code = ErrorCode::Internal;
+    error(code, format!("cannot {context}: {e:?}"))
 }
 
 /// Compiles and runs the examples of the README.
-#[cfg(doctest)]
+#[cfg(all(doctest, not(te_rocm)))]
 #[doc = include_str!("../README.md")]
 struct Readme;

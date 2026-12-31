@@ -1,5 +1,5 @@
 use super::*;
-use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut, sys};
+use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
 use std::time::Instant;
 
 // Run explicitly with TE_IO_BENCH=time or trace. An ordinary test run
@@ -75,14 +75,16 @@ fn device_io_sweep() {
                         );
                     }
                 } else if mode == "trace" {
+                    #[cfg(not(feature = "rocm"))]
                     // SAFETY: the stream's primary context is current.
                     unsafe {
-                        sys::cuProfilerStart().result().unwrap();
+                        cudarc::driver::sys::cuProfilerStart().result().unwrap();
                     }
                     run();
+                    #[cfg(not(feature = "rocm"))]
                     // SAFETY: ends this call's capture range.
                     unsafe {
-                        sys::cuProfilerStop().result().unwrap();
+                        cudarc::driver::sys::cuProfilerStop().result().unwrap();
                     }
                 }
             }
