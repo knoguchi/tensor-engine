@@ -64,8 +64,8 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, twelve are implemented, five have a prototype
-or partial coverage and two remain open. Counts give every item
+Of the 19 items in the review, thirteen are implemented, five have a prototype
+or partial coverage and one remains open. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
 
@@ -88,7 +88,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Sharing weights between models and requests | A | Partial | #90–93 share capacity. Model IDs still partition cached inputs |
 | General execution infrastructure in Granite | A | Partial | #22, #57–58 use device sessions and common products. Evaluate general replay with model-specific kernels |
 | Paged KV cache | A | Implemented | #146 [Granite CUDA Q8 page allocation, cancellation and reuse](../benchmarks/granite/README.md#paged-kv-cache) |
-| Continuous batching | A | Open | Admit and retire sequences while decoding |
+| Continuous batching | A | Implemented | #147 [Packed prefill and decode with per-request KV pages](../benchmarks/granite/README.md#continuous-batching) |
 | Multi-GPU and expert parallelism | B | Open | Measure communication and load balance across devices |
 
 ## Element types

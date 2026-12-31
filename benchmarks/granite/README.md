@@ -2392,3 +2392,45 @@ a sequence after a decode launch and recovered both its pages. The
 surviving sequence retried successfully and the restarted sequence
 reused the other page. Both matched the contiguous reference. Drop and
 reset returned all three pages and trim released the idle storage.
+
+## Continuous batching
+
+PR #147 ran on black with the Granite Q8 model and GPU from the
+[paged KV test](#paged-kv-cache). With the exported model under
+`model/` at the repository root, run the following commands.
+
+```sh
+cargo run --release --locked -p tensor-engine-llm --features cuda --example continuous_batch
+cargo test --release --locked -p tensor-engine-llm --features cuda --example continuous_batch -- --ignored
+```
+
+Sixteen requests cycle through prompt lengths 17, 65, 128 and 31 and
+generation lengths 16, 32, 8 and 24. Each available slot takes the next
+request before the next step. Each prompt contributes up to 64 rows.
+The [single-run measurements](history/continuous-batch/black.csv) include
+admission, prefill and generation of 320 tokens. They exclude model
+upload, batch construction and reference checks. All rows use the new
+batch API, including the one-slot case.
+
+| Slots | Iterations | Elapsed ms | Generated tokens/s | Peak active pages | Pages reused |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 328 | 561.0 | 570 | 9 | 75 |
+| 2 | 164 | 502.5 | 637 | 15 | 69 |
+| 4 | 91 | 361.7 | 885 | 23 | 61 |
+| 8 | 57 | 248.5 | 1288 | 40 | 44 |
+
+The staggered test adds a long prompt during decode, cancels a later
+prompt after one chunk, recovers four pages and reuses its slot for an
+EOS-terminated request. All 17 emitted tokens matched independent
+generation. No pages remained active.
+
+On the 16-request workload, the single-slot run matched 315/320 tokens
+from independent unchunked sessions. The two-, four- and eight-slot runs
+each matched 293/320. Feeding each actual prefix back into the independent
+session raised agreement to 318/320 and 315/320 respectively. A changed
+greedy prediction also changes later inputs. To test isolation with
+multi-row kernels, the example runs each prompt alongside a separate
+companion request. All three multi-slot runs matched that control on
+320/320 tokens. Chunking and switching between single-row and grouped
+kernels can change results. Exact equivalence across those paths remains
+unverified.

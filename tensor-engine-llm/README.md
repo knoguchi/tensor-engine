@@ -511,3 +511,38 @@ retaining the weights and paging configuration. Dropping a session also
 returns pages. Use `trim()` to free idle pages or `disable_paged_kv()` to
 end the sequence and restore contiguous allocation. See the
 [concurrent measurements](../benchmarks/granite/README.md#paged-kv-cache).
+
+## Continuous batching
+
+On Linux with CUDA, a Granite Q8 batch shares one weight bank and page
+pool. Each request has its own history and position. The caller can
+submit and cancel requests between synchronous iterations.
+
+```rust,ignore
+// Allow eight requests, 64 prompt rows per request per step and 512 pages.
+let mut batch = model.continuous_batch(&device, 3usize << 30, 8, 64, 512)?;
+let first = batch.submit(&prompt, 128, Some(eos))?;
+let events = batch.step()?;
+let second = batch.submit(&another_prompt, 32, None)?;
+batch.cancel(first);
+while batch.active() > 0 {
+    for event in batch.step()? {
+        println!("{} {} {}", event.id, event.token, event.finished);
+    }
+}
+```
+
+Each step packs one chunk per unfinished prompt and one token per decoding
+request into shared projections and expert products. Attention uses each
+request's own page table. Greedy sampling emits the first token after the
+last prompt chunk. An empty event list can mean prefill is still running.
+EOS, the generation limit and cancellation release the slot and pages.
+
+Admission reserves enough pages for the prompt and all but the final
+generated token. Physical allocation is lazy. Keep pending prompts in
+the caller and retry after a slot or pages become available. A prompt
+that exceeds the entire pool needs a larger pool or shorter generation.
+The device budget must cover weights, the full pool, address tables and
+the largest iteration's scratch buffers. The packed path launches eagerly
+and may produce [different greedy choices](../benchmarks/granite/README.md#continuous-batching)
+from a single-session CUDA Graph.

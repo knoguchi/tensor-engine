@@ -5,8 +5,11 @@ use std::io::Read;
 use tensor_engine_core::ErrorCode;
 use tensor_engine_cuda::{GroupLayout, GroupedQ81};
 
+#[path = "batch.rs"]
+mod batch;
 #[path = "pages.rs"]
 mod pages;
+pub use batch::{BatchToken, ContinuousBatch};
 pub(in crate::granite) use pages::PAGE_TOKENS;
 pub use pages::{KvPagePool, KvPageStats};
 
@@ -290,30 +293,8 @@ impl Q8Session<'_> {
         self.decoder.counts
     }
 
-    /// Append a prompt or decode token and return the last row's prediction.
-    pub fn step(&mut self, tokens: &[u32]) -> Result<u32, TensorError> {
-        let d = &mut self.decoder;
-        let t = tokens.len();
-        if t == 0 || tokens.iter().any(|&id| id as usize >= d.model.vocab) {
-            return Err(TensorError::new(
-                ErrorCode::IndexOutOfRange,
-                "expected valid token IDs",
-            ));
-        }
-        if t == 1 && d.ready(self.budget, self.cache.tokens) {
-            if let Some(p) = &mut self.pages {
-                p.ensure(
-                    self.cache.tokens + 1,
-                    self.budget - self.bytes - self.decode_work,
-                    &d.kernels.kv,
-                )?;
-                self.peak = self
-                    .peak
-                    .max(self.bytes + self.decode_work + p.bytes() + d.kernels.kv.bytes());
-            }
-            return d.launch(tokens[0], &mut self.cache);
-        }
-        d.invalidate();
+    fn sizes(&self, t: usize, outputs: usize) -> Result<Vec<usize>, TensorError> {
+        let d = &self.decoder;
         let m = &d.model.model;
         let e = m.size("embedding");
         let kv = &d.kernels.kv;
@@ -323,7 +304,7 @@ impl Q8Session<'_> {
         if t.div_ceil(32) > 65535
             || (t * used).div_ceil(1024) > 65535
             || t * used * h.max(e) > i32::MAX as usize
-            || self.cache.tokens + t > i32::MAX as usize
+            || outputs * d.model.vocab > i32::MAX as usize
         {
             return Err(exhausted());
         }
@@ -364,8 +345,8 @@ impl Q8Session<'_> {
             } else {
                 t * used * e
             },
-            d.model.vocab,
-            t * kv.width + 1,
+            outputs * d.model.vocab,
+            t * kv.width + outputs,
         ];
         if t > 1 && self.ops.quantize.is_none() {
             // Only the FP16 path materializes separate up and GLU buffers.
@@ -375,6 +356,45 @@ impl Q8Session<'_> {
             // One shared scratch bank, nine 32-bit words per block of 32 inputs.
             sizes.push((t * e).max(used * h) / 32 * 9);
         }
+        Ok(sizes)
+    }
+
+    /// Append a prompt or decode token and return the last row's prediction.
+    pub fn step(&mut self, tokens: &[u32]) -> Result<u32, TensorError> {
+        let t = tokens.len();
+        if t == 0
+            || tokens
+                .iter()
+                .any(|&id| id as usize >= self.decoder.model.vocab)
+        {
+            return Err(TensorError::new(
+                ErrorCode::IndexOutOfRange,
+                "expected valid token IDs",
+            ));
+        }
+        let d = &mut self.decoder;
+        if t == 1 && d.ready(self.budget, self.cache.tokens) {
+            if let Some(p) = &mut self.pages {
+                p.ensure(
+                    self.cache.tokens + 1,
+                    self.budget - self.bytes - self.decode_work,
+                    &mut d.kernels.kv.state.borrow_mut(),
+                )?;
+                self.peak = self
+                    .peak
+                    .max(self.bytes + self.decode_work + p.bytes() + d.kernels.kv.bytes());
+            }
+            return d.launch(tokens[0], &mut self.cache);
+        }
+        d.invalidate();
+        let sizes = self.sizes(t, 1)?;
+        let d = &mut self.decoder;
+        let kv = &d.kernels.kv;
+        let stride = kv.width * kv.kv_heads;
+        let m = &d.model.model;
+        if self.cache.tokens + t > i32::MAX as usize {
+            return Err(exhausted());
+        }
         let work = (sizes.iter().sum::<usize>() + t + 2) * 4;
         let available = self.budget - self.bytes;
         if available.saturating_sub(work) / (8 * m.size("layers") * stride) < self.cache.tokens + t
@@ -382,7 +402,11 @@ impl Q8Session<'_> {
             return Err(exhausted());
         }
         if let Some(p) = &mut self.pages {
-            p.ensure(self.cache.tokens + t, available - work, kv)?;
+            p.ensure(
+                self.cache.tokens + t,
+                available - work,
+                &mut kv.state.borrow_mut(),
+            )?;
             self.peak = self.peak.max(self.bytes + work + kv.bytes() + p.bytes());
         } else {
             let old = kv.bytes();
@@ -421,7 +445,11 @@ impl Q8Session<'_> {
         let run = d
             .record(
                 &bank,
-                state.data.as_mut().expect("reserved KV"),
+                &mut [Segment {
+                    data: state.data.as_mut().expect("reserved KV"),
+                    rows: t as u32,
+                    position: None,
+                }],
                 &input,
                 &mut output,
                 &mut scratch,

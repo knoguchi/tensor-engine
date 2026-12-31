@@ -15,4 +15,4 @@ pub use ir::Op;
 struct Readme;
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
-pub use granite::{GraniteQ8, KvPagePool, KvPageStats, Q8Session};
+pub use granite::{BatchToken, ContinuousBatch, GraniteQ8, KvPagePool, KvPageStats, Q8Session};
