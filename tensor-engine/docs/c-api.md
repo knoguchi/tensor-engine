@@ -107,6 +107,17 @@ model and the state of a recurrent network are such values.
 5. Release every tensor once with `te_tensor_release`. An output can share
    memory with an input, which is freed with the last of them.
 
+For a result that can be read during independent GPU work, call
+`te_tensor_read_async(tensor, dst, bytes, &fence, &error)` with a
+`te_readback *fence`. On success you may release the tensor. Keep the
+destination allocated and untouched until `te_readback_wait(fence)`
+returns. Call it once even when the next model fails or is cancelled.
+It completes the copy itself if no further work runs. Metal can defer
+the copy until the next batch of GPU commands is scheduled. Host and
+CUDA and ROCm results complete immediately and return a null fence, which is
+safe to wait on. Existing synchronous readers keep the ABI 3 interface.
+See the [weather bridge](../../examples/weather/bridge.c) for cleanup.
+
 Tensors are immutable and work without a device too. A tensor from a device
 that is no longer selected is copied when a later call uses it. The memory of
 tensors is not part of the limits below.
@@ -124,18 +135,30 @@ Pass a function as `is_cancelled` to end a long loop early. The call then return
 
 ## Select a GPU
 
-On Linux, build the library with `--features cuda` for NVIDIA or
-`--features rocm` for [AMD GPUs](../../tensor-engine-rocm/README.md).
-Choose one backend per library. If both features are enabled, ROCm takes
-precedence. Pass `hipStream_t` for `cu_stream` in ROCm builds and
-`CUstream` in CUDA builds. Use device addresses from the selected runtime.
+Build one backend for the host. All use the existing ABI 3 header.
 
-A model with shared inputs
-then runs on the device as a whole. Its shared inputs stay there until the
-model is released, or until other models need the space. This includes models with `Float64` shared
-inputs. Unsupported operations such as gathers from Q8_0 run on the CPU
-and transfer the values they need. Chains of elementwise operators are
-[computed together](../../docs/backends.md#expressions-on-cuda).
+```sh
+# macOS
+cargo build --release --locked -p tensor-engine --features metal
+cc -Itensor-engine/include caller.c target/release/libtensor_engine.a -lobjc \
+  -framework Foundation -framework Metal -framework MetalPerformanceShaders -o caller
+
+# Linux
+cargo build --release --locked -p tensor-engine --features cuda
+cargo build --release --locked -p tensor-engine --features rocm
+```
+
+Call `te_gpu_set_device(0, &error)` once before running models. On macOS,
+0 opens the default Metal GPU. On Linux, the index is the CUDA or HIP ordinal.
+A negative index selects CPU on every build. Check the return code. A failed
+selection leaves the previous device and cache intact. A successful change
+waits for the current graph and drops the previous cache. Device selection
+applies to the whole process. Concurrent GPU calls take turns.
+
+A model with shared inputs can keep them resident until model release or
+eviction. A step such as Float64 square root on Metal can run on the CPU
+and transfer the values it needs. See [graph placement](../../docs/backends.md#verified-graph-placement).
+Both [CUDA](../../docs/backends.md#expressions-on-cuda) and [Metal](../../docs/backends.md#expressions-on-metal) fuse eligible expressions automatically.
 
 `te_matmul` and models without shared inputs use the
 device only for products with a constant that has a cache key.
@@ -147,11 +170,53 @@ only during the call. Pass `NULL` when there is none. The product then runs on
 the CPU and nothing is cached. Call `te_forget_constant` with a key to drop the
 copy when its contents are no longer needed.
 
+The model cache has a 4 GiB limit. Direct products use a separate cache of
+up to 4 GiB. Metal retains the most recent keyed right operand.
+
+### Inspect and require GPU execution
+
+Select Metal, ROCm or CUDA with `te_gpu_set_device(0, &error)`. The following
+pair of calls opts into whole-graph execution with host buffers, including
+models with no shared weights. It supports non-loop graphs. Each call
+uses a fresh session without cached weights, input lookahead or tiling.
+The existing `te_model_execute` placement heuristic stays unchanged.
+
+1. Call `te_model_preflight(model, inputs, count, rows, budget, &summary,
+   NULL, 0, &error)`. Each input supplies its descriptor, row count and
+   constant flag. Data pointers may be null. The summary reports the
+   number of materialized operations, CPU count, logical bytes copied in
+   both directions and peak device working bytes.
+2. For details, repeat with an array of `summary.steps` records and its
+   capacity. Each `te_backend_step` gives a zero-based graph node, operation,
+   first operand and result types, fusion flag and copies before that step.
+   Views and absorbed nodes have no separate record. The summary includes
+   final downloads. Check `fallback` for `TE_STEP_GPU`, `TE_CPU_UNSUPPORTED`
+   or `TE_CPU_BUDGET`.
+3. Provide the actual buffers to `te_model_execute_checked(model, inputs,
+   count, outputs, output_count, budget, 1, &error)`. With the last flag
+   set to one, a CPU operation returns `TE_RESOURCE_EXHAUSTED` before
+   launching kernels or touching outputs. Zero permits mixed execution.
+   Both modes require a selected device.
+
+The budget is in bytes. Use `UINT64_MAX` for the remaining device allowance.
+The check reserves no storage. Execution repeats the check under the device
+lock so changes between calls cannot silently bypass a strict request.
+The original CUDA pointer API and ABI 3 layouts are unchanged.
+See the [C test](../tests/c/preflight.c) for a complete caller.
+
+### CUDA and ROCm streams and device pointers
+
+These entry points require CUDA or [ROCm](../../tensor-engine-rocm/README.md).
+When both features are enabled, ROCm takes precedence. Pass HIP pointers
+and a `hipStream_t` for `cu_stream` in ROCm builds. On Metal use host batches or opaque
+`te_tensor` handles. `te_gpu_set_stream` selects a caller-owned GPU
+stream that must outlive device selection.
+
 `te_matmul_on_device` multiplies tensors that are already in the memory of the
 device, and leaves the result there. It queues the product on a stream of the
 caller and does not wait. The right operand is a constant with a cache key.
 
-`te_model_execute_on_device` runs a graph with caller-owned device buffers.
+`te_model_execute_on_device` runs a graph with caller-owned GPU buffers.
 It waits for prior work on the caller stream and synchronizes the graph
 stream before returning direct results. Keep all buffers valid until the
 caller stream finishes. Outputs must be disjoint from inputs and each other.
@@ -164,18 +229,6 @@ from host memory. Views, duplicate exports, partial words and results evicted
 under memory pressure can require copies. For repeated calls the device can
 keep one private intermediate of up to 16 MiB matching an output size.
 Caller memory never enters this cache.
-
-Models use up to 4 GiB of device memory, and constants with a cache key another
-4 GiB.
-
-`te_gpu_set_device` chooses the device for the whole process. Pass a
-negative index to return to the CPU. Without GPU support, or when the driver
-is missing, the call fails and the device stays as it was, so the CPU path
-keeps working. `te_gpu_set_stream` does the same on a GPU stream that the
-caller owns. Its stream must outlive the device selection.
-
-Models and products on the device run one at a time. Work on the CPU runs on the
-calling threads at the same time. A new selection waits for the running one.
 
 ## Decode columns
 
@@ -221,7 +274,7 @@ what stays for the next call.
 
 `te_device_constant_bytes` returns what stays on the device: the shared inputs
 of all models, and the constants with a cache key. Add both for the memory that
-the device needs. The GPU context itself and unused memory in the pool of the
+the device needs. The CUDA or HIP context itself and unused memory in the pool of the
 driver come on top, so tools like `nvidia-smi` show more.
 
 ## Memory and errors
@@ -243,4 +296,5 @@ driver come on top, so tools like `nvidia-smi` show more.
   discard all output buffers. A non-null `te_error` receives a NUL-terminated
   diagnostic. Branch on the status code rather than parsing the message.
 - Concurrent calls may share an immutable model. Give each call distinct
-  output and error storage. A call completes synchronously.
+  output and error storage. Only the explicit asynchronous read can
+  leave a write to caller memory pending after return.

@@ -13,10 +13,9 @@ pub const COPY: u32 = 5;
 pub const COPY_8: u32 = 14;
 pub const COPY_16: u32 = 15;
 pub const COPY_64: u32 = 16;
-/// The largest k of `top_k` for lines of any length. Kernels keep the results
-/// of a line in memory that the threads share.
+/// The largest k for the small-k kernel, independent of the line length.
 pub const MAX_K: usize = 64;
-/// The longest line that kernels sort for a larger k, in the same memory.
+/// The longest line sorted within a single threadgroup for larger k.
 pub const MAX_SORTED: usize = 2048;
 
 /// The code of [Strided::op] that copies elements of a type.
@@ -257,6 +256,7 @@ pub enum Call {
         k: u32,
         indices: bool,
     },
+    LargeTopK(LargeTopK),
     TopK {
         lines: u32,
         len: u32,
@@ -393,6 +393,62 @@ fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
         shape[axis],
         shape[axis + 1..].iter().product(),
     )
+}
+
+/// Merge sorted tiles, retaining only the first k indices of each run.
+#[derive(Clone, Copy, Debug)]
+pub struct LargeTopK {
+    lines: u32,
+    len: u32,
+    k: u32,
+    indices: bool,
+}
+
+/// One launch of the tiled top-k kernel.
+pub struct TopKPass {
+    pub blocks: u32,
+    pub final_pass: bool,
+    pub args: [u32; 8],
+}
+
+impl LargeTopK {
+    // Each line stores at most len indices. The number of runs only decreases.
+    fn stride(self) -> u32 {
+        self.len.min(self.len.div_ceil(256).saturating_mul(self.k))
+    }
+
+    /// Size of each of the two alternating index buffers.
+    pub fn buffer_bytes(self) -> usize {
+        self.lines as usize * self.stride() as usize * 4
+    }
+
+    /// Threadgroup count and shader arguments. The first pass sorts 256
+    /// elements locally. Subsequent passes merge pairs of runs of width w.
+    /// The last pass gathers values or indices straight into the output.
+    pub fn passes(self) -> impl Iterator<Item = TopKPass> {
+        std::iter::successors(Some(128u64), move |&w| {
+            (2 * w < self.len as u64).then_some(2 * w)
+        })
+        .map(move |w| {
+            let runs = (self.len as u64).div_ceil(2 * w) as u32;
+            let cap = (2 * w).min(self.k as u64) as u32;
+            let groups = cap.div_ceil(256);
+            TopKPass {
+                blocks: self.lines * runs * groups,
+                final_pass: runs == 1,
+                args: [
+                    self.len,
+                    self.k,
+                    self.indices.into(),
+                    self.stride(),
+                    w as u32,
+                    runs,
+                    groups,
+                    cap,
+                ],
+            }
+        })
+    }
 }
 
 impl Call {
@@ -785,13 +841,20 @@ impl Call {
                         k,
                         indices,
                     })
-                } else {
-                    (len as usize <= MAX_SORTED).then_some(Self::Sort {
+                } else if len as usize <= MAX_SORTED {
+                    Some(Self::Sort {
                         lines,
                         len,
                         k,
                         indices,
                     })
+                } else {
+                    Some(Self::LargeTopK(LargeTopK {
+                        lines,
+                        len,
+                        k,
+                        indices,
+                    }))
                 }
             }
             _ => None,
@@ -896,6 +959,7 @@ impl Call {
     /// Bytes that a device needs in addition to the output.
     pub fn workspace(&self) -> usize {
         match self {
+            Self::LargeTopK(plan) => 2 * plan.buffer_bytes(),
             // `quantized` is allocated in words.
             Self::Bytes(call) => call.quantized_bytes().next_multiple_of(4) + 4 * call.scales() + 4,
             Self::Gather { .. } | Self::SelectedMatMul { .. } => 4,

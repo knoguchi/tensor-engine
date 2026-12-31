@@ -59,8 +59,26 @@ host memory. Floating-point sums can differ slightly from CPU results.
 
 For integer products, use the same integer type on both sides. All eight
 integer types use the same wide accumulation as graph products.
-Use `Float32` with `Float32`, `Int8` or `Q8_0` weights. Metal does not
-support `Float64` matrix products.
+Use `Float32` with `Float32`, `Int8` or `Q8_0` weights. For two `Float64`
+operands, Metal uses software binary64 with a single rounding per
+multiply-add. Graphs also support `add`, `sub`, `mul`, `reduce_sum`,
+`reduce_prod`, `reduce_min` and `reduce_max` in software. These operations
+can keep intermediate results on the GPU. Isolated host calls were slower
+than CPU on the M4 Pro for all tested sizes.
+
+## Automatic Float64 placement
+
+For a host graph on an Apple M4 Pro, create a session with
+`let mut session = device.automatic_session();` and call `session.execute`.
+The runtime considers the costs of the whole graph, including intermediate
+copies and the final download. Use `session.set_profiling(true)` to inspect
+`session.profile()` and `session.resources()` after execution.
+
+Other device names use capacity-based placement. Use `DeviceSession::new`
+for the original policy or strict backend inspection. You can install
+a custom `CostModel` with `session.set_cost_model`. The built-in profile
+is available separately as `tensor_engine_metal::m4_pro_float64_costs()`.
+Direct products and resident-output calls keep their original semantics.
 
 ## Matrix products
 
@@ -84,3 +102,18 @@ not use.
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)
+
+## Graph fusion
+
+For a resolved graph and logical row count, create
+`let cache = tensor_engine_metal::Expressions::new(&graph, rows);`
+before creating the device session. Register it with
+`session.set_fusion(&cache);`. A session without this registration runs
+the ordinary kernels.
+
+Use the cache only for the graph that created it. For a new resolution
+of the same graph, rebuild the cache when `cache.matches(&graph, rows)`
+returns false. The first execution compiles each selected kernel.
+Subsequent calls bind the current input buffers and row strides.
+The C interface maintains one resolution per loaded model and releases
+the pipelines when the model or device is dropped.

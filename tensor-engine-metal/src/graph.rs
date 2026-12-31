@@ -7,7 +7,11 @@ impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        if Kernel::select(op).is_some() || Product::select(op).is_some() {
+        if super::double::scalar(op).is_some()
+            || super::double::select(op).is_some()
+            || Kernel::select(op).is_some()
+            || Product::select(op).is_some()
+        {
             return Some(0);
         }
         let call = Call::select(op).filter(|call| self.operators.support(call))?;
@@ -60,24 +64,31 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
-        self.graph_buffer_with(data.as_slice::<i8>()?)
+        let start = crate::timeline::start();
+        let buffer = self.graph_buffer_with(data.as_slice::<i8>()?)?;
+        crate::timeline::copied(start, "up", buffer.len);
+        self.pool.upload(buffer.len);
+        Ok(buffer)
+    }
+
+    fn prefetch_input(
+        &mut self,
+        data: BufferView<'_>,
+        limit: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if data.byte_len() > limit {
+            return Ok(None);
+        }
+        // Flush the preceding producer without a wait. The host fills a
+        // distinct shared allocation while the GPU processes that batch.
+        self.pending.borrow_mut().commit();
+        tensor_engine_runtime::Device::upload(self, data).map(Some)
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
-        if buffer.len != data.len() {
-            return Err(error(
-                ErrorCode::InvalidBuffer,
-                "invalid Metal graph download",
-            ));
-        }
         self.wait()?;
-        // SAFETY: the GPU has finished all operations, so the shared storage
-        // is initialized for this length, and nothing writes to it.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(buffer.buffer.contents().as_ptr().cast::<u8>(), data.len())
-        };
-        data.copy_from_slice(bytes);
-        Ok(())
+        // SAFETY: wait completed all writes to the buffer.
+        unsafe { buffer.read_completed(data) }
     }
 
     fn compute(
@@ -107,6 +118,30 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         let buffers: Vec<&SharedBuffer> = inputs.iter().map(|input| &input.buffer).collect();
+        if let Some(value) = super::double::scalar(op) {
+            check_lengths(op, inputs)?;
+            return self.graph_buffer_with(&[value]);
+        }
+        if let Some(args) = super::double::select(op) {
+            check_lengths(op, inputs)?;
+            let bytes = op.output.byte_size(op.rows)?;
+            let out = self.graph_buffer(bytes)?;
+            self.queued(|device, queue| {
+                device.step(
+                    &*queue.encoder()?,
+                    &device.double,
+                    &[
+                        buffers[0],
+                        buffers.get(1).unwrap_or(&buffers[0]),
+                        &out.buffer,
+                    ],
+                    &args,
+                    [bytes / 8, 1, 1],
+                );
+                Ok(())
+            })?;
+            return Ok(out);
+        }
         if let Some(product) = Product::select(op) {
             check_lengths(op, inputs)?;
             let out = self.graph_buffer(op.output.byte_size(op.rows)?)?;
@@ -176,7 +211,10 @@ impl Device {
         if self.pending.borrow().is_idle() {
             return Ok(());
         }
-        let result = self.pending.borrow_mut().wait();
+        let result = self
+            .pending
+            .borrow_mut()
+            .wait_with_transfers(Some(&self.pool));
         self.pool.finished();
         // SAFETY: the GPU has finished all operations. The buffer has one
         // number, and only the GPU and this function use it.
@@ -192,7 +230,7 @@ impl Device {
     }
 
     /// Encodes one operation.
-    fn queued(
+    pub(super) fn queued(
         &self,
         encode: impl FnOnce(&Self, &mut Queue) -> Result<(), TensorError>,
     ) -> Result<(), TensorError> {
@@ -232,6 +270,7 @@ impl Device {
     }
 
     fn graph_value(&self, buffer: SharedBuffer, len: usize) -> GraphBuffer {
+        self.pool.allocate(len);
         GraphBuffer {
             buffer,
             len,
@@ -241,7 +280,7 @@ impl Device {
 }
 
 /// Every operand must be inside of its buffer.
-fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), TensorError> {
+pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), TensorError> {
     if inputs.len() != op.operands.len() {
         return Err(error(
             ErrorCode::InputMismatch,
@@ -258,4 +297,46 @@ fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), Tenso
         }
     }
     Ok(())
+}
+
+impl GraphBuffer {
+    /// Whether the buffer can be an input of this device.
+    pub fn is_on(&self, device: &Device) -> bool {
+        self.buffer.device() == device.device
+    }
+
+    /// Read an immutable result even after its queue has been dropped.
+    ///
+    /// # Safety
+    /// All GPU writes must have completed successfully before this call.
+    pub unsafe fn read_completed(&self, data: &mut [u8]) -> Result<(), TensorError> {
+        if self.len != data.len() {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal graph download",
+            ));
+        }
+        // SAFETY: the GPU has finished all operations, so the shared storage
+        // is initialized for this length, and nothing writes to it.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.buffer.contents().as_ptr().cast::<u8>(), data.len())
+        };
+        let start = crate::timeline::start();
+        data.copy_from_slice(bytes);
+        crate::timeline::copied(start, "down", data.len());
+        self.pool.download(data.len());
+        Ok(())
+    }
+}
+
+impl Device {
+    /// Enable before creating graph buffers. Tracks logical copies in shared
+    /// memory and live graph bytes, including retained results and weights.
+    pub fn trace_graph_memory(&mut self) {
+        self.pool.enable_trace();
+    }
+    /// Cumulative uploads, downloads and high-water mark since tracing began.
+    pub fn graph_memory(&self) -> (u64, u64, usize) {
+        self.pool.stats()
+    }
 }

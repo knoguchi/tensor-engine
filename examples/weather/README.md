@@ -16,6 +16,11 @@ On Linux, install Python 3.12 with NumPy, a C compiler and Rust. For the optiona
 reference check, install gfortran, curl and sha256sum. Start at the repository root.
 Omit the CUDA feature and GPU commands for CPU-only machines.
 
+On macOS build with `--features metal`, then run `./build.sh` from
+`examples/weather`. With NumPy installed, run the two 1,200-step commands
+below, saving the GPU output as `metal.npz`. Run `python compare.py metal.npz`
+to apply the same tolerances. The Fortran reference is optional.
+
 ```sh
 cargo build --locked --release -p tensor-engine --features cuda
 cd examples/weather
@@ -38,9 +43,25 @@ before compiling it with [the test driver](reference.f90).
 per step, checks bounds and logs diagnostics. [The graph generator](graph.py)
 emits the same Float32 tensor expressions for both backends. Each field is
 flattened in Z, Y, X order. UInt32 gather maps give each cell its six neighbors.
-The standalone runner binds maps as shared tensors. State passes through host
-memory between calls, including on CUDA. Device runs require nonzero device
-working memory.
+The standalone runner binds maps as shared tensors. CPU and CUDA exchange
+state through host arrays. On Metal, the runner also binds immutable background
+fields and boundary masks as shared inputs. Each call to `te_model_run`
+passes opaque tensors to the next stage. The original fields remain available
+to all three Runge–Kutta stages. Physics returns the next step's state.
+Python reads the Courant field every step, checks the state every 100 steps
+and reads fields requested by observers or the final result. Observers
+should treat the fields as read-only and copy values they want to keep.
+
+On Metal the first Runge–Kutta stage of the next step can run while the
+CPU copies the current Courant field. The bridge waits on the readback
+fence even if the graph fails. The runner checks the current step before it
+publishes any new state. Pass `overlap=False` to `simulate` for serial
+checks with resident fields. See [transfer measurements](../../docs/validation.md#metal-transfer-overlap).
+
+Pass `resident=False` to `simulate` for the host-buffer path. After rebuilding
+the bridge, run `TE_TEST_METAL=1 python -m unittest test_dynamics` to compare
+both paths. See [Metal measurements](../../docs/validation.md#metal-plan-reuse-and-resident-weather-fields)
+for copy counts and the memory cost of retaining results.
 
 ## Numerical model
 

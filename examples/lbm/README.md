@@ -1,4 +1,4 @@
-# Wind tunnel on CUDA
+# Wind tunnel
 
 Watch the flow from left to right. Blue marks clockwise rotation and orange
 marks counterclockwise rotation. White streaks follow passive tracers in
@@ -31,6 +31,18 @@ come from the University of Illinois [airfoil database](https://m-selig.ae.illin
 The driver interpolates each surface and rotates the section around its
 quarter chord. These low-speed 2D runs at Re 800 cannot predict the stall
 angle, lift or cruise behavior of a full-scale aircraft.
+
+## Check the simulation on macOS
+
+With Rust, a C compiler and NumPy, run from the repository root.
+The GPU flag selects the default Metal device in this build.
+
+```sh
+cargo build --release --locked -p tensor-engine --features metal
+cd examples/lbm
+./build.sh
+python3 check.py --gpu --steps-only
+```
 
 ## Reproduce the runs
 
@@ -88,7 +100,7 @@ and reads it back only for samples. No CFD-specific TE operators are needed.
 ## Follow one population through the code
 
 With the bridge built, run `python trace_step.py` in examples/lbm. Use
-`--gpu` to run the same step on CUDA. [The trace](trace_step.py) writes
+`--gpu` to run the same step on the selected GPU. [The trace](trace_step.py) writes
 the actual TE graph to step.te and a self-contained query to step.sql.
 The tiny example uses U = 0.05, length = 1 and Re = 0.5 to make the
 relaxation rate easy to follow. It tests indexing and arithmetic.

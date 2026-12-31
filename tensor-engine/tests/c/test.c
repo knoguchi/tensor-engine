@@ -70,6 +70,9 @@ static void test_model(void) {
     output.byte_len = result.byte_len;
     output.rows = 2;
     CHECK(te_model_execute(model, &input, 1, &output, 1, &error) == TE_OK);
+#ifdef TE_TEST_GPU
+    CHECK(te_last_call_memory().device_bytes > 0);
+#endif
     CHECK(error.message[0] == '\0');
     CHECK(y[0] == 3 && y[1] == 4 && y[2] == 3 && y[3] == 4);
 
@@ -157,7 +160,14 @@ static void test_loop(void) {
     CHECK(type.byte_len == sizeof y);
     CHECK(te_tensor_read(output, y, sizeof y, &error) == TE_OK);
     CHECK(y[0] == 2 && y[1] == 4 && y[2] == 8);
+    te_readback *fence = NULL;
+    CHECK(te_tensor_read_async(output, y, sizeof y - 1, &fence, &error) == TE_INVALID_BUFFER);
+    memset(y, 0, sizeof y);
+    CHECK(te_tensor_read_async(output, y, sizeof y, &fence, &error) == TE_OK);
     te_tensor_release(output);
+    te_readback_wait(fence);
+    CHECK(y[0] == 2 && y[1] == 4 && y[2] == 8);
+    te_readback_wait(NULL);
     te_tensor_release(NULL);
 }
 
@@ -223,8 +233,14 @@ int main(void) {
                             NULL) == TE_DTYPE_MISMATCH);
 
     free(out);
+#ifdef TE_TEST_GPU
+    CHECK(te_gpu_set_device(0, &error) == TE_OK);
+#endif
     test_model();
     test_loop();
+#ifdef TE_TEST_GPU
+    CHECK(te_gpu_set_device(-1, &error) == TE_OK);
+#endif
     test_decode();
     return 0;
 }

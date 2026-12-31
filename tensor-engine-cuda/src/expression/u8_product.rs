@@ -1,48 +1,6 @@
 //! Dense Float32 products that read the left operand as bytes.
 use super::*;
-use tensor_engine_ir::Cardinality;
-
-pub(super) fn select(
-    graph: &ResolvedGraph<'_>,
-    id: ValueId,
-    [x, w]: [ValueId; 2],
-    rows: usize,
-    mode: EpilogueMode,
-) -> Option<Replacement> {
-    let a = graph.descriptor(x)?;
-    let b = graph.descriptor(w)?;
-    let [k, n] = *b.shape.as_slice() else {
-        return None;
-    };
-    let height = match a.shape.as_slice() {
-        [_] => 1,
-        [m, _] => *m,
-        _ => return None,
-    };
-    let m = height.checked_mul(if graph.graph().cardinality(id) == Cardinality::Shared {
-        1
-    } else {
-        rows
-    })?;
-    // The tiled kernel saves storage but can lose to conversion + cuBLAS.
-    // Only the vector path won across the black sweep.
-    if mode == EpilogueMode::Separate
-        || (mode == EpilogueMode::Auto && m > 8)
-        || a.plain() != Some(DType::UInt8)
-        || b.plain() != Some(DType::Float32)
-        || graph.graph().cardinality(w) != Cardinality::Shared
-        || !(1..=65535 * 64).contains(&m)
-        || !(1..=i32::MAX as usize).contains(&k)
-        || !(1..=i32::MAX as usize).contains(&n)
-    {
-        return None;
-    }
-    Some(Replacement {
-        name: "UInt8MatMul",
-        inputs: vec![x, w],
-    })
-}
-
+use tensor_engine_core::DType;
 pub(super) fn launch(
     device: &mut Device,
     op: &DeviceOp<'_>,

@@ -91,3 +91,6 @@ pub struct BlockSummary {
     pub valid: u64,
     pub nonzero: u64,
 }
+
+#[doc(hidden)]
+pub mod parts;

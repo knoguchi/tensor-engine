@@ -121,7 +121,8 @@ fn write_parameters(
     }
 }
 
-fn name(node: &Node) -> &'static str {
+/// Operator spelling used in the graph language.
+pub fn name(node: &Node) -> &'static str {
     match node {
         Node::Input { .. } => "input",
         Node::Scalar { .. } => "scalar",
@@ -134,6 +135,7 @@ fn name(node: &Node) -> &'static str {
         },
         Node::Binary { op, .. } => match op {
             BinaryOp::Add => "add",
+            BinaryOp::Sub => "sub",
             BinaryOp::Mul => "mul",
             BinaryOp::Max => "max",
             BinaryOp::Min => "min",
@@ -581,7 +583,7 @@ impl<'a> Parser<'a> {
                 },
                 input: self.value(depth)?,
             },
-            "add" | "mul" | "max" | "min" | "less" | "equal" | "keep" => {
+            "add" | "sub" | "mul" | "max" | "min" | "less" | "equal" | "keep" => {
                 let operands = (self.operand(depth)?, self.operand(depth)?);
                 let (lhs, rhs) = match operands {
                     (Operand::Value(lhs), Operand::Value(rhs)) => (lhs, rhs),
@@ -593,6 +595,7 @@ impl<'a> Parser<'a> {
                 };
                 let op = match name {
                     "add" => BinaryOp::Add,
+                    "sub" => BinaryOp::Sub,
                     "mul" => BinaryOp::Mul,
                     "max" => BinaryOp::Max,
                     "min" => BinaryOp::Min,

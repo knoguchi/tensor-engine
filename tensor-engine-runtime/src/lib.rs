@@ -6,6 +6,7 @@ mod buffer;
 mod cost;
 pub mod dense;
 mod device;
+pub mod expression;
 mod model_cache;
 mod packed;
 mod placement;
@@ -21,13 +22,14 @@ pub use worker::WorkerStats;
 
 pub use buffer::{Allocation, BufferPlan};
 pub use cost::{
-    CostModel, FusionChoice, FusionCosts, JointCosts, JointSearch, JointStats, MatmulSharing,
-    MatmulWorkload, Operation,
+    CostModel, Float64Op, FusionChoice, FusionCosts, JointCosts, JointSearch, JointStats,
+    MatmulSharing, MatmulWorkload, Operation,
 };
 pub use device::{
-    Admission, Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate,
-    HostStreamStats, OpProfile, Operand, PreparedRegions, Replacement, SharedDeviceBudget,
-    SharedModelCache, StreamStats, TileIo, execute_on, rows_per_batch,
+    Admission, BackendPlan, BackendStep, Device, DeviceCache, DeviceOp, DeviceSession, Fallback,
+    Fusion, FusionCandidate, HostStreamStats, OpProfile, Operand, PlanCache, PreparedRegions,
+    Replacement, SharedDeviceBudget, SharedModelCache, StreamStats, TileIo, execute_on,
+    rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;
@@ -317,6 +319,7 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Binary { op, lhs, rhs } => {
                 let (lhs, rhs) = (get(lhs)?, get(rhs)?);
                 match op {
+                    BinaryOp::Sub => ops::sub(&lhs, &rhs, output),
                     BinaryOp::Add => ops::add(&lhs, &rhs, output),
                     BinaryOp::Mul => ops::mul(&lhs, &rhs, output),
                     BinaryOp::Max => ops::max(&lhs, &rhs, output),
@@ -462,6 +465,20 @@ fn check_inputs<B>(
     on_device: &[Option<B>],
     rows: usize,
 ) -> Result<(), TensorError> {
+    check_input_metadata(graph, inputs, rows)?;
+    for (index, batch) in inputs.iter().enumerate() {
+        if !on_device.get(index).is_some_and(Option::is_some) {
+            batch.check(&format!("input {index}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_input_metadata(
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    rows: usize,
+) -> Result<(), TensorError> {
     let ir = graph.graph();
     let mismatch = |message| Err(TensorError::new(ErrorCode::InputMismatch, message));
 
@@ -490,9 +507,6 @@ fn check_inputs<B>(
                 ErrorCode::RowCountMismatch,
                 format!("input {index} has {} rows, output has {rows}", batch.rows),
             ));
-        }
-        if !on_device.get(index).is_some_and(Option::is_some) {
-            batch.check(&format!("input {index}"))?;
         }
     }
     Ok(())

@@ -1,7 +1,6 @@
 """Independent floating-point check and wake period measurement."""
 
 import numpy as np
-
 from lbm import OPP, C, W, setup, solve
 
 
@@ -32,7 +31,7 @@ def check(gpu):
         np.testing.assert_allclose(f, state, rtol=0, atol=4e-6)
 
     solve(solid, 0.075, 50, 8, 40, 1, compare, gpu)
-    print("40 steps vs Float64 passed", "CUDA" if gpu else "CPU")
+    print("40 steps vs Float64 passed", "GPU" if gpu else "CPU")
 
 
 def period():
@@ -61,4 +60,5 @@ if __name__ == "__main__":
     check(False)
     if "--gpu" in sys.argv:
         check(True)
-    period()
+    if "--steps-only" not in sys.argv:
+        period()

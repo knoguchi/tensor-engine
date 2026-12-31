@@ -330,7 +330,15 @@ impl<'a, B> Placement<'a, B> {
             return Ok(None);
         }
         let estimate = |steps: &[ValueId], model: Option<&Prices>| {
-            self.replay(plan, steps, &dependencies, &workspace, &retained, model)
+            self.replay(
+                plan,
+                steps,
+                &dependencies,
+                &workspace,
+                &retained,
+                model,
+                |_, _, _| {},
+            )
         };
         let original = || {
             ids.iter()
@@ -410,7 +418,8 @@ impl<'a, B> Placement<'a, B> {
 
     /// Dry-run only metadata. The same reader positions and victims() policy
     /// are used by execution, including retained weights and host copies.
-    fn replay(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replay(
         &self,
         plan: &Plan<'_>,
         order: &[ValueId],
@@ -418,6 +427,7 @@ impl<'a, B> Placement<'a, B> {
         workspace: &[Option<usize>],
         retained: &impl Fn(ValueId) -> bool,
         prices: Option<&Prices>,
+        mut record: impl FnMut(usize, u128, u128),
     ) -> Traffic {
         let mut time = Timeline::default();
         let mut state = self.snapshot();
@@ -430,6 +440,7 @@ impl<'a, B> Placement<'a, B> {
         let mut up = 0u128;
         let mut down = 0u128;
         for (position, &id) in order.iter().enumerate() {
+            let (before_up, before_down) = (up, down);
             let reads = &dependencies[id.index()];
             let i = id.index();
             if let Some(w) = workspace[i] {
@@ -522,6 +533,7 @@ impl<'a, B> Placement<'a, B> {
                 }
                 host[i] = true;
             }
+            record(position, up - before_up, down - before_down);
             for &v in reads {
                 if state.consumed(v, position)
                     && plan.last_use[v.index()] != usize::MAX
@@ -619,12 +631,12 @@ impl<'a, B> Placement<'a, B> {
     }
 }
 
-struct Traffic {
+pub(super) struct Traffic {
     elapsed: u128,
-    up: u128,
-    down: u128,
+    pub(super) up: u128,
+    pub(super) down: u128,
     kept: Vec<bool>,
-    stats: DeviceResources,
+    pub(super) stats: DeviceResources,
 }
 
 impl Traffic {

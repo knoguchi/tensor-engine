@@ -5,7 +5,7 @@
 Tensor Engine evaluates dense tensors in batches. Multiply rows by a shared
 matrix or describe a computation as a typed graph. The caller supplies input
 and output buffers and schedules synchronous calls. A graph can use the CPU and
-one GPU together. Rust and C support CUDA and ROCm. Rust also supports Metal.
+one GPU together. Both Rust and C support CUDA and ROCm on Linux and Metal on macOS.
 
 It is designed for ClickHouse. A call takes a block of rows, constant weights
 stay on the GPU for the next queries, and column blocks in the codecs `ALP` and

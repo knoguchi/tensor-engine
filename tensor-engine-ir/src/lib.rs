@@ -8,6 +8,7 @@ mod program;
 mod resolve;
 mod stages;
 mod text;
+pub use text::name as operator_name;
 mod tiles;
 mod types;
 

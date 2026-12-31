@@ -38,13 +38,21 @@ fn check(gpu: &mut impl Device, double: bool, expr: &str, inputs: &[TensorBatch<
         .iter()
         .any(|prefix| expr.starts_with(prefix))
         || (expr.starts_with("(convert ") && desc.dtype == types[0].dtype);
-    let large_top = expr.starts_with("(top_k_")
-        && desc.shape.last().is_some_and(|&k| k > 64)
-        && types[0].shape.last().is_some_and(|&n| n > 2048);
-    let native = !large_top
-        && (copy
-            || double
-            || (desc.dtype != DType::Float64 && types.iter().all(|t| t.dtype != DType::Float64)));
+    let software = [
+        "(add ",
+        "(mul ",
+        "(matmul ",
+        "(reduce_sum ",
+        "(reduce_min ",
+        "(reduce_max ",
+        "(reduce_prod ",
+    ]
+    .iter()
+    .any(|op| expr.starts_with(op));
+    let native = copy
+        || software
+        || double
+        || (desc.dtype != DType::Float64 && types.iter().all(|t| t.dtype != DType::Float64));
     let bytes = desc.byte_size(ROWS).unwrap();
     let mut reference = vec![0u64; bytes.div_ceil(8)];
     let mut actual = reference.clone();
@@ -64,7 +72,7 @@ fn check(gpu: &mut impl Device, double: bool, expr: &str, inputs: &[TensorBatch<
             execute(&g, inputs, &mut out).unwrap_or_else(|e| panic!("{source} {e}"));
         }
     }
-    if !copy && desc.plain().is_some_and(DType::is_float) {
+    if !copy && !expr.starts_with("(top_k_") && desc.plain().is_some_and(DType::is_float) {
         let read = |v: &[u64], i: usize| {
             if desc.dtype == DType::Float64 {
                 f64::from_bits(v[i])
@@ -164,7 +172,7 @@ pub fn matrix(device: &mut impl Device, double: bool) {
     plain!(u32);
     plain!(i64);
     plain!(u64);
-    // The shared-memory sort does not cover this shape.
+    // The first shape beyond both single-block paths.
     for body in ["(top_k_values x 65)", "(top_k_indices x 65)"] {
         let line: Vec<_> = (0..4098).map(|i| (i % 97) as f32).collect();
         check(device, double, body, &[input(&line, &[2049], false)]);
@@ -254,4 +262,52 @@ pub fn direct(device: &super::Device) {
     product!(u32);
     product!(i64);
     product!(u64);
+}
+
+// Two lines per row. Include ties across tile boundaries, a constant line,
+// distinct NaN payloads, signed zeros and doubles that round to the same f32.
+pub fn top_k(device: &mut impl Device, double: bool) {
+    for (len, k) in [
+        (2047, 63),
+        (2048, 64),
+        (2048, 65),
+        (2049, 64),
+        (2049, 65),
+        (2049, 255),
+        (2049, 256),
+        (2049, 257),
+        (2049, 2049),
+        (4096, 1025),
+        (4097, 4096),
+        (8193, 513),
+    ] {
+        let data: Vec<f64> = (0..ROWS * 2 * len)
+            .map(|i| {
+                if i / len == 1 {
+                    return 7.;
+                }
+                if i % len == len - 1 {
+                    return 100.;
+                }
+                match i % 101 {
+                    0 => f64::from_bits(0x7ff8000000000000 | i as u64),
+                    1 => f64::INFINITY,
+                    2 => f64::NEG_INFINITY,
+                    3 => -0.,
+                    4 => 0.,
+                    5 => f32::from_bits(1) as f64,
+                    6 => 20.,
+                    7 => 20. + 1e-13,
+                    _ => (i % 19) as f64 - 9.,
+                }
+            })
+            .collect();
+        let floats: Vec<_> = data.iter().map(|&x| x as f32).collect();
+        println!("length={len} k={k}");
+        for op in ["values", "indices"] {
+            let body = format!("(top_k_{op} x {k})");
+            check(device, double, &body, &[input(&floats, &[2, len], false)]);
+            check(device, double, &body, &[input(&data, &[2, len], false)]);
+        }
+    }
 }

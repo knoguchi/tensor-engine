@@ -83,7 +83,7 @@ pub unsafe extern "C" fn te_decode(
 }
 
 /// The bytes of device memory that `te_decode_on_device` needs for `blocks`,
-/// of which it does not read the memory that they point to. 0 on failure, and without GPU support.
+/// of which it does not read the memory that they point to. 0 on failure, and without CUDA or ROCm support.
 ///
 /// # Safety
 ///
@@ -146,7 +146,7 @@ pub unsafe extern "C" fn te_decode_on_device(
     unsafe { report(&outcome, error) }
 }
 
-#[cfg(any(feature = "rocm", all(feature = "cuda", target_os = "linux")))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 mod device {
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -205,7 +205,7 @@ mod device {
     }
 }
 
-#[cfg(not(any(feature = "rocm", all(feature = "cuda", target_os = "linux"))))]
+#[cfg(not(all(any(feature = "cuda", feature = "rocm"), target_os = "linux")))]
 mod device {
     use std::ffi::c_void;
 

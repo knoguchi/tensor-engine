@@ -14,13 +14,16 @@ can exercise both backends and report any fallback.
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
-| S | Open | Select Metal through the C interface | Preserve existing CUDA callers. Run the wind tunnel loop with sampled collection and weather graphs from Python on both GPUs. Compare intermediate states and final outputs with CPU. |
-| S | Open | Report backend limits before execution | Identify Float64 arithmetic and conversions on Metal, show the CPU steps and transfers, and allow callers to reject fallback. Preserve Float64 bits in structural operations. |
-| A | Open | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
-| A | Open | Metal expression fusion and matrix epilogues | Compare fused and separate operations across logical rows. Check placement, dispatch count and temporary bytes for bias and activation. |
-| A | Open | Metal ALP and T64 operations | Compare decoding and direct reductions with CPU on partial blocks and exceptional values. Report any precision restrictions. |
-| A | Open | Reuse Metal execution plans and overlap transfers | Replay changing inputs at several budgets. Check buffer lifetimes, completion ordering and peak bytes against ordinary graph execution. |
-| B | Open | Resident packed Granite inference on Metal | Exercise Q8_0 prefill and decode, paged KV reuse, continuous batching and cancellation. Compare with CPU and record actual placement. |
+| S | [Implemented in #179](validation.md#c-simulation-results) | Select Metal through the C interface | Preserve existing CUDA callers. Run the wind tunnel loop with sampled collection and weather graphs from Python on both GPUs. Compare intermediate states and final outputs with CPU. |
+| S | [Implemented in #183](validation.md#backend-preflight) | Report backend limits before execution | Identify Float64 arithmetic and conversions on Metal, show the CPU steps and transfers, and allow callers to reject fallback. Preserve Float64 bits in structural operations. |
+| A | [Implemented in #184](validation.md#large-top-k) | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
+| A | [Implemented in #180](validation.md#metal-fusion-on-the-m4-pro) | Metal expression fusion and matrix epilogues | Compare fused and separate operations across logical rows. Check placement, dispatch count and temporary bytes for bias and activation. |
+| A | [Implemented in #186](validation.md#software-float64-on-metal) | Software Float64 on Metal | Check add, subtract, multiply, reductions and matrix products against CPU, including transfer bytes and latency. |
+| A | [Implemented in #187](validation.md#automatic-float64-placement) | Account for software Float64 and host transfers on Metal | Compare measured CPU, GPU and mixed placements on M4 Pro against #186 and rectangular products. |
+| A | [Implemented in #185](validation.md#metal-column-codecs) | Metal ALP and T64 operations | Compare decoding and direct reductions with CPU on partial blocks and exceptional values. Report any precision restrictions. |
+| A | [Implemented in #181](validation.md#metal-plan-reuse-and-resident-weather-fields) | Reuse Metal execution plans and keep Runge–Kutta state resident | Replay new inputs, rebuild on shape, budget or output mode changes and compare trajectories, copies and live bytes with #180. |
+| A | [Implemented in #182](validation.md#metal-transfer-overlap) | Overlap Metal transfers and computation | Check input lookahead at different budgets, readback fences and lifetimes, then measure overlap and peak bytes for wind and weather. |
+| B | [Implemented in #188](validation.md#resident-granite-on-metal) | Resident packed Granite inference on Metal | Exercise Q8_0 prefill and decode, paged KV reuse, continuous batching and cancellation. Compare with CPU and record actual placement. |
 
 ### Validation work
 
@@ -217,13 +220,14 @@ Three rules hold for every operator:
 | Widen arithmetic for `add`, `mul`, `reduce_sum` and same-type `matmul` | [Implemented and verified in #167](../benchmarks/performance/README.md#widened-arithmetic) |
 | Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators, `reduce_sum` and eligible dense `matmul` on CUDA |
 | Add `Float64` kernels for graphs on CUDA | [Implemented and measured](../benchmarks/performance/README.md#float64-graphs-on-cuda) |
-| Decode or directly reduce ClickHouse `ALP` and `T64` blocks | Implemented on the CPU and CUDA |
+| Decode or directly reduce ClickHouse `ALP` and `T64` blocks | Implemented on CPU, CUDA and Metal |
 | Test every operator with every type from one table, and compare it with the documentation | Implemented |
 
 The device must not change what a user can write, only where it runs.
 [CUDA](backends.md#any-operator-on-cuda) runs double-precision operations and
 can replay homogeneous `Float64` graphs. [Metal](backends.md#any-operator-on-metal)
-moves `Float64` bits on the GPU and uses the CPU for double arithmetic and conversions to or from other types.
+uses software Float64 for addition, subtraction, multiplication, reductions
+and matrix products. Conversions to and from other types still use CPU.
 
 ## Evidence and remaining work
 

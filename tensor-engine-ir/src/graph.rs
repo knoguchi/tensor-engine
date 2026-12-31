@@ -216,7 +216,10 @@ impl GraphBuilder {
             }
         }
 
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_GRAPH: AtomicU64 = AtomicU64::new(1);
         Ok(Graph {
+            identity: NEXT_GRAPH.fetch_add(1, Ordering::Relaxed),
             values: self.values,
             inputs: self.inputs,
             required,
@@ -311,6 +314,7 @@ impl GraphBuilder {
 /// Methods that take a [`ValueId`] panic if it is out of range.
 #[derive(Debug)]
 pub struct Graph {
+    identity: u64,
     values: Vec<Value>,
     inputs: Vec<ValueId>,
     required: Vec<bool>,
@@ -318,6 +322,11 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Process-local execution cache key, stable across moves of this immutable graph.
+    pub fn identity(&self) -> u64 {
+        self.identity
+    }
+
     /// All nodes in execution order, including ones no output uses.
     pub fn nodes(&self) -> impl Iterator<Item = (ValueId, &Node)> {
         self.values

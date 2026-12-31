@@ -1,0 +1,7 @@
+case,steps,cpu_steps,upload_bytes,download_bytes,peak_bytes,placement
+transpose,1,0,32,32,64,transpose=GPU
+arithmetic,3,1,64,64,64,transpose=GPU add=CPU transpose=GPU
+conversion,2,2,0,0,0,convert=CPU convert=CPU
+expression,1,0,16,16,32,mul=GPU
+fits,1,0,16,16,32,mul=GPU
+short,1,1,0,0,0,mul=CPU

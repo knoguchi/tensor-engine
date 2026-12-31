@@ -568,7 +568,28 @@ bytes uploaded again after eviction in this call. Peak includes retained
 inputs, outputs and declared workspace. Allocator pools, driver overhead
 and other sessions are outside the budget. Errors clear the counters.
 
-The calibrated subset covers dense Float32 row vectors with Add, Mul,
+Float64 profiles use `CostModel::float64_operation` with a separate
+`Float64Op` table. For elementwise add, subtract and multiply, give
+`[output_elements, 1, 1]`. For matrix products use `[M, K, N]` with
+batch count folded into M. For sum, min, max and product use
+`[outer, axis_length, inner]`. Include logical rows in outer. A scalar
+literal has zero compute cost and participates in the same copy accounting.
+
+The planner interpolates elementwise times and directional copy times
+linearly by size. For unmeasured matrix products and reductions, it
+chooses the nearest dimensions by squared log ratios, then scales both
+times by the work ratio. Contiguous and strided reductions use separate
+samples. Missing operation families and unsupported views revert to
+capacity-based placement. Estimates outside the measured range can be
+inaccurate, especially for skinny products and broadcast operands.
+
+With `float64_fence`, one auxiliary vertex charges a completion wait
+if any Float64 step uses the GPU. Eviction simulation includes the same
+charge. This approximates one queue drain per graph. Multiple CPU/GPU
+transitions can require additional waits. See the
+[M4 Pro comparison](../../docs/validation.md#automatic-float64-placement).
+
+The Float32 calibration covers dense Float32 row vectors with Add, Mul,
 Exp, last-axis Sum, Softmax and a shared matrix right operand for MatMul.
 Missing operation shapes or required transfer sizes cause the entire call
 to use the existing policy. Resident-output calls, forced host inputs,
@@ -1300,7 +1321,7 @@ reads a completed sum.
   Float64 and rounds once to Float32. The internal buffer uses two UInt64
   planes, 16 bytes per lane on every backend. Its second plane holds zero
   for a Float64 partial or the scale bits for a compensated pair.
-* Float64 sums retain Float64 partials. Metal runs these on CPU.
+* Float64 sums retain Float64 partials. Metal uses software binary64 for the tile sums.
   Minimum, maximum and product keep their previous floating-point merge.
   Floating-point order can still affect results, including overflow and
   underflow. Widening does not guarantee bitwise equality across all splits.

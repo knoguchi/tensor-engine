@@ -2,8 +2,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) use crate::accelerator::GraphBuffer;
 use crate::accelerator::{
-    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions, GraphBuffer,
+    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions,
 };
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
@@ -11,6 +12,10 @@ use tensor_engine_core::{
 };
 use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, rows_per_batch};
+
+pub(crate) fn read(buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
+    buffer.read(data)
+}
 
 /// Device bytes for graphs: the shared inputs of all models, and everything
 /// that the running graph needs.
@@ -284,5 +289,20 @@ impl MatmulAccelerator for Gpu {
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
         self.products.matmul(cache_key, lhs, rhs, output)
+    }
+}
+
+impl Gpu {
+    pub fn with_backend<R>(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        _rows: usize,
+        run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
+    ) -> Result<R, TensorError> {
+        let available = LIMIT.saturating_sub(self.constant_bytes());
+        let cones = Cones::new(graph.graph());
+        let mut session = DeviceSession::new(self.products.device_mut());
+        session.set_fusion(Expressions::new(&cones));
+        run(&mut session, available)
     }
 }

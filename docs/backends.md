@@ -12,7 +12,7 @@ call finishes sooner, even when every step can run on the GPU.
 | Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
 | Accelerate selected matrix products | `execute_with` and CUDA or ROCm `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
 | Reuse one matrix directly | CUDA, ROCm or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
-| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode` or CUDA or ROCm `Decoder` | The decoded column, in memory of the caller |
+| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode`, CUDA or ROCm `Decoder` or Metal `Device::decode` | The decoded column, in memory of the caller |
 
 ## Direct matrix products
 
@@ -21,14 +21,14 @@ call finishes sooner, even when every step can run on the GPU.
 | `Float32` | `Float32` | `Float32` | yes | yes | yes | yes |
 | `Float32` | `Int8` | `Float32` | yes | yes | yes | yes |
 | `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes | yes |
-| `Float64` | `Float64` | `Float64` | yes | yes | no | yes |
+| `Float64` | `Float64` | `Float64` | yes | yes | software | yes |
 | Any integer | Same integer | Same integer | yes | yes | yes | yes |
 
 The direct API reuses the graph integer kernel with a 192-bit accumulator
 and saturates once at the end. A shared left input repeats across logical
 rows. CUDA and Metal matched CPU products for all eight integer types with
-shared and per-row left inputs, including saturation. Direct Metal calls
-reject Float64. Use a graph session for automatic CPU fallback.
+shared and per-row left inputs, including saturation. Metal Float64 products
+use the same software multiply-add in direct and graph calls.
 
 | Backend | Operating systems | Hardware | Tested on |
 |---|---|---|---|
@@ -67,6 +67,31 @@ again on demand. If an operation cannot fit, the CPU runs it. A failed
 transfer or kernel ends the call. See the [placement rules](../tensor-engine-runtime/docs/memory-management.md#placement-on-one-device)
 for budget accounting and eviction order. The [CUDA benchmark](../benchmarks/cuda-budget/README.md)
 measures the transfer cost of evicting a live tensor.
+
+### Check placement before execution
+
+Use a fresh `DeviceSession` with the desired fusion provider. Call
+`prepare_backend(graph, inputs, rows, budget)` with resolved input
+descriptors, constant flags and row counts. Payloads can be empty.
+The returned plan holds the session until dropped. Inspect `steps()`
+for operation names, types, fusion and per-step copies. `resources()`
+includes final output downloads and peak device working bytes.
+
+- `fallback == None` selects a GPU kernel.
+- `Fallback::Unsupported` means the backend lacks a kernel for the
+  resolved types, shape or layout.
+- `Fallback::Budget` means the operation cannot fit even after eviction.
+
+`require_device()` identifies the first CPU operation. Pass `true` to
+`plan.execute(inputs, outputs, true)` to enforce this check before any
+work. The plan accepts new data with matching metadata. Host I/O, spills
+and views are allowed. A successful check cannot guarantee a future
+allocation or validate data-dependent indices.
+
+This path uses serial, unkeyed host batches with capacity-based placement.
+A cached, calibrated, tiled or reordered session can make different
+decisions. See the [C interface](../tensor-engine/docs/c-api.md#inspect-and-require-gpu-execution)
+and [hardware results](validation.md#backend-preflight).
 
 ### Dense matrix products on CUDA
 
@@ -196,10 +221,41 @@ The portable IR and serialized model stay unchanged.
 ## Any operator on Metal
 
 Metal moves Float64 elements as 64-bit words, preserving their bits.
-Double arithmetic and conversions between Float64 and other types use
-the CPU in a graph session.
-`(matmul x (dequantize w))` converts the whole matrix first, and expressions
-are not fused.
+For Float64, Metal implements `add`, `sub`, `mul`, sum, product, minimum
+and maximum reductions, and matrix products using integer arithmetic.
+The [M4 Pro results](validation.md#software-float64-on-metal) show the
+cost of software arithmetic and when it avoids host transfers.
+Other Float64 arithmetic and conversions between Float64 and other
+types run on CPU.
+`(matmul x (dequantize w))` converts the whole matrix first.
+
+On an M4 Pro, `device.automatic_session()` selects CPU or Metal for
+each calibrated Float64 step of a host graph. This can avoid a round
+trip for an isolated operation and keep a long chain on Metal. See
+[measured placements](validation.md#automatic-float64-placement).
+`DeviceSession::new` and C backend inspection retain the capacity policy.
+
+### Expressions on Metal
+
+Metal and CUDA share [fusion selection](../tensor-engine-runtime/src/expression.rs).
+The planner follows views and checks shapes, consumers and output ownership.
+Each elementwise part can read eight leaves and execute up to 32 instructions.
+Concatenations can produce several disjoint dispatches. Metal generates a
+shader for each selected part, with fast math disabled. A fused sum walks
+its reduction axis in one thread per output. Long reductions can benefit
+from the separate parallel reduction kernel.
+
+Small Float32 products can absorb a shared column bias and sigmoid, SiLU
+or square. Small UInt8 inputs can convert to Float32 within the product.
+The automatic shape rules come from the CUDA implementation. The planner
+can decline a replacement under memory pressure or when an intermediate
+has an external reader.
+
+C graph calls with shared inputs enable fusion automatically. Set
+`TE_METAL_TRACE=1` before selecting the device to print per-model call
+and dispatch counts to standard error on model release. Rust users can
+[register the fusion cache](../tensor-engine-metal/README.md#graph-fusion).
+See the [M4 Pro measurements](validation.md#metal-fusion-on-the-m4-pro).
 
 ## Verified graph placement
 
@@ -213,37 +269,51 @@ placements apply to materialized dense steps with enough memory.
 | `reshape` | All ten plain types | View | View | View |
 | `slice`, `transpose`, `concat`, `gather` | All ten plain types | CPU | GPU | GPU |
 | `convert` | All 100 ordered pairs | CPU | GPU | GPU for 82 pairs, CPU for 18 involving a change to or from Float64 |
-| `add`, `mul`, `reduce_sum`, `matmul` | Same type, all ten | CPU | GPU | GPU except Float64 |
-| Other arithmetic, comparisons, `keep`, reductions, cumulative operators, softmax, top-k | Float32, Float64 | CPU | GPU | GPU except Float64 |
+| `add`, `mul`, `reduce_sum`, `matmul` | Same type, all ten | CPU | GPU | GPU |
+| `sub` | Float32, Float64 | CPU | CPU | GPU for Float64, CPU for Float32 |
+| `reduce_min`, `reduce_max`, `reduce_prod` | Float32, Float64 | CPU | GPU | GPU |
+| Other arithmetic, comparisons, `keep`, cumulative operators, softmax, top-k | Float32, Float64 | CPU | GPU | GPU except Float64 |
 | `contains` | UInt32 set and queries | CPU | GPU | GPU |
 | `gather` | Q8_0 with UInt32 indices | CPU | GPU | GPU |
 | `dequantize` | Int8 or Q8_0 to Float32 | CPU | GPU | GPU |
 | `matmul` | Float32 with a shared Int8 or Q8_0 matrix | CPU | GPU | GPU |
 
-**CPU fallback.** Both graph backends use the CPU for top-k when
-`k > 64` **and** the last axis exceeds 2,048. The placement test checks
-values and indices with `k = 65` and a length of 2,049. Metal also uses
-the CPU for the Float64 computations above, even when top-k returns
-UInt32 indices. A byte budget too small for the operation, an unsupported
+**Large top-k.** For dense lines longer than 2,048 with `k > 64`,
+both backends sort tiles of 256 elements and merge pairs of sorted runs
+on the GPU. Each run keeps at most `k` original indices. Each output
+rank finds its position by binary search. The last merge writes values
+or indices directly. Equal values favor earlier positions and NaNs come
+last. CUDA compares Float64 inputs at full precision.
+
+For a line of length `n`, the two temporary index buffers together cost
+`8 × min(n, ceil(n / 256) × k)` bytes per line. The device session includes
+this space in the placement budget. The separate CUDA GraphPipeline
+capture path only accepts operations with zero workspace.
+See the [boundary tests](validation.md#large-top-k).
+
+**CPU fallback.** Metal uses the CPU for Float64 top-k, including
+UInt32 index outputs. A byte budget too small for the operation, an unsupported
 stride or offset, or a shape beyond kernel indexing limits can move
 other steps to CPU. For example, `contains` and `gather` require zero
-input offsets. A view has no compute step. ALP and T64 are separate CPU
-and CUDA column APIs outside graph placement.
+input offsets. A view has no compute step. ALP and T64 have separate column APIs on CPU,
+CUDA and Metal. See [Metal column validation](validation.md#metal-column-codecs)
+for dispatch counts and precision.
 
-**Test results.** The [238 cases](../benchmarks/performance/history/operator-coverage/placement.csv)
+**Test results.** The 238 cases on [CUDA](../benchmarks/performance/cross-platform/placement-184.csv)
+and [Metal](../benchmarks/performance/cross-platform/placement-metal-186.csv)
 use two logical rows and a 16 MiB budget. Each graph runs first with
 `execute`, then with a profiled `DeviceSession` without optional fusion.
 The test requires exactly one recorded step on the expected device and
 zero CPU co-execution rows, or no step for a reshape. It compares copies,
-integers and encoded blocks exactly. The floating error limit is
+integers, top-k results and encoded blocks exactly. The floating error limit is
 `tolerance × (1 + abs(reference))`, with 1e-5 for Float32 and 1e-12 for
 Float64. All cases matched. Results describe these shapes, not a guarantee
 for every layout.
 
 | Host | GPU steps | CPU steps | Views |
 | --- | ---: | ---: | ---: |
-| black, RTX 4070 Ti SUPER | 224 | 4 | 10 |
-| Apple M4 Pro | 184 | 44 | 10 |
+| black, RTX 4070 Ti SUPER | 228 | 0 | 10 |
+| Apple M4 Pro | 193 | 35 | 10 |
 
 Run the corresponding command on each host to print placement per graph.
 
@@ -254,10 +324,12 @@ cargo test --release --locked -p tensor-engine-metal --test types operator_cover
 
 ## C and C++ callers
 
-Build with `cargo build --release -p tensor-engine --features cuda` on Linux.
+Build `tensor-engine` with `--features metal` on macOS or `--features cuda` on Linux.
 The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) runs whole models on
 the device, and can [keep results there](../tensor-engine/docs/c-api.md#keep-results-between-calls)
-between calls. Use Rust for Metal.
+between calls. See the [C simulation results](validation.md#c-simulation-results)
+for time and peak working memory. CUDA streams and raw device pointers
+require the CUDA build.
 
 ## Check a device
 

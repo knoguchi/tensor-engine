@@ -1,0 +1,5 @@
+metal,model=0,calls=2816,dispatches=64768,device_up=10616868,device_down=311427072,device_peak=5406756
+metal,model=0,calls=1200,dispatches=152400,device_up=1474887680,device_down=648806400,device_peak=851968
+metal,model=1,calls=1200,dispatches=152400,device_up=1474887680,device_down=648806400,device_peak=851968
+metal,model=2,calls=1200,dispatches=152400,device_up=1474887680,device_down=648806400,device_peak=851968
+metal,model=3,calls=1200,dispatches=44400,device_up=1474887680,device_down=648806400,device_peak=851968

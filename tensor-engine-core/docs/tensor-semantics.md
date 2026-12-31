@@ -88,7 +88,7 @@ before an operator reads it.
 | `T64` | integers | exact | only the bits in which the values of the block differ |
 
 ClickHouse chooses these two for floats and integers with
-`enable_adaptive_codec_selection`. The CPU and CUDA backends decode all their
+`enable_adaptive_codec_selection`. The CPU, CUDA and Metal backends decode all their
 variants. CUDA decodes them in device memory, so only the compressed bytes are
 sent there. See [decode columns](../../tensor-engine/docs/c-api.md#decode-columns).
 
@@ -114,6 +114,15 @@ with `Decoder::summary_scratch_bytes` and check each failure flag after
 stream completion. ALP applies exceptions in shared memory before reduction.
 T64 feeds reconstructed integers directly to the reduction. A nonzero
 output pointer also requests a decoded column for subsequent use.
+
+On Metal, call `Device::decode(block, dtype, &mut output)` or
+`Device::summarize(block, dtype, decoded_bytes)`. Both calls wait for the
+GPU. The host validates the framing and exception positions. Metal unpacks
+values and checks dictionary indices. Direct reduction allocates one
+32-byte summary per group of up to 1,024 values and a final summary.
+A T64 prefix gets its own group and contributes no values.
+See [Metal validation](../../docs/validation.md#metal-column-codecs).
+
 These are column operations outside the tensor graph.
 
 ## Plan a direct product

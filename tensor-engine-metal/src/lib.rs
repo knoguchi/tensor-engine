@@ -7,8 +7,9 @@
 //! device, runs the kernels, waits for them to finish and copies the result
 //! back. The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The supported operands are same-type integers or `Float32` times `Float32`, `Int8` or `Q8_0`.
-//! Apple GPUs have no double precision, so `Float64` is not supported. For Float32 times
+//! Products support same-type integers, pairs of Float64 operands and
+//! `Float32` times `Float32`, `Int8` or `Q8_0`.
+//! Metal implements binary64 arithmetic in software. For Float32 times
 //! 8-bit weights the left rows are rounded to 8 bits in groups of 32 values,
 //! as the CPU does, and products are summed in integers. The GPU may fuse
 //! floating-point operations differently from the CPU, so results agree with
@@ -17,10 +18,20 @@
 #![cfg(target_os = "macos")]
 
 mod bytes;
+mod codec;
+mod costs;
+pub use costs::m4_pro_float64_costs;
+mod double;
+mod expression;
 mod graph;
+pub use expression::Expressions;
 mod operators;
 mod product;
 mod queue;
+mod transfer;
+pub use transfer::Readback;
+mod timeline;
+pub use timeline::flush_timeline;
 
 pub use queue::GraphBuffer;
 
@@ -52,6 +63,9 @@ pub struct Device {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     product_elements: Pipeline,
+    double: Pipeline,
+    column: Pipeline,
+    merge_column: Pipeline,
     operators: Operators,
     /// Not 0 if `gather` has found an index out of range.
     invalid_index: SharedBuffer,
@@ -61,6 +75,7 @@ pub struct Device {
     /// Operations of graphs.
     pending: RefCell<Queue>,
     pool: Pool,
+    dispatches: std::cell::Cell<u64>,
     /// When unused memory of the pool was released.
     trimmed: u64,
 }
@@ -91,6 +106,12 @@ impl DeviceMatrix {
 }
 
 impl Device {
+    /// Number of compute dispatches encoded through the graph kernel helpers.
+    /// Excludes internal commands of Metal Performance Shaders.
+    pub fn dispatch_count(&self) -> u64 {
+        self.dispatches.get()
+    }
+
     /// Opens the default Metal device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
         // On some Macs with two GPUs the default device is missing for a
@@ -122,20 +143,36 @@ impl Device {
         exact.setFastMathEnabled(false);
         let operators = include_str!("../kernels/operators.metal");
         let bytes = include_str!("../kernels/bytes.metal");
-        let operators = [operators, "\n", tensor_engine_core::WIDE_KERNEL].concat();
+        // Use the same floating-point rules for dense and strided graph
+        // operations. Approximate reciprocals drift in long time integrations.
+        let elementwise = include_str!("../kernels/elementwise.metal");
+        let operators = [
+            operators,
+            "\n",
+            tensor_engine_core::WIDE_KERNEL,
+            "\n",
+            elementwise,
+            "\n",
+            include_str!("../kernels/codec.metal"),
+            "\n",
+            include_str!("../kernels/double.metal"),
+        ]
+        .concat();
         let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
         let operators = Operators::new(|name| pipeline(&exact, name))?;
         let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
+        let elementwise = pipeline(&exact, "elementwise_f32")?;
         let products = include_str!("../kernels/product.metal");
-        let elementwise = include_str!("../kernels/elementwise.metal");
-        let library = library([STRIDED, elementwise, products], None)?;
-        let pipeline = |name| pipeline(&library, name);
+        let library = library([STRIDED, "\n", products], None)?;
         let invalid_index = device
             .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
-            elementwise: pipeline("elementwise_f32")?,
-            product_elements: pipeline("product_elements")?,
+            elementwise,
+            double: pipeline(&exact, "soft_double")?,
+            column: pipeline(&exact, "column")?,
+            merge_column: pipeline(&exact, "merge_column")?,
+            product_elements: pipeline(&library, "product_elements")?,
             byte_products,
             operators,
             invalid_index,
@@ -144,6 +181,7 @@ impl Device {
             queue,
             scratch: Scratch::default(),
             pool: Pool::default(),
+            dispatches: std::cell::Cell::new(0),
             trimmed: 0,
         })
     }
@@ -153,12 +191,6 @@ impl Device {
     /// kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
-        if descriptor.dtype == DType::Float64 {
-            return Err(error(
-                ErrorCode::UnsupportedDType,
-                format!("Metal matmul does not support {:?}", descriptor.dtype),
-            ));
-        }
         if descriptor.rank() != 2 {
             return Err(error(
                 ErrorCode::UnsupportedRank,
@@ -233,7 +265,7 @@ impl Device {
         to_u32(out_elements)?;
         to_u32(stored_rows.checked_mul(n as usize).ok_or_else(overflow)?)?;
 
-        if !result.dtype.is_float() {
+        if result.dtype != DType::Float32 {
             let params = tensor_engine_runtime::strided::Wide::direct(
                 result.dtype,
                 to_u32(stored_rows)?,
@@ -247,7 +279,11 @@ impl Device {
             let encoder = queue.encoder()?;
             self.step(
                 &encoder,
-                &self.operators.wide,
+                if result.dtype == DType::Float64 {
+                    &self.double
+                } else {
+                    &self.operators.wide
+                },
                 &[&a, &rhs.buffer, &out],
                 &params,
                 [out_elements, 1, 1],
@@ -323,6 +359,7 @@ impl Device {
         let most = pipeline.maxTotalThreadsPerThreadgroup();
         let threads_wide = most.min(width.min(256)).max(1);
         let threads_high = (most / threads_wide).min(height).max(1);
+        self.dispatches.set(self.dispatches.get() + 1);
         encoder.dispatchThreads_threadsPerThreadgroup(
             size(threads),
             size([threads_wide, threads_high, 1]),
@@ -344,6 +381,7 @@ impl Device {
             height: 1,
             depth: 1,
         };
+        self.dispatches.set(self.dispatches.get() + 1);
         encoder.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(256));
     }
 

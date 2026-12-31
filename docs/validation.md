@@ -66,8 +66,8 @@ the metadata check. The complete run passed after selecting the packed model.
 - **Operator placement.** Each GPU reproduced the [238 saved cases](../benchmarks/performance/history/operator-coverage/placement.csv).
   Metal recorded 184 GPU steps, 44 CPU steps and 10 views. CUDA recorded
   224 GPU steps, 4 CPU steps and 10 views. Metal falls back for Float64
-  arithmetic and conversions changing to or from Float64. Both backends
-  fall back for large top-k when both limits are exceeded.
+  arithmetic and conversions changing to or from Float64. In v0.4.0 both backends
+  fell back for large top-k. See [the new placement results](#large-top-k).
 - **Streaming.** All [192 tiled sums](../benchmarks/performance/cross-platform/tiles.csv)
   matched exactly across 32,771 elements, four budgets from 4 to 512 KiB,
   three positions and four types. The 12 Metal Float64 requests ran on
@@ -114,4 +114,512 @@ Back on the Mac, collect Linux outputs and [compare all pairs](../benchmarks/per
 mkdir -p target/linux
 scp "black:$REMOTE/target/fixtures/*.[01]" target/linux/
 python3 benchmarks/performance/cross-platform/compare.py target/fixtures target/linux
+```
+
+## C simulation results
+
+After v0.4.0, #179 added Metal to the C interface. The tables below use
+the same two hosts as the Rust tests above. Both C99 and C++17 callers
+built with the v0.4.0 header ran the new library on both GPUs.
+
+| Host and backend | Wind tunnel, ms | Peak host / device bytes | Weather, ms | Peak host / device bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Mac CPU | 128.72 | 57,507,840 / 0 | 1,640.25 | 425,992 / 0 |
+| Mac Metal | 149.64 | 56,623,104 / 4,227,076 | 6,137.38 | 49,152 / 507,908 |
+| Linux CPU | 158.77 | 57,507,840 / 0 | 2,150.59 | 425,992 / 0 |
+| Linux CUDA | 55.04 | 56,623,104 / 4,521,984 | 3,169.71 | 49,152 / 524,288 |
+
+**Wind tunnel.** One `te_model_run` advances a 256 × 96 cylinder domain
+at Reynolds number 100 for 256 D2Q9 steps. The loop collects every eighth
+state. All four runs returned identical values for all nine populations
+at all 32 checkpoints. CUDA took 35% of the Linux CPU time. Metal took
+16% longer than the Mac CPU. Times are medians of ten calls after one
+warm-up, including collection and excluding the final caller read.
+
+**Weather.** A 16 × 16 × 16 warm bubble evolves for 1,200 half-second
+steps. Each step makes four host-buffer calls to `te_model_execute`
+for three Runge–Kutta stages and warm rain. Times are medians of three
+runs including Python stepping and checkpoint copies, excluding setup
+and file writes. Both CPUs finished faster than their GPUs on this grid.
+Both GPU paths used device memory in every stage.
+
+All six backend pairs passed the [existing field tolerances](../examples/weather/compare.py)
+at steps 600 and 1,200. The largest difference in vertical velocity was
+0.00834 m/s or less. Accumulated rainfall differed by at most 0.00000112 mm.
+Before dense Metal operations used the same floating-point settings as
+strided operations, the final Metal versus Mac CPU differences reached
+0.02567 m/s for vertical velocity and 1.87e-6 kg/kg for rainwater.
+Both exceeded the original limits of 0.02 m/s and 1e-6 kg/kg.
+
+Peaks are the largest [TE working memory](../tensor-engine/docs/c-api.md#measure-memory)
+values per space across calls. They exclude application arrays, cached
+weights, unused pooled allocations and driver overhead. On Apple silicon
+the two columns describe logical uses of unified memory. Collected wind
+states alone account for about 27 MiB before copying into the final tensor.
+
+See [individual trials](../benchmarks/performance/cross-platform/simulation-times.csv)
+and [312 comparisons](../benchmarks/performance/cross-platform/simulation-errors.csv).
+
+### Reproduce the C simulations
+
+Use matching checkouts, Python with NumPy, a C compiler and the
+[simulation driver](../benchmarks/performance/cross-platform/simulations.py).
+On the Mac set `REMOTE` to the checkout on black and run from the project root.
+
+```sh
+REMOTE=/path/to/tensor-engine
+driver=benchmarks/performance/cross-platform/simulations.py
+cargo build --release --locked -p tensor-engine --features metal
+python3 "$driver" fixtures
+python3 "$driver" measure
+ssh black "cd $REMOTE && mkdir -p target/simulations && cargo build --release --locked -p tensor-engine --features cuda"
+scp target/simulations/initial.bin target/simulations/initial.npz target/simulations/sampled.te "black:$REMOTE/target/simulations/"
+ssh black "cd $REMOTE && python3 $driver measure"
+scp "black:$REMOTE/target/simulations/black-*" target/simulations/
+python3 "$driver" compare
+```
+
+The comparison writes `times.csv` and `errors.csv` under `target/simulations`.
+
+## Metal fusion on the M4 Pro
+
+The #180 build reused the saved inputs and #179 outputs from the
+[C simulations](#c-simulation-results). Only Metal ran again. The absolute
+difference was zero for every wind population at 32 checkpoints and every
+weather field at steps 600 and 1,200. The updated Metal outputs also passed
+the original 312 comparisons against the saved CPU and CUDA runs.
+
+| Workload | Median ms, #179 → #180 | Time saved | Metal dispatches per run | Peak host bytes | Peak device bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wind | 149.64 → 58.20 | 61.11% | 36,864 → 5,888 | 56,623,104 | 4,227,076 → 4,521,984 |
+| Weather | 6,137.38 → 2,711.56 | 55.82% | 1,874,400 → 501,600 | 49,152 | 507,908 → 524,288 |
+
+The Mac CPU medians were 128.72 ms and 1,640.25 ms respectively.
+Metal now finishes the wind loop sooner. The CPU remains faster for
+the 16³ weather grid. Wind excludes the warm-up loop. Each weather
+trial loads fresh models and includes lazy shader compilation in the first
+step. The three weather times were 3.057, 2.611 and 2.712 seconds.
+
+Fusion can keep more input tensors live together. Peak device working
+bytes grew by 6.98% for wind and 3.22% for weather. These peaks exclude
+compiled pipelines, driver allocations and pooled memory. A separate
+[three-row test](../tensor-engine-metal/tests/expression.rs) showed this
+trade-off for a 17 × 35 weight matrix. Fusing bias and sigmoid, SiLU or
+square reduced six, seven or three dispatches respectively to one. Keeping
+the 35-element bias live during the product raised the peak from 3,004
+to 3,144 bytes.
+
+The [saved #179 dispatch counts](../benchmarks/performance/cross-platform/metal-179-dispatches.csv)
+and [new trace](../benchmarks/performance/cross-platform/metal-fused-dispatches.txt)
+count calls to the Metal compute dispatch helpers. Wind went from 144
+to 23 per step. Each Runge–Kutta stage went from 432 to 127 and physics
+from 266 to 37. Counts exclude internal Metal Performance Shaders commands.
+See [raw timings](../benchmarks/performance/cross-platform/metal-fused-times.csv)
+and the [comparison](../benchmarks/performance/cross-platform/metal-fusion.csv).
+
+### Repeat the Metal comparison
+
+Preserve the #179 files `mac-metal.bin` and `mac-metal.npz` in a separate
+directory before running the new code. Keep the original fixture files
+in `target/simulations`. The [comparison script](../benchmarks/performance/cross-platform/metal_fusion.py)
+uses committed #179 times and counters and reads the numerical outputs
+from both directories.
+
+```sh
+cargo build --release --locked -p tensor-engine --features metal
+scripts=benchmarks/performance/cross-platform
+TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/metal-trace.log
+python3 "$scripts/metal_fusion.py" target/baseline179 target/simulations target/metal-trace.log
+```
+
+## Metal plan reuse and resident weather fields
+
+On the same M4 Pro, #181 reused the #180 fixtures, saved outputs and
+[timings](../benchmarks/performance/cross-platform/metal-fused-times.csv).
+All 32 wind checkpoints and the ten weather fields at steps 600 and 1,200
+matched bit for bit. The 312 pairwise checks including the saved CPU
+and CUDA trajectories also passed.
+
+| Trajectory | #180 median | #181 median | Time saved | Dispatches in either version |
+| --- | ---: | ---: | ---: | ---: |
+| Wind, 256 steps | 58.20 ms | 55.27 ms | 5.04% | 5,888 |
+| Weather, 1,200 steps | 2,711.56 ms | 2,172.18 ms | 19.89% | 501,600 |
+
+The ten warm wind timings ranged from 56.60–67.08 ms in #180 and
+54.24–61.58 ms in #181. Their overlap makes the small median gain
+less conclusive. The three fresh weather runs took 2.172, 2.235 and
+2.025 seconds. Weather measures plan reuse and residency together.
+The saved Mac CPU median of 1.640 seconds remains faster on this 16³ grid.
+
+| Trajectory | Upload bytes | Readback bytes | Peak live Metal graph bytes | Peak TE call host / device bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Wind, both | 884,736 | 28,311,552 | 5,406,756 | 56,623,104 / 4,521,984 |
+| Weather #180 | 1,474,887,680 | 648,806,400 | 851,968 | 49,152 / 524,288 |
+| Weather #181 | 1,196,032 | 21,757,952 | 1,409,024 | 0 / 524,288 |
+
+Metal uses unified memory. Transfers count explicit graph payload copies
+at upload and readback, excluding shader arguments and internal GPU traffic.
+Wind already kept loop state resident. Its warm runs exclude the first
+884,772 bytes of shared inputs. Weather copied 98.92% fewer bytes.
+Live graph storage grew by 544 KiB because all four models keep shared
+inputs and intermediate results can survive a call. The live peak counts
+logical bytes of active Metal buffers, including weights and returned
+tensors. The call peak comes from `te_last_call_memory` and excludes
+caller-owned tensors. Neither includes unused pool capacity, compiled
+pipelines, driver allocations or Python arrays. Zero host scratch does
+not imply zero host memory use.
+
+The Metal C adapter caches one plan per model. The runtime rebinds
+fusion, storage and last-use tables to the current resolved graph and
+validates new inputs. It checks graph identity, descriptors, row count,
+constant flags, output residency, conversion support and budget. Device
+buffers and weight validity are checked on each call. Changing the
+available budget as other models load weights accounts for the early
+rebuilds. Wind reused 2,815 of 2,816 plans including warm-up. Weather
+reused 4,793 of 4,800 per trajectory. Calls still wait for completion.
+
+### Reproduce the residency comparison
+
+The [#180 memory trace](../benchmarks/performance/cross-platform/metal-180-memory.txt)
+adds the missing copy and live-byte counters to revision `99631fe`.
+It uses the same Metal pool instrumentation as #181 and verifies the
+trajectory against the saved outputs. The [#181 trace](../benchmarks/performance/cross-platform/metal-resident-trace.txt)
+reports per-model dispatches and plan hits. The device counters are
+cumulative across models, so take one snapshot per trajectory.
+See the [raw times](../benchmarks/performance/cross-platform/metal-resident-times.csv)
+and [comparison](../benchmarks/performance/cross-platform/metal-residency.csv).
+
+Preserve the #180 `mac-metal.bin` and `mac-metal.npz` in
+`target/baseline180` before measuring with the same fixtures.
+
+```sh
+cargo build --release --locked -p tensor-engine --features metal
+scripts=benchmarks/performance/cross-platform
+TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/trace181.log
+python3 "$scripts/metal_residency.py" target/baseline180 target/simulations target/trace181.log
+```
+
+## Metal transfer overlap
+
+On the M4 Pro, #182 matched #181 bit for bit at all 32 wind checkpoints
+and for all 20 weather arrays. The other backends' saved results passed
+the same 312 pairwise checks. The tables use the [saved #181 timings](../benchmarks/performance/cross-platform/metal-resident-times.csv)
+and [new #182 timings](../benchmarks/performance/cross-platform/metal-overlap-times.csv).
+
+| Trajectory | #181 median | #182 median | Time saved | #181 overlap | #182 overlap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wind, 256 steps | 55.266 ms | 51.274 ms | 7.22% | 0.00% | 22.81% |
+| Weather, 1,200 steps | 2,172.18 ms | 2,068.85 ms | 4.76% | 4.99% | 82.23% |
+
+Both revisions copied the same bytes per trajectory and reached the
+same peaks. As in [the previous measurement](#metal-plan-reuse-and-resident-weather-fields),
+live storage counts the logical sizes of active Metal graph buffers.
+Call peaks exclude the caller, pooled capacity and returned tensors.
+
+| Trajectory | Upload bytes | Readback bytes | Peak live graph bytes | Peak call host / device bytes | Dispatches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wind | 884,736 | 28,311,552 | 5,406,756 | 56,623,104 / 4,521,984 | 5,888 |
+| Weather | 1,196,032 | 21,757,952 | 1,409,024 | 0 / 524,288 | 501,600 |
+
+Wind queues a checkpoint copy every eight steps. The following step
+submits GPU work before the CPU copies the previous immutable result.
+A fence protects the destination before a resize, cancellation or export.
+The final checkpoint completes at export. Weather overlaps the Courant
+field read with the next independent first Runge–Kutta stage. Its result
+stays private until the preceding step passes validation. The last step
+has no successor. Both paths retain synchronous completion at the API
+boundary for existing callers.
+
+### Interpreting the trace
+
+Metal uses unified memory. Overlap is the intersection of host copy
+intervals with GPU command-buffer execution intervals divided by the
+union of host copy intervals. An upload includes obtaining or creating
+the shared buffer. A readback measures the payload copy. Shader arguments,
+host-only copies, queue wait time and command encoding are excluded.
+The GPU intervals use Metal GPUStartTime and GPUEndTime on the same
+uptime clock as the host. These intervals can include gaps within a
+command buffer. The percentage measures how much transfer time coincides
+with GPU work. It does not measure GPU utilization.
+
+The [interval summary](../benchmarks/performance/cross-platform/metal-overlap.csv)
+covers ten warm wind runs and one weather trajectory per revision. #181
+had no saved intervals, so a separate diagnostic build of bbc53b0 added
+only the timing probes. Its weather uploads already overlapped some GPU
+work. Wind readback overlap increased from zero to 23.66% and weather
+readback overlap from zero to 91.19%. Wind's initial upload precedes all
+computation. Weather upload overlap fell from 35.42% to 27.91%.
+
+Only 0.109 ms of copying per wind run and 2.872 ms per weather run
+coincided with GPU computation in #182. These amounts cannot explain
+the entire difference in median times. Both timing ranges overlap across
+revisions. Treat the time differences as observations across separate
+runs. The [device counters](../benchmarks/performance/cross-platform/metal-overlap-trace.txt)
+come from timing runs with interval tracing disabled.
+
+Recompute the percentages from the compressed traces with the
+[interval analyzer](../benchmarks/performance/cross-platform/metal_overlap.py).
+
+```sh
+scripts=benchmarks/performance/cross-platform
+python3 "$scripts/metal_overlap.py" "$scripts/metal-intervals" 181 182
+```
+
+For fresh timings, use the same fixtures and measurement command as
+#181. In a separate run, set `TE_METAL_TIMELINE=1` to collect intervals
+on stderr. Save the wind process output as `wind182.trace` and one
+weather trajectory as `weather182.trace`. The analyzer accepts plain
+text or gzip. Model release flushes the trace on the calling thread.
+
+## Backend preflight
+
+At #183, the [same C program](../tensor-engine/tests/c/preflight.c) ran against
+the selected M4 Pro Metal device and the RTX 4070 Ti SUPER on black.
+It inspected descriptors with null data pointers before supplying real
+inputs. Each row below gives the execution order and upload / download
+bytes including final exports for one 2 × 2 tensor.
+
+| Graph | [Metal](../benchmarks/performance/cross-platform/preflight-metal.csv) | [CUDA](../benchmarks/performance/cross-platform/preflight-cuda.csv) |
+| --- | --- | --- |
+| Float64 transpose | GPU, 32 / 32 | GPU, 32 / 32 |
+| Float64 transpose, add, transpose | GPU → CPU → GPU, 64 / 64 | GPU → GPU → GPU, 32 / 32 |
+| Float32 → Float64 → Float32 | CPU → CPU, 0 / 0 | GPU → GPU, 16 / 16 |
+| Float32 cube, fused | GPU, 16 / 16 | GPU, 16 / 16 |
+| Float32 square, 32-byte budget | GPU, 16 / 16 | GPU, 16 / 16 |
+| Float32 square, 31-byte budget | CPU, 0 / 0 | CPU, 0 / 0 |
+
+The transpose preserved a NaN payload, negative zero, a subnormal and
+negative infinity bit for bit. Every result and device peak matched the
+fixture. CPU steps on Metal were required for arithmetic and conversions
+involving Float64. The one-byte shortfall triggered a budget fallback on
+both GPUs. Strict calls rejected all fallback cases with untouched outputs.
+
+The [Rust hardware tests](../tensor-engine/tests/gpu_graph.rs) compared
+the three-step plan with actual per-operation placement and transfers.
+A separate branch with a late budget failure submitted zero kernels,
+uploads and downloads in strict mode. Permissive execution matched
+the predicted spill and reload counts. See [backend planning](backends.md#check-placement-before-execution)
+for the supported execution mode.
+
+## Large top-k
+
+The [boundary results](../benchmarks/performance/cross-platform/top-k.csv)
+cover 12 combinations of last-axis length and k. Each graph requests one
+output, either values or UInt32 indices. We ran two logical rows with two
+lines each under a 16 MiB budget. The CPU reference and device session
+produced identical bytes in every case. Each profile contained one
+operation, with zero rows assigned to CPU co-execution.
+
+| Host | Input | GPU steps | CPU steps |
+| --- | --- | ---: | ---: |
+| M4 Pro, Metal | Float32 | 24 | 0 |
+| M4 Pro, Metal | Float64 | 0 | 24 |
+| black, RTX 4070 Ti SUPER, CUDA | Float32 | 24 | 0 |
+| black, RTX 4070 Ti SUPER, CUDA | Float64 | 24 | 0 |
+
+At length 2,049 and k = 65, both outputs ran on Metal for Float32
+and on CUDA for both precisions. The test also exercises k = 64,
+length 2,048, a one-element tail containing the maximum, a full sort,
+and a length of 8,193. One line has identical values throughout.
+Others contain ties across tiles, signed zeros, infinities, subnormals,
+NaNs and two Float64 numbers that round to the same Float32.
+
+The [238-case rerun](../benchmarks/performance/cross-platform/placement-184.csv)
+moved four CPU steps to CUDA and two to Metal. Metal still uses the CPU
+for Float64 top-k, including index outputs.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test types large_top_k -- --nocapture
+cargo test --release --locked -p tensor-engine-cuda --test types large_top_k -- --ignored --nocapture
+```
+
+## Metal column codecs
+
+The [M4 Pro results](../benchmarks/performance/cross-platform/metal-codecs.csv)
+compare each decoded byte with CPU output. The four summary fields match
+both CPU reduction of the compressed block and reduction of the plain bytes.
+The 334 original ClickHouse blocks also matched their saved hashes.
+
+| Input | Blocks | Exact decode | Exact summary |
+| --- | ---: | ---: | ---: |
+| ClickHouse T64, byte and bit layouts | 316 | 316 | 316 |
+| ClickHouse ALP and ALP-RD, including raw vectors | 18 | 18 | 18 |
+| T64 with three leading bytes of an incomplete value | 88 | 88 | 88 |
+| ALP with 1,023 values and varying decimal scales | 29 | 29 | 29 |
+| ALP exceptions, including repeated positions and all-NaN vectors | 6 | 6 | 6 |
+
+**Placement.** The CPU parses headers and validates lengths and exception
+positions. Metal reconstructs the values, applies exceptions and computes
+extrema and counts. For every nonempty block the test checked the change
+in `Device::dispatch_count` and waited for command completion. Decoding
+used one dispatch. Direct reduction used two, including the final merge,
+without materializing a decoded column. Neither API falls back to CPU.
+An empty block needs no dispatch. The tests also reject truncated payloads,
+out-of-range exception positions and invalid dictionary indices.
+
+**Precision.** Metal has no native double arithmetic. For decimal ALP,
+every nonzero intermediate fits the normal range of binary64 and the
+final magnitude fits the normal range of binary32. Metal rounds the
+signed integer to 53 significant bits, multiplies 53-bit significands
+using 32-bit limbs, and rounds the 106-bit product to nearest with ties
+to even after each of the two scale operations. Float32 output gets a
+final rounding to 24 bits. This implements the bounded ALP calculation.
+The [software Float64 implementation](#software-float64-on-metal) extends
+this approach to graph arithmetic.
+
+Raw values, dictionary entries and exceptions retain their original bits,
+including subnormals and NaN payloads. The reduction skips NaNs, orders
+negative zero before positive zero and counts neither as nonzero.
+T64 comparison uses the requested integer signedness without a float cast.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test codec -- --nocapture --test-threads=1
+```
+
+## Software Float64 on Metal
+
+The M4 Pro ran 36 cases across four square sizes. Every measured output
+matched CPU bit for bit. CPU was faster in every case, including the
+largest matrix product. See the [complete results](../benchmarks/performance/cross-platform/metal-f64.csv).
+
+| Square MatMul | CPU ms | Metal ms | Upload | Download |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.006 | 0.309 | 16 KiB | 8 KiB |
+| 128 | 0.185 | 2.031 | 256 KiB | 128 KiB |
+| 256 | 1.324 | 4.318 | 1 MiB | 512 KiB |
+| 512 | 10.283 | 19.286 | 4 MiB | 2 MiB |
+
+For 512 × 512 inputs, addition, subtraction and multiplication each
+took 68–69 µs on CPU and 309–311 µs on Metal. A row sum took 29 µs
+on CPU and 426 µs on Metal. The sum uploaded 2 MiB and returned 4 KiB.
+Multiplication followed by a row sum uploaded 4 MiB and returned 4 KiB,
+keeping the intermediate product on device.
+
+**Method.** One profiled warm-up checked placement and zero CPU rows.
+The median of 11 alternating CPU and Metal calls includes host inputs,
+synchronization and host outputs. Graph resolution and device creation
+are outside the timer. CPU has zero device transfers. Metal counts logical
+bytes copied through shared buffers on unified memory. These counts do
+not measure physical memory traffic. The [C preflight rerun](../benchmarks/performance/cross-platform/preflight-metal-186.csv)
+kept transpose → add → transpose on GPU. Upload and download each fell
+from 64 to 32 bytes compared with #183.
+
+**Precision.** The shader aligns integer significands, tracks discarded bits
+and rounds to nearest with ties to even. Matrix products retain all 106
+product bits until addition to match the single rounding of CPU FMA.
+Contiguous reductions use the CPU's lane order. The tests also compare
+65,936 operand pairs per binary operation and 16,384 dot products
+against `f64::mul_add`, including cancellation, overflow and subnormals.
+The edge tests accept any NaN payload. Other CPUs can use different
+accumulation orders. Float64 conversions, top-k and transcendental functions
+still require CPU fallback on Metal.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test double -- --include-ignored --nocapture --test-threads=1
+```
+
+## Automatic Float64 placement
+
+The [51 cases](../benchmarks/performance/cross-platform/metal-f64-placement.csv)
+record actual CPU (C) and Metal (G) steps in execution order. The first
+36 reuse [#186](../benchmarks/performance/cross-platform/metal-f64.csv)
+as the baseline. We measured the other 15 with both capacity-based and
+automatic sessions because #186 has no matching graph or shape.
+
+All 36 matched cases selected CPU and ran faster than the saved Metal
+calls. Logical transfers fell from 49,729,792 bytes across one call per
+case to zero. The median ratio of saved Metal time to automatic time was
+22.28. This compares against forced GPU placement. The model uses the
+saved CPU times for matching individual operations, so these shapes
+are part of its calibration set.
+
+| Graph | Baseline ms | Automatic ms | Automatic steps | Upload / download |
+| --- | ---: | ---: | --- | --- |
+| MatMul 128 × 128 × 128 | 2.031 | 0.177 | C | 0 / 0 |
+| MatMul 256 × 256 × 256 | 4.318 | 1.567 | C | 0 / 0 |
+| MatMul 512 × 512 × 512 | 19.286 | 10.325 | C | 0 / 0 |
+| MatMul 96 × 384 × 192 | 1.614 | 0.594 | C | 0 / 0 |
+| MatMul 768 × 128 × 256 | 3.748 | 1.947 | C | 0 / 0 |
+| Branch and row sum, 512² | 0.549 | 0.242 | CCCC | 0 / 0 |
+| Branch and row sum, 1024² | 1.270 | 1.066 | GGGC | 16 MiB / 8 MiB |
+| Branch and row sum, 2048² | 3.628 | 3.625 | GGGG | 64 MiB / 16 KiB |
+
+All six rectangular products moved to CPU. The two rectangular shapes
+in the table were withheld from calibration. The branching graph computes
+`(reduce_sum (mul (add x y) (sub x y)) 1)`. At 1024², downloading an
+8 MiB intermediate instead of an 8 KiB result let the CPU perform the
+row sum. The call took 16.1% less time. At 2048² the intermediate would
+occupy 32 MiB, so all steps stayed on Metal.
+
+Two of the nine additional compound graphs slowed down. Both retained
+their original GPU placement. The 2048² three-step branch rose from
+3.934 to 4.070 ms (+3.44%) and the 1024² five-step chain rose from
+1.139 to 1.141 ms (+0.16%). These wall times include planning and
+run-to-run variation. They do not isolate the cost of planning.
+
+### Measure and reproduce
+
+The [M4 Pro profile](../tensor-engine-metal/src/m4-pro-f64.csv) contains
+82 operation samples, 11 directional copy pairs and one wait estimate.
+Resident cost is the median time for eight queued dispatches followed by
+completion, divided by eight. The additional synchronous wait is estimated
+from a single scalar add minus its amortized time. Copies use idle shared
+buffers. Transfers are logical bytes on unified memory.
+
+The comparison uses a 512 MiB budget, one profiled call to inspect
+placement and 11 timed calls after warm-up. Each median includes planning
+and final host export. Unprofiled transfer totals must agree with the
+profile. All outputs passed the CPU comparison within
+`1e-12 × (1 + abs(reference))`.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test placement compare -- --ignored --nocapture
+cargo test --release --locked -p tensor-engine-metal --test placement calibrate -- --ignored --nocapture
+```
+
+The calibration command prints candidate rows prefixed with `cal,`.
+It leaves the compiled profile unchanged. To update it, review the
+measurements, remove the prefix and replace the rows below the CSV
+header before rebuilding. Use the [runtime cost API](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement)
+for other machines.
+
+## Resident Granite on Metal
+
+On an Apple M4 Pro, Granite 3.1 1B A400M Instruct Q8_0 produced the same
+greedy token IDs as the CPU graph in 68 of 68 comparisons. Each fresh
+process ran one prompt followed by 16 single-token calls with fixed inputs
+so that both engines saw identical prefixes. Times exclude loading and
+compilation. These are single runs. The CPU graph uses the same GGUF
+expanded to Float32. Metal reads signed codes and half scales directly,
+with Float32 normalization, routing and accumulation.
+
+| Prompt | Prefill CPU / Metal (tok/s) | Decode CPU / Metal (tok/s) | Peak CPU / Metal (GiB) | Metal input / output (bytes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 21.94 / 361.67 | 13.84 / 77.36 | 4.991 / 1.419 | 844 / 68 |
+| 128 | 28.24 / 587.81 | 12.95 / 67.88 | 5.024 / 1.436 | 2,404 / 68 |
+| 512 | 29.17 / 478.44 | 12.85 / 51.32 | 5.149 / 1.507 | 8,644 / 68 |
+| 1024 | 28.57 / 333.96 | 11.81 / 36.35 | 5.420 / 1.615 | 16,964 / 68 |
+
+Peak is the process footprint from `/usr/bin/time -l`, including model
+initialization. The exporter runs separately. The Metal buffer total in
+the [raw results](../benchmarks/performance/cross-platform/metal-granite.csv)
+is part of unified memory. Each process loads 1,420,500,160 weight bytes
+into shared Metal buffers once. The table counts subsequent logical writes
+of tokens, positions, last-row indices and page metadata, and reads of
+predicted IDs. It excludes dispatch constants and driver traffic. CPU-only
+runs have zero GPU transfers. Each Metal run issued 6,188 dispatches with
+no CPU tensor operations or KV readback. Attention scans the entire causal
+prefix, so longer contexts increase decode work.
+
+The integration test mixes a decode with a new prompt, exhausts three pages,
+cancels a request and retries with recycled storage. Predictions match
+isolated requests. Cancellation takes effect between batches.
+
+To reproduce, set `MODEL` to the GGUF with SHA-256
+`087517eafc83e81a7b5ae440be1145fe96ffcd954c93b85d703c80f4f3399de8`.
+
+```sh
+benchmarks/performance/cross-platform/metal-granite.sh "$MODEL" > results.csv
+uv run --with gguf tensor-engine-llm/examples/granite/export.py "$MODEL" granite-q8 --q8
+GRANITE_Q8=granite-q8 cargo test --release -p tensor-engine-llm --features metal --test metal_granite -- --ignored
 ```

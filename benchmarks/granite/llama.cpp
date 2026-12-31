@@ -1,4 +1,4 @@
-// CPU and CUDA reference for the Granite example. Requires libllama and ggml.
+// CPU, CUDA and Metal reference for the Granite example. Requires libllama and ggml.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -58,15 +58,19 @@ static llama_model *expanded(const char *path, llama_model_params params) {
 int main(int argc, char **argv) try {
     if (argc < 7)
         throw std::runtime_error("expected GGUF, format, repeats, prompt length and tokens");
+    const std::string format = argv[2];
+    const bool metal = format == "metal-native" || format == "metal-native-flash";
+    if (metal) ggml_backend_load_all();
     llama_backend_init();
     auto mp = llama_model_default_params();
-    const bool cuda = std::string(argv[2]).rfind("cuda-", 0) == 0;
+    const bool cuda = format.rfind("cuda-", 0) == 0;
     ggml_backend_dev_t devices[] = {nullptr, nullptr};
-    if (cuda) {
-        devices[0] = ggml_backend_dev_by_name("CUDA0");
-        if (!devices[0]) throw std::runtime_error("CUDA0 unavailable");
+    if (cuda || metal) {
+        const char *name = metal ? "MTL0" : "CUDA0";
+        devices[0] = ggml_backend_dev_by_name(name);
+        if (!devices[0]) throw std::runtime_error(std::string(name) + " unavailable");
     }
-    mp.n_gpu_layers = cuda ? 999 : 0;
+    mp.n_gpu_layers = (cuda || metal) ? 999 : 0;
     mp.devices = devices;
     auto *model = std::strcmp(argv[2] + (cuda ? 5 : 0), "f32") == 0 ? expanded(argv[1], mp)
                                                    : llama_model_load_from_file(argv[1], mp);
@@ -86,15 +90,17 @@ int main(int argc, char **argv) try {
     cp.n_ctx = tokens.size();
     cp.n_batch = cp.n_ubatch = prompt;
     cp.type_k = cp.type_v = GGML_TYPE_F32;
-    cp.offload_kqv = cp.op_offload = cuda;
-    const bool flash = std::strcmp(argv[2], "cuda-native-flash") == 0;
+    cp.offload_kqv = cp.op_offload = cuda || metal;
+    const bool flash = format == "cuda-native-flash" || format == "metal-native-flash";
     cp.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     auto *ctx = llama_init_from_model(model, cp);
     if (!ctx) throw std::runtime_error("context creation failed");
     auto *batch = llama_batch_ext_init(ctx);
     using Clock = std::chrono::steady_clock;
-    for (int run = 0; run <= repeats; ++run) {
-        llama_memory_clear(llama_get_memory(ctx), true);
+    // Match the cold first call of the #188 Metal benchmark. Retain the
+    // unreported warm-up for historical CPU and CUDA sweeps.
+    for (int run = metal ? 1 : 0; run <= repeats; ++run) {
+        if (!metal || run > 1) llama_memory_clear(llama_get_memory(ctx), true);
         for (int pos = 0; pos < int(tokens.size());) {
             const auto start = Clock::now();
             llama_batch_ext_clear(batch);

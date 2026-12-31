@@ -75,6 +75,7 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | --- | --- |
 | `(scalar dtype number)` | A floating-point scalar of the given type. |
 | `(add a b)`, `(mul a b)` | Elementwise sum or product with broadcasting. Operand types must match. For floats one operand may be a numeric literal. |
+| `(sub a b)` | Floating-point subtraction with the same broadcasting and literal rules as `add`. |
 | `(max a b)`, `(min a b)` | Elementwise larger or smaller number, with the operands of `add`. If one is NaN, the other one. |
 | `(less a b)`, `(equal a b)` | Elementwise comparison, with the operands of `add`. One if it is true and zero otherwise, in the type of the operands. False for NaN. |
 | `(keep a b)` | `a` where `b` is not zero, and negative zero elsewhere, with the operands of `add`. Negative zero changes no sum, so `(add (keep a c) (keep b (equal c 0)))` selects `a` or `b` by the condition `c`, also if they are infinite or NaN. |

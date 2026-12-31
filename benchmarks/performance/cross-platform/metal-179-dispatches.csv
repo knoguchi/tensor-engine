@@ -1,0 +1,6 @@
+case,model,calls,dispatches
+wind,0,2816,405504
+weather,0,1200,518400
+weather,1,1200,518400
+weather,2,1200,518400
+weather,3,1200,319200
