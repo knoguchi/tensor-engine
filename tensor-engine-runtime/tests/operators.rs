@@ -337,8 +337,8 @@ fn invalid_operands_are_rejected_when_the_graph_is_built() {
         &[(Float32, &[2]), (Float32, &[2])],
         "gather 0",
     );
-    check(UnsupportedDType, &[(UInt32, &[2]), (UInt32, &[2])], "mul");
-    for op in ["exp", "softmax", "reduce_sum 0", "top_k_indices 1"] {
+
+    for op in ["exp", "softmax", "top_k_indices 1"] {
         check(UnsupportedDType, &[(UInt32, &[2])], op);
     }
     check(ShapeMismatch, &[(Float32, &[2]), (Float32, &[3])], "add");

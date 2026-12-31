@@ -8,7 +8,7 @@ use crate::{Encoding, ErrorCode, TensorError};
 pub enum DType {
     Float32 = 1,
     Float64 = 2,
-    /// Positions along an axis. Not accepted by arithmetic, like all integers.
+    /// Also used for positions along an axis.
     UInt32 = 3,
     // 4 was a type before encodings were separate.
     /// Also 8-bit weights: for the right operand of `matmul`, which rounds the

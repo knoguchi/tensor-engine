@@ -1,5 +1,5 @@
 //! One Q8_0 matrix per group, selected by a group ID for each output row.
-use super::strided::Adders;
+
 use super::*;
 
 // The first size where fused sums won at all tested depths on black.
@@ -461,15 +461,8 @@ impl Device {
                     Some(buffer) => buffer,
                     None => GraphBuffer::uninit(&self.stream, output_count as usize * 4)?,
                 };
-                let adders = Adders::Thread;
-                self.launch_reduce_sum(
-                    &result,
-                    &mut sums,
-                    output_count,
-                    selections,
-                    bank.n,
-                    adders,
-                )?;
+
+                self.launch_reduce_sum(&result, &mut sums, output_count, selections, bank.n, None)?;
                 if let Some(w) = workspace {
                     w.product = Some(result);
                 }

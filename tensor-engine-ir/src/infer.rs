@@ -131,12 +131,16 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
                 ));
             }
             match node {
-                Node::Concat { .. } => Ok(operands[0]),
+                Node::Concat { .. }
+                | Node::Binary {
+                    op: crate::BinaryOp::Add | crate::BinaryOp::Mul,
+                    ..
+                } => Ok(operands[0]),
                 _ => float(operands[0]),
             }
         }
+        Node::ReduceSum { .. } => Ok(operands[0]),
         Node::Unary { .. }
-        | Node::ReduceSum { .. }
         | Node::Reduce { .. }
         | Node::Cumulative { .. }
         | Node::Softmax { .. }

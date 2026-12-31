@@ -6162,3 +6162,29 @@ The [raw samples](history/host-stream/black.csv) record nanoseconds and
 bytes. The input size column is nominal MiB. Rows adds one extra row
 and Sum adds one extra element to exercise the tail. Host budget zero
 identifies the original API. See the [generator and sink](../../tensor-engine-cuda/examples/host_stream.rs).
+
+## Widened arithmetic
+
+#167 checks [arithmetic precision](../../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision)
+with the same 60 cases on both hosts. Each case runs on the CPU first
+and then through a device session. The test checks the output type, exact
+expected values and recorded execution device.
+
+| Host | Native GPU cases | CPU fallback | Matched expected results |
+| --- | ---: | ---: | ---: |
+| black, CUDA | 60 | 0 | 60 |
+| Mac, Metal | 56 | 4 Float64 | 60 |
+
+The 48 integer cases include positive and negative saturation, broadcasting,
+and signed dot products that cancel after a partial sum exceeds 128 bits.
+The 12 floating cases include infinity on overflow and cancellation in
+Float32 sums of lengths 3, 65, 513 and 8193. Exact agreement here does
+not imply bitwise equality for arbitrary floating inputs. CUDA Compute
+Sanitizer memcheck reported zero errors for the fixture.
+
+Run the corresponding command on each host.
+
+```sh
+cargo test --locked -p tensor-engine-metal --test types widened_arithmetic
+cargo test --locked --release -p tensor-engine-cuda --test types widened_arithmetic -- --ignored
+```

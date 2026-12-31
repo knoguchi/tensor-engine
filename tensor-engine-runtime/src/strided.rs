@@ -95,8 +95,21 @@ pub struct Strided {
     pub out: [u32; AXES],
 }
 
+/// GPU argument shared by CUDA and Metal. Space op 0/1 maps add/mul,
+/// 2 reduces k terms with stride m, 3 multiplies rows × k by k × m.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Wide {
+    pub space: Strided,
+    pub dtype: u32,
+    pub rows: u32,
+    pub k: u32,
+    pub m: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Call {
+    Wide(Wide),
     /// One launch, or two for `concat`.
     Map(Strided, Option<Strided>),
     MatMul {
@@ -382,17 +395,63 @@ impl Call {
             .map(|space| Call::Map(space, None))
         };
 
+        let integer = !op.output.dtype.is_float()
+            && op.output.plain().is_some()
+            && op
+                .operands
+                .iter()
+                .all(|x| x.descriptor.plain() == Some(op.output.dtype) && !x.is_converted);
+        let wide = |space, rows, k, m| {
+            Self::Wide(Wide {
+                space,
+                dtype: op.output.dtype as u32,
+                rows,
+                k,
+                m,
+            })
+        };
         match (op.node, op.operands) {
+            (Node::Binary { op: code, .. }, [a, b])
+                if integer && matches!(code, BinaryOp::Add | BinaryOp::Mul) =>
+            {
+                let Call::Map(space, None) = map(
+                    binary_code(*code)?.into(),
+                    batched(a),
+                    start(a)?,
+                    Some((batched(b), start(b)?)),
+                )?
+                else {
+                    return None;
+                };
+                Some(wide(space, 0, 0, 0))
+            }
+            (Node::ReduceSum { axis, .. }, [a])
+                if integer && whole(0) && (!a.is_constant || op.rows == 1) =>
+            {
+                let (_, len, inner) = split(&a.descriptor.shape, *axis);
+                if len == 0 {
+                    return None;
+                }
+                Some(wide(
+                    Strided {
+                        op: 2,
+                        ..Default::default()
+                    },
+                    0,
+                    len as u32,
+                    inner as u32,
+                ))
+            }
             (Node::MatMul { .. }, [_, bank, _]) if bank.is_converted => {
                 Self::selected_converted(op)
             }
             (Node::MatMul { .. }, [_, _, _]) => Self::selected(op),
             (Node::MatMul { .. }, [lhs, rhs]) => {
-                if !dtype(0).is_float() || dtype(0) != op.output.dtype {
+                if (!integer && !dtype(0).is_float()) || dtype(0) != op.output.dtype {
                     return None;
                 }
                 let (a, b) = (&lhs.descriptor.shape, &rhs.descriptor.shape);
-                if (is_q8(1) || dtype(1) == DType::Int8) && !rhs.is_converted {
+                if !integer && (is_q8(1) || dtype(1) == DType::Int8) && !rhs.is_converted {
                     if a.len() > 2 || b.len() != 2 || !rhs.is_constant || !whole(0) || !whole(1) {
                         return None;
                     }
@@ -442,6 +501,14 @@ impl Call {
                     starts: [start(lhs)?, start(rhs)?, 0],
                 }
                 .build(0)?;
+                if integer {
+                    return Some(wide(
+                        Strided { op: 3, ..batch },
+                        rows as u32,
+                        k as u32,
+                        m as u32,
+                    ));
+                }
                 Some(Self::MatMul {
                     batch,
                     rows: rows as u32,

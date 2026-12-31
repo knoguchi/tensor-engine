@@ -122,7 +122,8 @@ impl Device {
         exact.setFastMathEnabled(false);
         let operators = include_str!("../kernels/operators.metal");
         let bytes = include_str!("../kernels/bytes.metal");
-        let exact = library([STRIDED, operators, bytes], Some(&exact))?;
+        let operators = [operators, "\n", tensor_engine_core::WIDE_KERNEL].concat();
+        let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
         let operators = Operators::new(|name| pipeline(&exact, name))?;
         let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
         let products = include_str!("../kernels/product.metal");
@@ -195,6 +196,12 @@ impl Device {
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
+        if !result.dtype.is_float() {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "integer MatMul requires graph execution",
+            ));
+        }
         if output.descriptor != result {
             return Err(error(
                 ErrorCode::OutputMismatch,
