@@ -245,6 +245,22 @@ integer words of the original width, including the exact bits of floating
 values. Other layouts keep the general strided path. See the
 [M4 Pro timings](validation.md#metal-transpose).
 
+### Transposed products on Metal
+
+With graph fusion enabled, `(matmul x (transpose w 1 0))` reads a
+Float32 weight matrix stored as N × K directly. The same rule applies
+to the left operand and to both operands together. For higher ranks,
+swap only the last two axes. Other axes keep their batch order. A
+transpose requested as a graph output stays materialized. The planner
+also checks storage owners and available device memory.
+
+MPS accepts the original matrices with transpose flags. Small products
+can index the physical layout directly. For a batch of transposed left
+matrices with a broadcast right operand, compatible Apple GPUs can run
+one SIMD-group matrix kernel across the batch. See the
+[M4 Pro results](validation.md#fusing-transpose-with-matmul-on-metal)
+for memory savings and latency regressions.
+
 ### Expressions on Metal
 
 Metal and CUDA share [fusion selection](../tensor-engine-runtime/src/expression.rs).

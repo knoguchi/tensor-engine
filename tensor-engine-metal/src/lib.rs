@@ -63,6 +63,7 @@ pub struct Device {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     product_elements: Pipeline,
+    transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
     merge_column: Pipeline,
@@ -76,6 +77,7 @@ pub struct Device {
     pending: RefCell<Queue>,
     pool: Pool,
     dispatches: std::cell::Cell<u64>,
+    mps_products: std::cell::Cell<u64>,
     /// When unused memory of the pool was released.
     trimmed: u64,
 }
@@ -110,6 +112,12 @@ impl Device {
     /// Excludes internal commands of Metal Performance Shaders.
     pub fn dispatch_count(&self) -> u64 {
         self.dispatches.get()
+    }
+
+    /// Encoded MPS matrix multiplications. One encode can cover a batch.
+    /// MPS does not expose its internal compute dispatch count here.
+    pub fn mps_product_count(&self) -> u64 {
+        self.mps_products.get()
     }
 
     /// Opens the default Metal device and compiles the kernels.
@@ -163,7 +171,26 @@ impl Device {
         let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
         let elementwise = pipeline(&exact, "elementwise_f32")?;
         let products = include_str!("../kernels/product.metal");
-        let library = library([STRIDED, "\n", products], None)?;
+        let simd = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
+        let tiles = if simd {
+            include_str!("../kernels/transpose_product.metal")
+        } else {
+            ""
+        };
+        let library = library([STRIDED, products, tiles], None)?;
+        let transpose_product = if simd {
+            let tiles = [
+                pipeline(&library, "transpose_product")?,
+                pipeline(&library, "transpose_wide")?,
+                pipeline(&library, "transpose_full")?,
+            ];
+            tiles
+                .iter()
+                .all(|p| p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= 256)
+                .then_some(tiles)
+        } else {
+            None
+        };
         let invalid_index = device
             .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
@@ -172,6 +199,7 @@ impl Device {
             double: pipeline(&exact, "soft_double")?,
             column: pipeline(&exact, "column")?,
             merge_column: pipeline(&exact, "merge_column")?,
+            transpose_product,
             product_elements: pipeline(&library, "product_elements")?,
             byte_products,
             operators,
@@ -182,6 +210,7 @@ impl Device {
             scratch: Scratch::default(),
             pool: Pool::default(),
             dispatches: std::cell::Cell::new(0),
+            mps_products: std::cell::Cell::new(0),
             trimmed: 0,
         })
     }
