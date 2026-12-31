@@ -155,9 +155,11 @@ typedef struct {
 uint32_t te_abi_version(void);
 
 /*
- * Uses the CUDA device with the given ordinal, from 0, for models with shared
- * inputs and for products with constant inputs, or the CPU only if `index` is
- * negative. Builds without CUDA support, and platforms other than Linux, fail.
+ * Selects a device for models with shared inputs and keyed products.
+ * Linux with cuda accepts a CUDA ordinal. macOS with metal accepts 0 for
+ * the default Metal device. A negative index selects CPU on any build.
+ * A failed selection leaves the previous device in place. CUDA stream and
+ * raw device pointer functions remain CUDA-only.
  * Returns 0 on success.
  *
  * Waits for a graph that is running on the previous device.

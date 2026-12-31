@@ -4,7 +4,6 @@ import argparse
 import time
 
 import numpy as np
-
 from dynamics import BASE, STATE, initial, stage
 from graph import Runner
 from kessler import physics
@@ -17,7 +16,7 @@ def inventory(a, dz):
     )
 
 
-def simulate(a, steps, dt, dx, dz, gpu=False):
+def simulate(a, steps, dt, dx, dz, gpu=False, *, observe=None, metrics=None):
     start = time.perf_counter()
     plans = []
     try:
@@ -39,6 +38,8 @@ def simulate(a, steps, dt, dx, dz, gpu=False):
             a.update(micro(a))
             if not a["courant"].max() < 0.75:
                 raise ValueError("sedimentation needs substeps; reduce dt")
+            if observe is not None:
+                observe(step + 1, a)
             if (step + 1) % 100 == 0 or step == steps - 1:
                 if not all(np.isfinite(a[k]).all() for k in STATE + ["pi", "total"]):
                     raise ValueError("nonfinite state")
@@ -54,6 +55,8 @@ def simulate(a, steps, dt, dx, dz, gpu=False):
                 )
         elapsed = time.perf_counter() - start
         peak = np.max([list(r.peak) for r in plans + [micro]], axis=0)
+        if metrics is not None:
+            metrics.append((elapsed, *peak))
         drift = inventory(a, dz) / before - 1
         print(
             f"init={init:.4f}s run={elapsed:.4f}s peak host/device={peak} mass/water drift={drift}"

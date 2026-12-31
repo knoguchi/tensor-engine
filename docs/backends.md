@@ -247,10 +247,12 @@ cargo test --release --locked -p tensor-engine-metal --test types operator_cover
 
 ## C and C++ callers
 
-Build with `cargo build --release -p tensor-engine --features cuda` on Linux.
+Build `tensor-engine` with `--features metal` on macOS or `--features cuda` on Linux.
 The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) runs whole models on
 the device, and can [keep results there](../tensor-engine/docs/c-api.md#keep-results-between-calls)
-between calls. Use Rust for Metal.
+between calls. See the [C simulation results](validation.md#c-simulation-results)
+for time and peak working memory. CUDA streams and raw device pointers
+require the CUDA build.
 
 ## Check a device
 

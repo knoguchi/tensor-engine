@@ -122,20 +122,29 @@ impl Device {
         exact.setFastMathEnabled(false);
         let operators = include_str!("../kernels/operators.metal");
         let bytes = include_str!("../kernels/bytes.metal");
-        let operators = [operators, "\n", tensor_engine_core::WIDE_KERNEL].concat();
+        // Use the same floating-point rules for dense and strided graph
+        // operations. Approximate reciprocals drift in long time integrations.
+        let elementwise = include_str!("../kernels/elementwise.metal");
+        let operators = [
+            operators,
+            "\n",
+            tensor_engine_core::WIDE_KERNEL,
+            "\n",
+            elementwise,
+        ]
+        .concat();
         let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
         let operators = Operators::new(|name| pipeline(&exact, name))?;
         let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
+        let elementwise = pipeline(&exact, "elementwise_f32")?;
         let products = include_str!("../kernels/product.metal");
-        let elementwise = include_str!("../kernels/elementwise.metal");
-        let library = library([STRIDED, elementwise, products], None)?;
-        let pipeline = |name| pipeline(&library, name);
+        let library = library([STRIDED, "\n", products], None)?;
         let invalid_index = device
             .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
-            elementwise: pipeline("elementwise_f32")?,
-            product_elements: pipeline("product_elements")?,
+            elementwise,
+            product_elements: pipeline(&library, "product_elements")?,
             byte_products,
             operators,
             invalid_index,

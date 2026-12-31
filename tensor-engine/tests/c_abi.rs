@@ -287,3 +287,46 @@ fn cache_key_is_allowed_only_for_constants() {
     assert_ne!(code, 0);
     assert!(message.contains("not a constant"), "{message}");
 }
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+#[ignore = "requires Metal and process-wide device selection"]
+fn metal_keyed_product_survives_failed_selection() {
+    use tensor_engine::{te_device_constant_bytes, te_forget_constant, te_gpu_set_device};
+    let key = [42u8; 16];
+    // SAFETY: the error pointer may be null.
+    let select = |index| unsafe { te_gpu_set_device(index, null_mut()) };
+    assert_eq!(select(0), 0);
+    let product = || {
+        let mut out = [0.0f32; 2];
+        let lhs = batch(FLOAT32, &[2], &[1.0f32, 2.0], 1, 0);
+        let mut rhs = batch(FLOAT32, &[2, 2], &[1.0f32, 2.0, 3.0, 4.0], 1, 1);
+        rhs.cache_key = key.as_ptr();
+        assert_eq!(
+            call(&lhs, &rhs, &output(FLOAT32, &[2], &mut out, 1)),
+            (0, String::new())
+        );
+        assert_eq!(out, [7., 10.]);
+        assert_eq!(te_device_constant_bytes(), 16);
+    };
+    product();
+    assert_ne!(select(1), 0);
+    assert_eq!(te_device_constant_bytes(), 16);
+    std::thread::scope(|s| {
+        s.spawn(product);
+    });
+    // SAFETY: the key has 16 bytes and the error pointer may be null.
+    assert_eq!(unsafe { te_forget_constant(key.as_ptr(), null_mut()) }, 0);
+    assert_eq!(te_device_constant_bytes(), 0);
+    let lhs = batch(FLOAT64, &[1], &[2.0f64], 1, 0);
+    let mut rhs = batch(FLOAT64, &[1, 1], &[3.0f64], 1, 1);
+    rhs.cache_key = key.as_ptr();
+    let mut out = [0.0f64; 1];
+    assert_eq!(
+        call(&lhs, &rhs, &output(FLOAT64, &[1], &mut out, 1)),
+        (0, String::new())
+    );
+    assert_eq!(out, [6.]);
+    assert_eq!(te_device_constant_bytes(), 0);
+    assert_eq!(select(-1), 0);
+}
