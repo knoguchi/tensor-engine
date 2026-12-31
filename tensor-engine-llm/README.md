@@ -546,3 +546,48 @@ The device budget must cover weights, the full pool, address tables and
 the largest iteration's scratch buffers. The packed path launches eagerly
 and may produce [different greedy choices](../benchmarks/granite/README.md#continuous-batching)
 from a single-session CUDA Graph.
+
+## Expert parallelism
+
+Use `GraniteQ8::expert_parallel_batch` for a continuous batch spanning
+CUDA devices. The primary owns the embeddings, attention, KV pages,
+routing, residuals and output projection. Every device, including the
+primary, owns a disjoint range of experts per layer. Ranges can differ
+by one expert. The coordinator uploads each expert's Q8 codes and scales
+only to its owner.
+
+```rust,ignore
+let primary = tensor_engine_cuda::Device::with_ordinal(0)?;
+let peers = [(1usize, 1usize << 30)];
+let mut batch = model.expert_parallel_batch(
+    &primary, 1usize << 30, &peers, 4, 64, 64,
+)?;
+batch.submit(&prompt, 32, Some(eos))?;
+while batch.active() > 0 {
+    for token in batch.step()? {
+        println!("{} {}", token.id, token.token);
+    }
+}
+println!("{:?}", batch.expert_stats());
+```
+
+Each peer entry specifies a visible CUDA ordinal and its byte budget.
+A rank is one expert worker with a dedicated stream. Give each rank
+a different ordinal for multi-GPU execution. Repeating an ordinal
+creates independent workers on one GPU for tests. Their budgets add up
+on that physical GPU. The rank count cannot exceed the smallest layer's
+expert count.
+
+The primary reads the top-k IDs to build a permutation on the host.
+A CUDA kernel gathers packed Q8_1 activations in rank order. Device
+copies send the selected inputs to each worker. The workers execute
+Gate, Up, SwiGLU and Down before returning Float32 rows. The primary
+restores the original selection order before weighted reduction. The
+CUDA driver determines the physical transport for cross-device copies.
+Each layer waits for all selected workers.
+
+`expert_stats()` returns one entry per rank. Workspace covers persistent
+expert buffers sized for worst-case routing. The primary also budgets
+for ordinary batch scratch, page tables and the KV pool. The counters
+exclude allocator overhead, initial uploads and transfers outside expert
+dispatch. See the [validation results](../benchmarks/granite/README.md#expert-parallelism).

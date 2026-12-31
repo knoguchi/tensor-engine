@@ -62,12 +62,47 @@ impl GraniteQ8 {
         chunk: usize,
         max_pages: usize,
     ) -> Result<ContinuousBatch<'_>, TensorError> {
+        self.build_batch(device, budget, slots, chunk, max_pages, &[])
+    }
+
+    /// Shard every layer's experts across the primary device and the
+    /// additional (CUDA ordinal, byte budget) workers. Repeated ordinals
+    /// create separate streams for single-device validation.
+    pub fn expert_parallel_batch(
+        &self,
+        device: &Device,
+        budget: usize,
+        peers: &[(usize, usize)],
+        slots: usize,
+        chunk: usize,
+        max_pages: usize,
+    ) -> Result<ContinuousBatch<'_>, TensorError> {
+        if peers.is_empty() {
+            return Err(invalid());
+        }
+        self.build_batch(device, budget, slots, chunk, max_pages, peers)
+    }
+
+    fn build_batch(
+        &self,
+        device: &Device,
+        budget: usize,
+        slots: usize,
+        chunk: usize,
+        max_pages: usize,
+        peers: &[(usize, usize)],
+    ) -> Result<ContinuousBatch<'_>, TensorError> {
         let rows = slots.checked_mul(chunk).ok_or_else(invalid)?;
         if rows == 0 || rows > 65535 * 32 {
             return Err(invalid());
         }
         let pool = self.kv_page_pool(device, max_pages)?;
-        let mut session = self.cuda_session_q81_ordered_down(device, budget)?;
+        let workers = if peers.is_empty() {
+            None
+        } else {
+            Some(parallel::Parallel::new(self, device, budget, peers, rows)?)
+        };
+        let mut session = self.session(device, budget, Some(Down::Ordered), workers)?;
         session.ops.paged = true;
         let sizes = session.sizes(rows, slots)?;
         let work = (sizes.iter().sum::<usize>() + rows + slots) * 4;
@@ -90,6 +125,15 @@ impl GraniteQ8 {
 }
 
 impl ContinuousBatch<'_> {
+    /// Cumulative dispatch and memory counters, primary first.
+    pub fn expert_stats(&self) -> Vec<ExpertRankStats> {
+        self.session
+            .ops
+            .parallel
+            .as_ref()
+            .map(|p| p.borrow().stats())
+            .unwrap_or_default()
+    }
     pub fn active(&self) -> usize {
         self.active.len()
     }

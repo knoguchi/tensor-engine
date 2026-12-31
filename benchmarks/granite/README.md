@@ -2434,3 +2434,42 @@ companion request. All three multi-slot runs matched that control on
 320/320 tokens. Chunking and switching between single-row and grouped
 kernels can change results. Exact equivalence across those paths remains
 unverified.
+
+## Expert parallelism
+
+PR #148 compares the existing ordered continuous batch with the same
+workload split across expert workers. The [saved run](history/expert-parallel/black.csv)
+used black's single RTX 4070 Ti SUPER. Each rank had its own stream and
+weight shard on ordinal zero. Physical peer transfers, link throughput
+and multi-GPU speedup remain untested.
+
+Use the exported Granite model from the [paged KV test](#paged-kv-cache).
+The example runs the unsharded control and each successive prefix of the
+peer list. The default list is `0,0`. With two physical GPUs, use the
+second command to select ordinal 1 as a peer of ordinal 0.
+
+```sh
+cargo run --release --locked -p tensor-engine-llm --features cuda --example expert_parallel
+TE_EXPERT_PEERS=1 cargo run --release --locked -p tensor-engine-llm --features cuda --example expert_parallel
+```
+
+The workload mixes prefill and decode with four slots, 64-row prompt
+chunks, cancellation and replacement. Elapsed time covers a single run
+after loading weights. All 41 generated tokens, request IDs and finish
+flags matched the control. The control required a budget above 1 GiB
+and ran with 3 GiB. Each distributed rank had a 1 GiB budget. Total
+weight storage remained 1,420,500,160 bytes in each configuration.
+
+| Ranks | Elapsed ms | Expert MiB by rank | Routes by rank | Input MiB by rank | Output MiB by rank |
+| ---: | ---: | --- | --- | --- | --- |
+| 1 | 63.64 | 1224 | — | — | — |
+| 2 | 74.71 | 612 / 612 | 39519 / 40689 | 43.33 / 44.62 | 154.37 / 158.94 |
+| 3 | 74.50 | 420.75 / 420.75 / 382.50 | 27563 / 26945 / 25700 | 30.23 / 29.54 / 28.20 | 107.67 / 105.25 / 100.39 |
+
+The primary also held 130.69 MiB of shared weights. Each worker reserved
+about 11.43 MiB of expert workspace. Input and output are logical CUDA
+copy payloads, including primary-local copies. For both sharded runs,
+80,208 routes required 962,496 bytes of explicit host transfers for
+global IDs, local IDs and the output permutation. The extra dispatch
+work increased elapsed time on one GPU. Compute Sanitizer memcheck
+reported zero errors.

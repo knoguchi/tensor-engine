@@ -7,6 +7,9 @@ use tensor_engine_cuda::{GroupLayout, GroupedQ81};
 
 #[path = "batch.rs"]
 mod batch;
+#[path = "parallel.rs"]
+mod parallel;
+pub use parallel::ExpertRankStats;
 #[path = "pages.rs"]
 mod pages;
 pub use batch::{BatchToken, ContinuousBatch};
@@ -65,6 +68,7 @@ pub(super) struct ActivationKernels {
 }
 
 pub(super) struct Q8Ops {
+    pub parallel: Option<std::cell::RefCell<parallel::Parallel>>,
     pub paged: bool,
     pub quantize: Option<ActivationKernels>,
     pub vector: CudaFunction,
@@ -160,7 +164,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, None)
+        self.session(device, budget, None, None)
     }
 
     /// Quantize matrix inputs to Q8_1 for integer Tensor Core and DP4A products.
@@ -171,7 +175,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, Some(Down::Auto))
+        self.session(device, budget, Some(Down::Auto), None)
     }
 
     /// Always reduce experts in selection order, independent of batch size.
@@ -180,7 +184,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, Some(Down::Ordered))
+        self.session(device, budget, Some(Down::Ordered), None)
     }
 
     /// Q8_1 with atomic weighted prefill sums. Saves Down scratch, but
@@ -190,7 +194,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, Some(Down::Fused))
+        self.session(device, budget, Some(Down::Fused), None)
     }
 
     fn session(
@@ -198,9 +202,11 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
         down: Option<Down>,
+        parallel: Option<parallel::Parallel>,
     ) -> Result<Q8Session<'_>, TensorError> {
         let q81 = down.is_some();
-        if budget < self.bytes {
+        let bytes = parallel.as_ref().map_or(self.bytes, |p| p.primary_bytes);
+        if budget < bytes {
             return Err(exhausted());
         }
         let kernels = Kernels::new(&self.granite, device)?;
@@ -219,6 +225,7 @@ impl GraniteQ8 {
         decoder.kernels.gate_up = product("gate_up")?;
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
+            parallel: parallel.map(std::cell::RefCell::new),
             paged: false,
             quantize: if let Some(down) = down {
                 let pipelined_glu = if stream.context().compute_capability().map_err(error)?.0 >= 8
@@ -253,6 +260,9 @@ impl GraniteQ8 {
         };
         let mut bank = HashMap::new();
         for (w, data) in self.granite.model.weights.iter().zip(&self.bank) {
+            if ops.parallel.is_some() && parallel::expert(&w.name) {
+                continue;
+            }
             bank.insert(
                 w.name.as_str(),
                 stream.clone_htod(data.as_slice()).map_err(error)?,
@@ -261,14 +271,14 @@ impl GraniteQ8 {
         stream.synchronize().map_err(error)?;
         Ok(Q8Session {
             pages: None,
-            peak: self.bytes,
+            peak: bytes,
             decode_work: 0,
             decoder,
             ops,
             bank,
             cache: Cache::default(),
             budget,
-            bytes: self.bytes,
+            bytes,
         })
     }
 }
@@ -320,7 +330,10 @@ impl Q8Session<'_> {
         };
         // Fused prefill writes packed GLU directly. The last layer still
         // needs one full F32 token's worth of selected expert outputs.
-        let hidden = if self.ops.quantize.is_some() {
+        let hidden = if self.ops.parallel.is_some() {
+            // Collect per-rank Down outputs before restoring selection order.
+            t * used * e
+        } else if self.ops.quantize.is_some() {
             (t * used * h / 32 * 9).max(used * h)
         } else {
             t * used * h
