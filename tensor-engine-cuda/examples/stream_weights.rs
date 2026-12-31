@@ -7,6 +7,10 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     use tensor_engine_runtime::DeviceSession;
     let large = std::env::args().any(|a| a == "--large");
     let pipeline = std::env::args().any(|a| a == "--pipeline");
+    let auto = std::env::args().find_map(|s| {
+        s.strip_prefix("--auto=")
+            .map(|path| std::sync::Arc::new(calibration(path)))
+    });
     let trace = std::env::args().any(|a| a == "--trace");
     let graph: tensor_engine_ir::Graph =
         "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))".parse()?;
@@ -56,6 +60,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             let mut session = DeviceSession::new(&mut gpu);
             session.set_matmul_tiling(true);
             session.set_tile_pipeline(true);
+            session.set_cost_model(auto.clone());
             for trial in 0..if trace {
                 1
             } else if large {
@@ -64,10 +69,12 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                 7
             } {
                 for mode in [trial % 2, 1 - trial % 2] {
-                    if (pipeline || trace) && mode == 0 {
+                    if (pipeline || trace || auto.is_some()) && mode == 0 {
                         continue;
                     }
-                    session.set_k_pipeline(pipeline);
+                    if auto.is_none() {
+                        session.set_k_pipeline(pipeline);
+                    }
                     session.set_k_tiling(mode == 1);
                     result.fill(f32::NAN);
                     let mut out = [TensorBatchOutput {
@@ -90,7 +97,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                     }
                     println!(
                         "{m},{k},{n},{budget},{trial},{},{ns},{},{},{},0",
-                        if pipeline { 2 } else { mode },
+                        if s.k_pipelines > 0 { 2 } else { mode },
                         s.uploaded_bytes,
                         s.downloaded_bytes,
                         s.peak_bytes
@@ -103,3 +110,34 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
 }
 #[cfg(not(target_os = "linux"))]
 fn main() {}
+
+#[cfg(target_os = "linux")]
+fn calibration(path: &str) -> tensor_engine_runtime::CostModel {
+    use std::collections::BTreeMap;
+    let mut rows = BTreeMap::new();
+    let mut model = tensor_engine_runtime::CostModel::default();
+    let csv = std::fs::read_to_string(path).unwrap();
+    for line in csv.lines().skip(1) {
+        let mut fields = line.split(',');
+        let kind = fields.next().unwrap();
+        let size = fields.next().unwrap().parse::<usize>().unwrap();
+        let mut times = fields.map(|s| s.parse::<u64>().unwrap());
+        let [low, mid, high] = std::array::from_fn(|_| times.next().unwrap());
+        match kind {
+            "pageable" => model.k_panel_upload(size, low),
+            "gemm" => {
+                rows.insert((kind, size), mid);
+            }
+            _ => {
+                rows.insert((kind, size), high);
+            }
+        }
+    }
+    for (&(kind, size), &stage) in &rows {
+        if kind == "stage" {
+            model.k_panel_staging(size, stage, rows[&("pinned", size)], rows[&("joint", size)]);
+        }
+    }
+    model.k_panel_compute(rows[&("gemm", 1)], 1024u64.pow(3), rows[&("gemm", 1024)]);
+    model
+}

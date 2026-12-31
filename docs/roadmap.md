@@ -30,9 +30,11 @@ storage plan as the source of truth for aliases, consumers and exports.
    engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
    overlaps DMA with compute inside the existing budget.
    [Double-buffered K panels](../benchmarks/performance/README.md#overlapping-k-panel-transfers)
-   overlap weight uploads with CUDA accumulation. They improved both
-   oversized runs and regressed five smaller cases. Keep this opt-in
-   until the cost model includes host staging and additional launches.
+   overlap weight uploads with CUDA accumulation.
+   [Automatic K panel scheduling](../benchmarks/performance/README.md#automatic-k-panel-scheduling)
+   prices host staging, DMA contention and extra launches. It selected
+   the faster recorded path in eight cases on black. Cold pinned-memory
+   allocation and simultaneous users of the copy engines remain unpriced.
    [Branch prefetch](../benchmarks/performance/README.md#branch-prefetch)
    starts GPU-to-CPU transfers at the producer across graph branches.
    Next, schedule input uploads from dependency and lifetime information.

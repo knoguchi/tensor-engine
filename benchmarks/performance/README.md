@@ -5414,3 +5414,70 @@ for size in small large; do
 done
 python3 -B benchmarks/performance/k_pipeline.py "$out"
 ```
+
+## Automatic K panel scheduling
+
+On black, the runtime chose between the two K schedules using
+[independent calibration](history/k-panel-cost/calibration.csv). Only
+the automatic path was timed and traced again. The synchronous and
+double-buffered references use the stored #141 and #142 samples and
+the paired Nsight Systems activity from #142. Neither reference time
+enters the model.
+
+Time and peak columns list **#141 / #142 / automatic**. Deltas compare
+automatic time to each saved time. Overlap columns list **#142 / automatic**.
+The #141 path had zero overlap. W overlap and kernel overlap divide the
+intersection of weight DMA and kernels by their respective active durations.
+H2D and D2H bytes were identical across all paths. Traffic, logical GPU
+peak and budget use MiB. Peak excludes host staging and CUDA driver pools.
+
+| M × K × N | Budget | Auto | Time ms | vs #141 / #142 | H2D / D2H | Peak | W overlap | Kernel overlap |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 × 65537 × 257 | 4 | sync | 5.614 / 6.215 / 5.517 | -1.73% / -11.22% | 64.501 / 0.001 | 4.000 / 3.999 / 4.000 | 2.99% / 0.00% | 95.10% / 0.00% |
+| 1 × 65537 × 257 | 16 | sync | 4.689 / 6.066 / 4.679 | -0.20% / -22.87% | 64.501 / 0.001 | 15.999 / 15.998 / 15.999 | 1.83% / 0.00% | 97.17% / 0.00% |
+| 8 × 8193 × 1024 | 4 | sync | 2.724 / 2.862 / 2.667 | -2.11% / -6.84% | 32.254 / 0.031 | 4.000 / 4.000 / 4.000 | 3.49% / 0.00% | 90.80% / 0.00% |
+| 8 × 8193 × 1024 | 16 | sync | 2.340 / 3.102 / 2.273 | -2.86% / -26.71% | 32.254 / 0.031 | 15.999 / 15.999 / 15.999 | 2.88% / 0.00% | 93.02% / 0.00% |
+| 128 × 4097 × 2048 | 4 | async | 3.371 / 3.220 / 3.240 | -3.90% / +0.62% | 34.008 / 1.000 | 3.997 / 3.988 / 3.988 | 7.22% / 7.18% | 91.46% / 91.48% |
+| 128 × 4097 × 2048 | 16 | sync | 2.874 / 3.382 / 2.795 | -2.77% / -17.37% | 34.008 / 1.000 | 16.000 / 15.991 / 16.000 | 4.44% / 0.00% | 86.51% / 0.00% |
+| 4 × 65537 × 65536 | 512 | async | 1406.554 / 1177.620 / 1172.939 | -16.61% / -0.40% | 16385.250 / 1.000 | 511.781 / 511.531 / 511.531 | 2.65% / 2.64% | 98.24% / 98.24% |
+| 4 × 65537 × 65536 | 1024 | async | 1417.070 / 1261.117 / 1261.304 | -10.99% / +0.01% | 16385.250 / 1.000 | 1023.812 / 1023.562 / 1023.562 | 2.52% / 2.52% | 96.87% / 96.87% |
+
+The model selected the faster historical path in all eight cases,
+including different schedules at 4 and 16 MiB for the same 128-row
+input. This is one device and a small set of shapes. Small timings
+are medians of six calls after one warmup. Each large timing averages
+two calls including cold allocation. Treat small differences between
+runs of the same path as inconclusive. Each overlap rate uses one
+separate profiled call per shape and budget. The 16,384.25 MiB weight
+exceeds the 16,376 MiB of VRAM on black.
+
+The probe measures nine samples after three warmups at each size.
+Synchronous uploads include allocation and a fence after release.
+Pinned transfers alternate slots, with and without concurrent staging.
+The median completed 1 × 1 GEMM took 6,289 ns, including submission
+and synchronization. The 1,024³ resident product took 87,176 ns.
+The [runtime guide](../../tensor-engine-runtime/docs/memory-management.md#automatic-k-panel-selection)
+describes the warm cost comparison and its limitations.
+
+Replay the [small](history/k-panel-cost/small.csv) and
+[large](history/k-panel-cost/large.csv) measurements and compressed
+Nsight intervals with `python3 -B benchmarks/performance/k_panel_cost.py`.
+Mode 1 records synchronous execution and mode 2 records actual double
+buffering. Recalibrate per machine. For a fresh run on Linux allow
+at least 19 GiB available host RAM for the large product.
+
+```bash
+set -e
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example k_calibration --example stream_weights
+target/release/examples/k_calibration > "$out/calibration.csv"
+bin=target/release/examples/stream_weights
+for size in small large; do
+    args=("--auto=$out/calibration.csv")
+    if [[ $size == large ]]; then args+=(--large); fi
+    nice -n 10 "$bin" "${args[@]}" > "$out/$size.csv"
+    nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+        -o "$out/$size-auto" "$bin" --trace "${args[@]}"
+done
+python3 -B benchmarks/performance/k_panel_cost.py "$out"
+```

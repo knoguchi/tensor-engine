@@ -408,7 +408,7 @@ pub struct DeviceSession<'d, D: Device> {
     matmul_tiling: bool,
     k_tiling: bool,
     tile_pipeline: bool,
-    k_pipeline: bool,
+    k_pipeline: Option<bool>,
     worker: crate::worker::Worker,
 }
 
@@ -436,7 +436,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             matmul_tiling: false,
             k_tiling: false,
             tile_pipeline: false,
-            k_pipeline: false,
+            k_pipeline: None,
             worker: Default::default(),
         }
     }
@@ -502,11 +502,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.k_tiling = enabled;
     }
 
-    /// Allow K tiling to stage the next panel concurrently with GEMM.
+    /// Override automatic K panel selection with a fixed preference.
     /// Requires set_k_tiling(true). Independent of M/N pipelining because
-    /// the extra host staging can dominate short products. Off by default.
+    /// the extra host staging can dominate short products.
     pub fn set_k_pipeline(&mut self, enabled: bool) {
-        self.k_pipeline = enabled;
+        self.k_pipeline = Some(enabled);
+    }
+
+    /// Restore the default. A calibrated cost model selects K pipelining,
+    /// otherwise K panels are uploaded synchronously.
+    pub fn set_k_pipeline_auto(&mut self) {
+        self.k_pipeline = None;
     }
 
     /// Allow the backend to overlap transfers and computation for tiled
@@ -1181,16 +1187,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 {
                     let x = host.operand(lhs, plan, rows)?;
                     let w = host.operand(rhs, plan, rows)?;
+                    let pipeline = self.k_pipeline.unwrap_or_else(|| {
+                        self.costs.as_deref().is_some_and(|model| p.pipeline(model))
+                    });
                     let mut actual_peak = p.peak;
                     let run = |out: &mut [u8]| {
-                        let (up, down, peak) = p.run(
+                        let (up, down, peak, used) = p.run(
                             device,
                             &op,
                             x.data.as_slice::<f32>()?,
                             w.data.as_slice::<f32>()?,
                             out,
-                            self.k_pipeline,
+                            pipeline,
                         )?;
+                        placement.stats.k_pipelines += usize::from(used);
                         actual_peak = peak;
                         uploaded += up;
                         downloaded += down;

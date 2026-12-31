@@ -1,4 +1,5 @@
 //! Placement of recorded operations by minimum s-t cut.
+mod panels;
 use crate::{Device, DeviceOp, Operand, Plan, placement::Placement};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -26,6 +27,7 @@ type SharingKey = MatmulWorkload;
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
+    panels: panels::PanelCosts,
     active_tiles: AtomicUsize,
     active_mix: Mutex<Vec<SharingKey>>,
     mixed: BTreeMap<Vec<SharingKey>, Mix>,
