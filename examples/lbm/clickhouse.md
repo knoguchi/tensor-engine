@@ -17,7 +17,7 @@ done
 
 [The driver](clickhouse.py) writes initial.bin and wind.sql. Each lattice
 row holds a UInt32 link map, nine inlet values and a Float32 distribution
-field. The generated advance view calls tensorGraphEvaluate with the graph
+field. The generated INSERT calls tensorGraphEvaluate with the graph
 text and an empty weights table. Links and inlet are ordinary columns here.
 TE runs the whole trajectory for one row. Here is the structure of the
 generated graph with the collision expressions abbreviated.
@@ -28,12 +28,12 @@ generated graph with the collision expressions abbreviated.
          ...
          (updated ...))
     (next updated)
-    (collect (reshape updated 1 221184))))
+    (collect (every 8) (reshape updated 1 221184))))
 ```
 
 The state f starts from the input column. Each step passes updated to the
 next iteration. Reshaping adds a time axis, so collect returns one row per
-completed step. The wing query picks four rows using one-based indices.
+sampled step. The query pairs these four rows with their original step numbers.
 
 ```sql
 INSERT INTO samples
@@ -42,14 +42,14 @@ WITH
     tensorGraphEvaluate(step_graph, 'no_weights', links, inlet, f).1 AS history
 SELECT sample.1, sample.2
 FROM lattice
-ARRAY JOIN arrayMap(t -> (t, history[t]), [8, 16, 24, 32]) AS sample;
+ARRAY JOIN arrayZip([8, 16, 24, 32], history) AS sample;
 ```
 
-The full query is in wind.sql. The graph collects every step before SQL
-selects checkpoints. For the small wing this costs 27 MiB for 32 steps
-of Float32 history alone. Increasing --interval reduces the stored samples
-but leaves this allocation unchanged. For long runs use the standalone
-resident loop, which reads back only the requested steps.
+The full query is in wind.sql. Use a ClickHouse binary linked with a
+version of TE that supports [sampled loops](../../tensor-engine-ir/docs/graph-language.md#loops).
+Only four frames enter the history, reducing its payload from 27 to 3.375 MiB.
+For a partial final interval, the driver emits `(every 8 last)` so the last
+step is saved once. A stride of one retains the original collect syntax.
 
 After 32 steps,
 ClickHouse exports samples.bin in step order. All nine populations matched
@@ -87,3 +87,33 @@ FROM samples ORDER BY tick;
 Run the edited file from the directory containing initial.bin with a fresh
 ClickHouse Local database. The Python verifier expects the original binary
 output. Keep the edited version separate.
+
+## Sampling benchmark on black
+
+[benchmark.py](benchmark.py) compiles [the C harness](bench_loop.c) against
+two CUDA-enabled release builds. Run `python benchmark.py OLD_ROOT NEW_ROOT`
+from this directory. To isolate the effect of sampling in one build, use
+the updated root twice. Each run uses the same 20° wing, 32 steps and four
+checkpoints. The driver overwrites initial.bin and writes one CSV per
+backend and stride. It verifies the four frames byte for byte.
+
+| Backend | Stride | Median ms | Peak host MiB | Peak device MiB |
+|---|---:|---:|---:|---:|
+| CPU | 1 | 33.55 | 54.84 | 0 |
+| CPU | 8 | 18.82 | 8.25 | 0 |
+| CUDA | 1 | 23.48 | 54.00 | 4.31 |
+| CUDA | 8 | 6.43 | 6.75 | 4.31 |
+
+[Ten timed calls](sampling.csv) follow one warm-up. Times cover te_model_run
+including history assembly, excluding caller readback. te_last_call_memory
+measures peak TE working bytes, including temporary storage when the loop
+copies accumulated history into its result. State updates still run 32 times.
+
+[ClickHouse Local trials](sampling-ch.csv) alternate the two SQL files over
+ten pairs. The old query collects every step and indexes four rows. The new
+query collects just four. Median INSERT time fell from 81 to 44 ms.
+Median process peak RSS rose from 208.9 to 227.1 MiB across the two binaries.
+Running both queries with the new binary gave 279.7 and 227.1 MiB respectively
+and median times of 80 and 44.5 ms. The difference in RSS between binaries
+for the same query remains unexplained. Process RSS includes the executable
+and ClickHouse allocations. All outputs matched the original four snapshots.

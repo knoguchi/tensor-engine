@@ -118,6 +118,7 @@ tensors is not part of the limits below.
 fastest way to generate a sequence, since the states never leave the engine.
 The number of steps can depend on the data, so `te_model_resolve` and
 `te_model_execute` reject such models. Check with `te_model_has_loop`.
+Use `(collect (every 8) result)` to copy only every eighth result to the host.
 Pass a function as `is_cancelled` to end a long loop early. The call then returns
 `TE_CANCELLED`.
 

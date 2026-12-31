@@ -55,7 +55,7 @@ def setup(solid, speed):
     )
 
 
-def graph(n, omega, shared=True, *, steps=None):
+def graph(n, omega, shared=True, *, steps=None, interval=1):
     decl = "shared" if shared else "per_row"
     bind = ["(s (gather (concat f inlet 0) links 0))"]
 
@@ -95,12 +95,16 @@ def graph(n, omega, shared=True, *, steps=None):
         )
 
     # A row of history per tick, so ClickHouse can index the time axis.
+    if not 1 <= interval <= 0xFFFFFFFF:
+        raise ValueError("interval must fit a positive UInt32")
+    last = " last" if steps % interval else ""
+    sampling = f"(every {interval}{last}) " if interval > 1 else ""
     return f"""(graph {inputs} (per_row initial Float32)
 (loop {steps} ((f initial))
 (let* ({bindings}
 (updated {out}))
 (next updated)
-(collect (reshape updated 1 {9 * n})))))"""
+(collect {sampling}(reshape updated 1 {9 * n})))))"""
 
 
 def solve(solid, speed, re, length, steps, interval, observe, gpu=True):

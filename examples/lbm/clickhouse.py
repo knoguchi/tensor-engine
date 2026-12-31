@@ -19,7 +19,7 @@ def replay(solid, speed, re, length, steps, interval):
         for a in [links, inlet, start]:
             a.tofile(f)
     source = graph(
-        solid.size, 1 / (0.5 + 3 * speed * length / re), shared=False, steps=steps
+        solid.size, 1 / (0.5 + 3 * speed * length / re), shared=False, steps=steps, interval=interval
     )
     ticks = [*range(interval, steps, interval), steps]
     sql = [
@@ -34,7 +34,7 @@ WITH
     tensorGraphEvaluate(step_graph, 'no_weights', links, inlet, f).1 AS history
 SELECT sample.1, sample.2
 FROM lattice
-ARRAY JOIN arrayMap(t -> (t, history[t]), {ticks}) AS sample""",
+ARRAY JOIN arrayZip({ticks}, history) AS sample""",
     ]
     sql.append("SELECT f FROM samples ORDER BY tick FORMAT RowBinary")
     Path("wind.sql").write_text(";\n".join(sql) + ";\n")

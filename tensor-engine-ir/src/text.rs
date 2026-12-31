@@ -367,6 +367,20 @@ impl<'a> Parser<'a> {
             self.expect("(")?;
         }
         self.expect("collect")?;
+        // The parenthesized option leaves a value named "every" unambiguous.
+        let (collect_every, collect_last) = if matches!(
+            self.tokens.get(self.position..self.position + 2),
+            Some([open, name]) if open.text == "(" && name.text == "every"
+        ) {
+            self.expect("(")?;
+            self.expect("every")?;
+            let stride = self.number::<std::num::NonZeroU32>()?;
+            let last = self.skip("last");
+            self.expect(")")?;
+            (stride, last)
+        } else {
+            (std::num::NonZeroU32::MIN, false)
+        };
         let collect = self.outputs()?;
         if collect.is_empty() {
             return Err(invalid("the loop collects nothing".to_owned()));
@@ -401,6 +415,8 @@ impl<'a> Parser<'a> {
             next,
             until,
             collect,
+            collect_every,
+            collect_last,
         };
         Ok((outputs, repeat))
     }

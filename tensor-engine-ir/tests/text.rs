@@ -207,6 +207,8 @@ fn a_loop_describes_its_steps() {
         next: vec![Source::Output(1), Source::Input(2)],
         until: Some(0),
         collect: vec![1, 2],
+        collect_every: std::num::NonZeroU32::MIN,
+        collect_last: false,
     };
     assert_eq!(program.repeat, Some(expected));
     assert_eq!(error(text).code(), ErrorCode::InvalidGraph);
@@ -227,6 +229,10 @@ fn a_loop_describes_its_steps() {
         "loop 1 ((a x)) (next i) (collect (exp a))",
         "loop 1 ((a x)) (next w) (collect (exp a))",
         "loop 1 ((a x)) (next a) (collect)",
+        "loop 1 ((a x)) (next a) (collect (every 0) (exp a))",
+        "loop 1 ((a x)) (next a) (collect (every -1) (exp a))",
+        "loop 1 ((a x)) (next a) (collect (every 4294967296) (exp a))",
+        "loop 1 ((a x)) (next a) (collect (every 8))",
         "loop 1 ((a x)) (next a) (collect a)",
         "loop 1 ((a x)) (next a)",
         "loop 1 ((a x)) (next a) (until (exp a)) (collect (exp a))",

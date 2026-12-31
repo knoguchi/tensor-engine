@@ -8,3 +8,5 @@
 __pycache__/
 !media/*.mp4
 .venv/
+bench_loop
+*.te
