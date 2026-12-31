@@ -733,8 +733,8 @@ events. Profiling defaults to off.
 Call `session.execute_streaming(graph, inputs, keys, outputs, budget)` with
 the same host bindings as `execute`. The call completes the whole graph for
 each tile before advancing. It borrows input and output ranges in place.
-Callers still provide the full host inputs and outputs. No intermediate
-needs to span tiles. A stable content key for a shared input permits reuse
+Callers still provide the full host inputs and outputs. Only summaries of cross-tile operations
+need to span tiles. A stable content key for a shared input permits reuse
 on the device across tiles and later calls.
 
 The planner searches logical row counts using storage ownership, last
@@ -745,17 +745,38 @@ eviction can change the measured footprint. The device budget still applies.
 A zero budget selects ordinary CPU execution.
 
 When even one row is too large, the IR can build a new graph for slices of
-the leading tensor axis. All required varying values must preserve that
-axis. Matrix products can split the left operand with a shared 2-D right
+the leading tensor axis. Interior varying values must preserve that axis. Matrix products can split the left operand with a shared 2-D right
 operand. Elementwise operations must preserve alignment. A reshape must
-preserve the leading extent. Reductions, normalization, concatenation and
-slices must stay inside each tile. Fixed input shapes are checked before
+preserve the leading extent. Concatenation and slices must stay inside each tile. Fixed input shapes are checked before
 specialization. Tail tiles are resolved separately. The planner declines
 unproven cases such as a transpose moving the leading axis, a gather or
-a reduction across that axis. Ordinary per-row execution and CPU fallback
+an interior operation requiring a cross-tile result. Ordinary per-row execution and CPU fallback
 remain available and may require a large host allocation.
 
 `StreamStats` reports tile count, maximum rows, optional leading extent,
 total logical transfer bytes including exports and maximum device bytes.
 Session profiling and `resources()` describe the last tile. On any error
 discard every output, including completed prefixes.
+
+
+### Reductions across tile boundaries
+
+For Float32 and Float64 outputs, the planner can merge a final sum,
+minimum, maximum or product along the leading axis. Each tile writes
+one partial per output element. The host combines these in Float64,
+independently for each logical row and output. Changing the order of
+floating-point operations can change rounding, overflow and underflow.
+
+A final vector softmax writes shifted exponentials to the caller's
+output. The planner also exports a maximum and shifted sum for each
+tile. The runtime updates a running maximum and rescales the existing
+and incoming sums to that maximum before adding them. After the last
+tile it scales the output ranges in place, storing one maximum per tile.
+The finite floor for a tile maximum lets a tile containing only negative
+infinities contribute zero when another tile has finite values.
+
+For direct last-axis operations on a single varying input, the runtime
+can reinterpret higher ranks as batches of contiguous vectors. A final
+reduction can coexist with ordinary outputs. When an operation inside
+the graph needs the complete reduction or normalization, the planner
+declines that split. No local partial is passed to that consumer.

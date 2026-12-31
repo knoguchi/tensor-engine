@@ -17,8 +17,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    compares execution and transfer costs in both traversal directions.
    [Whole-graph streaming](../benchmarks/performance/README.md#whole-graph-streaming)
    tiles logical rows and independent leading tensor axes. A single
-   intermediate larger than physical VRAM ran on black. Next, support
-   reductions spanning tiles and stream weights larger than physical VRAM.
+   intermediate larger than physical VRAM ran on black.
+   [Cross-tile reductions and softmax](../benchmarks/performance/README.md#cross-tile-reductions-and-softmax)
+   merge terminal results. Next, schedule downstream consumers of global
+   results and stream weights larger than physical VRAM.
    Expose tile lifetimes to the branch scheduler for eviction and overlap.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy

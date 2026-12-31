@@ -18,6 +18,7 @@ pub use node::{BinaryOp, CumulativeOp, Dim, Extent, Node, ReduceOp, UnaryOp};
 pub use partial::PartialShape;
 pub use program::{Limit, Loop, Program, Source, Start};
 pub use resolve::ResolvedGraph;
+pub use tiles::TileMerge;
 pub use types::{Cardinality, ShapeConstraint, TensorType};
 
 /// Compiles and runs the examples of the README.

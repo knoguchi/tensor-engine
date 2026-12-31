@@ -5141,3 +5141,82 @@ bin=target/release/examples/graph_stream
 nice -n 10 "$bin" --large --baseline > "$out/base.csv"
 python3 -B benchmarks/performance/graph_stream.py "$out"
 ```
+
+## Cross-tile reductions and softmax
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB), compare whole execution with
+`execute_streaming`. Both start with empty sessions. The old planner
+cannot split either graph across its reduction domain and executes the
+whole operation on CPU under these budgets.
+
+- **sum** multiplies an M×1 column by a shared 1×N vector of ones and
+  sums the M rows into N outputs. The input cycles through values 1–4 in the
+  input column. The table counts elements of the matrix product.
+  Streaming uploads the column and one copy of the shared vector,
+  then downloads N partial sums per tile.
+- **softmax** normalizes one vector of M×N logits. Values are zero except
+  for 40, 41 and 42 at the beginning, middle and end. Check every
+  probability against a Float64 formula and check total probability.
+  This sparse pattern lets Linux use shared zero pages for much of the
+  input. The full output is resident on the host. Pre-fill outputs before
+  timing each mode. The maximum relative error was below 1e-6.
+
+The smaller cases use (M, N) of (4,097, 4,096) and (16,385, 4,096).
+Alternate four pairs and report median time after dropping the first
+pair. For (262,145, 16,384), the matrix or vector spans 16,384.0625 MiB,
+exceeding physical VRAM. Run each large case once, whole first at
+256 MiB and streaming at both budgets. No second whole measurement was
+taken at 1,024 MiB. Large timing ratios are single observations.
+
+Timing includes planning, transfers and host merging. GPU peaks are
+logical runtime allocations including retained weights. Host scratch
+counts tracked temporary buffers and summary storage. Both columns
+exclude caller inputs and outputs, allocator pools and driver resources.
+A zero GPU peak means CPU fallback. H2D and D2H are logical payloads
+including exports. The softmax return payload adds two floats per tile.
+
+| Op | Elements | Budget MiB | Mode | Tiles | ms | H2D MiB | D2H MiB | GPU MiB | Host scratch MiB |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| softmax | 16,781,312 | 16 | Whole | 1 | 9.469 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 16,781,312 | 16 | Stream | 9 | 23.451 | 64.016 | 64.016 | 16.000 | 8.000 |
+| softmax | 16,781,312 | 32 | Whole | 1 | 9.491 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 16,781,312 | 32 | Stream | 5 | 24.261 | 64.016 | 64.016 | 32.000 | 16.000 |
+| softmax | 67,112,960 | 16 | Whole | 1 | 39.692 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 67,112,960 | 16 | Stream | 33 | 95.566 | 256.016 | 256.016 | 16.000 | 8.000 |
+| softmax | 67,112,960 | 32 | Whole | 1 | 39.570 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 67,112,960 | 32 | Stream | 17 | 98.054 | 256.016 | 256.016 | 32.000 | 16.000 |
+| softmax | 4,294,983,680 | 256 | Whole | 1 | 3953.218 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 4,294,983,680 | 256 | Stream | 129 | 10864.027 | 16384.062 | 16384.063 | 256.000 | 128.001 |
+| softmax | 4,294,983,680 | 1024 | Stream | 33 | 11075.378 | 16384.062 | 16384.063 | 1024.000 | 512.000 |
+| sum | 16,781,312 | 16 | Whole | 1 | 19.169 | 0.000 | 0.000 | 0.000 | 64.031 |
+| sum | 16,781,312 | 16 | Stream | 5 | 0.243 | 0.031 | 0.078 | 16.000 | 0.047 |
+| sum | 16,781,312 | 32 | Whole | 1 | 19.340 | 0.000 | 0.000 | 0.000 | 64.031 |
+| sum | 16,781,312 | 32 | Stream | 3 | 1.319 | 0.031 | 0.047 | 32.000 | 0.047 |
+| sum | 67,112,960 | 16 | Whole | 1 | 79.271 | 0.000 | 0.000 | 0.000 | 256.031 |
+| sum | 67,112,960 | 16 | Stream | 17 | 0.807 | 0.078 | 0.266 | 16.000 | 0.047 |
+| sum | 67,112,960 | 32 | Whole | 1 | 78.925 | 0.000 | 0.000 | 0.000 | 256.031 |
+| sum | 67,112,960 | 32 | Stream | 9 | 5.279 | 0.078 | 0.141 | 32.000 | 0.047 |
+| sum | 4,294,983,680 | 256 | Whole | 1 | 5965.471 | 0.000 | 0.000 | 0.000 | 16384.125 |
+| sum | 4,294,983,680 | 256 | Stream | 65 | 386.965 | 1.063 | 4.062 | 256.000 | 0.188 |
+| sum | 4,294,983,680 | 1024 | Stream | 17 | 344.368 | 1.063 | 1.062 | 1024.000 | 0.188 |
+
+At 256 MiB the large sum drops from 5.965 s to 0.387 s. Tiling keeps
+the expanded matrix on device in pieces and avoids 16 GiB of CPU
+scratch. Standalone softmax rises from 3.953 s to 10.864 s. Both the
+input and output cross PCIe, and the host rescales the output. The
+same direction holds for the smaller softmax cases. Use ordinary CPU
+execution for this standalone host-to-host workload when latency is
+the priority. These results do not measure a device-resident softmax.
+
+Replay with `python3 -B benchmarks/performance/stream_reduce.py`. To
+repeat on Linux with CUDA, allow at least 19 GiB available host RAM
+before starting the large case.
+
+```sh
+out=$(mktemp -d)
+cargo build --locked --release -p tensor-engine-cuda --example stream_reduce
+bin=target/release/examples/stream_reduce
+"$bin" > "$out/timings.csv"
+nice -n 10 "$bin" --large > "$out/large.csv"
+python3 -B benchmarks/performance/stream_reduce.py "$out"
+```
