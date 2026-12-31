@@ -327,3 +327,83 @@ mod wide;
 fn widened_arithmetic() {
     wide::check(&mut Device::new().unwrap(), true);
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn u8_product() {
+    use tensor_engine_cuda::EpilogueMode::{Auto, Fused, Separate};
+    let mut device = Device::new().unwrap();
+    for (rows, height, constant, extra, policy, fused) in [
+        (1, 1, false, "", Auto, true),
+        (8, 1, false, "", Auto, true),
+        (9, 1, false, "", Auto, false),
+        (8, 1, false, "", Separate, false),
+        (5, 13, false, "", Fused, true),
+        (5, 13, true, "", Fused, true),
+        (3, 1, false, "a", Fused, false),
+        (3, 1, false, "(add a a)", Fused, false),
+    ] {
+        let ir: Graph = format!(
+            "(graph (per_row x UInt8) (shared w Float32)
+          (let* ((a (convert x Float32))) (output (matmul a w) {extra})))"
+        )
+        .parse()
+        .unwrap();
+        let (k, n) = (35, 67);
+        let x: Vec<_> = (0..k * height * if constant { 1 } else { rows })
+            .map(|i| (i * 71 + 255) as u8)
+            .collect();
+        let w: Vec<_> = (0..k * n).map(|i| (i % 17) as f32 - 8.).collect();
+        let inputs = [
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::UInt8, [height, k]),
+                is_constant: constant,
+                rows,
+                data: BufferView::from_slice(&x),
+            },
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Float32, [k, n]),
+                is_constant: true,
+                rows,
+                data: BufferView::from_slice(&w),
+            },
+        ];
+        let g = ir
+            .resolve(&inputs.each_ref().map(|v| v.descriptor.clone()))
+            .unwrap();
+        let cones = Cones::new(&ir);
+        let mut session = DeviceSession::new(&mut device);
+        session.set_fusion(Expressions::new(&cones).with_epilogues(policy));
+        session.set_profiling(true);
+        let run = |gpu: Option<&mut DeviceSession<'_, Device>>| {
+            let desc = g.output_descriptors();
+            let mut data: Vec<_> = desc
+                .iter()
+                .map(|d| vec![f32::NAN; d.byte_size(rows).unwrap() / 4])
+                .collect();
+            let mut out: Vec<_> = desc
+                .iter()
+                .zip(&mut data)
+                .map(|(d, v)| TensorBatchOutput {
+                    descriptor: d.clone(),
+                    rows,
+                    data: MutableBufferView::from_slice(v),
+                })
+                .collect();
+            if let Some(s) = gpu {
+                s.execute(&g, &inputs, &[], &mut out, BUDGET).unwrap();
+            } else {
+                execute(&g, &inputs, &mut out).unwrap();
+            }
+            data
+        };
+        assert_eq!(run(Some(&mut session)), run(None));
+        assert_eq!(
+            session
+                .profile()
+                .iter()
+                .any(|p| p.fused == Some("UInt8MatMul")),
+            fused
+        );
+    }
+}

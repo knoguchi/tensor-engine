@@ -10,7 +10,7 @@ The [backend guide](backends.md) lists supported operations and types.
 
 The original review has no actionable Open items. Physical CUDA expert
 routing is on hold until two CUDA GPUs are available on the same host.
-The first three milestones are implemented. The fourth is a proposal.
+All four milestones below are implemented.
 
 1. **Choose placement and fusion together across graph regions.**
    #165 adds an opt-in [joint planner](../tensor-engine-runtime/docs/memory-management.md#joint-placement-and-fusion)
@@ -32,10 +32,11 @@ The first three milestones are implemented. The fourth is a proposal.
    for all ten plain types. [Device checks](../benchmarks/performance/README.md#widened-arithmetic)
    cover saturation, cancellation, floating overflow and Metal fallback.
 4. **Avoid materializing converted inputs to matrix products.**
-   Extend the CUDA conversion fusion below to eligible dense products.
-   Begin with a UInt8 left operand and Float32 accumulation. Compare against
-   explicit conversion, including tail tiles and a second consumer of
-   the converted value. Check rounding, scratch bytes and end-to-end time.
+   #168 adds [CUDA UInt8 input fusion](backends.md#uint8-inputs-on-cuda)
+   with Float32 accumulation for dense products. The [25-shape comparison](../benchmarks/performance/README.md#uint8-inputs-on-cuda)
+   covers tails, timing, transfers and peak bytes. Tests also cover a
+   second consumer and an exported conversion. Automatic fusion uses
+   the small-row path. Larger products can opt in to save memory.
 
 ## Implementation sequence
 
@@ -168,7 +169,7 @@ Three rules hold for every operator:
 | Add `UInt8` to `DType`, the C header, the graph language and the operators that move elements | Implemented |
 | Add `convert` on the CPU, CUDA and Metal | Implemented |
 | Widen arithmetic for `add`, `mul`, `reduce_sum` and same-type `matmul` | [Implemented and verified in #167](../benchmarks/performance/README.md#widened-arithmetic) |
-| Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators and `reduce_sum` on CUDA |
+| Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators, `reduce_sum` and eligible dense `matmul` on CUDA |
 | Add `Float64` kernels for graphs on CUDA | [Implemented and measured](../benchmarks/performance/README.md#float64-graphs-on-cuda) |
 | Decode the ClickHouse codecs `ALP` and `T64` | Implemented on the CPU and CUDA |
 | Test every operator with every type from one table, and compare it with the documentation | Implemented |
