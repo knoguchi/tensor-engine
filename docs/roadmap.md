@@ -6,6 +6,40 @@ session can move live values, schedule independent branches and optionally
 [tile Float32 and Float64 products](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](backends.md) lists supported operations and types.
 
+## Proposed next work
+
+The original review has no actionable Open items. Physical CUDA expert
+routing is on hold until two CUDA GPUs are available on the same host.
+The following proposals are for review. Each can be tested on one GPU
+and a CPU.
+
+1. **Choose placement and fusion together across graph regions.**
+   [Region trials](../tensor-engine-runtime/docs/memory-management.md#per-region-fusion)
+   decide one replacement at a time. A locally faster kernel can force
+   a shared intermediate across the device boundary twice. Start with
+   small fork/join graphs and compare legal CPU, separate GPU and fused
+   GPU choices jointly. Track which storage owners remain live on each
+   device, their next consumers, workspace and the cost of eviction and
+   reloading. Reuse the existing plan for aliases and exports. Check the
+   planner against exhaustive enumeration on small graphs before bounding
+   the search for larger graphs. Keep the current path for missing costs.
+   Compare with today's planner at fixed graph shapes across budgets
+   below and above the shared working set. Report planning time separately
+   from repeated execution, transfers, evictions and peak bytes. Include
+   an exported intermediate and a CPU-only consumer.
+2. **Stream inputs and outputs under a host memory budget.**
+   [Graph streaming](../tensor-engine-runtime/docs/memory-management.md#streaming-a-graph)
+   currently requires complete host buffers. Add a tile source and sink
+   for independent rows first. Then support repeatable sources for
+   multipass reductions. Verify ordered output, cancellation, bounded
+   host and GPU memory, and correctness against an in-memory reference
+   on smaller inputs. Use generated data to test larger logical inputs.
+3. **Avoid materializing converted inputs to matrix products.**
+   Extend the CUDA conversion fusion below to eligible dense products.
+   Begin with a UInt8 left operand and Float32 accumulation. Compare against
+   explicit conversion, including tail tiles and a second consumer of
+   the converted value. Check rounding, scratch bytes and end-to-end time.
+
 ## Implementation sequence
 
 Plan the dependencies together and land each algorithm with a separate
@@ -60,8 +94,8 @@ storage plan as the source of truth for aliases, consumers and exports.
 3. **Share resources.** The [bounded GPU query queue](../tensor-engine-runtime/docs/memory-management.md#scheduling-concurrent-queries)
    enforces admission and cancellation for host-output graph requests.
    [Shared weights](../benchmarks/performance/README.md#shared-model-weights)
-   now span model IDs on one device. Extend the allocator to multiple devices. Measure
-   throughput, tail latency, transfer volume and peak bytes per device.
+   now span model IDs on one device. #161 tracks per-device leases and
+   budgets. Measuring peer traffic and scaling awaits a second CUDA GPU.
 4. **Validate applications.** Exercise these paths in Granite. Keep paged KV
    allocation, continuous batching and specialized kernels in the LLM crate.
    Compare prefill and decode separately and test cancellation and release.
@@ -97,7 +131,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. One remains open.
+deliverable and the evidence needed to close it. Ten are complete and one is on hold.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
@@ -109,7 +143,7 @@ deliverable and the evidence needed to close it. One remains open.
 | Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | [Implemented and measured](../benchmarks/performance/README.md#shared-model-weights) |
 | Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | [Implemented and measured](../benchmarks/granite/README.md#mixed-graph-replay) |
 | Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#ownership-across-devices) |
-| Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | Open |
+| Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | On hold until two physical CUDA GPUs are available on one host |
 | Multiple devices | B | Trace the differing greedy prediction in #149 to the first divergent operation. | [Traced and reproduced](../benchmarks/granite/history/hybrid/README.md#first-divergence) |
 | Multiple devices | B | Compare partitioned attention with a complete KV cache at equal precision, including uneven and fully masked partitions. | [Implemented and measured](../benchmarks/granite/README.md#partitioned-attention) |
 
@@ -191,8 +225,7 @@ uses the CPU for `Float64` operations.
    measured a relative L2 error of 1.14e-6. The split run matched 19 of
    20 greedy predictions. #162 reproduced the flip by changing a single
    layer-zero Down output by one ULP. #161 tracks device ownership and
-   budgets. Test #148 on separate CUDA devices to measure peer traffic
-   and scaling. #163 compared [partitioned attention](../benchmarks/granite/README.md#partitioned-attention)
+   budgets. Peer traffic and scaling tests for #148 are on hold. #163 compared [partitioned attention](../benchmarks/granite/README.md#partitioned-attention)
    with complete Float32 caches on one CUDA device. All 40 cases passed,
    including empty and uneven shards and fully masked rows.
 
