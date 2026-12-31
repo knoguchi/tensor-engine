@@ -1,10 +1,12 @@
 //! Synchronous execution with a single optional device and CPU fallback.
 pub(crate) mod inputs;
+mod shared;
 mod stream;
 use super::{
     FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
     placement::Placement,
 };
+pub use shared::SharedModelCache;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub use stream::StreamStats;
@@ -448,6 +450,7 @@ fn declared_inputs(graph: &ResolvedGraph<'_>, inputs: &[TensorBatch<'_>]) -> boo
 /// Drop the session or call [Self::clear] to release them.
 pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
+    shared_aliases: Option<Vec<(ValueId, ValueId)>>,
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     cache: DeviceCache<D::Buffer>,
@@ -482,6 +485,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         Self {
             device,
             fusion: None,
+            shared_aliases: None,
             query: None,
             cache,
             age: None,
@@ -941,7 +945,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             self.resources.matched_weight_bytes = self.cache.bytes;
             return super::execute(graph, inputs, outputs);
         }
-        let plan = self.build_plan(
+        let mut plan = self.build_plan(
             graph,
             inputs,
             rows,
@@ -950,6 +954,18 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             regions,
             choice,
         )?;
+        // Collapse equal immutable inputs and all their views before computing readers.
+        if let Some(aliases) = &self.shared_aliases {
+            for &(alias, source) in aliases {
+                for owner in &mut plan.storage {
+                    if *owner == alias {
+                        *owner = source;
+                    }
+                }
+                plan.last_use[source.index()] =
+                    plan.last_use[source.index()].max(plan.last_use[alias.index()]);
+            }
+        }
         self.choice = choice;
         self.run_plan(
             &plan, inputs, cache_keys, outputs, resident, rows, budget, None,
@@ -1061,6 +1077,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 }
                 placement.stats.matched_weight_bytes += plan.byte_len[id.index()];
                 placement.insert_kept(id, old.buffer);
+                // The pool keeps its own reference until commit, so eviction
+                // would not free any memory for another allocation.
+                if self.shared_aliases.is_some() {
+                    placement.pin(id);
+                }
             }
         }
         for (&id, buffer) in ir.inputs().iter().zip(on_device) {
@@ -1077,8 +1098,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 })?);
             }
         }
-        // Drop stale or unused entries before allocating anything. Cached inputs
-        // now participate in exactly the same victim selection as fresh uploads.
+        // Drop stale or unused entries before allocating anything. Only
+        // weights still held by the shared pool are pinned against eviction.
         self.cache.weights.clear();
         self.cache.bytes = 0;
         let decisions = self
