@@ -6,7 +6,30 @@ session can move live values, schedule independent branches and optionally
 [tile floating-point and integer products](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](backends.md) lists supported operations and types.
 
-## Next milestones
+## v0.5.0 priorities
+
+The [v0.4.0 validation](validation.md) separates correct results from
+actual GPU placement. Start with the public API so the same application
+can exercise both backends and report any fallback.
+
+| Priority | Status | Deliverable | Acceptance check |
+| --- | --- | --- | --- |
+| S | Open | Select Metal through the C interface | Preserve existing CUDA callers. Run the wind tunnel loop with sampled collection and weather graphs from Python on both GPUs. Compare intermediate states and final outputs with CPU. |
+| S | Open | Report backend limits before execution | Identify Float64 arithmetic and conversions on Metal, show the CPU steps and transfers, and allow callers to reject fallback. Preserve Float64 bits in structural operations. |
+| A | Open | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
+| A | Open | Metal expression fusion and matrix epilogues | Compare fused and separate operations across logical rows. Check placement, dispatch count and temporary bytes for bias and activation. |
+| A | Open | Metal ALP and T64 operations | Compare decoding and direct reductions with CPU on partial blocks and exceptional values. Report any precision restrictions. |
+| A | Open | Reuse Metal execution plans and overlap transfers | Replay changing inputs at several budgets. Check buffer lifetimes, completion ordering and peak bytes against ordinary graph execution. |
+| B | Open | Resident packed Granite inference on Metal | Exercise Q8_0 prefill and decode, paged KV reuse, continuous batching and cancellation. Compare with CPU and record actual placement. |
+
+### Validation work
+
+| Status | Coverage still needed | Acceptance check |
+| --- | --- | --- |
+| Open | Repeat the four-backend checks for each release candidate | Archive the source revision, placement, timings and pairwise errors. Include long wind tunnel and weather trajectories on both GPUs. |
+| On hold | Physical CUDA peer transfers | Verify expert routing on two GPUs in one host when hardware is available. |
+
+## v0.4.0 milestones
 
 Use the same graph and inputs across budgets. A split must preserve
 operator boundaries, including the point at which an integer result
@@ -29,9 +52,8 @@ they beat CPU fallback for the oversized weight and 9 of 32 smaller cases.
 
 ## Single-GPU runtime milestones
 
-The original review has no actionable Open items. Physical CUDA expert
-routing is on hold until two CUDA GPUs are available on the same host.
-All four milestones below are implemented.
+All four milestones below are implemented. The v0.5.0 work above extends
+their coverage across backends.
 
 1. **Choose placement and fusion together across graph regions.**
    #165 adds an opt-in [joint planner](../tensor-engine-runtime/docs/memory-management.md#joint-placement-and-fusion)

@@ -9,9 +9,11 @@ one GPU together: CUDA from Rust and C, or Metal from Rust.
 
 It is designed for ClickHouse. A call takes a block of rows, constant weights
 stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
-`T64` are decoded on the GPU as they are stored in a table.
+`T64` are decoded on CUDA as they are stored in a table.
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
+
+[Compare CPU, Metal and CUDA](docs/validation.md) on the same matrix products, wind tunnel and weather graphs.
 
 ## Getting started
 

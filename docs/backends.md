@@ -2,6 +2,8 @@
 
 Choose the execution API first. A device can support more operand types for
 a single matrix product than for a graph.
+See [four-backend measurements](validation.md) for examples where a CPU
+call finishes sooner, even when every step can run on the GPU.
 
 | Task | Entry point | What stays on the GPU |
 | --- | --- | --- |
