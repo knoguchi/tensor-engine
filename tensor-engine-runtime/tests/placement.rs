@@ -1474,6 +1474,82 @@ fn region_prices_preserve_shared_values_and_exported_roots() {
         assert_eq!(s.profile().iter().filter(|op| op.id == z).count(), 1);
         assert!(s.resources().peak_bytes <= budget);
     }
+    // Both projections may be fused, but total has only a CPU price.
+    // Its exported inputs must be downloaded once even with multiple readers.
+    use tensor_engine_runtime::{JointCosts, JointSearch};
+    let inputs = [batch(&[2.], 1, false)];
+    let mut costs = JointCosts::new(&resolved, 1);
+    assert!(
+        s.prepare_joint(&resolved, &inputs, 1, 128, &costs, JointSearch::Bounded)
+            .unwrap()
+            .is_none()
+    );
+    costs.record(z, 100, Some(2), None);
+    costs.record(a, 100, Some(2), None);
+    costs.record(b, 100, Some(2), None);
+    costs.record(left, 100, Some(2), Some(("left", 1)));
+    costs.record(right, 100, Some(2), Some(("right", 1)));
+    costs.record(total, 3, None, None);
+    // No transfer samples on the previous model.
+    assert!(
+        s.prepare_joint(&resolved, &inputs, 1, 128, &costs, JointSearch::Bounded)
+            .unwrap()
+            .is_none()
+    );
+    let mut transfers = CostModel::default();
+    transfers.upload(4, 4);
+    transfers.download(4, 5);
+    s.set_cost_model(Some(Arc::new(transfers)));
+    for budget in [7, 8, 12, 128] {
+        let mut optimum = None;
+        for mode in [JointSearch::Exhaustive, JointSearch::Bounded] {
+            let mut prepared = s
+                .prepare_joint(&resolved, &inputs, 1, budget, &costs, mode)
+                .unwrap()
+                .unwrap();
+            let t = prepared.joint_stats().unwrap();
+            assert!(t.complete);
+            assert_eq!(*optimum.get_or_insert(t.estimated_ns), t.estimated_ns);
+            let mut values = [[0f32]; 3];
+            let mut out = values
+                .iter_mut()
+                .map(|data| TensorBatchOutput {
+                    descriptor: ty.clone(),
+                    rows: 1,
+                    data: MutableBufferView::from_slice(data),
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                prepared
+                    .execute(&inputs, &[Some([1; 16])], &mut out)
+                    .is_err()
+            );
+            prepared.execute(&inputs, &[], &mut out).unwrap();
+            assert_eq!(values, [[28.], [4.], [12.]]);
+            let r = prepared.resources();
+            assert!(r.peak_bytes <= budget);
+            let compute: u128 = prepared
+                .profile()
+                .iter()
+                .map(|p| match (p.fused, p.on_device, p.id == total) {
+                    (Some(_), true, _) => 1,
+                    (_, true, false) => 2,
+                    (_, false, true) => 3,
+                    (_, false, false) => 100,
+                    _ => panic!("CPU-only consumer on GPU"),
+                })
+                .sum();
+            assert_eq!(
+                t.estimated_ns,
+                compute + r.uploaded_bytes as u128 + (r.downloaded_bytes / 4 * 5) as u128
+            );
+            if budget == 128 {
+                assert_eq!((t.cpu, t.gpu, t.fused, t.estimated_ns), (1, 3, 2, 26));
+            } else if budget == 7 {
+                assert_eq!((t.cpu, t.gpu, t.fused), (6, 0, 0));
+            }
+        }
+    }
 }
 
 #[test]

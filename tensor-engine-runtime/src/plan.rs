@@ -48,6 +48,7 @@ enum Execution<'a> {
 
 /// How the operators of a graph map to calls of the backend.
 pub(super) struct Plan<'g> {
+    pub(super) joint: Option<(Vec<bool>, crate::JointStats)>,
     pub(super) graph: &'g ResolvedGraph<'g>,
     pub(super) fused: Vec<Option<super::Replacement>>,
     /// The value that holds the elements. A reshaped value and a slice that
@@ -104,6 +105,7 @@ impl<'g> Plan<'g> {
         let mut plan = Plan {
             graph,
             fused: Vec::new(),
+            joint: None,
             storage: Vec::new(),
             byte_len: Vec::with_capacity(ir.nodes().count()),
             start: Vec::new(),
