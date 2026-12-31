@@ -706,7 +706,7 @@ impl CostModel {
             || op
                 .operands
                 .iter()
-                .any(|v| v.offset != 0 || v.descriptor.dtype != DType::Float32)
+                .any(|v| v.offset != 0 || v.descriptor.plain() != Some(DType::Float32))
             || op.operands[0].is_constant
         {
             return None;

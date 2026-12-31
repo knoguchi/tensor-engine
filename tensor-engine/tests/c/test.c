@@ -32,6 +32,7 @@ static void test_model(void) {
     w[0] = 3;
     w[1] = 4;
     shared_input.descriptor.dtype = TE_FLOAT32;
+    shared_input.descriptor.encoding = TE_PLAIN;
     shared_input.descriptor.rank = 1;
     shared_input.descriptor.shape = shape;
     shared_input.data = w;
@@ -62,6 +63,7 @@ static void test_model(void) {
     y = (float *)malloc((size_t)result.byte_len);
     CHECK(y != NULL);
     output.descriptor.dtype = result.dtype;
+    output.descriptor.encoding = TE_PLAIN;
     output.descriptor.rank = result.rank;
     output.descriptor.shape = result.shape;
     output.data = y;
@@ -94,8 +96,14 @@ static void test_decode(void) {
     block.byte_len = sizeof data;
     block.output = values;
     block.output_len = 3;
+    block.dtype = TE_UINT8;
     CHECK(te_decode(&block, 1, &error) == TE_OK);
     CHECK(values[0] == 1 && values[1] == 2 && values[2] == 3);
+    block.dtype = TE_INT8;
+    CHECK(te_decode(&block, 1, &error) == TE_OK);
+    block.dtype = TE_UINT16;
+    CHECK(te_decode(&block, 1, &error) == TE_DTYPE_MISMATCH);
+    block.dtype = TE_UINT8;
     CHECK(te_decode(NULL, 0, NULL) == TE_OK);
     CHECK(te_decode(NULL, 1, &error) == TE_INVALID_BUFFER);
     block.byte_len = sizeof data - 1;
@@ -127,6 +135,7 @@ static void test_loop(void) {
     CHECK(te_model_load(graph, sizeof graph - 1, NULL, 0, &model, &error) == TE_OK);
     CHECK(te_model_has_loop(model) == 1 && te_model_has_loop(NULL) == 0);
     value.descriptor.dtype = TE_FLOAT32;
+    value.descriptor.encoding = TE_PLAIN;
     value.descriptor.rank = 1;
     value.descriptor.shape = shape;
     value.data = &x;
@@ -166,6 +175,7 @@ int main(void) {
     CHECK(te_abi_version() == TE_ABI_VERSION);
 
     lhs.descriptor.dtype = TE_FLOAT32;
+    lhs.descriptor.encoding = TE_PLAIN;
     lhs.descriptor.rank = 1;
     lhs.descriptor.shape = vector;
     lhs.data = features;
@@ -175,6 +185,7 @@ int main(void) {
     lhs.cache_key = NULL;
 
     rhs.descriptor.dtype = TE_FLOAT32;
+    rhs.descriptor.encoding = TE_PLAIN;
     rhs.descriptor.rank = 2;
     rhs.descriptor.shape = matrix;
     rhs.data = shared_inputs;
@@ -192,6 +203,7 @@ int main(void) {
     out = (float *)malloc((size_t)result.byte_len);
     CHECK(out != NULL);
     output.descriptor.dtype = result.dtype;
+    output.descriptor.encoding = TE_PLAIN;
     output.descriptor.rank = result.rank;
     output.descriptor.shape = result.shape;
     output.data = out;
@@ -203,6 +215,7 @@ int main(void) {
     CHECK(memcmp(out, expected, sizeof expected) == 0);
 
     rhs.descriptor.dtype = TE_FLOAT64;
+    rhs.descriptor.encoding = TE_PLAIN;
     CHECK(te_matmul(&lhs, &rhs, &output, &error) == TE_DTYPE_MISMATCH);
     CHECK(strlen(error.message) > 0);
     CHECK(te_matmul(&lhs, &rhs, &output, NULL) == TE_DTYPE_MISMATCH);

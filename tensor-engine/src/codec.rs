@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 use std::slice;
 
-use tensor_engine_core::{ErrorCode, TensorError};
+use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 use super::{catch, report, size, te_error};
 
@@ -16,6 +16,9 @@ pub struct te_encoded_block {
     pub output: *mut c_void,
     /// Bytes of the values, as in the header of the block.
     pub output_len: u64,
+    /// What the values are read as. A block of another width is an error, and so
+    /// is an integer for `ALP` or a float for `T64`.
+    pub dtype: u32,
 }
 
 fn invalid(message: &str) -> TensorError {
@@ -71,7 +74,7 @@ pub unsafe extern "C" fn te_decode(
                     slice::from_raw_parts_mut(block.output.cast::<u8>(), output_bytes)
                 }
             };
-            tensor_engine_cpu::codec::decode(data, output)?;
+            tensor_engine_cpu::codec::decode(data, DType::try_from(block.dtype)?, output)?;
         }
         Ok(())
     });
@@ -80,7 +83,7 @@ pub unsafe extern "C" fn te_decode(
 }
 
 /// The bytes of device memory that `te_decode_on_device` needs for `blocks`,
-/// of which it reads only `output_len`. 0 on failure, and without CUDA support.
+/// of which it does not read the memory that they point to. 0 on failure, and without CUDA support.
 ///
 /// # Safety
 ///
@@ -102,7 +105,7 @@ pub unsafe extern "C" fn te_decode_scratch_bytes(
 
 /// Queues the decoding of blocks in device memory on `cu_stream`, and does not
 /// wait for it. `failures` in device memory gets a number for each block, which
-/// is not 0 if the block is corrupted.
+/// is not 0 if the block is corrupted or of another type.
 ///
 /// It needs no selected device, and runs at the same time as other calls.
 ///
@@ -149,7 +152,7 @@ mod device {
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex};
 
-    use tensor_engine_core::TensorError;
+    use tensor_engine_core::{DType, TensorError};
     use tensor_engine_cuda::{Decoder, EncodedBlock};
 
     use super::super::size;
@@ -176,6 +179,7 @@ mod device {
                 bytes: size(block.byte_len)?,
                 output: block.output as u64,
                 output_bytes: size(block.output_len)?,
+                dtype: DType::try_from(block.dtype)?,
             })
         };
         blocks.iter().map(block).collect()

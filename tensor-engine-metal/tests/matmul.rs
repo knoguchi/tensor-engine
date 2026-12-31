@@ -2,7 +2,7 @@
 //! Compares the Metal kernel with the CPU backend.
 
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
+    BufferView, DType, Encoding, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
     TensorDescriptor, infer_matmul,
 };
 use tensor_engine_cpu::matmul as cpu_matmul;
@@ -275,10 +275,10 @@ enum Weights {
 }
 
 impl Weights {
-    fn dtype(&self) -> DType {
+    fn descriptor(&self, shape: [usize; 2]) -> TensorDescriptor {
         match self {
-            Weights::Int8(_) => DType::Int8,
-            Weights::Q8(_) => DType::Q8_0,
+            Weights::Int8(_) => TensorDescriptor::new(DType::Int8, shape),
+            Weights::Q8(_) => TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, shape),
         }
     }
 
@@ -366,7 +366,7 @@ fn check_8bit_against_cpu(
     m: usize,
 ) {
     let lhs_desc = TensorDescriptor::new(DType::Float32, lhs_shape.to_vec());
-    let rhs_desc = TensorDescriptor::new(weights.dtype(), [n, m]);
+    let rhs_desc = weights.descriptor([n, m]);
     let out_desc = infer_matmul(&lhs_desc, &rhs_desc).unwrap();
     let k = if lhs_shape.len() == 1 {
         1
@@ -440,7 +440,7 @@ fn check_8bit_against_cpu(
                 diff <= bound,
                 "{:?} shape {lhs_shape:?} constant={lhs_constant} rows={rows} n={n} m={m}: \
                  element {index} gpu {} cpu {} diff {diff} > bound {bound}",
-                weights.dtype(),
+                weights.descriptor([n, m]),
                 gpu[index],
                 cpu[index]
             );

@@ -331,7 +331,7 @@ impl<'g> Plan<'g> {
         if ty.shape.contains(&0) || ty.shape[..axis].iter().any(|&dim| dim != 1) {
             return None;
         }
-        let (elements, bytes) = ty.dtype.block();
+        let (elements, bytes) = ty.block();
         let offset = start * ty.shape[axis + 1..].iter().product::<usize>() / elements * bytes;
         Some(self.start[input.index()].unwrap_or(0) + offset)
     }

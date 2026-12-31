@@ -11,10 +11,7 @@ use tensor_engine_ir::{Cardinality, GraphBuilder, ShapeConstraint, TensorType};
 use tensor_engine_runtime::{execute, execute_with};
 
 fn unknown() -> TensorType {
-    TensorType {
-        dtype: DType::Float32,
-        shape: ShapeConstraint::Unknown,
-    }
+    TensorType::new(DType::Float32, ShapeConstraint::Unknown)
 }
 
 #[test]

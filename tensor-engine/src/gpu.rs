@@ -167,8 +167,7 @@ impl Gpu {
                 held.resize(held.bytes() + count * row);
                 // SAFETY: guaranteed by the caller.
                 let buffer = unsafe {
-                    let borrowed = if address.is_multiple_of(batch.descriptor.dtype.align() as u64)
-                    {
+                    let borrowed = if address.is_multiple_of(batch.descriptor.align() as u64) {
                         device.borrow_graph_buffer(address, count * row)
                     } else {
                         None
@@ -188,7 +187,7 @@ impl Gpu {
                 .zip(outputs)
                 .zip(graph.output_descriptors())
             {
-                if !address.is_multiple_of(desc.dtype.align() as u64) {
+                if !address.is_multiple_of(desc.align() as u64) {
                     continue;
                 }
                 let row = bytes / rows;

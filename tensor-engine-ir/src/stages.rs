@@ -84,7 +84,7 @@ impl ResolvedGraph<'_> {
                 && ir.cardinality(rhs) == Cardinality::Shared
                 && users[rhs.index()] == 1
                 && self.descriptor(rhs)?.rank() == 2
-                && self.descriptor(rhs)?.dtype == self.descriptor(lhs)?.dtype
+                && self.descriptor(rhs)?.plain() == self.descriptor(lhs)?.plain()
             {
                 strip[rhs.index()] = true;
             }
@@ -107,10 +107,7 @@ impl ResolvedGraph<'_> {
             let mapped = rewrite(self.node(id).clone(), &ids)?;
             let desc = self.descriptor(id)?;
             let interior = users[id.index()] != 0 && ir.cardinality(id) == Cardinality::PerRow;
-            let ty = |shape| TensorType {
-                dtype: desc.dtype,
-                shape: ShapeConstraint::Fixed(shape),
-            };
+            let ty = |shape| TensorType::new(desc.dtype, ShapeConstraint::Fixed(shape));
             let value = match mapped {
                 Node::MatMul { lhs, rhs } if matches!(node,Node::MatMul{rhs,..} if strip[rhs.index()]) =>
                 {

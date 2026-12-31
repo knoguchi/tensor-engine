@@ -23,10 +23,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
         &rows
     };
     let mut b = GraphBuilder::new();
-    let ty = || TensorType {
-        dtype: DType::Float32,
-        shape: ShapeConstraint::Unknown,
-    };
+    let ty = || TensorType::new(DType::Float32, ShapeConstraint::Unknown);
     let x = b.input(ty(), Cardinality::PerRow);
     let w = b.input(ty(), Cardinality::Shared);
     let bias = b.input(ty(), Cardinality::Shared);

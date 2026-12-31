@@ -5,16 +5,17 @@ use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+    BufferView, DType, Encoding, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    TensorError,
 };
 use tensor_engine_ir::{
     Cardinality, Graph, Loop, MAX_RANK, PartialShape, Program, ResolvedGraph, ShapeConstraint,
-    ValueId,
+    TensorType, ValueId,
 };
 use tensor_engine_runtime::{PackedInputs, execute_packed};
 
 use crate::{
-    SharedDevice, catch, check_graph_on_device, descriptor, execute_in_device_memory,
+    SharedDevice, catch, check_graph_on_device, descriptor, element, execute_in_device_memory,
     execute_on_device, input, measure, output_batch, release_on_device, report, size, te_batch,
     te_batch_output, te_descriptor, te_error,
 };
@@ -38,10 +39,14 @@ pub struct te_shared {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct te_model_result {
     pub dtype: u32,
+    pub encoding: u32,
     pub rank: u32,
     pub shape: [u64; TE_MAX_RANK],
     pub byte_len: u64,
 }
+
+/// The type of the elements of a tensor, and how they are stored.
+type Element = (DType, Encoding);
 
 /// A graph with its shared inputs.
 #[derive(Debug)]
@@ -134,17 +139,30 @@ impl te_model {
         Ok(bound.collect())
     }
 
+    /// The type of an input that `te_model_execute` gets.
+    fn input_type(&self, index: u64) -> Option<&TensorType> {
+        let inputs = self.graph.inputs().iter();
+        let mut inputs = inputs
+            .filter(|&&id| self.graph.cardinality(id) == Cardinality::PerRow)
+            .take(self.bound_input_count());
+        let id = inputs.nth(usize::try_from(index).ok()?)?;
+        Some(self.graph.value_type(*id))
+    }
+
+    fn output_type(&self, index: u64) -> Option<&TensorType> {
+        let id = *self.outputs().get(usize::try_from(index).ok()?)?;
+        Some(self.graph.value_type(id))
+    }
+
     fn output_shapes(
         &self,
-        mut inputs: Vec<(DType, PartialShape)>,
+        mut inputs: Vec<(Element, PartialShape)>,
     ) -> Result<Vec<PartialShape>, TensorError> {
-        for (index, (dtype, _)) in inputs.iter().enumerate() {
-            // SAFETY: the model is valid.
-            let declared = unsafe { te_model_input_dtype(self, index as u64) };
-            if index < self.bound_input_count() && declared != *dtype as u32 {
+        for (index, (element, _)) in inputs.iter().enumerate() {
+            if (self.input_type(index as u64)).is_some_and(|ty| element_of(ty) != *element) {
                 return Err(TensorError::new(
                     ErrorCode::InputMismatch,
-                    format!("input {index} is {dtype:?}"),
+                    format!("input {index} is {element:?}"),
                 ));
             }
         }
@@ -160,10 +178,10 @@ impl te_model {
         }
         // `bind` counts the states of a loop too, which have no shape of their own.
         let states = self.input_count() - inputs.len();
-        inputs.extend((0..states).map(|_| (DType::Float32, Vec::new())));
+        inputs.extend((0..states).map(|_| ((DType::Float32, Encoding::Plain), Vec::new())));
         let shared = |_: usize, batch: &TensorBatch<'static>| {
             let shape = batch.descriptor.shape.iter().copied().map(Some).collect();
-            (batch.descriptor.dtype, shape)
+            ((batch.descriptor.dtype, batch.descriptor.encoding), shape)
         };
         let mut shapes: Vec<_> = (self.bind(shared, inputs)?.into_iter())
             .map(|(_, shape)| shape)
@@ -323,17 +341,22 @@ pub unsafe extern "C" fn te_model_has_loop(model: *const te_model) -> u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn te_model_input_dtype(model: *const te_model, index: u64) -> u32 {
     // SAFETY: guaranteed by the caller.
-    let Some(model) = (unsafe { model.as_ref() }) else {
-        return 0;
-    };
-    let inputs = model.graph.inputs().iter();
-    let mut inputs = inputs
-        .filter(|&&id| model.graph.cardinality(id) == Cardinality::PerRow)
-        .take(model.bound_input_count());
-    dtype(
-        model,
-        usize::try_from(index).ok().and_then(|i| inputs.nth(i)),
-    )
+    let model = unsafe { model.as_ref() };
+    let ty = model.and_then(|model| model.input_type(index));
+    ty.map_or(0, |ty| ty.dtype as u32)
+}
+
+/// Returns how the elements of an input are stored, or 0 if there is none.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_input_encoding(model: *const te_model, index: u64) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    let model = unsafe { model.as_ref() };
+    let ty = model.and_then(|model| model.input_type(index));
+    ty.map_or(0, |ty| ty.encoding as u32)
 }
 
 /// Returns the element type of an output, or 0 if there is none.
@@ -344,18 +367,26 @@ pub unsafe extern "C" fn te_model_input_dtype(model: *const te_model, index: u64
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn te_model_output_dtype(model: *const te_model, index: u64) -> u32 {
     // SAFETY: guaranteed by the caller.
-    let Some(model) = (unsafe { model.as_ref() }) else {
-        return 0;
-    };
-    let outputs = model.outputs();
-    dtype(
-        model,
-        usize::try_from(index).ok().and_then(|i| outputs.get(i)),
-    )
+    let model = unsafe { model.as_ref() };
+    let ty = model.and_then(|model| model.output_type(index));
+    ty.map_or(0, |ty| ty.dtype as u32)
 }
 
-fn dtype(model: &te_model, id: Option<&ValueId>) -> u32 {
-    id.map_or(0, |&id| model.graph.value_type(id).dtype as u32)
+/// Returns how the elements of an output are stored, or 0 if there is none.
+///
+/// # Safety
+///
+/// `model` must be null or a loaded model that is not released yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_output_encoding(model: *const te_model, index: u64) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    let model = unsafe { model.as_ref() };
+    let ty = model.and_then(|model| model.output_type(index));
+    ty.map_or(0, |ty| ty.encoding as u32)
+}
+
+fn element_of(ty: &TensorType) -> Element {
+    (ty.dtype, ty.encoding)
 }
 
 /// Determines the output types and sizes of [`te_model_execute`].
@@ -402,6 +433,7 @@ pub unsafe extern "C" fn te_model_resolve(
                 }
                 Ok(te_model_result {
                     dtype: output.dtype as u32,
+                    encoding: output.encoding as u32,
                     rank: output.rank() as u32,
                     shape,
                     byte_len: output.byte_size(rows)? as u64,
@@ -449,8 +481,10 @@ pub unsafe extern "C" fn te_model_output_shapes(
                 for (to, dim) in to.iter_mut().zip(&shape) {
                     *to = dim.map_or(TE_UNKNOWN_DIM, |dim| dim as u64);
                 }
+                let ty = model.graph.value_type(id);
                 te_model_result {
-                    dtype: dtype(model, Some(&id)),
+                    dtype: ty.dtype as u32,
+                    encoding: ty.encoding as u32,
                     rank: shape.len() as u32,
                     shape: to,
                     byte_len: 0,
@@ -510,10 +544,11 @@ pub unsafe extern "C" fn te_graph_shared_inputs(
                 for (to, &dim) in shape.iter_mut().zip(dims) {
                     *to = dim as u64;
                 }
-                let descriptor = TensorDescriptor::new(ty.dtype, dims.clone());
-                descriptor.check_blocks()?;
+                let descriptor = TensorDescriptor::encoded(ty.dtype, ty.encoding, dims.clone());
+                descriptor.check_encoding()?;
                 Ok(te_model_result {
                     dtype: ty.dtype as u32,
+                    encoding: ty.encoding as u32,
                     rank: dims.len() as u32,
                     shape,
                     byte_len: descriptor.byte_size(1)? as u64,
@@ -535,7 +570,7 @@ pub unsafe extern "C" fn te_graph_shared_inputs(
 /// # Safety
 ///
 /// `raw.shape` must be null or point to `raw.rank` readable values.
-unsafe fn partial_descriptor(raw: &te_descriptor) -> Result<(DType, PartialShape), TensorError> {
+unsafe fn partial_descriptor(raw: &te_descriptor) -> Result<(Element, PartialShape), TensorError> {
     // SAFETY: guaranteed by the caller.
     let shape = unsafe { array(raw.shape, raw.rank.into(), "shape")? };
     let shape = (shape.iter())
@@ -544,7 +579,7 @@ unsafe fn partial_descriptor(raw: &te_descriptor) -> Result<(DType, PartialShape
             _ => size(dim).map(Some),
         })
         .collect::<Result<_, _>>()?;
-    Ok((DType::try_from(raw.dtype)?, shape))
+    Ok((element(raw)?, shape))
 }
 
 fn parse(text: &[u8]) -> Result<Program, TensorError> {

@@ -160,10 +160,7 @@ impl Device for Mock {
 
 fn input(g: &mut GraphBuilder, cardinality: Cardinality) -> ValueId {
     g.input(
-        TensorType {
-            dtype: DType::Float32,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(DType::Float32, ShapeConstraint::Unknown),
         cardinality,
     )
 }
@@ -498,10 +495,7 @@ fn implicit_matrix_selection_reads_the_real_storage_on_the_host() {
     let x = input(&mut g, Cardinality::PerRow);
     let matrices = input(&mut g, Cardinality::Shared);
     let indices = g.input(
-        TensorType {
-            dtype: DType::UInt32,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(DType::UInt32, ShapeConstraint::Unknown),
         Cardinality::Shared,
     );
     let doubled = g.binary(Add, matrices, matrices).unwrap();
@@ -2300,10 +2294,7 @@ fn streaming_keeps_shared_inputs_and_reassembles_odd_multiple_outputs() {
 fn leading_tiles_rewrite_fixed_reshape_preserve_rows_and_allow_cpu_consumers() {
     let mut g = GraphBuilder::new();
     let x = g.input(
-        TensorType {
-            dtype: DType::Float32,
-            shape: ShapeConstraint::Fixed(vec![5, 2]),
-        },
+        TensorType::new(DType::Float32, ShapeConstraint::Fixed(vec![5, 2])),
         Cardinality::PerRow,
     );
     let y = g.binary(Add, x, x).unwrap();

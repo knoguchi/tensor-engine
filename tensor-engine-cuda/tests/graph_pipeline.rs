@@ -9,10 +9,7 @@ use tensor_engine_ir::{BinaryOp, Cardinality, Dim, GraphBuilder, ShapeConstraint
 static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn ty() -> TensorType {
-    TensorType {
-        dtype: DType::Float32,
-        shape: ShapeConstraint::Unknown,
-    }
+    TensorType::new(DType::Float32, ShapeConstraint::Unknown)
 }
 
 #[test]

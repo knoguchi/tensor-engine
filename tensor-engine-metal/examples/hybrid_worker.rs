@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         time::Instant,
     };
     use tensor_engine_core::{
-        BufferView, DType, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
+        BufferView, DType, Encoding, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
         TensorDescriptor, TensorError,
     };
     use tensor_engine_metal::{Device, DeviceMatrix};
@@ -87,7 +87,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         })
                         .collect();
                     matrices.push(dev.upload(&TensorBatch {
-                        descriptor: TensorDescriptor::new(DType::Q8_0, [k, m]),
+                        descriptor: TensorDescriptor::encoded(
+                            DType::Float32,
+                            Encoding::Q8_0,
+                            [k, m],
+                        ),
                         data: BufferView::from_slice(&blocks),
                         rows: 1,
                         is_constant: true,

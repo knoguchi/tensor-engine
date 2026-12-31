@@ -58,8 +58,8 @@ int main(void) {
     te_error error;
 
     const te_shared shared[] = {
-        {{TE_FLOAT32, 2, weights_shape}, weights, sizeof weights},
-        {{TE_FLOAT32, 1, bias_shape}, bias, sizeof bias},
+        {{TE_FLOAT32, TE_PLAIN, 2, weights_shape}, weights, sizeof weights},
+        {{TE_FLOAT32, TE_PLAIN, 1, bias_shape}, bias, sizeof bias},
     };
     te_model *model;
     if (te_model_load(graph, strlen(graph), shared, 2, &model, &error) != TE_OK) {
@@ -68,7 +68,7 @@ int main(void) {
     }
 
     /* The type and size of the result, known before there is any data. */
-    const te_descriptor input_type = {TE_FLOAT32, 1, features_shape};
+    const te_descriptor input_type = {TE_FLOAT32, TE_PLAIN, 1, features_shape};
     te_model_result type;
     int32_t code = te_model_resolve(model, &input_type, 1, 2, &type, 1, &error);
 
@@ -80,7 +80,7 @@ int main(void) {
     }
     if (code == TE_OK) {
         const te_batch input = {input_type, features, sizeof features, 2, 0, NULL};
-        const te_batch_output output = {{type.dtype, type.rank, type.shape}, result, sizeof result, 2};
+        const te_batch_output output = {{type.dtype, type.encoding, type.rank, type.shape}, result, sizeof result, 2};
         code = te_model_execute(model, &input, 1, &output, 1, &error);
     }
     te_model_release(model);
@@ -114,6 +114,7 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_load` | prepares a graph, with shared inputs that stay in the caller's memory |
 | `te_model_input_count`, `te_model_output_count` | return the number of inputs and outputs |
 | `te_model_input_dtype`, `te_model_output_dtype` | return their element types |
+| `te_model_input_encoding`, `te_model_output_encoding` | return how their elements are stored |
 | `te_model_resolve` | returns the types and sizes of the outputs |
 | `te_model_output_shapes` | returns the ranks and the known dimensions of the outputs before all shapes are known |
 | `te_graph_shared_inputs` | returns the types of the shared inputs that a graph declares |

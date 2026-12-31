@@ -408,12 +408,65 @@ __device__ __forceinline__ T more_elementwise(unsigned int op, T x, T y)
     }
 }
 
-/// Float32, UInt32, Int8, UInt8 and Float64 have the numbers 0 to 4. The octal digits of `op` are the types of `a` and `out`.
-/// Integers saturate, and NaN becomes 0.
+/// Writes an integer to an element of the type `to`. `v` has its bits, and is
+/// the integer itself unless it is negative.
+__device__ __forceinline__ void store_integer(
+    unsigned int to, unsigned long long v, bool negative, void *out, size_t z)
+{
+    const long long s = (long long)v;
+    switch (to) {
+        case 0: ((float *)out)[z] = negative ? (float)s : (float)v; break;
+        case 1: ((unsigned int *)out)[z] = negative ? 0u : (unsigned int)min(v, 0xffffffffull); break;
+        case 2: ((signed char *)out)[z] = (signed char)(negative ? max(s, -128ll) : (long long)min(v, 127ull)); break;
+        case 3: ((unsigned char *)out)[z] = negative ? 0 : (unsigned char)min(v, 255ull); break;
+        case 4: ((double *)out)[z] = negative ? (double)s : (double)v; break;
+        case 5: ((short *)out)[z] = (short)(negative ? max(s, -32768ll) : (long long)min(v, 32767ull)); break;
+        case 6: ((int *)out)[z] = (int)(negative ? max(s, -2147483648ll) : (long long)min(v, 2147483647ull)); break;
+        case 7: ((long long *)out)[z] = negative ? s : (long long)min(v, 0x7fffffffffffffffull); break;
+        case 8: ((unsigned short *)out)[z] = negative ? 0 : (unsigned short)min(v, 65535ull); break;
+        default: ((unsigned long long *)out)[z] = negative ? 0 : v; break;
+    }
+}
+
+/// Like `convert`, if one of the types has a number from 5 on.
+__device__ __forceinline__ void convert_integer(
+    unsigned int from, unsigned int to, const void *a, size_t x, void *out, size_t z)
+{
+    if (from == 0 || from == 4) {
+        const double v = from == 0 ? (double)((const float *)a)[x] : ((const double *)a)[x];
+        const bool negative = v <= -1.0;
+        // Both comparisons are false for NaN.
+        const unsigned long long bits = negative
+            ? (v <= -0x1p63 ? 1ull << 63 : (unsigned long long)(long long)v)
+            : (v >= 0x1p64 ? ~0ull : v > 0.0 ? (unsigned long long)v : 0ull);
+        store_integer(to, bits, negative, out, z);
+        return;
+    }
+    long long v = 0;
+    switch (from) {
+        case 1: v = ((const unsigned int *)a)[x]; break;
+        case 2: v = ((const signed char *)a)[x]; break;
+        case 3: v = ((const unsigned char *)a)[x]; break;
+        case 5: v = ((const short *)a)[x]; break;
+        case 6: v = ((const int *)a)[x]; break;
+        case 7: v = ((const long long *)a)[x]; break;
+        case 8: v = ((const unsigned short *)a)[x]; break;
+        default: v = (long long)((const unsigned long long *)a)[x]; break;
+    }
+    store_integer(to, (unsigned long long)v, v < 0 && from != 9, out, z);
+}
+
+/// Float32, UInt32, Int8, UInt8 and Float64 have the numbers 0 to 4, and Int16,
+/// Int32, Int64, UInt16 and UInt64 the numbers 5 to 9. The hexadecimal digits of
+/// `op` are the types of `a` and `out`. Integers saturate, and NaN becomes 0.
 __device__ __forceinline__ void convert(
     unsigned int op, const void *a, size_t x, void *out, size_t z)
 {
-    const unsigned int from = op >> 3 & 7, to = op & 7;
+    const unsigned int from = op >> 4 & 15, to = op & 15;
+    if (from > 4 || to > 4) {
+        convert_integer(from, to, a, x, out, z);
+        return;
+    }
     if (from == 4) {
         const double v = ((const double *)a)[x];
         const double number = isnan(v) ? 0.0 : v;
@@ -450,8 +503,8 @@ __device__ __forceinline__ void convert(
     }
 }
 
-// Codes 0 to 4 match elementwise_f32. 5 copies one word of type T, and 14
-// copies 8. Codes from 64 convert.
+// Codes 0 to 4 match elementwise_f32. 5 copies one word of type T, and 14, 15
+// and 16 copy 8, 16 and 64 bits. Codes from 256 convert.
 template<class T>
 __device__ __forceinline__ void map_elements(
     const T *a, const T *b, T *out, Strided s)
@@ -469,8 +522,10 @@ __device__ __forceinline__ void map_elements(
         case 5: out[z] = a[x]; break;
         case 12: out[z] = fabs(a[x]); break;
         case 14: ((unsigned char *)out)[z] = ((const unsigned char *)a)[x]; break;
+        case 15: ((unsigned short *)out)[z] = ((const unsigned short *)a)[x]; break;
+        case 16: ((unsigned long long *)out)[z] = ((const unsigned long long *)a)[x]; break;
         default:
-            if (s.op >= 64) convert(s.op, a, x, out, z);
+            if (s.op >= 256) convert(s.op, a, x, out, z);
             else out[z] = more_elementwise(s.op, a[x], b[y]);
             break;
     }
@@ -635,7 +690,15 @@ extern "C" __global__ void gather_32(
 }
 
 extern "C" __global__ void gather_64(
-    const double *x, const unsigned int *indices, double *out, unsigned int *invalid,
+    const unsigned long long *x, const unsigned int *indices, unsigned long long *out, unsigned int *invalid,
+    unsigned int count, unsigned int outer, unsigned int len, unsigned int inner,
+    unsigned int selected, unsigned int x_step, unsigned int index_step)
+{
+    gather_positions(x, indices, out, invalid, count, outer, len, inner, selected, x_step, index_step);
+}
+
+extern "C" __global__ void gather_16(
+    const unsigned short *x, const unsigned int *indices, unsigned short *out, unsigned int *invalid,
     unsigned int count, unsigned int outer, unsigned int len, unsigned int inner,
     unsigned int selected, unsigned int x_step, unsigned int index_step)
 {

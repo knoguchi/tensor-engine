@@ -46,7 +46,7 @@ impl PackedMatrix {
             return None;
         }
         let simd = Simd::best()?;
-        let dtype = matrix.descriptor.dtype;
+        let dtype = matrix.descriptor.plain()?;
         let (panels, bytes) = match dtype {
             DType::Float32 => pack::<f32>(simd, matrix)?,
             DType::Float64 => pack::<f64>(simd, matrix)?,
@@ -86,7 +86,7 @@ pub fn matmul_packed(
         })
     }
     if !rhs.is_constant
-        || rhs.descriptor.dtype != packed.dtype
+        || rhs.descriptor.plain() != Some(packed.dtype)
         || rhs.descriptor.shape[..] != [packed.n, packed.m]
     {
         return Err(TensorError::new(

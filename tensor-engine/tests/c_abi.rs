@@ -11,11 +11,18 @@ use tensor_engine::{
 
 const FLOAT32: u32 = 1;
 const FLOAT64: u32 = 2;
-const Q8_0: u32 = 4;
+/// Encodings.
+const PLAIN: u32 = 0;
+const Q8_0: u32 = 1;
 
 fn descriptor(dtype: u32, shape: &[u64]) -> te_descriptor {
+    encoded(dtype, PLAIN, shape)
+}
+
+fn encoded(dtype: u32, encoding: u32, shape: &[u64]) -> te_descriptor {
     te_descriptor {
         dtype,
+        encoding,
         rank: shape.len() as u32,
         shape: if shape.is_empty() {
             null()
@@ -138,18 +145,32 @@ fn multiplies_by_blocks_of_8_bit_numbers() {
     bytes.extend((-16i8..16).map(|x| x as u8));
     let ones = [1.0f32; 32];
     let mut out = [0.0f32; 1];
+    let mut weights = batch(FLOAT32, &[32, 1], &bytes[1..], 1, 1);
+    weights.descriptor.encoding = Q8_0;
     let result = call(
         &batch(FLOAT32, &[32], &ones, 1, 0),
-        &batch(Q8_0, &[32, 1], &bytes[1..], 1, 1),
+        &weights,
         &output(FLOAT32, &[1], &mut out, 1),
     );
     assert_eq!(result, (0, String::new()));
     assert_eq!(out, [-8.0]);
 
     let vector = descriptor(FLOAT32, &[33]);
-    assert_eq!(resolve(&vector, &descriptor(Q8_0, &[33, 1]), 1), Err(4));
+    assert_eq!(
+        resolve(&vector, &encoded(FLOAT32, Q8_0, &[33, 1]), 1),
+        Err(4)
+    );
     let vector = descriptor(FLOAT64, &[32]);
-    assert_eq!(resolve(&vector, &descriptor(Q8_0, &[32, 1]), 1), Err(2));
+    let weights = encoded(FLOAT32, Q8_0, &[32, 1]);
+    assert_eq!(resolve(&vector, &weights, 1), Err(1));
+    // The encoding is of floats, and only for the right operand.
+    let vector = descriptor(FLOAT32, &[32]);
+    assert_eq!(
+        resolve(&vector, &encoded(FLOAT64, Q8_0, &[32, 1]), 1),
+        Err(1)
+    );
+    assert_eq!(resolve(&weights, &weights, 1), Err(1));
+    assert_eq!(resolve(&vector, &encoded(FLOAT32, 2, &[32, 1]), 1), Err(1));
 }
 
 #[test]

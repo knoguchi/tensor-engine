@@ -119,8 +119,8 @@ impl Tiles {
             || !b.is_constant
             || a.is_converted
             || b.is_converted
-            || a.descriptor.dtype != DType::Float32
-            || b.descriptor.dtype != DType::Float32
+            || a.descriptor.plain() != Some(DType::Float32)
+            || b.descriptor.plain() != Some(DType::Float32)
             || op.output.dtype != DType::Float32
             || op.output.shape != [n]
             || k != *inner

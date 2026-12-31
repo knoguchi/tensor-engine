@@ -2,15 +2,17 @@
 //! device. `dense::Kernel` covers the layouts that need no index arithmetic,
 //! and is tried first.
 use crate::{DeviceOp, Operand};
-use tensor_engine_core::{DType, TensorDescriptor};
+use tensor_engine_core::{DType, Encoding, TensorDescriptor};
 use tensor_engine_ir::{BinaryOp, CumulativeOp, Extent, Node, ReduceOp, UnaryOp};
 
 /// The most axes of a [Strided].
 pub const AXES: usize = 8;
 /// A code of [Strided::op] that copies one word at the selected precision.
 pub const COPY: u32 = 5;
-/// Like [COPY], for 8 bits.
-pub const COPY_BYTE: u32 = 14;
+/// Like [COPY], for 8, 16 and 64 bits at any precision.
+pub const COPY_8: u32 = 14;
+pub const COPY_16: u32 = 15;
+pub const COPY_64: u32 = 16;
 /// The largest k of `top_k` for lines of any length. Kernels keep the results
 /// of a line in memory that the threads share.
 pub const MAX_K: usize = 64;
@@ -18,16 +20,18 @@ pub const MAX_K: usize = 64;
 pub const MAX_SORTED: usize = 2048;
 
 /// The code of [Strided::op] that copies elements of a type.
-fn copy_code(dtype: DType) -> Option<u32> {
-    match dtype {
-        DType::Float32 | DType::Float64 | DType::UInt32 => Some(COPY),
-        DType::Int8 | DType::UInt8 => Some(COPY_BYTE),
-        _ => None,
+fn copy_code(dtype: DType) -> u32 {
+    match dtype.width() {
+        1 => COPY_8,
+        2 => COPY_16,
+        // A kernel for doubles copies its own elements.
+        8 if dtype != DType::Float64 => COPY_64,
+        _ => COPY,
     }
 }
 
-/// The code of [Strided::op] that converts elements: 64, and in octal digits
-/// the number of the type of the operand and that of the result.
+/// The code of [Strided::op] that converts elements: 256, and in hexadecimal
+/// digits the number of the type of the operand and that of the result.
 pub fn convert_code(from: DType, to: DType) -> Option<u32> {
     let number = |dtype| match dtype {
         DType::Float32 => Some(0),
@@ -35,9 +39,14 @@ pub fn convert_code(from: DType, to: DType) -> Option<u32> {
         DType::Int8 => Some(2),
         DType::UInt8 => Some(3),
         DType::Float64 => Some(4),
+        DType::Int16 => Some(5),
+        DType::Int32 => Some(6),
+        DType::Int64 => Some(7),
+        DType::UInt16 => Some(8),
+        DType::UInt64 => Some(9),
         _ => None,
     };
-    Some(64 + 8 * number(from)? + number(to)?)
+    Some(256 + 16 * number(from)? + number(to)?)
 }
 
 /// The code of an elementwise operation in the kernels.
@@ -70,7 +79,7 @@ const GROUP: u32 = 32;
 
 /// Where the elements of both operands and the output are. The layout is that
 /// of `Strided` in the kernels. `op` is a code of [unary_code] or
-/// [binary_code], [COPY], [COPY_BYTE] or a code of [convert_code].
+/// [binary_code], [COPY], [COPY_8] and the like, or a code of [convert_code].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Strided {
@@ -117,7 +126,8 @@ pub enum Call {
         selected: u32,
         input_step: u32,
         index_step: u32,
-        bytes: bool,
+        /// The bytes of an element.
+        width: u32,
     },
     ReduceSum {
         len: u32,
@@ -267,7 +277,7 @@ impl Space {
 
 /// The start of an operand in elements, if it is aligned to them.
 fn start(operand: &Operand<'_>) -> Option<usize> {
-    let bytes = operand.descriptor.dtype.block().1;
+    let bytes = operand.descriptor.block().1;
     operand
         .offset
         .is_multiple_of(bytes)
@@ -346,6 +356,8 @@ impl Call {
         let shape = &op.output.shape;
         let rank = shape.len();
         let dtype = |i: usize| op.operands[i].descriptor.dtype;
+        let plain = |i: usize| op.operands[i].descriptor.plain();
+        let is_q8 = |i: usize| op.operands[i].descriptor.encoding == Encoding::Q8_0;
         let whole = |i: usize| op.operands[i].offset == 0;
         // Along the rows of the batch, then the axes of the output.
         let batched = |operand: &Operand<'_>| {
@@ -380,9 +392,7 @@ impl Call {
                     return None;
                 }
                 let (a, b) = (&lhs.descriptor.shape, &rhs.descriptor.shape);
-                if let DType::Int8 | DType::Q8_0 = dtype(1)
-                    && !rhs.is_converted
-                {
+                if (is_q8(1) || dtype(1) == DType::Int8) && !rhs.is_converted {
                     if a.len() > 2 || b.len() != 2 || !rhs.is_constant || !whole(0) || !whole(1) {
                         return None;
                     }
@@ -396,7 +406,7 @@ impl Call {
                         matrices: 0,
                         repeat: 1,
                         period: if lhs.is_constant { per_row as u32 } else { 0 },
-                        is_q8: dtype(1) == DType::Q8_0,
+                        is_q8: is_q8(1),
                     }
                     .checked();
                 }
@@ -448,14 +458,14 @@ impl Call {
                 map(unary_code(*code)?.into(), batched(a), start(a)?, None)
             }
             (Node::Convert { .. } | Node::Dequantize { .. }, [a]) => {
-                let code = convert_code(dtype(0), op.output.dtype)?;
+                let code = convert_code(plain(0)?, op.output.dtype)?;
                 map(code, batched(a), start(a)?, None)
             }
             (Node::Transpose { permutation, .. }, [a]) => {
                 let from = steps(&a.descriptor.shape, rank);
                 let mut a_steps = vec![row_step(a)];
                 a_steps.extend(permutation.iter().map(|&axis| from[axis]));
-                map(copy_code(dtype(0))?, a_steps, start(a)?, None)
+                map(copy_code(dtype(0)), a_steps, start(a)?, None)
             }
             (
                 Node::Slice {
@@ -467,14 +477,14 @@ impl Call {
             ) => {
                 let (_, _, inner) = split(&a.descriptor.shape, *axis);
                 map(
-                    copy_code(dtype(0))?,
+                    copy_code(dtype(0)),
                     batched(a),
                     start(a)? + first * inner,
                     None,
                 )
             }
             (Node::Concat { axis, .. }, [a, b]) => {
-                let copy = copy_code(dtype(0))?;
+                let copy = copy_code(dtype(0));
                 let (_, _, inner) = split(shape, *axis);
                 let out = out_steps(shape);
                 let part = |operand: &Operand<'_>, position: usize| {
@@ -491,7 +501,7 @@ impl Call {
                 ))
             }
             (Node::Gather { axis, .. }, [input, indices]) if whole(0) && whole(1) => {
-                let bytes = copy_code(dtype(0))? == COPY_BYTE;
+                let width = plain(0)?.width() as u32;
                 let (outer, len, inner) = split(&input.descriptor.shape, *axis);
                 Some(Self::Gather {
                     outer: outer as u32,
@@ -500,7 +510,7 @@ impl Call {
                     selected: indices.descriptor.shape.iter().product::<usize>() as u32,
                     input_step: row_step(input) as u32,
                     index_step: row_step(indices) as u32,
-                    bytes,
+                    width,
                 })
             }
             (Node::ReduceSum { axis, .. }, [a]) if Self::is_dense(op, a) => {
@@ -580,11 +590,11 @@ impl Call {
         let [x, bank, ids] = op.operands else {
             return None;
         };
-        let types = [x, bank, ids].map(|operand| operand.descriptor.dtype);
+        let types = [x, bank, ids].map(|operand| operand.descriptor.plain());
         let &[matrices, k, m] = bank.descriptor.shape.as_slice() else {
             return None;
         };
-        if types != [DType::Float32, DType::Int8, DType::UInt32]
+        if types != [DType::Float32, DType::Int8, DType::UInt32].map(Some)
             || !bank.is_constant
             || [matrices, k].contains(&0)
         {
@@ -624,8 +634,9 @@ impl Call {
         let [x, bank, ids] = op.operands else {
             return None;
         };
+        let is_q8 = bank.descriptor.encoding == Encoding::Q8_0;
         if x.descriptor.dtype != DType::Float32
-            || !matches!(bank.descriptor.dtype, DType::Int8 | DType::Q8_0)
+            || !(is_q8 || bank.descriptor.dtype == DType::Int8)
             || op.rows != 1
             || !bank.is_constant
             || op.operands.iter().any(|operand| operand.offset != 0)
@@ -657,7 +668,7 @@ impl Call {
             matrices: matrices as u32,
             repeat: repeat as u32,
             period: 0,
-            is_q8: bank.descriptor.dtype == DType::Q8_0,
+            is_q8,
         }
         .checked()
     }

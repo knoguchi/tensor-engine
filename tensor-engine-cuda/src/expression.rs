@@ -289,8 +289,9 @@ impl<'a> Builder<'a> {
         self.graph.descriptor(id).map_or(&[], |ty| &ty.shape)
     }
 
+    /// `None` also for encoded elements, which the kernels do not read.
     fn dtype(&self, id: ValueId) -> Option<DType> {
-        self.graph.descriptor(id).map(|ty| ty.dtype)
+        self.graph.descriptor(id).and_then(|ty| ty.plain())
     }
 
     fn is_absorbed(&self, id: ValueId) -> bool {
@@ -671,7 +672,10 @@ impl<'a> Expressions<'a> {
         mode: EpilogueMode,
     ) -> Option<Replacement> {
         // The kernels write 32 bits for each element.
-        if !matches!(graph.descriptor(id)?.dtype, DType::Float32 | DType::UInt32) {
+        if !matches!(
+            graph.descriptor(id)?.plain()?,
+            DType::Float32 | DType::UInt32
+        ) {
             return None;
         }
         if rows > 1 {

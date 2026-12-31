@@ -111,7 +111,7 @@ impl ResolvedGraph<'_> {
                 continue;
             }
             let desc = graph.descriptor(id)?;
-            if desc.dtype == DType::Q8_0 || desc.shape.first() != Some(&extent) {
+            if desc.plain().is_none() || desc.shape.first() != Some(&extent) {
                 return None;
             }
             match node {

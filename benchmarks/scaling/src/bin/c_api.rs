@@ -17,6 +17,7 @@ unsafe impl Send for Model {}
 fn descriptor(shape: &[u64]) -> te_descriptor {
     te_descriptor {
         dtype: 1,
+        encoding: 0,
         rank: shape.len() as u32,
         shape: shape.as_ptr(),
     }

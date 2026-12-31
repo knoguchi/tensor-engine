@@ -13,8 +13,9 @@ pub use codec::{te_decode, te_decode_on_device, te_decode_scratch_bytes, te_enco
 pub use model::{
     TE_MAX_RANK, TE_UNKNOWN_DIM, te_graph_shared_inputs, te_model, te_model_check_on_device,
     te_model_execute, te_model_execute_on_device, te_model_has_loop, te_model_input_count,
-    te_model_input_dtype, te_model_load, te_model_output_count, te_model_output_dtype,
-    te_model_output_shapes, te_model_release, te_model_resolve, te_model_result, te_shared,
+    te_model_input_dtype, te_model_input_encoding, te_model_load, te_model_output_count,
+    te_model_output_dtype, te_model_output_encoding, te_model_output_shapes, te_model_release,
+    te_model_resolve, te_model_result, te_shared,
 };
 
 pub use tensor::{
@@ -32,7 +33,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use tensor_engine_core::memory::{Space, peak, reset_peaks};
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MatmulAccelerator, MutableBufferView, TensorBatch,
+    BufferView, DType, Encoding, ErrorCode, MatmulAccelerator, MutableBufferView, TensorBatch,
     TensorBatchOutput, TensorDescriptor, TensorError, infer_matmul,
 };
 use tensor_engine_cpu::matmul;
@@ -276,13 +277,14 @@ fn open_device(_: usize) -> Result<NoDevice, TensorError> {
     ))
 }
 
-pub const TE_ABI_VERSION: u32 = 2;
+pub const TE_ABI_VERSION: u32 = 3;
 pub const TE_OK: i32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct te_descriptor {
     pub dtype: u32,
+    pub encoding: u32,
     pub rank: u32,
     pub shape: *const u64,
 }
@@ -730,7 +732,7 @@ unsafe fn output_batch<'a>(batch: &te_batch_output) -> Result<TensorBatchOutput<
 ///
 /// `raw.shape` must be null or point to `raw.rank` readable values.
 unsafe fn descriptor(raw: &te_descriptor) -> Result<TensorDescriptor, TensorError> {
-    let dtype = DType::try_from(raw.dtype)?;
+    let (dtype, encoding) = element(raw)?;
     let shape = if raw.rank == 0 {
         &[]
     } else if raw.shape.is_null() {
@@ -747,7 +749,14 @@ unsafe fn descriptor(raw: &te_descriptor) -> Result<TensorDescriptor, TensorErro
         .iter()
         .map(|&dim| size(dim))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(TensorDescriptor::new(dtype, shape))
+    Ok(TensorDescriptor::encoded(dtype, encoding, shape))
+}
+
+fn element(raw: &te_descriptor) -> Result<(DType, Encoding), TensorError> {
+    Ok((
+        DType::try_from(raw.dtype)?,
+        Encoding::try_from(raw.encoding)?,
+    ))
 }
 
 fn size(value: u64) -> Result<usize, TensorError> {
@@ -806,6 +815,7 @@ mod tests {
             let (vector, matrix) = ([1u64], [1u64; 2]);
             let descriptor = |shape: &[u64]| te_descriptor {
                 dtype: DType::Float32 as u32,
+                encoding: 0,
                 rank: shape.len() as u32,
                 shape: shape.as_ptr(),
             };

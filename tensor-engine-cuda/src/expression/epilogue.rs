@@ -145,7 +145,7 @@ impl Projection {
             || [x, w, b, id].iter().any(|&v| {
                 graph
                     .descriptor(v)
-                    .is_none_or(|t| t.dtype != DType::Float32)
+                    .is_none_or(|t| t.plain() != Some(DType::Float32))
             })
         {
             return None;

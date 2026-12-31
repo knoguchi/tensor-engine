@@ -558,16 +558,13 @@ fn build(model: &Model, output: Output, kernels: &mut Vec<(ValueId, Kernel)>) ->
         .weights
         .iter()
         .map(|weight| {
-            let ty = TensorType {
-                dtype: DType::Float32,
-                shape: ShapeConstraint::Fixed(weight.shape.clone()),
-            };
+            let ty = TensorType::new(DType::Float32, ShapeConstraint::Fixed(weight.shape.clone()));
             (weight.name.as_str(), graph.input(ty, Cardinality::Shared))
         })
         .collect();
     let mut input = |dtype| {
         let shape = ShapeConstraint::Unknown;
-        graph.input(TensorType { dtype, shape }, Cardinality::PerRow)
+        graph.input(TensorType::new(dtype, shape), Cardinality::PerRow)
     };
     let tokens = input(DType::UInt32);
     let (cos, sin) = (input(DType::Float32), input(DType::Float32));

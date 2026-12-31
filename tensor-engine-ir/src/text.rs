@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::{
     BinaryOp, Cardinality, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK,
@@ -34,7 +34,12 @@ impl fmt::Display for Graph {
                 Cardinality::PerRow => "per_row",
                 Cardinality::Shared => "shared",
             };
-            write!(f, "\n  ({cardinality} t{} {:?}", number(id), ty.dtype)?;
+            write!(f, "\n  ({cardinality} t{} ", number(id))?;
+            // The name of an encoding implies the type of the elements.
+            match ty.encoding {
+                Encoding::Plain => write!(f, "{:?}", ty.dtype)?,
+                encoding => write!(f, "{encoding:?}")?,
+            }
             if let ShapeConstraint::Fixed(shape) = &ty.shape {
                 let sizes: Vec<String> = shape.iter().map(usize::to_string).collect();
                 write!(f, " ({})", sizes.join(" "))?;
@@ -314,14 +319,17 @@ impl<'a> Parser<'a> {
         while !self.skip(")") {
             self.expect("(")?;
             let name = self.next()?;
-            let (dtype, start) = self.start()?;
+            let (element, start) = self.start()?;
             self.expect(")")?;
-            states.push((name, dtype, start));
+            states.push((name, element, start));
         }
         // Declared together, so that no state starts with another one.
-        for &(name, dtype, _) in &states {
-            let shape = ShapeConstraint::Unknown;
-            let state = TensorType { dtype, shape };
+        for &(name, (dtype, encoding), _) in &states {
+            let state = TensorType {
+                dtype,
+                encoding,
+                shape: ShapeConstraint::Unknown,
+            };
             let state = self.builder.input(state, Cardinality::PerRow);
             self.define(name, state)?;
         }
@@ -335,9 +343,12 @@ impl<'a> Parser<'a> {
         self.expect("next")?;
         let next = self.outputs()?;
         let line = self.line;
-        let types = next.iter().map(|&id| self.builder.dtype(id));
+        let types = next.iter().map(|&id| self.builder.element(id));
         let types = types.collect::<Result<Vec<_>, _>>()?;
-        if !types.iter().eq(states.iter().map(|(_, dtype, _)| dtype)) {
+        if !types
+            .iter()
+            .eq(states.iter().map(|(_, element, _)| element))
+        {
             return Err(invalid(format!(
                 "the next values are {types:?}, which does not match the states"
             )));
@@ -393,7 +404,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The first value of a state: an input, or zeros of a given shape.
-    fn start(&mut self) -> Result<(DType, Start), TensorError> {
+    fn start(&mut self) -> Result<((DType, Encoding), Start), TensorError> {
         let is_zeros = matches!(
             self.tokens.get(self.position..self.position + 2),
             Some([open, name]) if open.text == "(" && name.text == "zeros"
@@ -401,22 +412,16 @@ impl<'a> Parser<'a> {
         if !is_zeros {
             let first = self.value(0)?;
             let input = self.per_row(first, "the first value of a state")?;
-            return Ok((self.builder.dtype(first)?, Start::Input(input)));
+            return Ok((self.builder.element(first)?, Start::Input(input)));
         }
         self.expect("(")?;
         self.expect("zeros")?;
         let dtype = self.dtype()?;
-        if dtype == DType::Q8_0 {
-            return Err(TensorError::new(
-                ErrorCode::UnsupportedDType,
-                "zeros cannot be Q8_0",
-            ));
-        }
         self.expect("(")?;
         let zeros = TensorDescriptor::new(dtype, self.dimensions()?);
         zeros.byte_size(1)?;
         self.expect(")")?;
-        Ok((dtype, Start::Zeros(zeros)))
+        Ok(((dtype, Encoding::Plain), Start::Zeros(zeros)))
     }
 
     /// The position of an input among those that are not shared.
@@ -463,14 +468,23 @@ impl<'a> Parser<'a> {
 
     fn input(&mut self, cardinality: Cardinality) -> Result<(), TensorError> {
         let name = self.next()?;
-        let dtype = self.dtype()?;
+        let (dtype, encoding) = if self.skip("Q8_0") {
+            (DType::Float32, Encoding::Q8_0)
+        } else {
+            (self.dtype()?, Encoding::Plain)
+        };
         let shape = if self.skip("(") {
             ShapeConstraint::Fixed(self.dimensions()?)
         } else {
             ShapeConstraint::Unknown
         };
         self.expect(")")?;
-        let value = self.builder.input(TensorType { dtype, shape }, cardinality);
+        let ty = TensorType {
+            dtype,
+            encoding,
+            shape,
+        };
+        let value = self.builder.input(ty, cardinality);
         self.define(name, value)
     }
 
@@ -675,18 +689,13 @@ impl<'a> Parser<'a> {
     }
 
     fn dtype(&mut self) -> Result<DType, TensorError> {
-        match self.next()? {
-            "Float32" => Ok(DType::Float32),
-            "Float64" => Ok(DType::Float64),
-            "UInt32" => Ok(DType::UInt32),
-            "Q8_0" => Ok(DType::Q8_0),
-            "Int8" => Ok(DType::Int8),
-            "UInt8" => Ok(DType::UInt8),
-            other => Err(TensorError::new(
-                ErrorCode::UnsupportedDType,
-                format!("unknown dtype {other}"),
-            )),
-        }
+        let word = self.next()?;
+        let dtype = DType::ALL
+            .into_iter()
+            .find(|dtype| format!("{dtype:?}") == word);
+        dtype.ok_or_else(|| {
+            TensorError::new(ErrorCode::UnsupportedDType, format!("unknown dtype {word}"))
+        })
     }
 
     fn number<T: FromStr>(&mut self) -> Result<T, TensorError> {

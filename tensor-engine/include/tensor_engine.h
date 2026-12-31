@@ -14,27 +14,38 @@ extern "C" {
 #endif
 
 /* Changes whenever a type or function below changes incompatibly. */
-#define TE_ABI_VERSION 2u
+#define TE_ABI_VERSION 3u
 
-/* Values of te_descriptor.dtype. */
+/* Values of te_descriptor.dtype: what an element is. */
 enum {
     TE_FLOAT32 = 1,
     TE_FLOAT64 = 2,
-    TE_UINT32 = 3, /* indices; not accepted by te_matmul */
+    TE_UINT32 = 3, /* also indices */
     /*
-     * 8-bit matrices, the right operand of a product with TE_FLOAT32. A block
-     * of 34 bytes is a little-endian half precision scale and 32 int8_t; an
-     * element is the scale times its int8_t. Blocks divide the columns of a
-     * matrix, and the columns are contiguous: unlike all other tensors, these
-     * are column-major. The number of rows is a multiple of 32.
+     * Also the right operand of a product with TE_FLOAT32, which rounds the left
+     * operand to 8 bits too, 32 elements of a row at a time.
      */
-    TE_Q8_0 = 4,
-    TE_INT8 = 5, /* the right operand of a product with TE_FLOAT32 */
-    TE_UINT8 = 6 /* only in graphs; not accepted by te_matmul */
+    TE_INT8 = 5,
+    TE_UINT8 = 6,
+    TE_INT16 = 7,
+    TE_INT32 = 8,
+    TE_INT64 = 9,
+    TE_UINT16 = 10,
+    TE_UINT64 = 11
+};
+
+/* Values of te_descriptor.encoding: how the elements are stored. */
+enum {
+    TE_PLAIN = 0, /* one after another */
     /*
-     * A product with TE_Q8_0 or TE_INT8 rounds the left operand to 8 bits
-     * too, 32 elements of a row at a time.
+     * TE_FLOAT32 rounded to 8 bits, for matrices on the right of a product, which
+     * rounds the left operand like with TE_INT8. A block of 34 bytes is a
+     * little-endian half precision scale and 32 int8_t; an element is the scale
+     * times its int8_t. Blocks divide the columns of a matrix, and the columns
+     * are contiguous: unlike plain tensors, these are column-major. The number
+     * of rows is a multiple of 32.
      */
+    TE_Q8_0 = 1
 };
 
 /* Return codes. New codes may be added; treat unknown ones as failure. */
@@ -59,6 +70,7 @@ enum {
 /* Type of one row. `shape` has `rank` entries; NULL only if rank is 0. */
 typedef struct {
     uint32_t dtype;
+    uint32_t encoding;
     uint32_t rank;
     const uint64_t *shape;
 } te_descriptor;
@@ -119,6 +131,7 @@ typedef struct {
 /* Output of te_model_execute. The fields are as in te_matmul_result. */
 typedef struct {
     uint32_t dtype;
+    uint32_t encoding;
     uint32_t rank;
     uint64_t shape[TE_MAX_RANK];
     uint64_t byte_len;
@@ -249,18 +262,23 @@ int32_t te_matmul_on_device(const te_batch *lhs,
  * A block of the codec ALP or T64 as ClickHouse stores it, from the method byte
  * in its header on, and where its values go. `output_len` is the size of the
  * values, as in the header.
+ *
+ * `dtype` is what the values are read as: a type of the width that the block has,
+ * TE_FLOAT32 or TE_FLOAT64 for ALP, and an integer for T64. Otherwise it fails.
+ * The sign may differ, since T64 stores Enum8 and Enum16 without one.
  */
 typedef struct {
     const void *data;
     uint64_t byte_len;
     void *output;
     uint64_t output_len;
+    uint32_t dtype;
 } te_encoded_block;
 
 /*
  * Decodes blocks in host memory, one after another, on the calling thread.
  *
- * Returns TE_OK, or another code if a block is corrupted or of another codec.
+ * Returns TE_OK, or another code if a block is corrupted, of another type or of another codec.
  * All outputs must then be discarded.
  */
 int32_t te_decode(const te_encoded_block *blocks,
@@ -269,7 +287,7 @@ int32_t te_decode(const te_encoded_block *blocks,
 
 /*
  * The bytes of device memory that te_decode_on_device needs as `scratch`. Reads
- * only the sizes of the blocks. 0 on failure, and without CUDA support.
+ * none of that memory. 0 on failure, and without CUDA support.
  */
 uint64_t te_decode_scratch_bytes(const te_encoded_block *blocks,
                                  uint64_t count);
@@ -285,8 +303,8 @@ uint64_t te_decode_scratch_bytes(const te_encoded_block *blocks,
  * blocks. `blocks` is read only during the call.
  *
  * `failures` is device memory with a number for each block. Once the stream is
- * done it is 0 for a block that is decoded, and not 0 for one that is corrupted
- * or of another codec. Such a block changes nothing outside of its output.
+ * done it is 0 for a block that is decoded, and not 0 for one that is corrupted,
+ * of another type or of another codec. Such a block changes nothing outside of its output.
  *
  * It needs no selected device, and does not wait for other calls.
  */
@@ -340,6 +358,12 @@ uint8_t te_model_has_loop(const te_model *model);
 uint32_t te_model_input_dtype(const te_model *model, uint64_t index);
 
 uint32_t te_model_output_dtype(const te_model *model, uint64_t index);
+
+/* How the elements are stored, likewise. 0, which is TE_PLAIN, if there is no
+ * such input or output. */
+uint32_t te_model_input_encoding(const te_model *model, uint64_t index);
+
+uint32_t te_model_output_encoding(const te_model *model, uint64_t index);
 
 /*
  * Determines the outputs of te_model_execute from the input types, without

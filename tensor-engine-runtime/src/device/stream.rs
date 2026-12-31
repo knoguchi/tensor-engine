@@ -419,10 +419,7 @@ fn vector_graph(graph: &ResolvedGraph<'_>) -> Option<(Graph, usize, usize)> {
     let lines = outer.iter().try_fold(1usize, |x, &n| x.checked_mul(n))?;
     let mut b = GraphBuilder::new();
     let x = b.input(
-        TensorType {
-            dtype: graph.descriptor(input)?.dtype,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(graph.descriptor(input)?.dtype, ShapeConstraint::Unknown),
         Cardinality::PerRow,
     );
     let mut ids = vec![None; ir.nodes().count()];

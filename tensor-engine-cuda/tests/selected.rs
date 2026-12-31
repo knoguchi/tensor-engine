@@ -15,10 +15,7 @@ fn selected_vectors_repeated_indices_and_budget_boundary() {
     let mut g = GraphBuilder::new();
     let mut input = |dtype, cardinality| {
         g.input(
-            TensorType {
-                dtype,
-                shape: ShapeConstraint::Unknown,
-            },
+            TensorType::new(dtype, ShapeConstraint::Unknown),
             cardinality,
         )
     };

@@ -100,8 +100,8 @@ lists the accepted types. A test compares that table with the implementation.
 Three rules hold for every operator:
 
 1. **Operators that move elements accept every type.** This includes
-   `UInt8`. `Q8_0` stays an exception because its elements are in blocks.
-2. **One operator `convert` goes between all types except `Q8_0`.** It
+   `UInt8`. `Q8_0` is not a type but an encoding of `Float32`, so it is no exception.
+2. **One operator `convert` goes between all types.** It
    takes the target type, and defines rounding, overflow and NaN once for
    all backends. `to_uint32` and `dequantize` of `Int8` are the same operator.
 3. **Operators that calculate accept `Float32` and `Float64`.** Other types
@@ -111,6 +111,8 @@ Three rules hold for every operator:
 
 | Step | Status |
 | --- | --- |
+| Separate how elements are stored, `Encoding`, from what they are, `DType` | Implemented |
+| Add the other integers of ClickHouse, from `Int16` to `UInt64` | Implemented |
 | Add `UInt8` to `DType`, the C header, the graph language and the operators that move elements | Implemented |
 | Add `convert` on the CPU, CUDA and Metal | Implemented |
 | Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators and `reduce_sum` on CUDA |

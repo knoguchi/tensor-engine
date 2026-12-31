@@ -35,6 +35,15 @@ struct Block {
     uint64_t output_bytes;
     // Of the parts of all blocks, where those of this one start.
     uint64_t first_part;
+    // What the values are read as.
+    uint32_t width;
+    uint32_t is_float;
+};
+
+// T64_LAYOUTS in tensor-engine-core: for each type number of T64 the bytes of a
+// value, and the highest bit if it has a sign. 0 if there is no such type.
+struct Layouts {
+    uint8_t of[64];
 };
 
 enum class Kind : uint8_t {
@@ -149,6 +158,8 @@ __device__ bool split_alp(Reader in, const Block &block, Part part, Part *parts)
     if ((meta & ~0x10) != 1 || (part.width != 4 && part.width != 8) ||
         in.read<uint16_t>() != vector_values || block.output_bytes % part.width != 0)
         return false;
+    if (part.width != block.width || !block.is_float)
+        return false;
 
     const bool is_split = meta & 0x10;
     if (is_split) {
@@ -209,32 +220,15 @@ __device__ bool split_alp(Reader in, const Block &block, Part part, Part *parts)
     return in.left() == 0;
 }
 
-// The bytes of a value of a type of T64, 0 if there is no such type.
-__device__ unsigned t64_width(unsigned id, bool &is_signed) {
-    is_signed = false;
-    switch (id) {
-    case 1: case 17: return 1;
-    case 2: case 13: case 18: return 2;
-    case 3: case 14: case 21: return 4;
-    case 4: return 8;
-    }
-    is_signed = true;
-    switch (id) {
-    case 6: return 1;
-    case 7: return 2;
-    case 8: case 19: case 22: case 23: return 4;
-    case 9: case 15: case 20: case 24: return 8;
-    }
-    return 0;
-}
-
-__device__ bool split_t64(Reader in, const Block &block, Part part, Part *parts) {
+__device__ bool split_t64(Reader in, const Block &block, const Layouts &layouts, Part part,
+                          Part *parts) {
     if (in.left() < 1)
         return false;
     const auto cookie = in.read<uint8_t>();
-    bool is_signed;
-    part.width = t64_width(cookie & 0x3f, is_signed);
-    if (part.width == 0)
+    const uint8_t layout = layouts.of[cookie & 0x3f];
+    const bool is_signed = layout & 0x80;
+    part.width = layout & 0x7f;
+    if (part.width == 0 || part.width != block.width || block.is_float)
         return false;
 
     const size_t prefix = block.output_bytes % part.width;
@@ -300,7 +294,7 @@ __device__ bool split_t64(Reader in, const Block &block, Part part, Part *parts)
     return true;
 }
 
-__device__ bool split(const Block &block, uint32_t index, Part *parts) {
+__device__ bool split(const Block &block, const Layouts &layouts, uint32_t index, Part *parts) {
     Reader in{block.from, block.from + block.bytes};
     if (in.left() < 9)
         return false;
@@ -312,7 +306,7 @@ __device__ bool split(const Block &block, uint32_t index, Part *parts) {
     part.to = block.to;
     switch (method) {
     case alp_method: return split_alp(in, block, part, parts);
-    case t64_method: return split_t64(in, block, part, parts);
+    case t64_method: return split_t64(in, block, layouts, part, parts);
     default: return false;
     }
 }
@@ -419,10 +413,10 @@ template <typename T> __device__ void decode_integers(const Part &part) {
 
 // A thread for each block. failures[i] is 1 if the block i is corrupted.
 extern "C" __global__ void codec_split(const Block *blocks, uint32_t count, Part *parts,
-                                       uint32_t *failures) {
+                                       uint32_t *failures, Layouts layouts) {
     const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index < count)
-        failures[index] = split(blocks[index], index, parts + blocks[index].first_part) ? 0 : 1;
+        failures[index] = split(blocks[index], layouts, index, parts + blocks[index].first_part) ? 0 : 1;
 }
 
 // A block of threads for each part.

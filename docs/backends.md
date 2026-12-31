@@ -17,7 +17,7 @@ a single matrix product than for a graph.
 |---|---|---|:---:|:---:|:---:|
 | `Float32` | `Float32` | `Float32` | yes | yes | yes |
 | `Float32` | `Int8` | `Float32` | yes | yes | yes |
-| `Float32` | `Q8_0` | `Float32` | yes | yes | yes |
+| `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes |
 | `Float64` | `Float64` | `Float64` | yes | yes | no |
 | `Int8` | `Int8` | | no | no | no |
 
@@ -110,7 +110,7 @@ CUDA runs elementwise arithmetic, matrix products, reductions, cumulative
 operations, softmax and top-k in `Float32` and `Float64`. Double products
 use cuBLAS DGEMM when the layout permits it. Top-k compares the original
 doubles and returns `UInt32` indices. Use `convert` to change precision.
-Movement and conversion also support `UInt32`, `Int8` and `UInt8`.
+Movement and conversion also support all integers.
 The CPU handles `gather` and `dequantize` on Q8_0, `contains`, and
 `top_k` when both k exceeds 64 and the last axis exceeds 2048.
 

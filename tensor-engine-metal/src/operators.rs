@@ -12,6 +12,8 @@ const THREADS: usize = 256;
 pub(super) struct Operators {
     map: Pipeline,
     gather_32: Pipeline,
+    gather_64: Pipeline,
+    gather_16: Pipeline,
     gather_8: Pipeline,
     sum_threads: Pipeline,
     sum_simds: Pipeline,
@@ -39,6 +41,8 @@ impl Operators {
         Ok(Self {
             map: pipeline("strided_map")?,
             gather_32: pipeline("gather_32")?,
+            gather_64: pipeline("gather_64")?,
+            gather_16: pipeline("gather_16")?,
             gather_8: pipeline("gather_8")?,
             sum_threads: pipeline("sum_threads")?,
             sum_simds: pipeline("sum_simds")?,
@@ -154,12 +158,13 @@ impl Device {
                 selected,
                 input_step,
                 index_step,
-                bytes,
+                width,
             } => {
-                let pipeline = if bytes {
-                    &kernels.gather_8
-                } else {
-                    &kernels.gather_32
+                let pipeline = match width {
+                    1 => &kernels.gather_8,
+                    2 => &kernels.gather_16,
+                    4 => &kernels.gather_32,
+                    _ => &kernels.gather_64,
                 };
                 let params = Gather {
                     outer,
