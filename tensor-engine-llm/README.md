@@ -476,3 +476,38 @@ the complete KV history available for subsequent steps.
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)
+
+## Paged KV cache
+
+Granite CUDA Q8 sessions default to contiguous storage. To bound physical
+KV capacity across independent sessions, create one pool on their device
+and enable paging before submitting tokens.
+
+```rust,ignore
+let pool = model.kv_page_pool(&device, 512)?;
+let mut session = model.cuda_session_q81(&device, 3usize << 30)?;
+session.enable_paged_kv(&pool, 4224)?;
+let prediction = session.step(&prompt)?;
+session.cancel();
+assert_eq!(pool.stats().active, 0);
+pool.trim();
+```
+
+Clone the pool for workers on the same device. Each sequence has a stable
+device address table with eight bytes per 16 tokens of maximum length.
+The pool allocates pages on demand. Each page holds all layers of F32 keys
+and values for 16 tokens. Attention follows the table directly, so growing
+the cache preserves existing pages and the captured decode graph.
+
+The session budget includes its weights, scratch, address table and active
+pages. Budget for idle pages separately using the pool limit and
+`stats().page_bytes`. If a step exceeds a limit, it returns
+`ResourceExhausted`. Retry after another sequence releases pages if the
+pool was full. Each session owns its weights and stream.
+
+Check cancellation between synchronous steps. Calling `cancel()` or
+`reset()` clears the sequence and returns its pages to the pool while
+retaining the weights and paging configuration. Dropping a session also
+returns pages. Use `trim()` to free idle pages or `disable_paged_kv()` to
+end the sequence and restore contiguous allocation. See the
+[concurrent measurements](../benchmarks/granite/README.md#paged-kv-cache).

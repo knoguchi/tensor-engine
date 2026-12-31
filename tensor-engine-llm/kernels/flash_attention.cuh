@@ -63,11 +63,11 @@ extern "C" __global__ void flash_prefill(
         #pragma unroll
         for (int j=0; j<4; ++j) {
             const unsigned r = t/16+j*8, d = t%16*4;
-            const size_t idx = ((base+r)*kv_heads+group)*64+d;
+            const size_t idx = group*64+d;
             float4 k = {}, v = {};
             if (base+r < end) {
-                k = *reinterpret_cast<const float4 *>(cache+idx);
-                v = *reinterpret_cast<const float4 *>(cache+plane+idx);
+                k = *reinterpret_cast<const float4 *>(kv_row(cache,plane,base+r,kv_heads*64,false)+idx);
+                v = *reinterpret_cast<const float4 *>(kv_row(cache,plane,base+r,kv_heads*64,true)+idx);
             }
             if (base+31 > old+first) {
                 float a[4] = {v.x,v.y,v.z,v.w};

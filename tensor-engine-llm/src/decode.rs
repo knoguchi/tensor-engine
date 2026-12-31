@@ -13,7 +13,7 @@ use tensor_engine_runtime::{Device as Backend, DeviceSession};
 #[path = "q8.rs"]
 mod q8;
 use q8::Q8Ops;
-pub use q8::{GraniteQ8, Q8Session};
+pub use q8::{GraniteQ8, KvPagePool, KvPageStats, Q8Session};
 
 struct Captured {
     graph: CudaGraph,
@@ -247,9 +247,17 @@ impl<D: Backend> Decoder<'_, D> {
         let count = rows * e;
         let pairs = rows * stride / 2;
         let angles = rows * half;
-        let plane = data.len() / (2 * m.size("layers"));
-        let plane_arg = plane as u64;
-        let capacity = plane / stride as usize;
+        let paged = q8.is_some_and(|ops| ops.paged);
+        let plane = if paged {
+            data.len() / 2
+        } else {
+            data.len() / (2 * m.size("layers"))
+        };
+        let capacity = if paged {
+            plane * q8::PAGE_TOKENS
+        } else {
+            plane / stride as usize
+        };
         let records = logits.len() / (kv.heads * (kv.width + 2));
         let parts = capacity.div_ceil(16).min(32).min(records) as u32;
         let epsilon = m.parameter("rms_epsilon") as f32;
@@ -407,7 +415,12 @@ impl<D: Backend> Decoder<'_, D> {
                 gemv!(rows, attn, w("attn_k"), k, e, stride);
                 gemv!(rows, attn, w("attn_v"), v, e, stride);
             }
-            let offset = layer * 2 * plane;
+            let offset = if paged { 0 } else { layer * 2 * plane };
+            let plane_arg = if paged {
+                (1u64 << 63) | layer as u64
+            } else {
+                plane as u64
+            };
             let mut cache = data.slice_mut(offset..offset + 2 * plane);
             launch!(
                 f.append,

@@ -1,3 +1,16 @@
+// A regular plane is the key-to-value distance in floats. With bit 63
+// set, the low bits select the layer within each 16-token physical page.
+// Each session's stable device table holds one page address per entry.
+template<class T>
+__device__ __forceinline__ T *kv_row(T *cache, size_t plane, size_t token,
+                                    size_t stride, bool value) {
+    constexpr size_t paged = 1ull << 63;
+    if (!(plane & paged)) return cache + token*stride + (value ? plane : 0);
+    const auto pages = reinterpret_cast<const unsigned long long *>(cache);
+    T *page = reinterpret_cast<T *>(pages[token / 16]);
+    return page + ((2*(plane ^ paged) + value)*16 + token%16)*stride;
+}
+
 #include "activations.cuh"
 #include "decode_attention.cuh"
 #include "prefill_attention.cuh"
@@ -221,12 +234,15 @@ extern "C" __global__ void append_kv(
     if (i >= pairs) return;
     const unsigned j = (2*i / stride) * (width/2) + i % (width/2);
     const unsigned old = __float_as_uint(table[0]);
-    const size_t dst = (size_t)old * stride + 2*i;
+    const size_t token = (size_t)old + 2*i/stride;
+    const size_t dst = 2*i%stride;
+    float *keys = kv_row(cache,plane,token,stride,false);
+    float *values = kv_row(cache,plane,token,stride,true);
     const float a = k[2*i], b = k[2*i+1];
-    cache[dst] = a * table[1+2*j] - b * table[2+2*j];
-    cache[dst+1] = b * table[1+2*j] + a * table[2+2*j];
-    cache[plane + dst] = v[2*i];
-    cache[plane + dst+1] = v[2*i+1];
+    keys[dst] = a * table[1+2*j] - b * table[2+2*j];
+    keys[dst+1] = b * table[1+2*j] + a * table[2+2*j];
+    values[dst] = v[2*i];
+    values[dst+1] = v[2*i+1];
 }
 
 // Eight warps share one query. Each warp computes a score at a time.
@@ -256,11 +272,11 @@ extern "C" __global__ void causal_attention(
     float maximum = -INFINITY, denominator = 0.f, numerator = 0.f;
     for (size_t base = 0; base < visible; base += 256) {
         const unsigned count = min((size_t)256, visible - base);
-        const float *keys = cache + base * stride + head * width;
+        const unsigned column = head * width;
         for (unsigned j = t / 32; j < count; j += 8) {
             float dot = 0.f;
             for (unsigned i = lane; i < width; i += 32)
-                dot = fmaf(query[i], keys[(size_t)j * stride + i], dot);
+                dot = fmaf(query[i], kv_row(cache,plane,base+j,stride,false)[column+i], dot);
             #pragma unroll
             for (unsigned d = 16; d; d >>= 1)
                 dot += __shfl_down_sync(0xffffffff, dot, d);
@@ -288,7 +304,7 @@ extern "C" __global__ void causal_attention(
         numerator *= adjust;
         if (t < workers * width) {
             for (unsigned j = t / width; j < count; j += workers)
-                numerator = fmaf(scores[j], keys[plane + (size_t)j*stride + t%width], numerator);
+                numerator = fmaf(scores[j], kv_row(cache,plane,base+j,stride,true)[column+t%width], numerator);
         }
         __syncthreads();
     }
