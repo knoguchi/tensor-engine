@@ -8,6 +8,7 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=kernels/decode_attention.cuh");
+    println!("cargo:rerun-if-changed=kernels/partitioned_attention.cuh");
     println!("cargo:rerun-if-changed=kernels/prefill_attention.cuh");
     println!("cargo:rerun-if-changed=kernels/flash_attention.cuh");
     println!("cargo:rerun-if-changed=kernels/activations.cuh");

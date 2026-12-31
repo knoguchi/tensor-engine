@@ -13,6 +13,7 @@ __device__ __forceinline__ T *kv_row(T *cache, size_t plane, size_t token,
 
 #include "activations.cuh"
 #include "decode_attention.cuh"
+#include "partitioned_attention.cuh"
 #include "prefill_attention.cuh"
 #include "flash_attention.cuh"
 

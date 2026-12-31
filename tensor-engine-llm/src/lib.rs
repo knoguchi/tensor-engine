@@ -5,7 +5,11 @@
 
 mod granite;
 mod ir;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+mod partitioned;
 mod weights;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+pub use partitioned::{AttentionShape, KvShard, PartitionedAttention};
 
 pub use granite::{DeviceGranite, Granite, Session};
 pub use ir::Op;
