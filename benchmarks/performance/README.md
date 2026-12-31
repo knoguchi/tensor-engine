@@ -5220,3 +5220,80 @@ bin=target/release/examples/stream_reduce
 nice -n 10 "$bin" --large > "$out/large.csv"
 python3 -B benchmarks/performance/stream_reduce.py "$out"
 ```
+
+## Interior reductions and softmax
+
+The two graphs use the inputs from [cross-tile reductions and softmax](#cross-tile-reductions-and-softmax)
+but have different consumers. Whole runs use ordinary execution, the
+fallback for these graphs in #139. Stream includes graph specialization,
+all passes, transfers, host merging and the final consumer. Both start
+with empty sessions. Check each result against a Float64 formula.
+The largest recorded relative error is below 1e-6.
+
+- **sum** computes the square root of each column sum after an M×1 by
+  1×N matrix product. Whole materializes the matrix and sums it on the
+  host, then uses the GPU for the square root. Stream downloads one
+  N-element partial per tile and uploads the merged result for square root.
+- **softmax** returns the largest probability of one vector of M×N
+  logits. The three nonzero values are 40, 41 and 42 at the beginning,
+  middle and end. Whole uses the CPU for both operations. Stream reads
+  the logits three times for the maximum, shifted sum and normalized
+  maximum. Each tile returns one Float32 scalar.
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB VRAM), use M×N of 4,097×4,096
+and 16,385×4,096 for the small cases. Alternate four pairs, discard
+the first pair and take medians. The large case uses 262,145×16,384
+elements (16,384.0625 MiB), exceeding physical VRAM. Record one call
+per mode at 256 MiB, then one streaming call at 1,024 MiB. These large
+observations do not measure run-to-run variation. The sparse host input
+can use OS zero pages.
+
+H2D and D2H include final exports. GPU peak and host scratch are logical
+runtime counters. They exclude caller buffers, driver allocations,
+library-private scratch and graph metadata. In particular the softmax
+input remains host-backed. Tile counts include all passes.
+
+| Op | Elements | Budget MiB | Mode | Tiles | ms | H2D MiB | D2H bytes | GPU MiB | Host scratch bytes |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| softmax | 16,781,312 | 16 | Whole | 1 | 28.257 | 0.000 | 0 | 0.000 | 67,125,248 |
+| softmax | 16,781,312 | 16 | Stream | 23 | 19.182 | 192.047 | 92 | 16.000 | 32 |
+| softmax | 16,781,312 | 32 | Whole | 1 | 28.315 | 0.000 | 0 | 0.000 | 67,125,248 |
+| softmax | 16,781,312 | 32 | Stream | 13 | 26.498 | 192.047 | 52 | 32.000 | 32 |
+| softmax | 67,112,960 | 16 | Whole | 1 | 121.925 | 0.000 | 0 | 0.000 | 268,451,840 |
+| softmax | 67,112,960 | 16 | Stream | 83 | 74.549 | 768.047 | 332 | 16.000 | 32 |
+| softmax | 67,112,960 | 32 | Whole | 1 | 120.835 | 0.000 | 0 | 0.000 | 268,451,840 |
+| softmax | 67,112,960 | 32 | Stream | 43 | 103.024 | 768.047 | 172 | 32.000 | 32 |
+| softmax | 4,294,983,680 | 256 | Whole | 1 | 8594.200 | 0.000 | 0 | 0.000 | 17,179,934,720 |
+| softmax | 4,294,983,680 | 256 | Stream | 323 | 7610.441 | 49152.189 | 1,292 | 256.000 | 32 |
+| softmax | 4,294,983,680 | 1024 | Stream | 83 | 7602.468 | 49152.188 | 332 | 1024.000 | 32 |
+| sum | 16,781,312 | 16 | Whole | 1 | 20.062 | 0.016 | 16,384 | 0.031 | 67,141,632 |
+| sum | 16,781,312 | 16 | Stream | 6 | 0.291 | 0.047 | 98,304 | 16.000 | 65,536 |
+| sum | 16,781,312 | 32 | Whole | 1 | 20.376 | 0.016 | 16,384 | 0.031 | 67,141,632 |
+| sum | 16,781,312 | 32 | Stream | 4 | 1.312 | 0.047 | 65,536 | 32.000 | 65,536 |
+| sum | 67,112,960 | 16 | Whole | 1 | 88.612 | 0.016 | 16,384 | 0.031 | 268,468,224 |
+| sum | 67,112,960 | 16 | Stream | 18 | 0.840 | 0.094 | 294,912 | 16.000 | 65,536 |
+| sum | 67,112,960 | 32 | Whole | 1 | 88.540 | 0.016 | 16,384 | 0.031 | 268,468,224 |
+| sum | 67,112,960 | 32 | Stream | 10 | 5.316 | 0.094 | 163,840 | 32.000 | 65,536 |
+| sum | 4,294,983,680 | 256 | Whole | 1 | 5130.435 | 0.062 | 65,536 | 0.125 | 17,180,000,256 |
+| sum | 4,294,983,680 | 256 | Stream | 66 | 382.078 | 1.125 | 4,325,376 | 256.000 | 262,144 |
+| sum | 4,294,983,680 | 1024 | Stream | 18 | 344.418 | 1.125 | 1,179,648 | 1024.000 | 262,144 |
+
+At 256 MiB, executing the large sum graph in stages cuts time from
+5.130 s to 0.382 s and tracked host scratch from 16 GiB to 256 KiB.
+The large softmax graph takes 7.610 s versus 8.594 s. Its intermediate
+probabilities stay within each tile, reducing host scratch to 32 bytes
+at the cost of 48 GiB of uploads. The standalone softmax in #139
+returns every probability, so its timing is not a baseline for this graph.
+
+Replay with `python3 -B benchmarks/performance/stream_reduce.py --stages`.
+For a new run allow at least 19 GiB available host memory for the
+large whole-graph baseline.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example stream_stages
+bin=target/release/examples/stream_stages
+"$bin" > "$out/small.csv"
+nice -n 10 "$bin" --large > "$out/large.csv"
+python3 -B benchmarks/performance/stream_reduce.py --stages "$out"
+```

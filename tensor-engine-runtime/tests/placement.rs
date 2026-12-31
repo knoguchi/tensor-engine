@@ -2523,3 +2523,132 @@ fn long_last_axes_stream_as_independent_float64_lines() {
     assert_eq!(sum, [67., 201., 67., 201.]);
     assert!(p.iter().all(|&v| (v - 1. / 67.).abs() < 1e-12));
 }
+
+#[test]
+fn interior_sum_broadcasts_one_complete_result_per_row() {
+    let g:Graph="(graph (per_row x Float32) (let* ((s (reduce_sum x 0)) (y (add x s))) (output y (reduce_sum y 0))))".parse().unwrap();
+    let values = (0..106).map(|x| x as f32).collect::<Vec<_>>();
+    let arg = batch(&values, 2, false);
+    let g = g.resolve(std::slice::from_ref(&arg.descriptor)).unwrap();
+    let mut y = [0f32; 106];
+    let mut sums = [0f32; 2];
+    let mut out = [
+        TensorBatchOutput {
+            descriptor: arg.descriptor.clone(),
+            rows: 2,
+            data: MutableBufferView::from_slice(&mut y),
+        },
+        TensorBatchOutput {
+            descriptor: g.output_descriptors()[1].clone(),
+            rows: 2,
+            data: MutableBufferView::from_slice(&mut sums),
+        },
+    ];
+    let mut gpu = Mock::default();
+    let s = tensor_engine_runtime::DeviceSession::new(&mut gpu)
+        .execute_streaming(&g, &[arg], &[], &mut out, 64)
+        .unwrap();
+    assert_eq!(s.summary_passes, 2);
+    assert!(s.tiles > 4);
+    for (i, chunk) in values.as_chunks::<53>().0.iter().enumerate() {
+        let sum = chunk.iter().sum::<f32>();
+        assert_eq!(sums[i], sum * 54.);
+        for (j, x) in chunk.iter().enumerate() {
+            assert_eq!(y[i * 53 + j], x + sum);
+        }
+    }
+}
+
+#[test]
+fn streamed_softmax_fanout_uses_global_normalization() {
+    let g:Graph="(graph (per_row x Float32) (let* ((p (softmax x)) (y (mul p p))) (output (reduce_sum y 0) p)))".parse().unwrap();
+    let mut x = [-1000f32; 97];
+    x[0] = 999.;
+    x[96] = 1000.;
+    let arg = batch(&x, 1, false);
+    let g = g.resolve(std::slice::from_ref(&arg.descriptor)).unwrap();
+    let mut y = [0f32; 97];
+    let mut sum = [0f32];
+    let mut out = [
+        TensorBatchOutput {
+            descriptor: g.output_descriptors()[0].clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut sum),
+        },
+        TensorBatchOutput {
+            descriptor: arg.descriptor.clone(),
+            rows: 1,
+            data: MutableBufferView::from_slice(&mut y),
+        },
+    ];
+    let mut gpu = Mock::default();
+    let s = tensor_engine_runtime::DeviceSession::new(&mut gpu)
+        .execute_streaming(&g, &[arg], &[], &mut out, 96)
+        .unwrap();
+    assert_eq!(s.summary_passes, 2);
+    assert!(s.tiles > 3);
+    let p = 1. / (1. + 1f32.exp());
+    assert!((y[0] - p).abs() < 1e-6 && (y[96] + p - 1.).abs() < 1e-6);
+    assert!((sum[0] - p * p - (1. - p) * (1. - p)).abs() < 1e-6);
+}
+
+#[test]
+fn long_lines_have_independent_global_statistics_before_consumers() {
+    let g:Graph="(graph (per_row x Float64) (let* ((s (softmax x)) (p (mul s s))) (output (reduce_sum p 1))))".parse().unwrap();
+    let mut x = vec![0f64; 202];
+    x[201] = 1000.;
+    let arg = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float64, [2, 101]),
+        data: BufferView::from_slice(&x),
+        rows: 1,
+        is_constant: false,
+    };
+    let g = g.resolve(std::slice::from_ref(&arg.descriptor)).unwrap();
+    let mut result = [0f64; 2];
+    let mut out = [TensorBatchOutput {
+        descriptor: g.output_descriptors()[0].clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut result),
+    }];
+    let mut gpu = Mock::default();
+    let stats = tensor_engine_runtime::DeviceSession::new(&mut gpu)
+        .execute_streaming(&g, &[arg], &[], &mut out, 128)
+        .unwrap();
+    assert_eq!(stats.summary_passes, 4);
+    assert!((result[0] - 1. / 101.).abs() < 1e-12);
+    assert_eq!(result[1], 1.);
+}
+
+#[test]
+fn streamed_softmax_product_reads_the_matching_weight_rows() {
+    let g: Graph = "(graph (per_row x Float32) (shared w Float32) (output (matmul (softmax x) w)))"
+        .parse()
+        .unwrap();
+    let mut x = [0f32; 83];
+    x[82] = 1000.;
+    let w = (0..249).map(|v| v as f32).collect::<Vec<_>>();
+    let args = [
+        batch(&x, 1, false),
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float32, [83, 3]),
+            rows: 1,
+            data: BufferView::from_slice(&w),
+            is_constant: true,
+        },
+    ];
+    let g = g
+        .resolve(&args.each_ref().map(|arg| arg.descriptor.clone()))
+        .unwrap();
+    let mut y = [0f32; 3];
+    let mut out = [TensorBatchOutput {
+        descriptor: g.output_descriptors()[0].clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut y),
+    }];
+    let mut gpu = Mock::default();
+    let stats = tensor_engine_runtime::DeviceSession::new(&mut gpu)
+        .execute_streaming(&g, &args, &[None, Some([5; 16])], &mut out, 128)
+        .unwrap();
+    assert_eq!(stats.summary_passes, 3);
+    assert_eq!(y, [246., 247., 248.]);
+}

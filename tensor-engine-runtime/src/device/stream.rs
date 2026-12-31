@@ -7,6 +7,8 @@ use tensor_engine_ir::{Graph, TileMerge};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamStats {
     pub tiles: usize,
+    /// Completed interior reduction passes, across all logical rows.
+    pub summary_passes: usize,
     /// Maximum number of logical rows per call.
     pub tile_rows: usize,
     /// Maximum extent split within a row or a contiguous line.
@@ -17,6 +19,15 @@ pub struct StreamStats {
 }
 
 impl StreamStats {
+    fn combine(&mut self, s: Self) {
+        self.tiles += s.tiles;
+        self.summary_passes += s.summary_passes;
+        self.tile_extent = self.tile_extent.max(s.tile_extent);
+        self.uploaded_bytes += s.uploaded_bytes;
+        self.downloaded_bytes += s.downloaded_bytes;
+        self.peak_bytes = self.peak_bytes.max(s.peak_bytes);
+    }
+
     fn add(&mut self, s: &crate::DeviceResources) {
         self.tiles += 1;
         self.uploaded_bytes += s.uploaded_bytes;
@@ -261,11 +272,88 @@ impl<D: Device> DeviceSession<'_, D> {
                     })
                     .collect::<Vec<_>>();
                 let s = self.execute_streaming(&g, &[x], &[], &mut out, budget)?;
-                stats.tiles += s.tiles;
-                stats.tile_extent = s.tile_extent;
-                stats.uploaded_bytes += s.uploaded_bytes;
-                stats.downloaded_bytes += s.downloaded_bytes;
-                stats.peak_bytes = stats.peak_bytes.max(s.peak_bytes);
+                stats.combine(s);
+            }
+            return Ok(stats);
+        }
+        if count == 0
+            && let Some((passes, tail)) = graph.streaming_stages()
+        {
+            // Resolve all boundaries before any externally visible writes.
+            let mut types = inputs
+                .iter()
+                .map(|a| a.descriptor.clone())
+                .collect::<Vec<_>>();
+            let mut plans = Vec::new();
+            for pass in &passes {
+                let plan = pass.resolve(&types)?;
+                types.push(plan.output_descriptors()[0].clone());
+                plans.push(plan);
+            }
+            let last = tail.resolve(&types)?;
+            let keys = &keys[..keys.len().min(inputs.len())];
+            for row in 0..rows {
+                let mut original = inputs.to_vec();
+                for arg in &mut original {
+                    if !arg.is_constant {
+                        let bytes = arg.data.byte_len() / rows;
+                        arg.data = arg.data.subview(row * bytes, bytes);
+                    }
+                    arg.rows = 1;
+                }
+                let mut summaries = Vec::<Scratch>::new();
+                fn bindings<'a>(
+                    original: &[TensorBatch<'a>],
+                    values: &'a [Scratch],
+                    types: &[TensorDescriptor],
+                ) -> Vec<TensorBatch<'a>> {
+                    let mut args = original.to_vec();
+                    for (v, d) in values.iter().zip(&types[original.len()..]) {
+                        args.push(TensorBatch {
+                            descriptor: d.clone(),
+                            data: v.view(),
+                            rows: 1,
+                            is_constant: true,
+                        });
+                    }
+                    args
+                }
+                for plan in &plans {
+                    let args = bindings(&original, &summaries, &types);
+                    let descriptor = plan.output_descriptors()[0].clone();
+                    let summary =
+                        Scratch::compute(&mut Pool::default(), descriptor.byte_size(1)?, |data| {
+                            let mut out = [TensorBatchOutput {
+                                descriptor,
+                                rows: 1,
+                                data,
+                            }];
+                            stats.combine(
+                                self.execute_streaming(plan, &args, keys, &mut out, budget)?,
+                            );
+                            stats.summary_passes += 1;
+                            Ok(())
+                        })?;
+                    summaries.push(summary);
+                }
+                let mut out = outputs
+                    .iter_mut()
+                    .map(|o| {
+                        let size = o.data.byte_len() / rows;
+                        TensorBatchOutput {
+                            descriptor: o.descriptor.clone(),
+                            rows: 1,
+                            data: o.data.subview(row * size, size),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                stats.combine(self.execute_streaming(
+                    &last,
+                    &bindings(&original, &summaries, &types),
+                    keys,
+                    &mut out,
+                    budget,
+                )?);
             }
             return Ok(stats);
         }
@@ -320,21 +408,33 @@ fn vector_graph(graph: &ResolvedGraph<'_>) -> Option<(Graph, usize, usize)> {
         },
         Cardinality::PerRow,
     );
-    let mut results = Vec::new();
-    for &id in ir.outputs() {
-        results.push(
-            match *ir.node(id) {
-                Node::Softmax { input: v } if v == input => b.softmax(x),
-                Node::ReduceSum { input: v, axis } if v == input && axis == outer.len() => {
-                    b.reduce_sum(x, 0)
+    let mut ids = vec![None; ir.nodes().count()];
+    ids[input.index()] = Some(x);
+    for (id, node) in ir.nodes() {
+        if id == input || !ir.is_required(id) {
+            continue;
+        }
+        let value = |v: ValueId| ids[v.index()];
+        ids[id.index()] = Some(
+            match *node {
+                Node::Softmax { input } => b.softmax(value(input)?),
+                Node::Unary { op, input } => b.unary(op, value(input)?),
+                Node::Binary { op, lhs, rhs } => b.binary(op, value(lhs)?, value(rhs)?),
+                Node::ReduceSum { input, axis } if axis == outer.len() => {
+                    b.reduce_sum(value(input)?, 0)
                 }
-                Node::Reduce { input: v, axis, op } if v == input && axis == outer.len() => {
-                    b.reduce(op, x, 0)
+                Node::Reduce { input, axis, op } if axis == outer.len() => {
+                    b.reduce(op, value(input)?, 0)
                 }
                 _ => return None,
             }
             .ok()?,
         );
     }
+    let results = ir
+        .outputs()
+        .iter()
+        .map(|id| ids[id.index()])
+        .collect::<Option<Vec<_>>>()?;
     Some((b.finish(results).ok()?, lines, len))
 }

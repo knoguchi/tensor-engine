@@ -19,8 +19,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    tiles logical rows and independent leading tensor axes. A single
    intermediate larger than physical VRAM ran on black.
    [Cross-tile reductions and softmax](../benchmarks/performance/README.md#cross-tile-reductions-and-softmax)
-   merge terminal results. Next, schedule downstream consumers of global
-   results and stream weights larger than physical VRAM.
+   merge terminal results. [Interior reductions and softmax](../benchmarks/performance/README.md#interior-reductions-and-softmax)
+   pass completed summaries to downstream operations and stream weighted
+   rows for a vector softmax product. Next, stream general matrix weights
+   larger than physical VRAM and partition the contraction axis.
    Expose tile lifetimes to the branch scheduler for eviction and overlap.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy

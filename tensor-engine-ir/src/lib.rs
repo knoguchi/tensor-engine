@@ -6,6 +6,7 @@ mod node;
 mod partial;
 mod program;
 mod resolve;
+mod stages;
 mod text;
 mod tiles;
 mod types;
