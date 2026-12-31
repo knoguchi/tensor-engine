@@ -22,6 +22,7 @@ pub(super) struct Product {
     k: u32,
     m: u32,
     period: u32,
+    transpose: [u32; 2],
 }
 
 impl Product {
@@ -38,6 +39,7 @@ impl Product {
             k,
             m,
             period,
+            transpose: [0; 2],
         }
     }
 
@@ -53,6 +55,12 @@ impl Product {
         {
             return Some(Self::new(rows, n, m, lhs_period));
         }
+        Self::strided(op, [false; 2])
+    }
+
+    /// The descriptors describe the logical product. Swapping the last
+    /// two axes leaves the stride between successive matrices unchanged.
+    pub(super) fn strided(op: &DeviceOp<'_>, transpose: [bool; 2]) -> Option<Self> {
         let Call::MatMul {
             mut batch,
             mut rows,
@@ -65,7 +73,9 @@ impl Product {
         };
         // Matrices next to each other that are multiplied by the same matrix
         // are one matrix.
-        if let Some(last) = (batch.axes as usize).checked_sub(1)
+        // Adjacent transposed left matrices cannot be flattened together.
+        if !transpose[0]
+            && let Some(last) = (batch.axes as usize).checked_sub(1)
             && batch.b[last] == 0
             && u64::from(batch.a[last]) == u64::from(rows) * u64::from(k)
         {
@@ -79,6 +89,7 @@ impl Product {
             k,
             m,
             period: 0,
+            transpose: transpose.map(u32::from),
         })
     }
 }
@@ -102,6 +113,7 @@ impl Calls {
             k,
             m,
             period,
+            ..
         } = product;
         if *period != 0 && period < rows {
             return None;
@@ -158,19 +170,46 @@ impl Device {
             rows, k, m, batch, ..
         } = *product;
         let [rows, k, m, count] = [rows, k, m, batch.count].map(|size| size as usize);
+        // A broadcast right operand would otherwise require a separate
+        // MPS encoding for each transposed left matrix.
+        if product.transpose[0] != 0
+            && count > 1
+            && rows >= 16
+            && m >= 16
+            && batch.b[..batch.axes as usize].contains(&0)
+            && let Some([edge, full]) = &self.transpose_product
+        {
+            let (pipeline, side) =
+                if rows.is_multiple_of(32) && m.is_multiple_of(32) && k.is_multiple_of(8) {
+                    (full, 32)
+                } else {
+                    (edge, 16)
+                };
+            let tiles = rows.div_ceil(side) * m.div_ceil(side) * count;
+            self.groups(
+                &*queue.encoder()?,
+                pipeline,
+                &buffers,
+                product,
+                tiles.div_ceil(8),
+            );
+            return Ok(());
+        }
         if let Some(calls) = Calls::new(product) {
             // Metal Performance Shaders creates temporary objects.
             return autoreleasepool(|_| {
                 let command = queue.command()?;
-                let shapes = [(rows, k), (k, m), (rows, m)];
+                let [left, right] = product.transpose.map(|t| t != 0);
+                let shapes = [
+                    if left { (k, rows) } else { (rows, k) },
+                    if right { (m, k) } else { (k, m) },
+                    (rows, m),
+                ];
                 // SAFETY: the device of this command, and sizes above 0.
                 let kernel = unsafe {
-                    MPSMatrixMultiplication::initWithDevice_resultRows_resultColumns_interiorColumns(
+                    MPSMatrixMultiplication::initWithDevice_transposeLeft_transposeRight_resultRows_resultColumns_interiorColumns_alpha_beta(
                         MPSMatrixMultiplication::alloc(),
-                        &self.device,
-                        rows,
-                        m,
-                        k,
+                        &self.device, left, right, rows, m, k, 1., 0.,
                     )
                 };
                 let descriptors: [_; 3] = std::array::from_fn(|i| {
@@ -195,6 +234,7 @@ impl Device {
                             )
                         }
                     });
+                    self.mps_products.set(self.mps_products.get() + 1);
                     // SAFETY: the shapes fit the kernel. The result is a separate
                     // allocation.
                     unsafe {

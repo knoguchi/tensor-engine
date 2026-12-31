@@ -525,6 +525,48 @@ The separate tiled_permutations_preserve_every_bit test compares all ten
 types against CPU results, including 31-, 32- and 33-element boundaries,
 partial tiles, multiple logical rows and a four-axis permutation.
 
+## Fusing transpose with MatMul on Metal
+
+On the M4 Pro, the fused Float32 product removed every requested
+transpose buffer in 36 resident cases. Median latency decreased in 29
+cases. Across the 36 relative changes the median saving was 4.99%.
+At 32 rows, transposing both operands for the 63 × 257 × 129 case
+took 14.57% longer while saving 40.46% of live tensor bytes. The
+selector recognizes layouts and has no latency model for this tradeoff.
+
+The [complete comparison](../benchmarks/performance/cross-platform/metal-transpose-product-summary.csv)
+and [timings](../benchmarks/performance/cross-platform/metal-transpose-product.csv)
+cover left (L), right (R) and both (LR) operands. Each row computes
+a logical M × K matrix times a shared K × N matrix. The table gives
+separate → fused values. Each launch pair counts TE compute dispatches
+plus MPS matrix multiplication encodes. MPS internal dispatches are
+opaque. A zero TE count with one MPS encode still runs on the GPU.
+
+| Rows | M × K × N | Side | Median µs | TE + MPS | Peak live bytes |
+| ---: | --- | --- | ---: | --- | ---: |
+| 1 | 8 × 17 × 9 | R | 128.8 → 136.0 | 2 + 0 → 1 + 0 | 2,056 → 1,444 |
+| 1 | 128 × 512 × 64 | LR | 208.5 → 193.4 | 2 + 1 → 0 + 1 | 819,200 → 425,984 |
+| 8 | 32 × 128 × 64 | R | 198.7 → 181.9 | 1 + 1 → 0 + 1 | 262,144 → 229,376 |
+| 8 | 63 × 257 × 129 | LR | 220.5 → 174.2 | 2 + 1 → 1 + 0 | 1,561,512 → 910,788 |
+| 32 | 128 × 512 × 64 | L | 310.6 → 250.9 | 1 + 1 → 1 + 0 | 17,956,864 → 9,568,256 |
+| 32 | 63 × 257 × 129 | LR | 256.9 → 294.4 | 2 + 1 → 1 + 0 | 5,450,376 → 3,245,316 |
+
+The maximum absolute difference between the two Metal paths was
+1.20e-7 or less. Against CPU the maximum was below 3.58e-7.
+Each case uses the same executable with fusion disabled and enabled,
+alternating order in four pairs. Each variant has three warmups per
+pair followed by 21 samples. Medians pool the 84 timed runs. Timings
+include planning and GPU completion. Inputs are already resident and
+only the final output is read back outside the timer. TE tracks the peak
+bytes of live graph tensors, including inputs and output. Allocator
+slack, threadgroup memory and MPS private storage are outside this metric.
+
+Run on macOS with an Apple silicon GPU.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test transpose_product measure -- --ignored --nocapture
+```
+
 ## Metal fusion on the M4 Pro
 
 The #180 build reused the saved inputs and #179 outputs from the
