@@ -28,6 +28,10 @@ pub struct DeviceResources {
     pub peak_bytes: usize,
     /// Logical device-to-host bytes queued ahead of CPU readers.
     pub prefetched_bytes: usize,
+    /// Logical uploads during host execution, including tiled products.
+    pub uploaded_bytes: usize,
+    /// Logical downloads including spills and final host exports.
+    pub downloaded_bytes: usize,
     /// Cached bytes matching required input slots, keys and descriptors at
     /// call entry. A later eviction can still force a new upload.
     pub matched_weight_bytes: usize,

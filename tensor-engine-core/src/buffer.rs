@@ -158,6 +158,21 @@ impl<'a> MutableBufferView<'a> {
         check(name, self.ptr, self.byte_len, expected_len, align)
     }
 
+    /// Exclusively borrow a byte range without reading uninitialized output.
+    pub fn subview(&mut self, start: usize, byte_len: usize) -> MutableBufferView<'_> {
+        assert!(start <= self.byte_len && byte_len <= self.byte_len - start);
+        MutableBufferView {
+            initialized: self.initialized,
+            ptr: if self.ptr.is_null() {
+                self.ptr
+            } else {
+                self.ptr.wrapping_add(start)
+            },
+            byte_len,
+            _borrow: PhantomData,
+        }
+    }
+
     /// Obtain initialized bytes for a full overwrite. Only typed, initialized
     /// slices can skip the clearing pass. Raw and uninitialized buffers retain
     /// the same initialization guarantee as [Self::zeroed_bytes].

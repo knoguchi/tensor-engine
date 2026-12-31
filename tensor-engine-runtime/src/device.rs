@@ -1,10 +1,12 @@
 //! Synchronous execution with a single optional device and CPU fallback.
+mod stream;
 use super::{
     FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
     placement::Placement,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub use stream::StreamStats;
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
@@ -1189,6 +1191,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     host.compute_host(id, plan, &mut pool, outputs)?;
                 }
             }
+            placement.stats.uploaded_bytes += uploaded;
+            placement.stats.downloaded_bytes += downloaded;
             for owner in reads {
                 if placement.consumed(owner, position) && plan.last_use[owner.index()] != usize::MAX
                 {
@@ -1249,8 +1253,10 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 && plan.byte_len[owner.index()] == outputs[position].data.byte_len()
             {
                 device.download_output(buffer, &mut outputs[position].data)?;
+                placement.stats.downloaded_bytes += plan.byte_len[owner.index()];
             } else {
-                host.ensure(owner, plan, &mut pool, device, &placement)?;
+                let bytes = host.ensure(owner, plan, &mut pool, device, &placement)?;
+                placement.stats.downloaded_bytes += bytes;
             }
         }
         if !outputs.is_empty() {

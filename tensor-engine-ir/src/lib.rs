@@ -7,6 +7,7 @@ mod partial;
 mod program;
 mod resolve;
 mod text;
+mod tiles;
 mod types;
 
 /// Limit for operator results and for tensors bound to inputs.

@@ -19,7 +19,7 @@ pub use buffer::{Allocation, BufferPlan};
 pub use cost::{CostModel, FusionChoice, FusionCosts, MatmulSharing, MatmulWorkload, Operation};
 pub use device::{
     Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate, OpProfile, Operand,
-    PreparedRegions, Replacement, execute_on, rows_per_batch,
+    PreparedRegions, Replacement, StreamStats, execute_on, rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;
