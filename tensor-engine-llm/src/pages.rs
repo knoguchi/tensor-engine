@@ -36,6 +36,7 @@ impl KvPagePool {
             limit,
             bytes: self.stats().page_bytes,
             owned: Vec::new(),
+            retain_idle: true,
         }
     }
 
@@ -86,6 +87,7 @@ pub(super) struct Pages {
     limit: usize,
     bytes: usize,
     owned: Vec<CudaSlice<f32>>,
+    pub(super) retain_idle: bool,
 }
 
 impl Pages {
@@ -159,6 +161,18 @@ impl Pages {
         Ok(())
     }
 
+    /// The caller drained all streams after an unsuccessful iteration.
+    /// Table entries past the prefix are overwritten before the next use.
+    pub(super) fn rollback(&mut self, tokens: usize, state: &mut crate::granite::kv::Storage) {
+        let keep = tokens.div_ceil(PAGE_TOKENS);
+        if keep == 0 {
+            *state = Default::default();
+        }
+        let removed = self.owned.len() - keep;
+        self.owned.truncate(keep);
+        self.pool.0.lock().unwrap().stats.active -= removed;
+    }
+
     pub(super) fn release(&mut self) {
         if self.owned.is_empty() {
             return;
@@ -167,7 +181,7 @@ impl Pages {
         let complete = self.stream.synchronize().is_ok();
         let mut pool = self.pool.0.lock().unwrap();
         pool.stats.active -= self.owned.len();
-        if complete {
+        if complete && self.retain_idle {
             pool.free.append(&mut self.owned);
         } else {
             self.owned.clear();
@@ -250,6 +264,7 @@ fn growth_is_transactional_and_recycles_the_same_address() {
         free: Vec::new(),
     })));
     let new = || Pages {
+        retain_idle: true,
         pool: pool.clone(),
         stream: stream.clone(),
         limit: 33,

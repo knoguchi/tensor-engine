@@ -92,12 +92,12 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | General execution infrastructure in Granite | A | Implemented | #22, #57–58 use device sessions and common products. #160 [replays mixed CUDA graphs](../benchmarks/granite/README.md#mixed-graph-replay) across sequences |
 | Paged KV cache | A | Implemented | #146 [Granite CUDA Q8 page allocation, cancellation and reuse](../benchmarks/granite/README.md#paged-kv-cache) |
 | Continuous batching | A | Implemented | #147 [Packed prefill and decode with per-request KV pages](../benchmarks/granite/README.md#continuous-batching) |
-| Multi-GPU and expert parallelism | B | Partial | #148 [CUDA expert sharding](../benchmarks/granite/README.md#expert-parallelism) ran on separate streams of one GPU. #149 [Metal and CUDA over SSH](../benchmarks/granite/history/hybrid/README.md) split experts across two physical GPUs. CUDA peer transfers and scaling remain unverified |
+| Multi-GPU and expert parallelism | B | Partial | #148 [CUDA expert sharding](../benchmarks/granite/README.md#expert-parallelism) ran on separate streams of one GPU. #149 [Metal and CUDA over SSH](../benchmarks/granite/history/hybrid/README.md) split experts across two physical GPUs. #161 adds physical device budgets. CUDA peer transfers and scaling remain unverified |
 
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Four remain open.
+deliverable and the evidence needed to close it. Three remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
@@ -108,7 +108,7 @@ deliverable and the evidence needed to close it. Four remain open.
 | Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | [Implemented and measured](../benchmarks/performance/README.md#critical-path-branch-scheduling) |
 | Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | [Implemented and measured](../benchmarks/performance/README.md#shared-model-weights) |
 | Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | [Implemented and measured](../benchmarks/granite/README.md#mixed-graph-replay) |
-| Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | Open |
+| Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#ownership-across-devices) |
 | Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | Open |
 | Multiple devices | B | Trace the differing greedy prediction in #149 to the first divergent operation. | Open |
 | Multiple devices | B | Compare partitioned attention with a complete KV cache at equal precision, including uneven and fully masked partitions. | Open |

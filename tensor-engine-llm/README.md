@@ -610,6 +610,39 @@ for ordinary batch scratch, page tables and the KV pool. The counters
 exclude allocator overhead, initial uploads and transfers outside expert
 dispatch. See the [validation results](../benchmarks/granite/README.md#expert-parallelism).
 
+### Device budgets for expert batches
+
+Use `budgeted_expert_batch` to enforce one byte limit per visible CUDA
+ordinal across ranks and batches. The existing `expert_parallel_batch`
+continues to interpret limits per rank.
+
+```rust,ignore
+let pool = tensor_engine_runtime::DeviceBudgets::new(&[
+    (0, 2usize << 30), (1, 1usize << 30),
+])?;
+let primary = tensor_engine_cuda::Device::with_ordinal(0)?;
+let mut batch = model.budgeted_expert_batch(&primary, &pool, &[1], 4, 64, 64)?;
+let id = batch.submit(&prompt, 32, None)?;
+batch.step()?;
+batch.cancel(id);
+drop(batch);
+assert_eq!(pool.usage(1)?.reserved, 0);
+```
+
+All ranks reserve their weights and workspace together before upload.
+The primary also reserves the largest packed iteration for the batch
+lifetime. Each request reserves its maximum KV pages and address table
+on admission. The page count limit still applies. An admission failure
+leaves the request ID available for retry. Cancellation between steps
+and normal completion free the request's pages and table. This mode
+keeps no idle pages so another batch can spend the returned capacity.
+
+A failed iteration drains submitted work and drops newly allocated
+pages. Existing requests keep their reservations and committed prefixes
+for retry. Cancel requests to release those reservations immediately.
+Dropping the batch also releases its rank and scratch reservations.
+See the [CUDA ownership checks](../benchmarks/granite/README.md#device-ownership-and-retry).
+
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)
