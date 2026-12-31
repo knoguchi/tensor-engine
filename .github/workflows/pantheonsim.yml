@@ -1,0 +1,49 @@
+name: GPU correctness
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cuda
+            profiles: t4 a100 h100
+          - backend: rocm
+            profiles: mi300x rx6900xt
+    env:
+      RUSTUP_TOOLCHAIN: 1.92.0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Install compiler and PantheonSim
+        run: bash ci/install-pantheonsim.sh "${{ matrix.backend }}"
+      - name: Compare simulated GPU results with CPU references
+        env:
+          PROFILES: ${{ matrix.profiles }}
+        run: |
+          if [[ '${{ matrix.backend }}' == cuda && $GITHUB_EVENT_NAME =~ ^(schedule|workflow_dispatch)$ ]]; then
+            PROFILES+=" rtx3060 l40s"
+          fi
+          status=0
+          for gpu in $PROFILES; do
+            echo "::group::$gpu"
+            bash ci/pantheonsim.sh "$RUNNER_TEMP/sim" "$gpu" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
