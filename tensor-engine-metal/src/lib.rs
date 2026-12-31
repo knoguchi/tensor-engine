@@ -19,6 +19,8 @@
 
 mod bytes;
 mod codec;
+mod costs;
+pub use costs::m4_pro_float64_costs;
 mod double;
 mod expression;
 mod graph;

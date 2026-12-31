@@ -222,6 +222,12 @@ Other Float64 arithmetic and conversions between Float64 and other
 types run on CPU.
 `(matmul x (dequantize w))` converts the whole matrix first.
 
+On an M4 Pro, `device.automatic_session()` selects CPU or Metal for
+each calibrated Float64 step of a host graph. This can avoid a round
+trip for an isolated operation and keep a long chain on Metal. See
+[measured placements](validation.md#automatic-float64-placement).
+`DeviceSession::new` and C backend inspection retain the capacity policy.
+
 ### Expressions on Metal
 
 Metal and CUDA share [fusion selection](../tensor-engine-runtime/src/expression.rs).
