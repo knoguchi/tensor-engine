@@ -84,3 +84,18 @@ not use.
 ## License
 
 [Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)
+
+## Graph fusion
+
+For a resolved graph and logical row count, create
+`let cache = tensor_engine_metal::Expressions::new(&graph, rows);`
+before creating the device session. Register it with
+`session.set_fusion(&cache);`. A session without this registration runs
+the ordinary kernels.
+
+Use the cache only for the graph that created it. For a new resolution
+of the same graph, rebuild the cache when `cache.matches(&graph, rows)`
+returns false. The first execution compiles each selected kernel.
+Subsequent calls bind the current input buffers and row strides.
+The C interface maintains one resolution per loaded model and releases
+the pipelines when the model or device is dropped.

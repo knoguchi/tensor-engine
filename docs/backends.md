@@ -191,8 +191,29 @@ The portable IR and serialized model stay unchanged.
 Metal moves Float64 elements as 64-bit words, preserving their bits.
 Double arithmetic and conversions between Float64 and other types use
 the CPU in a graph session.
-`(matmul x (dequantize w))` converts the whole matrix first, and expressions
-are not fused.
+`(matmul x (dequantize w))` converts the whole matrix first.
+
+### Expressions on Metal
+
+Metal and CUDA share [fusion selection](../tensor-engine-runtime/src/expression.rs).
+The planner follows views and checks shapes, consumers and output ownership.
+Each elementwise part can read eight leaves and execute up to 32 instructions.
+Concatenations can produce several disjoint dispatches. Metal generates a
+shader for each selected part, with fast math disabled. A fused sum walks
+its reduction axis in one thread per output. Long reductions can benefit
+from the separate parallel reduction kernel.
+
+Small Float32 products can absorb a shared column bias and sigmoid, SiLU
+or square. Small UInt8 inputs can convert to Float32 within the product.
+The automatic shape rules come from the CUDA implementation. The planner
+can decline a replacement under memory pressure or when an intermediate
+has an external reader.
+
+C graph calls with shared inputs enable fusion automatically. Set
+`TE_METAL_TRACE=1` before selecting the device to print per-model call
+and dispatch counts to standard error on model release. Rust users can
+[register the fusion cache](../tensor-engine-metal/README.md#graph-fusion).
+See the [M4 Pro measurements](validation.md#metal-fusion-on-the-m4-pro).
 
 ## Verified graph placement
 

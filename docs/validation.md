@@ -180,3 +180,54 @@ python3 "$driver" compare
 ```
 
 The comparison writes `times.csv` and `errors.csv` under `target/simulations`.
+
+## Metal fusion on the M4 Pro
+
+The #180 build reused the saved inputs and #179 outputs from the
+[C simulations](#c-simulation-results). Only Metal ran again. The absolute
+difference was zero for every wind population at 32 checkpoints and every
+weather field at steps 600 and 1,200. The updated Metal outputs also passed
+the original 312 comparisons against the saved CPU and CUDA runs.
+
+| Workload | Median ms, #179 → #180 | Time saved | Metal dispatches per run | Peak host bytes | Peak device bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wind | 149.64 → 58.20 | 61.11% | 36,864 → 5,888 | 56,623,104 | 4,227,076 → 4,521,984 |
+| Weather | 6,137.38 → 2,711.56 | 55.82% | 1,874,400 → 501,600 | 49,152 | 507,908 → 524,288 |
+
+The Mac CPU medians were 128.72 ms and 1,640.25 ms respectively.
+Metal now finishes the wind loop sooner. The CPU remains faster for
+the 16³ weather grid. Wind excludes the warm-up loop. Each weather
+trial loads fresh models and includes lazy shader compilation in the first
+step. The three weather times were 3.057, 2.611 and 2.712 seconds.
+
+Fusion can keep more input tensors live together. Peak device working
+bytes grew by 6.98% for wind and 3.22% for weather. These peaks exclude
+compiled pipelines, driver allocations and pooled memory. A separate
+[three-row test](../tensor-engine-metal/tests/expression.rs) showed this
+trade-off for a 17 × 35 weight matrix. Fusing bias and sigmoid, SiLU or
+square reduced six, seven or three dispatches respectively to one. Keeping
+the 35-element bias live during the product raised the peak from 3,004
+to 3,144 bytes.
+
+The [saved #179 dispatch counts](../benchmarks/performance/cross-platform/metal-179-dispatches.csv)
+and [new trace](../benchmarks/performance/cross-platform/metal-fused-dispatches.txt)
+count calls to the Metal compute dispatch helpers. Wind went from 144
+to 23 per step. Each Runge–Kutta stage went from 432 to 127 and physics
+from 266 to 37. Counts exclude internal Metal Performance Shaders commands.
+See [raw timings](../benchmarks/performance/cross-platform/metal-fused-times.csv)
+and the [comparison](../benchmarks/performance/cross-platform/metal-fusion.csv).
+
+### Repeat the Metal comparison
+
+Preserve the #179 files `mac-metal.bin` and `mac-metal.npz` in a separate
+directory before running the new code. Keep the original fixture files
+in `target/simulations`. The [comparison script](../benchmarks/performance/cross-platform/metal_fusion.py)
+uses committed #179 times and counters and reads the numerical outputs
+from both directories.
+
+```sh
+cargo build --release --locked -p tensor-engine --features metal
+scripts=benchmarks/performance/cross-platform
+TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/metal-trace.log
+python3 "$scripts/metal_fusion.py" target/baseline179 target/simulations target/metal-trace.log
+```

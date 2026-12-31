@@ -181,7 +181,7 @@ impl Device {
     }
 
     /// Encodes one operation.
-    fn queued(
+    pub(super) fn queued(
         &self,
         encode: impl FnOnce(&Self, &mut Queue) -> Result<(), TensorError>,
     ) -> Result<(), TensorError> {
@@ -230,7 +230,7 @@ impl Device {
 }
 
 /// Every operand must be inside of its buffer.
-fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), TensorError> {
+pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), TensorError> {
     if inputs.len() != op.operands.len() {
         return Err(error(
             ErrorCode::InputMismatch,

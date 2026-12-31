@@ -1,18 +1,21 @@
 //! Metal implementation of the host-buffer and opaque-tensor C API.
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tensor_engine_core::{
     BufferView, DType, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
 use tensor_engine_ir::ResolvedGraph;
+use tensor_engine_metal::Expressions;
 pub(crate) use tensor_engine_metal::GraphBuffer;
 use tensor_engine_metal::{Device, DeviceMatrix};
-use tensor_engine_runtime::{EvictionPolicy, ModelCache};
+use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache};
 
 const LIMIT: usize = 4 << 30;
 
 pub(crate) struct Gpu {
     device: Device,
+    trace: Option<HashMap<u64, (u64, u64)>>,
     weights: ModelCache<GraphBuffer>,
+    expressions: HashMap<u64, Expressions>,
     // Direct products have no model lifetime. Keep the most recent RHS.
     matrix: Option<([u8; 16], DeviceMatrix, usize)>,
 }
@@ -33,8 +36,10 @@ impl Gpu {
         }
         Ok(Self {
             device: Device::new()?,
+            trace: std::env::var_os("TE_METAL_TRACE").map(|_| HashMap::new()),
             weights: ModelCache::new(LIMIT, EvictionPolicy::Lru),
             matrix: None,
+            expressions: HashMap::new(),
         })
     }
     pub fn constant_bytes(&self) -> usize {
@@ -42,6 +47,10 @@ impl Gpu {
     }
     pub fn release(&mut self, model: u64) {
         self.weights.release(model);
+        self.expressions.remove(&model);
+        if let Some((calls, dispatches)) = self.trace.as_mut().and_then(|t| t.remove(&model)) {
+            eprintln!("metal,model={model},calls={calls},dispatches={dispatches}");
+        }
     }
     pub fn execute(
         &mut self,
@@ -51,13 +60,11 @@ impl Gpu {
         keys: &[Option<[u8; 16]>],
         outputs: &mut [TensorBatchOutput<'_>],
     ) -> Result<(), TensorError> {
-        self.weights.with_session(
-            &mut self.device,
-            model,
-            working_set(inputs, keys),
-            |s, budget| s.execute(graph, inputs, keys, outputs, budget),
-        )
+        self.with_session(model, graph, inputs, keys, |session, budget| {
+            session.execute(graph, inputs, keys, outputs, budget)
+        })
     }
+
     pub fn run(
         &mut self,
         model: u64,
@@ -66,12 +73,43 @@ impl Gpu {
         buffers: &[Option<Arc<GraphBuffer>>],
         keys: &[Option<[u8; 16]>],
     ) -> Result<Vec<Arc<GraphBuffer>>, TensorError> {
-        self.weights.with_session(
+        self.with_session(model, graph, inputs, keys, |session, budget| {
+            session.execute_resident(graph, inputs, buffers, keys, budget)
+        })
+    }
+
+    fn with_session<R>(
+        &mut self,
+        model: u64,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        keys: &[Option<[u8; 16]>],
+        run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
+    ) -> Result<R, TensorError> {
+        let rows = inputs.first().map_or(1, |input| input.rows);
+        let expressions = self
+            .expressions
+            .entry(model)
+            .or_insert_with(|| Expressions::new(graph, rows));
+        if !expressions.matches(graph, rows) {
+            *expressions = Expressions::new(graph, rows);
+        }
+        let start = self.device.dispatch_count();
+        let result = self.weights.with_session(
             &mut self.device,
             model,
             working_set(inputs, keys),
-            |s, budget| s.execute_resident(graph, inputs, buffers, keys, budget),
-        )
+            |s, budget| {
+                s.set_fusion(&*expressions);
+                run(s, budget)
+            },
+        );
+        if let Some(trace) = self.trace.as_mut() {
+            let entry = trace.entry(model).or_default();
+            entry.0 += 1;
+            entry.1 += self.device.dispatch_count() - start;
+        }
+        result
     }
     pub fn upload(&mut self, data: BufferView<'_>) -> Result<Arc<GraphBuffer>, TensorError> {
         tensor_engine_runtime::Device::upload(&mut self.device, data).map(Arc::new)

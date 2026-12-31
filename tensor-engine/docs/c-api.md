@@ -146,7 +146,7 @@ applies to the whole process. Concurrent GPU calls take turns.
 A model with shared inputs can keep them resident until model release or
 eviction. A step such as Float64 arithmetic on Metal can run on the CPU
 and transfer the values it needs. See [graph placement](../../docs/backends.md#verified-graph-placement).
-CUDA also supports [expression fusion](../../docs/backends.md#expressions-on-cuda).
+Both [CUDA](../../docs/backends.md#expressions-on-cuda) and [Metal](../../docs/backends.md#expressions-on-metal) fuse eligible expressions automatically.
 
 `te_matmul` and models without shared inputs use the
 device only for products with a constant that has a cache key.
