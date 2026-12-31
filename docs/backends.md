@@ -12,7 +12,7 @@ call finishes sooner, even when every step can run on the GPU.
 | Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
 | Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
 | Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
-| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode` or CUDA `Decoder` | The decoded column, in memory of the caller |
+| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode`, CUDA `Decoder` or Metal `Device::decode` | The decoded column, in memory of the caller |
 
 ## Direct matrix products
 
@@ -277,8 +277,9 @@ the CPU for the Float64 computations above, even when top-k returns
 UInt32 indices. A byte budget too small for the operation, an unsupported
 stride or offset, or a shape beyond kernel indexing limits can move
 other steps to CPU. For example, `contains` and `gather` require zero
-input offsets. A view has no compute step. ALP and T64 are separate CPU
-and CUDA column APIs outside graph placement.
+input offsets. A view has no compute step. ALP and T64 have separate column APIs on CPU,
+CUDA and Metal. See [Metal column validation](validation.md#metal-column-codecs)
+for dispatch counts and precision.
 
 **Test results.** The [238 cases](../benchmarks/performance/cross-platform/placement-184.csv)
 use two logical rows and a 16 MiB budget. Each graph runs first with
