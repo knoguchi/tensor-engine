@@ -14,6 +14,8 @@ pub enum UnaryOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BinaryOp {
+    /// Floating-point difference.
+    Sub,
     Add,
     Mul,
     /// The larger operand. If one is NaN, the other one.

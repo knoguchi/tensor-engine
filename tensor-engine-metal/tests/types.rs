@@ -219,14 +219,14 @@ mod wide;
 #[test]
 
 fn widened_arithmetic() {
-    wide::check(&mut Device::new().unwrap(), false);
+    wide::check(&mut Device::new().unwrap(), true);
 }
 
 #[path = "../../tensor-engine-runtime/tests/common/tile_sum.rs"]
 mod tile_sum;
 #[test]
 fn tiled_sum_precision() {
-    tile_sum::check(&mut Device::new().unwrap(), true, false);
+    tile_sum::check(&mut Device::new().unwrap(), true, true);
 }
 
 #[path = "../../tensor-engine-runtime/tests/common/integer_panels.rs"]

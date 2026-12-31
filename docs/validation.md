@@ -373,7 +373,7 @@ text or gzip. Model release flushes the trace on the calling thread.
 
 ## Backend preflight
 
-The [same C program](../tensor-engine/tests/c/preflight.c) ran against
+At #183, the [same C program](../tensor-engine/tests/c/preflight.c) ran against
 the selected M4 Pro Metal device and the RTX 4070 Ti SUPER on black.
 It inspected descriptors with null data pointers before supplying real
 inputs. Each row below gives the execution order and upload / download
@@ -464,7 +464,8 @@ signed integer to 53 significant bits, multiplies 53-bit significands
 using 32-bit limbs, and rounds the 106-bit product to nearest with ties
 to even after each of the two scale operations. Float32 output gets a
 final rounding to 24 bits. This implements the bounded ALP calculation.
-General Float64 graph arithmetic still runs on CPU.
+The [software Float64 implementation](#software-float64-on-metal) extends
+this approach to graph arithmetic.
 
 Raw values, dictionary entries and exceptions retain their original bits,
 including subnormals and NaN payloads. The reduction skips NaNs, orders
@@ -473,4 +474,46 @@ T64 comparison uses the requested integer signedness without a float cast.
 
 ```sh
 cargo test --release --locked -p tensor-engine-metal --test codec -- --nocapture --test-threads=1
+```
+
+## Software Float64 on Metal
+
+The M4 Pro ran 36 cases across four square sizes. Every measured output
+matched CPU bit for bit. CPU was faster in every case, including the
+largest matrix product. See the [complete results](../benchmarks/performance/cross-platform/metal-f64.csv).
+
+| Square MatMul | CPU ms | Metal ms | Upload | Download |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.006 | 0.309 | 16 KiB | 8 KiB |
+| 128 | 0.185 | 2.031 | 256 KiB | 128 KiB |
+| 256 | 1.324 | 4.318 | 1 MiB | 512 KiB |
+| 512 | 10.283 | 19.286 | 4 MiB | 2 MiB |
+
+For 512 × 512 inputs, addition, subtraction and multiplication each
+took 68–69 µs on CPU and 309–311 µs on Metal. A row sum took 29 µs
+on CPU and 426 µs on Metal. The sum uploaded 2 MiB and returned 4 KiB.
+Multiplication followed by a row sum uploaded 4 MiB and returned 4 KiB,
+keeping the intermediate product on device.
+
+**Method.** One profiled warm-up checked placement and zero CPU rows.
+The median of 11 alternating CPU and Metal calls includes host inputs,
+synchronization and host outputs. Graph resolution and device creation
+are outside the timer. CPU has zero device transfers. Metal counts logical
+bytes copied through shared buffers on unified memory. These counts do
+not measure physical memory traffic. The [C preflight rerun](../benchmarks/performance/cross-platform/preflight-metal-186.csv)
+kept transpose → add → transpose on GPU. Upload and download each fell
+from 64 to 32 bytes compared with #183.
+
+**Precision.** The shader aligns integer significands, tracks discarded bits
+and rounds to nearest with ties to even. Matrix products retain all 106
+product bits until addition to match the single rounding of CPU FMA.
+Contiguous reductions use the CPU's lane order. The tests also compare
+65,936 operand pairs per binary operation and 16,384 dot products
+against `f64::mul_add`, including cancellation, overflow and subnormals.
+The edge tests accept any NaN payload. Other CPUs can use different
+accumulation orders. Float64 conversions, top-k and transcendental functions
+still require CPU fallback on Metal.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test double -- --include-ignored --nocapture --test-threads=1
 ```

@@ -319,6 +319,7 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Binary { op, lhs, rhs } => {
                 let (lhs, rhs) = (get(lhs)?, get(rhs)?);
                 match op {
+                    BinaryOp::Sub => ops::sub(&lhs, &rhs, output),
                     BinaryOp::Add => ops::add(&lhs, &rhs, output),
                     BinaryOp::Mul => ops::mul(&lhs, &rhs, output),
                     BinaryOp::Max => ops::max(&lhs, &rhs, output),

@@ -30,13 +30,18 @@ inline ulong round_even(ulong x, uint shift) {
     ulong mid = 1ul << (shift-1);
     return q + (rem > mid || (rem == mid && (q&1)));
 }
-inline ulong scale_alp(ulong m, ulong factor, thread int &e) {
-    e += int(factor >> 52) - 1023;
-    ulong b = (factor & col_mask(52)) | (1ul<<52);
+inline ulong2 product53(ulong m, ulong b) {
     // Full 106-bit product in four 32-bit limbs.
     ulong a0 = uint(m), b0 = uint(b), a1 = m>>32, b1 = b>>32;
     ulong l = a0*b0, u = a1*b0 + (l>>32), v = a0*b1 + uint(u);
     ulong hi = a1*b1 + (u>>32) + (v>>32), lo = (v<<32) | uint(l);
+    return ulong2(lo,hi);
+}
+inline ulong scale_alp(ulong m, ulong factor, thread int &e) {
+    e += int(factor >> 52) - 1023;
+    ulong b = (factor & col_mask(52)) | (1ul<<52);
+    ulong2 product = product53(m,b);
+    ulong lo = product.x, hi = product.y;
     uint carry = uint(hi>>41);
     e += int(carry);
     uint shift = 52+carry;
