@@ -1605,3 +1605,32 @@ extern "C" __global__ void top_k_f64(
         __syncthreads();
     }
 }
+
+extern "C" __global__ void set_contains(
+    const unsigned *set, const unsigned *input, unsigned *out,
+    unsigned count, unsigned len, unsigned queries, unsigned set_step, unsigned query_step)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned row = i / queries;
+    const unsigned value = input[row * query_step + i % queries];
+    set += row * set_step;
+    for (unsigned j = 0; j < len; ++j) {
+        if (set[j] == value) { out[i] = 1; return; }
+    }
+    out[i] = 0;
+}
+
+extern "C" __global__ void dequantize_q8(
+    const unsigned char *weights, float *out, unsigned count,
+    unsigned n, unsigned m, unsigned stored)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned x = i % stored;
+    const unsigned column = x / (n * m) * m + x % m;
+    const unsigned index = column * n + x / m % n;
+    const auto *block = weights + (size_t)(index / 32) * 34;
+    const float scale = half_to_float(block[0] | (unsigned(block[1]) << 8));
+    out[i] = scale * static_cast<signed char>(block[2 + index % 32]);
+}

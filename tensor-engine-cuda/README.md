@@ -57,6 +57,8 @@ Keep the `DeviceMatrix` alive to reuse its weights. Each `Device::matmul`
 call uploads the left operand, waits for the GPU and returns the result to
 host memory. Floating-point sums can differ slightly from CPU results.
 
+For integer products, use the same integer type on both sides. All eight
+integer types use the same wide accumulation as graph products.
 Use `Float32` with `Float32`, `Int8` or `Q8_0` weights, or `Float64` with
 `Float64` weights. The build script compiles kernels to PTX. Set `NVCC`
 if nvcc is outside `PATH` and `/usr/local/cuda/bin`. A build without nvcc

@@ -650,3 +650,19 @@ kernel void sort_groups(
     }
     for (uint i = t; i < p.k; i += 256) out[i] = top_result(x, keys[i], p.indices);
 }
+
+kernel void set_contains(
+    device const uint *set [[buffer(0)]],
+    device const uint *input [[buffer(1)]],
+    device uint *out [[buffer(2)]],
+    constant uint *p [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    const uint row = i / p[1];
+    const uint value = input[row * p[3] + i % p[1]];
+    set += row * p[2];
+    for (uint j = 0; j < p[0]; ++j) {
+        if (set[j] == value) { out[i] = 1; return; }
+    }
+    out[i] = 0;
+}

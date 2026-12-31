@@ -7,9 +7,9 @@
 //! device, runs the kernels, waits for the stream and copies the result back.
 //! The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The direct API supports these operands. Use graphs for integer results.
+//! The direct API supports same-type integers and these floating products.
 //! `Float32` times `Float32`, `Int8` or `Q8_0`, and `Float64` times `Float64`.
-//! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
+//! For Float32 times 8-bit weights the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
 //! [Device::upload_q81] opts into binary16 activation scales and a
 //! different rounding rule for dense Q8_0 weights.
@@ -317,7 +317,7 @@ pub struct DeviceMatrix {
 enum Buffer {
     F32(CudaSlice<f32>),
     F64(CudaSlice<f64>),
-    I8(CudaSlice<i8>),
+    Integer(CudaSlice<i8>), // raw bytes, also used by Float32 × Int8
     /// The raw bytes of the blocks, see `matmul_q8`.
     Q8(CudaSlice<u8>),
     Q81(CudaSlice<u8>),
@@ -328,7 +328,7 @@ impl Drop for DeviceMatrix {
         prepare_to_free(match &self.buffer {
             Buffer::F32(values) => values.stream(),
             Buffer::F64(values) => values.stream(),
-            Buffer::I8(values) => values.stream(),
+            Buffer::Integer(values) => values.stream(),
             Buffer::Q8(values) | Buffer::Q81(values) => values.stream(),
         });
     }
@@ -481,19 +481,10 @@ impl Device {
     }
 
     /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, also encoded as `Q8_0`, `Float64` or `Int8`. The row count of
+    /// type is `Float32`, also encoded as `Q8_0`, `Float64` or any integer. The row count of
     /// `matrix` is not kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
-        if !matches!(
-            descriptor.dtype,
-            DType::Float32 | DType::Float64 | DType::Int8
-        ) {
-            return Err(error(
-                ErrorCode::UnsupportedDType,
-                format!("CUDA matmul does not support {:?}", descriptor.dtype),
-            ));
-        }
         if descriptor.rank() != 2 {
             return Err(error(
                 ErrorCode::UnsupportedRank,
@@ -513,7 +504,7 @@ impl Device {
             }
             DType::Float32 => Buffer::F32(self.upload_values(matrix.data.as_slice::<f32>()?)?),
             DType::Float64 => Buffer::F64(self.upload_values(matrix.data.as_slice::<f64>()?)?),
-            _ => Buffer::I8(self.upload_values(matrix.data.as_slice::<i8>()?)?),
+            _ => Buffer::Integer(self.upload_values(matrix.data.as_slice::<i8>()?)?),
         };
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),
@@ -532,12 +523,6 @@ impl Device {
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
-        if !result.dtype.is_float() {
-            return Err(error(
-                ErrorCode::UnsupportedDType,
-                "integer MatMul requires graph execution",
-            ));
-        }
         if output.descriptor != result {
             return Err(error(
                 ErrorCode::OutputMismatch,
@@ -585,6 +570,7 @@ impl Device {
         let output_bytes = result.byte_size(output.rows)?;
         let rounded_bytes = match &rhs.buffer {
             Buffer::F32(_) | Buffer::F64(_) => 0,
+            Buffer::Integer(_) if !result.dtype.is_float() => 0,
             _ => stored_rows * (n + blocks * size_of::<f32>()),
         };
         let _on_device = hold(
@@ -624,7 +610,22 @@ impl Device {
                     self.run(&self.kernel_f64, lhs_values, weights, dims, out_elements)?;
                 write_output(output, &computed)
             }
-            Buffer::I8(weights) => {
+            Buffer::Integer(weights) if !result.dtype.is_float() => {
+                let params = tensor_engine_runtime::strided::Wide::direct(
+                    result.dtype,
+                    dims.stored_rows,
+                    dims.n,
+                    dims.m,
+                );
+                self.direct_integer(
+                    lhs.data.as_slice::<u8>()?,
+                    weights,
+                    output.data.overwrite_bytes()?,
+                    params,
+                    out_elements as u32,
+                )
+            }
+            Buffer::Integer(weights) => {
                 let lhs_values = lhs.data.as_slice::<f32>()?;
                 let launch = match int8_mma_grid(dims.rows, dims.n, dims.m) {
                     Some(grid) => (&self.kernel_i8_mma, grid),

@@ -273,3 +273,16 @@ kernel void tiles_8bit(
     uint, uint, uint
 template [[host_name("tiles_i8")]] kernel void tiles_8bit<false>(TILES_8BIT);
 template [[host_name("tiles_q8")]] kernel void tiles_8bit<true>(TILES_8BIT);
+
+kernel void dequantize_q8(
+    device const uchar *weights [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant uint *p [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    const uint n = p[0], m = p[1], x = i % p[2];
+    const uint column = x / (n * m) * m + x % m;
+    const uint index = column * n + x / m % n;
+    device const uchar *block = weights + ulong(index / 32) * 34;
+    out[i] = block_scale(block) * char(block[2 + index % 32]);
+}

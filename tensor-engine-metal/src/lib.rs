@@ -7,9 +7,9 @@
 //! device, runs the kernels, waits for them to finish and copies the result
 //! back. The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The supported operands are `Float32` times `Float32`, `Int8` or `Q8_0`.
-//! Apple GPUs have no double precision, so `Float64` is not supported. For the
-//! 8-bit operands the left rows are rounded to 8 bits in groups of 32 values,
+//! The supported operands are same-type integers or `Float32` times `Float32`, `Int8` or `Q8_0`.
+//! Apple GPUs have no double precision, so `Float64` is not supported. For Float32 times
+//! 8-bit weights the left rows are rounded to 8 bits in groups of 32 values,
 //! as the CPU does, and products are summed in integers. The GPU may fuse
 //! floating-point operations differently from the CPU, so results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.
@@ -149,11 +149,11 @@ impl Device {
     }
 
     /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, also encoded as `Q8_0`, or `Int8`. The row count of `matrix` is not
+    /// type is `Float32`, also encoded as `Q8_0`, or any integer. The row count of `matrix` is not
     /// kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
-        if !matches!(descriptor.dtype, DType::Float32 | DType::Int8) {
+        if descriptor.dtype == DType::Float64 {
             return Err(error(
                 ErrorCode::UnsupportedDType,
                 format!("Metal matmul does not support {:?}", descriptor.dtype),
@@ -196,12 +196,6 @@ impl Device {
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
-        if !result.dtype.is_float() {
-            return Err(error(
-                ErrorCode::UnsupportedDType,
-                "integer MatMul requires graph execution",
-            ));
-        }
         if output.descriptor != result {
             return Err(error(
                 ErrorCode::OutputMismatch,
@@ -239,6 +233,32 @@ impl Device {
         to_u32(out_elements)?;
         to_u32(stored_rows.checked_mul(n as usize).ok_or_else(overflow)?)?;
 
+        if !result.dtype.is_float() {
+            let params = tensor_engine_runtime::strided::Wide::direct(
+                result.dtype,
+                to_u32(stored_rows)?,
+                n,
+                m,
+            );
+            let a = self.staged(&self.scratch.lhs, lhs.data.as_slice::<u8>()?)?;
+            let destination = output.data.overwrite_bytes()?;
+            let out = self.reusable(&self.scratch.out, destination.len())?;
+            let mut queue = Queue::new(self.queue.clone());
+            let encoder = queue.encoder()?;
+            self.step(
+                &encoder,
+                &self.operators.wide,
+                &[&a, &rhs.buffer, &out],
+                &params,
+                [out_elements, 1, 1],
+            );
+            queue.wait()?;
+            // SAFETY: the completed kernel initialized every output byte.
+            destination.copy_from_slice(unsafe {
+                std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), destination.len())
+            });
+            return Ok(());
+        }
         let lhs_values = lhs.data.as_slice::<f32>()?;
         let lhs_buffer = self.staged(&self.scratch.lhs, lhs_values)?;
         let out_buffer = self.reusable(&self.scratch.out, out_elements * size_of::<f32>())?;
