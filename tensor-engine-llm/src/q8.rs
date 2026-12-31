@@ -7,6 +7,9 @@ use tensor_engine_cuda::{GroupLayout, GroupedQ81};
 
 #[path = "batch.rs"]
 mod batch;
+#[path = "prepared.rs"]
+mod prepared;
+pub use prepared::PreparedQ8;
 #[path = "parallel.rs"]
 mod parallel;
 pub use parallel::{ExpertRankStats, ExternalExperts};

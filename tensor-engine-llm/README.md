@@ -473,6 +473,28 @@ prompt row has updated the last layer's KV cache, the last FFN only needs
 that row. It uses the single-token router and expert kernels, leaving
 the complete KV history available for subsequent steps.
 
+## Prepared CUDA sequences
+
+For repeated prompt lengths on one CUDA device, consume a contiguous
+Q8_1 session with `session.prepare_replay(&[128, 512], 640)?`. The second
+argument limits the total tokens in a sequence. One-token decode is
+always included. Each distinct row count gets a CUDA graph, with generic
+Q8 products and model kernels in stream order. The same backend
+`RowGraphs` cache also serves the general Float32 and Float64 graph pipeline.
+
+Call `step(tokens)` with one of the prepared lengths. The token IDs and
+current position are inputs to each launch. `reset()` discards the prefix
+while keeping the executables, fixed KV capacity, weights and scratch.
+Only the new prefix is visible to attention. Drop the prepared session to
+free those resources. `graph_counts()` reports executable and launch counts.
+An unknown row count, invalid token or overlong sequence fails before upload.
+
+The plan reserves the largest required size of each scratch buffer across
+shapes. Preparation fails if the weights, fixed KV and scratch exceed the
+session budget. Use the ordinary session for variable shapes, paged KV or
+expert parallelism. Use `prepare_direct` for the same buffers with separate
+kernel launches. See the [comparison on black](../benchmarks/granite/README.md#mixed-graph-replay).
+
 ## Paged KV cache
 
 Granite CUDA Q8 sessions default to contiguous storage. To bound physical

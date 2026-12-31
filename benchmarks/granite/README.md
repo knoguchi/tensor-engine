@@ -2324,6 +2324,72 @@ python3 -B benchmarks/granite/prompt_sweep.py --model "$M" --llama-build "$B" \
   --output auto-down.json.gz
 ```
 
+## Mixed graph replay
+
+PR #160 runs Granite 3.1 1B A400M Instruct Q8_0 on black (RTX 4070 Ti
+SUPER) with Q8_1 activations, ordered Down and a 6 GiB budget. Every
+step includes generic dense and grouped CUDA products where applicable,
+plus embedding, rotary, KV updates, attention, routing and token selection.
+The prepared modes share a fixed KV capacity of prompt length plus 128,
+a persistent input and output, and scratch reused between shapes.
+
+- **direct** submits each kernel separately with prepared buffers.
+- **existing** uses the previous Q8Session step path. It allocates prefill
+  scratch, grows contiguous KV and captures decode on demand after reset.
+- **replay** records the entire prompt and one decode step as two CUDA
+  graphs once. Reset keeps both executables and their bindings.
+
+Use the same Q8 export as the paged KV benchmark. The recorded
+`weights.bin` SHA-256 is
+`647eb0fb183483e336d008983916dbc9723555e80009fcac8a43731157802670`.
+
+```sh
+cargo build --release --locked -p tensor-engine-llm --features cuda --example granite_replay
+bin=target/release/examples/granite_replay
+$bin --check
+$bin > replay.csv
+python3 benchmarks/granite/replay.py replay.csv
+```
+
+[Raw measurements](history/replay/black.csv) include the first pass.
+Rates use the median elapsed time of five subsequent passes, each starting
+with an empty prefix and using repeated `tokens.txt` inputs, followed by
+128 teacher-forced steps. Timing includes the token upload and prediction
+readback. Setup follows weight upload and is excluded from rates. Existing
+mode performs setup inside the timed steps. Peak counts live weights, KV
+including overlapping growth, I/O and scratch. It excludes CUDA context,
+graph metadata and allocator reserves.
+
+| Prompt | Mode | Setup ms | Prefill tok/s | Decode tok/s | Peak MiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 128 | direct | 0.106 | 27022.5 | 656.58 | 1387.18 |
+| 128 | existing | 0.000 | 25836.6 | 749.84 | 1390.69 |
+| 128 | replay | 1.519 | 28227.1 | 752.60 | 1387.18 |
+| 512 | direct | 0.215 | 62911.9 | 610.55 | 1447.96 |
+| 512 | existing | 0.000 | 53902.4 | 692.00 | 1498.69 |
+| 512 | replay | 1.030 | 64468.6 | 695.16 | 1447.96 |
+| 1024 | direct | 0.370 | 82804.5 | 566.56 | 1528.99 |
+| 1024 | existing | 0.000 | 63837.1 | 635.25 | 1642.69 |
+| 1024 | replay | 1.356 | 83979.5 | 638.67 | 1528.99 |
+| 2048 | direct | 0.705 | 77397.0 | 499.21 | 1691.10 |
+| 2048 | existing | 0.000 | 60667.2 | 550.32 | 1930.69 |
+| 2048 | replay | 1.568 | 78162.3 | 556.16 | 1691.10 |
+| 4096 | direct | 1.334 | 70007.2 | 403.79 | 2015.31 |
+| 4096 | existing | 0.000 | 56068.5 | 435.83 | 2506.69 |
+| 4096 | replay | 2.240 | 70105.2 | 440.61 | 2015.31 |
+
+Replay improved decode by 9.12–14.62% over direct submission. Against
+existing decode replay, the difference was 0.37–1.10%. At 4096 tokens,
+prefill improved 25.03% over existing execution and 0.14% over prepared
+direct execution. Most of the gain there came from persistent buffers.
+The small differences may be within run-to-run variation. Both prepared
+modes used the same logical peak, 19.60% below existing at 4096 tokens.
+
+Each mode matched all 3,225 measured predictions against the corresponding
+direct warmup. The separate check changes inputs after reset, appends
+different prepared shapes, rejects invalid requests and verifies graph
+counts. Compute Sanitizer memcheck reported zero errors.
+
 ## Paged KV cache
 
 PR #146 compares contiguous and paged KV on black (RTX 4070 Ti SUPER,
