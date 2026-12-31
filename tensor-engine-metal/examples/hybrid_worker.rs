@@ -122,6 +122,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut raw = vec![0u8; n * 1152];
         rx.read_exact(&mut raw)?;
+        let trace = std::env::var_os("TE_TRACE").filter(|_| batches == 0 || batches == 48);
+        let mut stages = trace.as_ref().map(|_| vec![0f32; n * 512 * 4]);
         let mut out = vec![0u8; n * 4096];
         incoming += 12 + n * 4 + raw.len();
         outgoing += out.len();
@@ -149,9 +151,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut gate = mul(&dev, &x, 1024, &w[id], 512)?;
             let up = mul(&dev, &x, 1024, &w[16 + id], 512)?;
+            let mut save = |stage: usize, data: &[f32]| {
+                if let Some(buf) = &mut stages {
+                    for (&i, row) in indices.iter().zip(data.as_chunks::<512>().0) {
+                        let a = (stage * n + i) * 512;
+                        buf[a..a + 512].copy_from_slice(row);
+                    }
+                }
+            };
+            save(0, &gate);
+            save(1, &up);
             for (g, u) in gate.iter_mut().zip(up) {
                 *g = *g * (1. / (1. + (-*g).exp())) * u;
             }
+            save(2, &gate);
             // CUDA pack_warp rounds the codes using the unrounded scale
             // but stores a binary16 scale. Reconstruct those exact values
             // before the Metal backend quantizes the left operand.
@@ -167,6 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     *x = (*x / scale).round() * stored;
                 }
             }
+            save(3, &gate);
             let y = mul(&dev, &gate, 512, &w[32 + id], 1024)?;
             for (&i, row) in indices.iter().zip(y.as_chunks::<1024>().0) {
                 for (dst, v) in out[i * 4096..(i + 1) * 4096]
@@ -178,6 +192,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     dst.copy_from_slice(&v.to_le_bytes());
                 }
             }
+        }
+        if let (Some(dir), Some(data)) = (trace, stages) {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join(format!("{batches}.metal")),
+                data.iter()
+                    .flat_map(|f| f.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            std::fs::write(dir.join(format!("{batches}.wire")), raw)?;
         }
         tx.write_all(&out)?;
         tx.flush()?;

@@ -71,6 +71,8 @@ pub(super) struct ActivationKernels {
 }
 
 pub(super) struct Q8Ops {
+    #[cfg(feature = "hybrid-trace")]
+    pub trace: Option<super::hybrid_trace::Trace>,
     pub parallel: Option<std::cell::RefCell<parallel::Parallel>>,
     pub paged: bool,
     pub quantize: Option<ActivationKernels>,
@@ -228,6 +230,8 @@ impl GraniteQ8 {
         decoder.kernels.gate_up = product("gate_up")?;
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
+            #[cfg(feature = "hybrid-trace")]
+            trace: None,
             parallel: parallel.map(std::cell::RefCell::new),
             paged: false,
             quantize: if let Some(down) = down {
