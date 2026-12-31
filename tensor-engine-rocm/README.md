@@ -104,3 +104,5 @@ export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cargo test --locked -p tensor-engine-rocm -- --include-ignored --test-threads=1
 cargo test --locked -p tensor-engine --features rocm -- --include-ignored --test-threads=1
 ```
+
+For CPU-only validation see [Simulated GPU tests](../docs/backends.md#simulated-gpu-tests).

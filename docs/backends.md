@@ -343,3 +343,27 @@ cargo test --locked -p tensor-engine --features cuda --test gpu_graph -- --ignor
 # macOS with Metal
 cargo test --locked -p tensor-engine --test gpu_graph
 ```
+
+## Simulated GPU tests
+
+The [GPU correctness workflow](../.github/workflows/pantheonsim.yml) runs
+[PantheonSim v0.2.3](https://github.com/pantheongpu/pantheonsim/releases/tag/v0.2.3)
+on Linux x86-64 CPU runners. Pull requests exercise T4, A100, H100, MI300X
+and RX 6900 XT profiles. Scheduled and manual runs add RTX 3060 and L40S.
+
+To reproduce a profile locally, unpack the Ubuntu 22.04 `cudanone` release.
+It includes both `libcuda.so` and `libamdhip64.so`. Install nvcc for CUDA
+or hipcc for ROCm. The [CI installer](../ci/install-pantheonsim.sh) lists
+the exact toolkits and checksums.
+
+```sh
+bash ci/pantheonsim.sh /path/to/unpacked/simulator a100
+bash ci/pantheonsim.sh /path/to/unpacked/simulator mi300x
+```
+
+The tests compare numerical results and check graph placement, transfers
+and replay. The simulator runs PTX or HIP code objects on the CPU.
+The AMD jobs disable rocBLAS to exercise our kernels. The RX 7900 XTX
+profile is excluded because this release cannot execute
+`v_cvt_u32_u16_e32`. Use physical hardware for performance, library
+integration and asynchronous behavior.
