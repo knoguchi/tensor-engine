@@ -19,17 +19,39 @@ done
 row holds a UInt32 link map, nine inlet values and a Float32 distribution
 field. The generated advance view calls tensorGraphEvaluate with the graph
 text and an empty weights table. Links and inlet are ordinary columns here.
-One update and checkpoint look like this:
+TE runs the whole trajectory for one row. Here is the structure of the
+generated graph with the collision expressions abbreviated.
 
-```sql
-INSERT INTO scratch SELECT * FROM advance;
-TRUNCATE TABLE lattice;
-INSERT INTO lattice SELECT * FROM scratch;
-TRUNCATE TABLE scratch;
-INSERT INTO samples SELECT 8, f FROM lattice;
+```text
+(loop 32 ((f initial))
+  (let* ((s (gather (concat f inlet 0) links 0))
+         ...
+         (updated ...))
+    (next updated)
+    (collect (reshape updated 1 221184))))
 ```
 
-The two scratch tables belong to the temporary database. After 32 steps,
+The state f starts from the input column. Each step passes updated to the
+next iteration. Reshaping adds a time axis, so collect returns one row per
+completed step. The wing query picks four rows using one-based indices.
+
+```sql
+INSERT INTO samples
+WITH
+    '...' AS step_graph,
+    tensorGraphEvaluate(step_graph, 'no_weights', links, inlet, f).1 AS history
+SELECT sample.1, sample.2
+FROM lattice
+ARRAY JOIN arrayMap(t -> (t, history[t]), [8, 16, 24, 32]) AS sample;
+```
+
+The full query is in wind.sql. The graph collects every step before SQL
+selects checkpoints. For the small wing this costs 27 MiB for 32 steps
+of Float32 history alone. Increasing --interval reduces the stored samples
+but leaves this allocation unchanged. For long runs use the standalone
+resident loop, which reads back only the requested steps.
+
+After 32 steps,
 ClickHouse exports samples.bin in step order. All nine populations matched
 standalone CPU exactly at steps 8, 16, 24 and 32 on black for a 128 × 64
 cylinder case and three 256 × 96 wing cases. The smaller wing has a 48-cell
@@ -47,12 +69,11 @@ wind.sql in the same directory. Each run replaces the previous case.
 
 | Lines in the 32-step wing query | What to inspect |
 |---|---|
-| 1–6 | The 256 × 96 grid has 24,576 sites. Nine directions occupy 221,184 values. The link map in initial.bin encodes the wing angle. |
-| 7–16 | The view gathers upstream populations and slices each direction into a separate field. |
-| 17–20 | rho sums the nine fields. u and v divide signed momentum by rho. base is the common speed term. |
-| 21–37 | h0 through h8 apply BGK collision. concat packs the result. The SQL suffix .1 selects the first graph output. |
-| 38–169 | Each four-statement block advances one step. The four extra inserts save steps 8, 16, 24 and 32. |
-| 170 | The final query writes four snapshots as binary Float32 values. |
+| 1–5 | The 256 × 96 grid has 24,576 sites. Nine directions occupy 221,184 values. The link map in initial.bin encodes the wing angle. |
+| 6–19 | The loop initializes f, gathers upstream populations and slices each direction into a separate field. |
+| 20–23 | rho sums the nine fields. u and v divide signed momentum by rho. base is the common speed term. |
+| 24–43 | h0 through h8 apply BGK collision. concat packs the new state. next advances the loop and collect saves the frame. |
+| 44–48 | The SQL suffix .1 selects the first graph output. ARRAY JOIN emits four snapshots. The final query exports them in binary form. |
 
 To inspect just the eastbound value at (x=100, y=48), replace the last
 statement of wind.sql with the following query. Add one for ClickHouse

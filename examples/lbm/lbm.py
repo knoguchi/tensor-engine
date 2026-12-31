@@ -55,7 +55,7 @@ def setup(solid, speed):
     )
 
 
-def graph(n, omega, shared=True):
+def graph(n, omega, shared=True, *, steps=None):
     decl = "shared" if shared else "per_row"
     bind = ["(s (gather (concat f inlet 0) links 0))"]
 
@@ -87,11 +87,20 @@ def graph(n, omega, shared=True):
         )
         if i:
             out = f"(concat {out} h{i} 0)"
-    return (
-        f"(graph ({decl} links UInt32) ({decl} inlet Float32) (per_row f Float32) (let* ("
-        + "\n".join(bind)
-        + f") (output {out})))"
-    )
+    inputs = f"({decl} links UInt32) ({decl} inlet Float32)"
+    bindings = "\n".join(bind)
+    if steps is None:
+        return (
+            f"(graph {inputs} (per_row f Float32) (let* ({bindings}) (output {out})))"
+        )
+
+    # A row of history per tick, so ClickHouse can index the time axis.
+    return f"""(graph {inputs} (per_row initial Float32)
+(loop {steps} ((f initial))
+(let* ({bindings}
+(updated {out}))
+(next updated)
+(collect (reshape updated 1 {9 * n})))))"""
 
 
 def solve(solid, speed, re, length, steps, interval, observe, gpu=True):

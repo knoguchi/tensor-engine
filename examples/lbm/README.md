@@ -145,4 +145,4 @@ In [resident.c](resident.c), `te_model_load` binds the fixed links and inlet.
 Each `te_model_run` consumes the previous tensor and returns a new one.
 The caller releases the old handle and assigns `state = next`.
 Only sample steps and the final step call `te_tensor_read`. In the
-[SQL version](clickhouse.md) tables take the place of those two handles.
+[SQL version](clickhouse.md) the TE loop carries the state and ClickHouse stores selected frames.
