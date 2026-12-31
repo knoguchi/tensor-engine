@@ -5118,6 +5118,57 @@ nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
 python3 -B benchmarks/performance/branch_prefetch.py "$out"
 ```
 
+## Host input prefetch
+
+On black (RTX 4070 Ti SUPER, driver 595.112.07, i7-14700KF), three
+independent Float32 N×N matrix products feed two additions. Both modes use
+the same CUDA graph order and branch scheduling with an empty weight cache
+per call. The device persists across trials. Only the
+[input prefetch limit](../../tensor-engine-runtime/docs/memory-management.md#prefetching-host-inputs)
+changes, from zero to four matrices. Inputs change between pairs.
+Each timed call includes planning, transfers and final synchronization.
+The example alternates the run order, checks exact output equality, discards
+three warmup pairs and reports the median of 21 pairs per budget.
+
+Transfers, eviction counts, spills, reloads and peak logical device bytes
+matched across modes in every trial. Early bytes are part of H2D. The
+smallest budget leaves no room for an early copy in either shape.
+
+| N | Budget MiB | Demand ms | Prefetch ms | Time change | H2D / D2H MiB | Early MiB | Evictions | Peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 12 | 5.010 | 5.000 | -0.20% | 36 / 16 | 0 | 6 | 12 |
+| 1024 | 16 | 3.165 | 3.132 | -1.05% | 28 / 8 | 4 | 4 | 16 |
+| 1024 | 20 | 2.344 | 2.312 | -1.38% | 24 / 4 | 12 | 2 | 20 |
+| 1024 | 24 | 2.346 | 2.301 | -1.93% | 24 / 4 | 16 | 1 | 24 |
+| 1024 | 28 | 2.342 | 2.293 | -2.08% | 24 / 4 | 16 | 0 | 28 |
+| 2048 | 48 | 27.002 | 26.953 | -0.18% | 144 / 64 | 0 | 6 | 48 |
+| 2048 | 64 | 13.115 | 13.215 | +0.76% | 112 / 32 | 16 | 4 | 64 |
+| 2048 | 80 | 10.423 | 10.013 | -3.93% | 96 / 16 | 48 | 2 | 80 |
+| 2048 | 96 | 10.255 | 9.366 | -8.67% | 96 / 16 | 64 | 1 | 96 |
+| 2048 | 112 | 10.859 | 10.085 | -7.12% | 96 / 16 | 64 | 0 | 112 |
+
+The largest reduction was 8.67% at 2048 and 96 MiB. At 64 MiB the same
+shape took 0.76% longer. The experiment does not establish a benefit at
+every budget. Zero-prefetch rows show timing variation and planning cost.
+
+A separate Nsight Systems run includes warmups. The only kernels ran on
+one compute stream. Summing intersections with the input stream gives
+4.384 ms of overlap in 70.002 ms of 4 MiB copies and 69.814 ms in
+309.665 ms of 16 MiB copies. These are device intervals, excluding host
+staging. The host waits on the copy event before submitting the consumer.
+
+Verify the [paired trials](history/input-prefetch/black.csv) and
+[copy intervals](history/input-prefetch/dma.csv) by running the two Python
+scripts below without arguments. To reproduce on a CUDA host:
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example input_prefetch > inputs.csv
+python3 benchmarks/performance/input_prefetch.py inputs.csv
+nsys profile --trace=cuda --sample=none --cpuctxsw=none -o inputs target/release/examples/input_prefetch
+nsys export --type sqlite -o inputs.sqlite inputs.nsys-rep
+python3 benchmarks/performance/input_prefetch_dma.py inputs.sqlite dma.csv
+```
+
 ## Whole-graph streaming
 
 On black (RTX 4070 Ti SUPER, 16,376 MiB physical VRAM), compare

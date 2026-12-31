@@ -23,6 +23,7 @@ pub struct StreamStats {
     pub tile_rows: usize,
     /// Maximum extent split within a row or a contiguous line.
     pub tile_extent: Option<usize>,
+    pub prefetched_input_bytes: usize,
     pub uploaded_bytes: usize,
     pub downloaded_bytes: usize,
     pub peak_bytes: usize,
@@ -38,6 +39,7 @@ impl StreamStats {
         self.evictions += s.evictions;
         self.spill_bytes += s.spill_bytes;
         self.reload_bytes += s.reload_bytes;
+        self.prefetched_input_bytes += s.prefetched_input_bytes;
         self.uploaded_bytes += s.uploaded_bytes;
         self.downloaded_bytes += s.downloaded_bytes;
         self.peak_bytes = self.peak_bytes.max(s.peak_bytes);
@@ -48,6 +50,7 @@ impl StreamStats {
         self.evictions += s.evictions;
         self.spill_bytes += s.spill_bytes;
         self.reload_bytes += s.reload_bytes;
+        self.prefetched_input_bytes += s.prefetched_input_bytes;
         self.uploaded_bytes += s.uploaded_bytes;
         self.downloaded_bytes += s.downloaded_bytes;
         self.peak_bytes = self.peak_bytes.max(s.peak_bytes);
