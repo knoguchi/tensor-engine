@@ -17,7 +17,7 @@ storage plan as the source of truth for aliases, consumers and exports.
    compares execution and transfer costs in both traversal directions.
    [Whole-graph streaming](../benchmarks/performance/README.md#whole-graph-streaming)
    tiles logical rows and independent leading tensor axes. A single
-   intermediate larger than physical VRAM ran on black.
+   intermediate larger than physical VRAM ran on an RTX 4070 Ti SUPER.
    [Cross-tile reductions and softmax](../benchmarks/performance/README.md#cross-tile-reductions-and-softmax)
    merge terminal results. [Interior reductions and softmax](../benchmarks/performance/README.md#interior-reductions-and-softmax)
    pass completed summaries to downstream operations and stream weighted
@@ -33,7 +33,7 @@ storage plan as the source of truth for aliases, consumers and exports.
    overlap weight uploads with CUDA accumulation.
    [Automatic K panel scheduling](../benchmarks/performance/README.md#automatic-k-panel-scheduling)
    prices host staging, DMA contention and extra launches. It selected
-   the faster recorded path in eight cases on black.
+   the faster recorded path in eight cases.
    [Pinned memory and concurrent K panels](../benchmarks/performance/README.md#pinned-memory-and-concurrent-k-panels)
    account for slot capacity and per-session bandwidth under contention.
    Single-call decisions can defer an allocation to a later request.
@@ -117,6 +117,7 @@ Three rules hold for every operator:
 | Add `convert` on the CPU, CUDA and Metal | Implemented |
 | Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators and `reduce_sum` on CUDA |
 | Add `Float64` kernels for graphs on CUDA | [Implemented and measured](../benchmarks/performance/README.md#float64-graphs-on-cuda) |
+| Decode the ClickHouse codecs `ALP` and `T64` | Implemented on the CPU and CUDA |
 | Test every operator with every type from one table, and compare it with the documentation | Implemented |
 
 The device must not change what a user can write, only where it runs.

@@ -1,7 +1,8 @@
 # Granite inference in ClickHouse
 
 The [saved run](../history/clickhouse-llm-io/metadata.json) uses the SQL
-generation function behind `scripts/ask`. Both builds use the same ClickHouse
+generation function behind `scripts/ask`. It records the state at #88, when
+the function `tensorGraphEvaluate` was still called `tensor_run`. Both builds use the same ClickHouse
 objects, model snapshot and memory counters from [#88](https://github.com/knoguchi/tensor-engine/pull/88).
 The second adds [#87](https://github.com/knoguchi/tensor-engine/pull/87).
 These are benchmark builds for this host-input workload. The integration

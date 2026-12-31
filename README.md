@@ -7,6 +7,10 @@ matrix or describe a computation as a typed graph. The caller supplies input
 and output buffers and schedules synchronous calls. A graph can use the CPU and
 one GPU together: CUDA from Rust and C, or Metal from Rust.
 
+It is designed for ClickHouse. A call takes a block of rows, constant weights
+stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
+`T64` are decoded on the GPU as they are stored in a table.
+
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
 
 ## Getting started
@@ -22,7 +26,7 @@ one GPU together: CUDA from Rust and C, or Metal from Rust.
 |-------|---------|
 | [`tensor-engine-core`](tensor-engine-core/README.md) | Data types, descriptors, batches, and the `matmul` contract |
 | [`tensor-engine-ir`](tensor-engine-ir/README.md) | Typed computation graph with shape resolution |
-| [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations |
+| [`tensor-engine-cpu`](tensor-engine-cpu/README.md) | CPU implementation of the operations, and decoders of column codecs |
 | [`tensor-engine-cuda`](tensor-engine-cuda/README.md) | CUDA GPU backend for matrix products and graphs (Linux) |
 | [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for matrix products and graphs (macOS) |
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |

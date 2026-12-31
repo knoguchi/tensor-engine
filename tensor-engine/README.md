@@ -123,13 +123,17 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_has_loop` | tells whether only `te_model_run` accepts the model |
 | `te_tensor_create`, `te_tensor_type`, `te_tensor_read`, `te_tensor_release` | copy, describe, read and free such a tensor |
 | `te_model_release` | frees the model |
+| `te_matmul_on_device` | queues a product between tensors in device memory |
+| `te_model_check_on_device`, `te_model_execute_on_device` | check for and run a graph between buffers in device memory |
 | `te_gpu_set_device` | selects the CUDA device for products with shared inputs, or the CPU with a negative index |
 | `te_decode`, `te_decode_on_device` | decode blocks of the column codecs `ALP` and `T64` |
+| `te_decode_scratch_bytes` | returns the scratch memory that `te_decode_on_device` needs |
+| `te_last_call_memory`, `te_device_constant_bytes` | return the working memory of the last call, and what stays on the device |
 | `te_forget_constant` | drops the device copy of a constant with a cache key |
 | `te_gpu_set_stream` | like `te_gpu_set_device`, but runs those products on a CUDA stream the caller owns |
 
 Functions that can fail return `TE_OK` or an error code and accept an optional `te_error`.
-The version, count and dtype accessors return values directly.
+The version, count, dtype, encoding and memory functions return values directly.
 
 The language of the graphs is described in [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir).
 

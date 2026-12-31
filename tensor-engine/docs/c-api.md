@@ -76,8 +76,10 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
    the shared inputs.
 2. **Inspect.** `te_model_input_count` counts only per-row inputs. Here it
    returns one for `x`. Use `te_model_output_count` to size the result array.
-   The two `*_dtype` accessors take zero-based indices and return zero
-   for an invalid index.
+   The accessors of the dtype and the encoding take zero-based indices.
+   A dtype of zero means an invalid index. Before all shapes are known,
+   `te_model_output_shapes` returns the ranks and the known dimensions.
+   `te_graph_shared_inputs` tells which weights a graph needs before loading.
 3. **Resolve.** Pass per-row descriptors to `te_model_resolve` in declaration
    order. Allocate a `te_model_result` for each output. Its `shape` describes
    one tensor and its `byte_len` covers the whole batch. If a descriptor
@@ -125,8 +127,8 @@ On Linux, build the library with `--features cuda`. A model with shared inputs
 then runs on the device as a whole. Its shared inputs stay there until the
 model is released, or until other models need the space. This includes models with `Float64` shared
 inputs. Unsupported operations such as gathers from Q8_0 run on the CPU
-and transfer the values they need. For one row, chains of elementwise operators are
-[computed together](../../docs/backends.md).
+and transfer the values they need. Chains of elementwise operators are
+[computed together](../../docs/backends.md#expressions-on-cuda).
 
 `te_matmul` and models without shared inputs use the
 device only for products with a constant that has a cache key.
@@ -149,7 +151,8 @@ caller stream finishes. Outputs must be disjoint from inputs and each other.
 Use `te_model_check_on_device` to check operator support.
 
 The graph reads nonconstant inputs and writes materialized results directly
-when addresses and byte lengths are multiples of four. Constants still come
+when byte lengths are multiples of four and addresses are aligned to four
+bytes, or to eight for 64-bit elements. Constants still come
 from host memory. Views, duplicate exports, partial words and results evicted
 under memory pressure can require copies. For repeated calls the device can
 keep one private intermediate of up to 16 MiB matching an output size.
@@ -216,14 +219,15 @@ driver come on top, so tools like `nvidia-smi` show more.
 
 ## Memory and errors
 
-- A descriptor contains the dtype, rank and a pointer to `rank` dimensions.
+- A descriptor contains the dtype, the encoding, the rank and a pointer to
+  `rank` dimensions.
   Model inputs and results support up to `TE_MAX_RANK` dimensions. Rank zero
   denotes a scalar. A dimension of zero denotes an empty tensor.
 - Give all batches the same logical row count. A nonzero `is_constant` means
   one stored input tensor. Outputs always store one tensor per row.
-- Use exact byte lengths. Align 32-bit elements to four bytes, 64-bit elements
-  to eight bytes and byte types to one byte. Store ordinary tensors in row-major
-  order. Q8_0 stores columns of 34-byte blocks, each with a little-endian
+- Use exact byte lengths. Align plain elements to their size, which is one, two,
+  four or eight bytes, and Q8_0 blocks to one byte. Store plain tensors in
+  row-major order. Q8_0 stores columns of 34-byte blocks, each with a little-endian
   binary16 scale followed by 32 signed bytes.
 - Inputs must be readable and initialized. Outputs must be writable and
   disjoint from inputs, shared inputs and other outputs. A null data pointer is

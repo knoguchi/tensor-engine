@@ -10,6 +10,7 @@ a single matrix product than for a graph.
 | Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
 | Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
 | Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
+| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode` or CUDA `Decoder` | The decoded column, in memory of the caller |
 
 ## Direct matrix products
 
@@ -123,8 +124,9 @@ its own, which convert the elements while they multiply. They read matrices that
 ### Expressions on CUDA
 
 Small operations take longer to launch than to compute. `Expressions` finds
-chains of elementwise operators in any graph and computes each result element
-in one launch. It reads through `reshape`, `slice` and `transpose`, writes the
+chains of elementwise `Float32` operators in any graph and computes each result
+element in one launch. It also takes in `convert` from `Int8` and `UInt8`.
+It reads through `reshape`, `slice` and `transpose`, writes the
 parts of nested `concat` in place, and takes in the operand of `reduce_sum`.
 An operator joins a chain only if nothing else reads its result. Results are
 the same as without fusion, except that sums over 32 elements or more can be
@@ -150,8 +152,9 @@ The portable IR and serialized model stay unchanged.
 ## Any operator on Metal
 
 Metal has the same kernels as [CUDA](#any-operator-on-cuda), with the same
-limits. `(matmul x (dequantize w))` converts the whole matrix first, and
-expressions are not fused.
+limits, except those for `Float64`: the CPU runs all operations with it.
+`(matmul x (dequantize w))` converts the whole matrix first, and expressions
+are not fused.
 
 ## C and C++ callers
 

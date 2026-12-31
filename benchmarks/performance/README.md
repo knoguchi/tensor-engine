@@ -16,7 +16,7 @@ launching work and transferring weights.
 | Oversized matrix | `stream` | Independent column tiles of a wider Float32 product | Four row splits |
 | Calibration | [Operator costs](#operator-costs-for-device-placement) | Individual operations, transfers and synchronization | CPU and CUDA by residency |
 | Runtime placement | `budget` | Two products, two squares and a sum with live intermediates | Automatic, including CPU fallback |
-| Application | [ClickHouse](#concurrent-clickhouse-tensor-queries) | Concurrent tensor_run queries on one GPU | 1 to 32 clients |
+| Application | [ClickHouse](#concurrent-clickhouse-tensor-queries) | Concurrent queries with a tensor graph on one GPU | 1 to 32 clients |
 | Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | CPU, budgeted CUDA, full CUDA llama.cpp |
 
 The [fixed-split harness](../../tensor-engine-cuda/examples/performance/cases.rs)
@@ -1725,7 +1725,8 @@ another run use the same procedure as #78 with the new report script.
 ## ClickHouse Granite inference
 
 The [Granite comparison](clickhouse_llm/README.md) covers the SQL path
-through `llm_generate_q8` and `tensor_run` at six prompt lengths. It records
+through `llm_generate_q8` and `tensor_run`, now `tensorGraphEvaluate`, at six
+prompt lengths. It records
 prefill and decode rates, query duration, explicit GPU transfers and the
 memory counters from #88. Run `python3 benchmarks/performance/clickhouse_llm/report.py`
 to check the saved results and export CSV.
@@ -1740,7 +1741,7 @@ request, a 1024-row block, an in-memory input table and a MergeTree weight
 table. The query runs 32 successive Float32 products with a shared 512 × 512
 identity matrix. Each row contains 512 copies of its row number. Every
 response must sum the first output coordinate to 523776. The query cache is
-off. This exercises the ordinary DeviceSession path used by tensor_run.
+off. This exercises the ordinary DeviceSession path used by `tensor_run`, which is now `tensorGraphEvaluate`.
 The optional recorded GraphPipeline is not used.
 
 Each client warms up with three requests before a barrier. Each concurrency

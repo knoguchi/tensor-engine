@@ -62,7 +62,7 @@ describes a single value. The row count belongs to the execution.
 All batches report the same logical row count, even when storing one value.
 Pass every input in graph order and every output in output order.
 A shared input requires `is_constant: true`. Use `descriptor.byte_size(count)`
-with the stored count and allocate for the exact dtype and alignment.
+with the stored count and `descriptor.align()` for the alignment.
 
 ```rust
 use tensor_engine_core::{
@@ -242,6 +242,7 @@ budgets can still be expensive. Tiling is disabled by default.
 
 Enable `session.set_k_tiling(true)` to stream a host-backed dense
 Float32 product with per-row shape [..., K] and shared shape [K, N].
+Encoded weights such as Q8_0 are not split.
 This opt-in path precedes M/N tiling when ordinary device placement
 fails. It works with `execute` and `execute_streaming`. The latter
 can group logical rows even when the shared matrix exceeds the budget.
@@ -281,7 +282,7 @@ requested slot lengths. A full-width product can use close to the device
 budget again in pinned host RAM, in addition to caller inputs. Column
 tiles also stage the output. Allow for these allocations separately.
 The [measurement report](../../benchmarks/performance/README.md#overlapping-k-panel-transfers)
-shows when staging costs outweighed overlap on black.
+shows when staging costs outweighed overlap.
 
 ### Automatic K panel selection
 
@@ -336,7 +337,7 @@ separate models and other types of GPU work.
 
 Without these additional measurements, the original single-session
 calibration applies with zero allocation charge. See the
-[comparison on black](../../benchmarks/performance/README.md#pinned-memory-and-concurrent-k-panels)
+[measurements](../../benchmarks/performance/README.md#pinned-memory-and-concurrent-k-panels)
 for an example of allocation moving to a later call.
 
 ### Overlapping tile transfers
@@ -655,7 +656,7 @@ Provide the host buffers on every call so the CPU can still run a step.
 Give each shared input a 16-byte content key in graph input order. Use
 `None` for mutable data. Change the key when bytes change, even when
 reusing the same allocation or switching graphs. The runtime checks the
-input position, key, shape and dtype. It trusts the caller to identify
+input position, key and descriptor. It trusts the caller to identify
 contents and never hashes the weights. Per-row inputs are never cached.
 
 This example assumes the graph declares features first and weights second.
@@ -887,10 +888,12 @@ eviction can change the measured footprint. The device budget still applies.
 A zero budget selects ordinary CPU execution.
 
 When even one row is too large, the IR can build a new graph for slices of
-the leading tensor axis. Interior varying values must preserve that axis. Matrix products can split the left operand with a shared 2-D right
-operand. Elementwise operations must preserve alignment. A reshape must
-preserve the leading extent. Concatenation and slices must stay inside each tile. Fixed input shapes are checked before
-specialization. Tail tiles are resolved separately. The planner declines
+the leading tensor axis. Interior varying values must preserve that axis.
+Matrix products can split the left operand with a shared 2-D right operand.
+Elementwise operations must preserve alignment. A reshape must
+preserve the leading extent. Concatenation and slices must stay inside each
+tile. Fixed input shapes are checked before specialization.
+Tail tiles are resolved separately. The planner declines
 unproven cases such as a transpose moving the leading axis, a gather that
 indexes another tile or an unsupported global dependency. Ordinary
 per-row execution and CPU fallback
@@ -900,7 +903,6 @@ remain available and may require a large host allocation.
 total logical transfer bytes including exports and maximum device bytes.
 Session profiling and `resources()` describe the last tile. On any error
 discard every output, including completed prefixes.
-
 
 ### Reductions across tile boundaries
 

@@ -1,7 +1,7 @@
 # Tensor semantics
 
-Use a `TensorDescriptor` to specify the element type, the encoding and the shape of one row. A `TensorBatch` adds the logical
-row count, a borrowed buffer, and a flag indicating whether all rows use
+Use a `TensorDescriptor` to specify the element type, the encoding and the shape
+of one row. A `TensorBatch` adds the logical row count, a borrowed buffer, and a flag indicating whether all rows use
 one stored value. Keeping the row count separate lets a planner infer a type
 before it knows how many rows a query will return.
 
@@ -144,3 +144,4 @@ writing. After any failed operation discard the output.
 | 11 | `InvalidGraph` | Check syntax, names and outputs. |
 | 12 | `InputMismatch` | Check binding order, descriptors and shared inputs. |
 | 13 | `IndexOutOfRange` | Check indices against the selected axis. |
+| 14 | `Cancelled` | The caller ended a loop or a query. |
