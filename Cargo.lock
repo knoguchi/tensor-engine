@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cudarc",
  "tensor-engine-core",
@@ -199,18 +199,18 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine-core"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "tensor-engine-cpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tensor-engine-core",
 ]
 
 [[package]]
 name = "tensor-engine-cuda"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cudarc",
  "tensor-engine-core",
@@ -221,14 +221,14 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine-ir"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tensor-engine-core",
 ]
 
 [[package]]
 name = "tensor-engine-llm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cudarc",
  "tensor-engine-core",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine-metal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rayon-core",
  "tensor-engine-core",
