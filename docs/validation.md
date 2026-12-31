@@ -582,3 +582,44 @@ It leaves the compiled profile unchanged. To update it, review the
 measurements, remove the prefix and replace the rows below the CSV
 header before rebuilding. Use the [runtime cost API](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement)
 for other machines.
+
+## Resident Granite on Metal
+
+On an Apple M4 Pro, Granite 3.1 1B A400M Instruct Q8_0 produced the same
+greedy token IDs as the CPU graph in 68 of 68 comparisons. Each fresh
+process ran one prompt followed by 16 single-token calls with fixed inputs
+so that both engines saw identical prefixes. Times exclude loading and
+compilation. These are single runs. The CPU graph uses the same GGUF
+expanded to Float32. Metal reads signed codes and half scales directly,
+with Float32 normalization, routing and accumulation.
+
+| Prompt | Prefill CPU / Metal (tok/s) | Decode CPU / Metal (tok/s) | Peak CPU / Metal (GiB) | Metal input / output (bytes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 21.94 / 361.67 | 13.84 / 77.36 | 4.991 / 1.419 | 844 / 68 |
+| 128 | 28.24 / 587.81 | 12.95 / 67.88 | 5.024 / 1.436 | 2,404 / 68 |
+| 512 | 29.17 / 478.44 | 12.85 / 51.32 | 5.149 / 1.507 | 8,644 / 68 |
+| 1024 | 28.57 / 333.96 | 11.81 / 36.35 | 5.420 / 1.615 | 16,964 / 68 |
+
+Peak is the process footprint from `/usr/bin/time -l`, including model
+initialization. The exporter runs separately. The Metal buffer total in
+the [raw results](../benchmarks/performance/cross-platform/metal-granite.csv)
+is part of unified memory. Each process loads 1,420,500,160 weight bytes
+into shared Metal buffers once. The table counts subsequent logical writes
+of tokens, positions, last-row indices and page metadata, and reads of
+predicted IDs. It excludes dispatch constants and driver traffic. CPU-only
+runs have zero GPU transfers. Each Metal run issued 6,188 dispatches with
+no CPU tensor operations or KV readback. Attention scans the entire causal
+prefix, so longer contexts increase decode work.
+
+The integration test mixes a decode with a new prompt, exhausts three pages,
+cancels a request and retries with recycled storage. Predictions match
+isolated requests. Cancellation takes effect between batches.
+
+To reproduce, set `MODEL` to the GGUF with SHA-256
+`087517eafc83e81a7b5ae440be1145fe96ffcd954c93b85d703c80f4f3399de8`.
+
+```sh
+benchmarks/performance/cross-platform/metal-granite.sh "$MODEL" > results.csv
+uv run --with gguf tensor-engine-llm/examples/granite/export.py "$MODEL" granite-q8 --q8
+GRANITE_Q8=granite-q8 cargo test --release -p tensor-engine-llm --features metal --test metal_granite -- --ignored
+```

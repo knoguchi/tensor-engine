@@ -23,3 +23,8 @@ pub use granite::{
     BatchToken, ContinuousBatch, ExpertRankStats, ExternalExperts, GraniteQ8, KvPagePool,
     KvPageStats, PreparedQ8, Q8Session,
 };
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod metal;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub use metal::{MetalGranite, MetalStats};
