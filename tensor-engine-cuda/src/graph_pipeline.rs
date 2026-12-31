@@ -17,8 +17,57 @@ pub struct GraphBatch<'a, T = f32> {
 
 type Buffers = Vec<Option<GraphBuffer>>;
 
+/// Fixed-address CUDA executables indexed by logical row count for one
+/// buffer set. Each entry can contain both backend and custom kernels.
+#[derive(Default)]
+pub struct RowGraphs {
+    entries: HashMap<usize, CudaGraph>,
+}
+
+impl RowGraphs {
+    /// Capture one shape on a dedicated nonblocking stream. Submit only
+    /// capture-compatible operations. Replacement commits after instantiation.
+    pub fn capture(
+        &mut self,
+        rows: usize,
+        stream: &Arc<CudaStream>,
+        submit: impl FnOnce() -> Result<(), TensorError>,
+    ) -> Result<(), TensorError> {
+        if rows == 0 {
+            return Err(invalid("empty graph shape"));
+        }
+        let graph = super::graph::capture_stream(stream, submit)?;
+        self.entries.insert(rows, graph);
+        Ok(())
+    }
+
+    pub fn contains(&self, rows: usize) -> bool {
+        self.entries.contains_key(&rows)
+    }
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, rows: usize) -> Result<&CudaGraph, TensorError> {
+        self.entries
+            .get(&rows)
+            .ok_or_else(|| invalid("uncaptured graph shape"))
+    }
+
+    /// Replay on the stream used for capture.
+    ///
+    /// # Safety
+    /// Keep every recorded pointer valid, with compatible contents, until
+    /// completion. Order conflicting accesses, including shared scratch.
+    pub unsafe fn launch(&self, rows: usize) -> Result<(), TensorError> {
+        self.get(rows)?
+            .launch()
+            .map_err(|e| driver_error("launch CUDA graph", &e))
+    }
+}
+
 struct Slot {
-    graphs: HashMap<usize, CudaGraph>,
+    graphs: RowGraphs,
     io: Buffers,
 }
 
@@ -240,7 +289,7 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
         let mut slots: Vec<_> = capacities
             .iter()
             .map(|_| Slot {
-                graphs: HashMap::new(),
+                graphs: RowGraphs::default(),
                 io: empty(n),
             })
             .collect();
@@ -270,11 +319,12 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
             }
         }
         let mut recorder = device.recorder(dense)?;
+        let capture_stream = recorder.stream();
         for (slot, capacity) in slots.iter_mut().zip(capacities) {
             for &r in sizes.iter().filter(|&&r| r <= capacity) {
-                let graph = recorder
-                    .capture(|dev| record(dev, graph, r, &plan, &mut common, &mut slot.io))?;
-                slot.graphs.insert(r, graph);
+                slot.graphs.capture(r, &capture_stream, || {
+                    recorder.submit(|dev| record(dev, graph, r, &plan, &mut common, &mut slot.io))
+                })?;
             }
         }
         drop(recorder);
@@ -306,7 +356,7 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
         };
         let inputs = slots
             .iter()
-            .map(|s| ports(&ins, *s.graphs.keys().max().unwrap()))
+            .map(|s| ports(&ins, *s.graphs.entries.keys().max().unwrap()))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             slots,
@@ -335,7 +385,7 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
     }
     /// Number of executables recorded during construction.
     pub fn graph_count(&self) -> usize {
-        self.slots.iter().map(|s| s.graphs.len()).sum()
+        self.slots.iter().map(|s| s.graphs.count()).sum()
     }
 
     fn stage(&mut self, slot: usize, batch: &GraphBatch<'_, T>) -> Result<(), TensorError> {
@@ -402,7 +452,7 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
         results: &mut Vec<Vec<Vec<T>>>,
     ) -> Result<(), TensorError> {
         for b in batches {
-            if !self.slots[0].graphs.contains_key(&b.rows)
+            if !self.slots[0].graphs.contains(b.rows)
                 || b.inputs.len() != self.inputs[0].len()
                 || self.inputs[0]
                     .iter()
@@ -463,7 +513,7 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
             let next = batches.get(i + 1).filter(|next| {
                 self.slots
                     .get(other)
-                    .is_some_and(|s| s.graphs.contains_key(&next.rows))
+                    .is_some_and(|s| s.graphs.contains(next.rows))
             });
             // Fill the alternate pinned input while the current DMA runs.
             if let Some(batch) = next {
@@ -485,7 +535,7 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
                     .join(&stream)
                     .map_err(|e| driver_error("wait for graph output", &e))?;
             }
-            self.device.replay(&self.slots[active].graphs[&b.rows])?;
+            self.device.replay(self.slots[active].graphs.get(b.rows)?)?;
             if let Some(batch) = next {
                 self.send(other, batch.rows)?;
             }

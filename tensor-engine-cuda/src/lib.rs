@@ -26,7 +26,7 @@ pub use codec::{Decoder, EncodedBlock};
 mod expression;
 mod graph;
 mod graph_pipeline;
-pub use graph_pipeline::{GraphBatch, GraphPipeline};
+pub use graph_pipeline::{GraphBatch, GraphPipeline, RowGraphs};
 mod grouped;
 mod grouped_graph;
 pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};

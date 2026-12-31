@@ -834,3 +834,40 @@ fn shared_weights_cancel_after_submission_and_release_last_owner() {
     assert_eq!(pool.bytes(), 0);
     assert_eq!(Rc::strong_count(&handles), 2);
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn row_graph_failed_replacement_preserves_the_previous_executable() {
+    use cudarc::driver::CudaContext;
+    use tensor_engine_core::{ErrorCode, TensorError};
+    use tensor_engine_cuda::RowGraphs;
+    let ctx = CudaContext::new(0).unwrap();
+    // SAFETY: a single private stream orders all copies and graph launches.
+    unsafe { ctx.disable_event_tracking() };
+    let stream = ctx.new_stream().unwrap();
+    let mut source = stream.clone_htod(&[7u32]).unwrap();
+    let mut dst = stream.alloc_zeros::<u32>(1).unwrap();
+    stream.synchronize().unwrap();
+    let mut graphs = RowGraphs::default();
+    graphs
+        .capture(1, &stream, || {
+            stream.memcpy_dtod(&source, &mut dst).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        graphs
+            .capture(1, &stream, || {
+                stream.memset_zeros(&mut dst).unwrap();
+                Err(TensorError::new(ErrorCode::Internal, "submission failed"))
+            })
+            .is_err()
+    );
+    assert_eq!(graphs.count(), 1);
+    for value in [7, 93] {
+        stream.memcpy_htod(&[value], &mut source).unwrap();
+        // SAFETY: input and output allocations live through the readback.
+        unsafe { graphs.launch(1).unwrap() };
+        assert_eq!(stream.clone_dtoh(&dst).unwrap(), [value]);
+    }
+}

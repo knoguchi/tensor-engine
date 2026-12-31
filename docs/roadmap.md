@@ -68,8 +68,7 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, seventeen are implemented and two have a prototype
-or partial coverage. Counts give every item
+Of the 19 items in the review, eighteen are implemented and one has partial coverage. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
 
@@ -90,7 +89,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
 | Scheduling concurrent queries | S | Implemented | #145 [Bounded FIFO, memory admission and cancellation](../benchmarks/performance/README.md#gpu-query-queue) |
 | Sharing weights between models and requests | A | Implemented | #90–93 share capacity. #159 shares keyed immutable buffers across serialized requests on one device |
-| General execution infrastructure in Granite | A | Partial | #22, #57–58 use device sessions and common products. Evaluate general replay with model-specific kernels |
+| General execution infrastructure in Granite | A | Implemented | #22, #57–58 use device sessions and common products. #160 [replays mixed CUDA graphs](../benchmarks/granite/README.md#mixed-graph-replay) across sequences |
 | Paged KV cache | A | Implemented | #146 [Granite CUDA Q8 page allocation, cancellation and reuse](../benchmarks/granite/README.md#paged-kv-cache) |
 | Continuous batching | A | Implemented | #147 [Packed prefill and decode with per-request KV pages](../benchmarks/granite/README.md#continuous-batching) |
 | Multi-GPU and expert parallelism | B | Partial | #148 [CUDA expert sharding](../benchmarks/granite/README.md#expert-parallelism) ran on separate streams of one GPU. #149 [Metal and CUDA over SSH](../benchmarks/granite/history/hybrid/README.md) split experts across two physical GPUs. CUDA peer transfers and scaling remain unverified |
@@ -98,7 +97,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Five remain open.
+deliverable and the evidence needed to close it. Four remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
@@ -108,7 +107,7 @@ deliverable and the evidence needed to close it. Five remain open.
 | Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | [Implemented and measured](../benchmarks/performance/README.md#host-input-prefetch) |
 | Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | [Implemented and measured](../benchmarks/performance/README.md#critical-path-branch-scheduling) |
 | Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | [Implemented and measured](../benchmarks/performance/README.md#shared-model-weights) |
-| Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | Open |
+| Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | [Implemented and measured](../benchmarks/granite/README.md#mixed-graph-replay) |
 | Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | Open |
 | Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | Open |
 | Multiple devices | B | Trace the differing greedy prediction in #149 to the first divergent operation. | Open |

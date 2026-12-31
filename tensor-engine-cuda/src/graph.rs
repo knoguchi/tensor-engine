@@ -1138,23 +1138,24 @@ impl Recorder<'_> {
         &mut self,
         record: impl FnOnce(&mut Device) -> Result<(), TensorError>,
     ) -> Result<CudaGraph, TensorError> {
-        let stream = &self.stream;
-        stream
-            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-            .map_err(|e| driver_error("begin CUDA capture", &e))?;
-        self.device.recording = Some(stream.clone());
+        let stream = self.stream.clone();
+        capture_stream(&stream, || self.submit(record))
+    }
+
+    pub(super) fn stream(&self) -> Arc<CudaStream> {
+        self.stream.clone()
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        record: impl FnOnce(&mut Device) -> Result<(), TensorError>,
+    ) -> Result<(), TensorError> {
+        self.device.recording = Some(self.stream.clone());
         std::mem::swap(&mut self.device.blas, &mut self.blas);
         let recorded = record(self.device);
         std::mem::swap(&mut self.device.blas, &mut self.blas);
-        // Recording queues no live work. Always end capture on submission errors.
         self.device.recording = None;
-
-        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-        recorded?;
-        let graph = graph
-            .map_err(|e| driver_error("instantiate CUDA graph", &e))?
-            .ok_or_else(|| error(ErrorCode::Internal, "empty CUDA graph"))?;
-        Ok(graph)
+        recorded
     }
 }
 
@@ -1219,4 +1220,21 @@ impl Device {
         }
         Ok(())
     }
+}
+
+/// Record a sequence of generic and custom kernel submissions on a private stream.
+pub(super) fn capture_stream(
+    stream: &Arc<CudaStream>,
+    record: impl FnOnce() -> Result<(), TensorError>,
+) -> Result<CudaGraph, TensorError> {
+    stream
+        .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .map_err(|e| driver_error("begin CUDA capture", &e))?;
+    let recorded = record();
+    // Always end capture, even if a kernel submission failed.
+    let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+    recorded?;
+    graph
+        .map_err(|e| driver_error("instantiate CUDA graph", &e))?
+        .ok_or_else(|| error(ErrorCode::Internal, "empty CUDA graph"))
 }

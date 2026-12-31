@@ -21,7 +21,7 @@ mod decode;
 pub(super) use decode::Decoder;
 pub use decode::{
     BatchToken, ContinuousBatch, ExpertRankStats, ExternalExperts, GraniteQ8, KvPagePool,
-    KvPageStats, Q8Session,
+    KvPageStats, PreparedQ8, Q8Session,
 };
 
 #[derive(Clone)]

@@ -17,5 +17,5 @@ struct Readme;
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 pub use granite::{
     BatchToken, ContinuousBatch, ExpertRankStats, ExternalExperts, GraniteQ8, KvPagePool,
-    KvPageStats, Q8Session,
+    KvPageStats, PreparedQ8, Q8Session,
 };
