@@ -7,6 +7,7 @@
 //! which only change where an element is, and computes the parts of nested
 //! `concat` directly into the result. It works on any graph.
 mod epilogue;
+mod u8_product;
 use super::graph::GraphBuffer;
 use super::strided::{Adders, blocks};
 use super::{Device, driver_error, error};
@@ -35,6 +36,8 @@ const CONSTANT: u8 = 6;
 const FROM_UINT32: u8 = 14;
 
 pub(super) struct Functions {
+    gemv_u8: CudaFunction,
+    gemm_u8: CudaFunction,
     gemv_bias: CudaFunction,
     gemm_bias: CudaFunction,
     map: CudaFunction,
@@ -53,6 +56,8 @@ impl Functions {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            gemv_u8: function("gemv_u8_f32")?,
+            gemm_u8: function("gemm_u8_f32")?,
             gemv_bias: function("gemv_bias")?,
             gemm_bias: function("gemm_bias")?,
             map: function("expression_map")?,
@@ -128,6 +133,7 @@ struct Region {
 /// Which operations of a graph can be computed together. Does not depend on
 /// the shapes, so it can be kept with the graph.
 pub struct Cones {
+    byte_products: HashMap<ValueId, [ValueId; 2]>,
     projections: HashMap<ValueId, Projection>,
     /// For the last operation of each cone, the others, in order of position.
     absorbed: Vec<Option<Vec<ValueId>>>,
@@ -197,6 +203,23 @@ impl Cones {
             })
             .collect();
         Self {
+            byte_products: graph
+                .nodes()
+                .filter_map(|(id, node)| {
+                    let Node::MatMul { lhs, rhs } = *node else {
+                        return None;
+                    };
+                    let Node::Convert {
+                        input,
+                        dtype: DType::Float32,
+                    } = *graph.node(lhs)
+                    else {
+                        return None;
+                    };
+                    (readers[lhs.index()] == [id] && !graph.outputs().contains(&lhs))
+                        .then_some((id, [input, rhs]))
+                })
+                .collect(),
             absorbed,
             projections,
         }
@@ -658,7 +681,7 @@ impl<'a> Expressions<'a> {
             mode: EpilogueMode::Auto,
         }
     }
-    /// Override automatic selection for dense Float32 projections.
+    /// Override automatic selection for dense projections and UInt8 input fusion.
     pub fn with_epilogues(mut self, mode: EpilogueMode) -> Self {
         self.mode = mode;
         self
@@ -690,6 +713,9 @@ impl<'a> Expressions<'a> {
             if output.byte_size(rows).ok()? / 4 > i32::MAX as usize {
                 return None;
             }
+        }
+        if let Some(&inputs) = self.cones.byte_products.get(&id) {
+            return u8_product::select(graph, id, inputs, rows, mode);
         }
         if let Some(projection) = self.cones.projections.get(&id)
             && let Some(spec) = projection.select(graph, id, rows, mode)
@@ -803,6 +829,9 @@ impl Fusion<Device> for Expressions<'_> {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
+        if self.cones.byte_products.contains_key(&op.id) {
+            return u8_product::launch(device, op, inputs);
+        }
         let programs = self.programs.borrow();
         let program = programs
             .get(&op.id)

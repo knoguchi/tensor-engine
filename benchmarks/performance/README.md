@@ -6188,3 +6188,50 @@ Run the corresponding command on each host.
 cargo test --locked -p tensor-engine-metal --test types widened_arithmetic
 cargo test --locked --release -p tensor-engine-cuda --test types widened_arithmetic -- --ignored
 ```
+
+## UInt8 inputs on CUDA
+
+#168 compares the [same graph](../../docs/backends.md#uint8-inputs-on-cuda)
+on black (RTX 4070 Ti SUPER) with explicit CUDA conversion and forced
+fusion. The default fuses up to eight total rows. The tiled kernel saved
+memory but lost time in 13 of 15 larger cases. The largest slowdown was
+64 rows at K×N = 1024×1024, from 59.364 to 144.669 µs.
+
+| Rows | Median time change across shapes | Range | Default |
+| ---: | ---: | ---: | --- |
+| 1 | −20.00% | −20.53% to −16.90% | Fused |
+| 8 | −27.86% | −32.83% to −3.77% | Fused |
+| 64 | +10.54% | −2.60% to +143.70% | Separate |
+| 512 | +9.42% | +2.02% to +51.47% | Separate |
+| 2048 | +3.98% | −7.55% to +32.73% | Separate |
+
+Each of the five row counts ran with 64×64, 127×259, 512×128, 128×512
+and 1024×1024 weights. Ten blocks alternated which mode ran first.
+Each mode warmed a fresh session twice per block, checking placement
+and fusion on the first call. Each shape uses the median of 50 timed
+host calls per mode, including planning, UInt8 upload and Float32
+download. Profiling was off for timing. The input data was deterministic.
+
+For M rows both modes uploaded MK bytes and downloaded 4MN bytes per
+timed call. The shared weights stayed resident. DeviceSession peak live
+tensor bytes fell by 3MK in every case, since explicit execution releases
+the byte input before the product. The largest relative saving was 57.14%
+at 2048×512×128, from 5.25 to 2.25 MiB. These counters exclude driver
+and allocator pools and do not measure internal GPU traffic.
+
+The last result of each block was checked against explicit execution.
+Eight shapes agreed exactly. Float32 accumulation order can vary.
+The largest absolute difference was 0.003052 and the largest difference
+divided by max(1, abs(reference)) was 0.000750 rounded up. All passed
+the bound 0.05 + 0.00001 × abs(reference). Separate CUDA tests check
+exact integer-valued products against CPU results, including tails,
+broadcast inputs, a second consumer and an exported conversion.
+
+[Raw samples](uint8-matmul/black.csv) and [per-shape results](uint8-matmul/summary.csv)
+include times in ns and µs respectively, and memory and transfer counts
+in bytes. Run from the repository root on Linux with CUDA.
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example u8_product > run.csv
+python3 benchmarks/performance/uint8-matmul/summarize.py run.csv
+```

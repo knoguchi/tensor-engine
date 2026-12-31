@@ -282,9 +282,9 @@ __device__ __forceinline__ float activate_bias(float z, unsigned activation) {
 
 // Split the dot product across eight warps. A warp reads adjacent
 // columns, including when a single token uses the entire vocabulary.
-template <typename T>
+template <typename T, typename X>
 __device__ __forceinline__ void vector_product(
-    const float *x, const T *w, float *out, unsigned int k, unsigned int n,
+    const X *x, const T *w, float *out, unsigned int k, unsigned int n,
     const float *bias = nullptr, unsigned activation = 0)
 {
     const unsigned int col = blockIdx.x * 32 + threadIdx.x;
@@ -326,8 +326,9 @@ extern "C" __global__ void gemv_bias(
 
 // A 64x64 output tile. Each thread owns a 4x4 patch with adjacent lanes
 // writing adjacent columns. Read each input tile once across the block.
-extern "C" __global__ void gemm_bias(
-    const float *x, const float *w, const float *bias, float *out,
+template<typename X>
+__device__ __forceinline__ void dense_tile(
+    const X *x, const float *w, const float *bias, float *out,
     unsigned m, unsigned k, unsigned n, unsigned period, unsigned activation)
 {
     __shared__ float a[64][17], b[16][64];
@@ -360,13 +361,37 @@ extern "C" __global__ void gemm_bias(
     for (unsigned j = 0; j < 4; ++j) {
         const unsigned c = col + tx + 16*j;
         if (c >= n) continue;
-        const float offset = bias[c];
+        const float offset = bias ? bias[c] : 0.f;
         #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
             unsigned r = row + ty + 16*i;
-            if (r < m) out[(size_t)r * n + c] = activate_bias(sums[i][j] + offset, activation);
+            if (r < m) out[(size_t)r * n + c] = bias
+                ? activate_bias(sums[i][j] + offset, activation) : sums[i][j];
         }
     }
+}
+
+extern "C" __global__ void gemm_bias(
+    const float *x, const float *w, const float *bias, float *out,
+    unsigned m, unsigned k, unsigned n, unsigned period, unsigned activation)
+{
+    dense_tile(x, w, bias, out, m, k, n, period, activation);
+}
+
+// Convert directly from the byte input into registers or the shared tile.
+extern "C" __global__ void gemm_u8_f32(
+    const unsigned char *x, const float *w, float *out,
+    unsigned m, unsigned k, unsigned n, unsigned period)
+{
+    dense_tile(x, w, nullptr, out, m, k, n, period, 0);
+}
+
+extern "C" __global__ void gemv_u8_f32(
+    const unsigned char *x, const float *w, float *out,
+    unsigned m, unsigned k, unsigned n, unsigned period)
+{
+    const unsigned row = blockIdx.y;
+    vector_product(x + (size_t)(row % period) * k, w, out + (size_t)row * n, k, n);
 }
 
 extern "C" __global__ void gemv_f32(

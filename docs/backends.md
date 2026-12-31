@@ -62,6 +62,29 @@ the last-token vocabulary projection uses GEMV even during prefill.
 See the [Granite comparison](../benchmarks/granite/README.md#dense-cuda-products)
 for measured operation counts and throughput.
 
+### UInt8 inputs on CUDA
+
+With CUDA `Expressions` enabled, the following graph can load bytes
+directly into a Float32 product.
+
+```lisp
+(graph (per_row x UInt8) (shared w Float32)
+  (output (matmul (convert x Float32) w)))
+```
+
+Use a vector or matrix on the left and a shared plain K×N matrix on the
+right. The conversion must feed only this product and cannot be an output.
+The runtime can decline fusion for views or insufficient device memory.
+There is no quantization scale. Every byte converts exactly to Float32.
+
+The default uses a vector kernel for up to eight total matrix rows,
+counting all logical rows. For larger inputs, explicit conversion keeps
+the regular dense product available. To minimize tensor storage, request
+`Expressions::new(&cones).with_epilogues(EpilogueMode::Fused)`. This
+enables a tiled product that converts bytes while filling shared memory.
+`EpilogueMode::Separate` keeps the conversion separate. Both overrides
+also apply to bias and activation fusion. See the [measurements](../benchmarks/performance/README.md#uint8-inputs-on-cuda).
+
 ### MatMul epilogues on CUDA
 
 CUDA `Expressions` recognizes `z = XW + b` followed by sigmoid, SiLU or
