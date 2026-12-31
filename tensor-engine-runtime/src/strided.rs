@@ -581,7 +581,7 @@ impl Call {
     /// Whether every row is stored, from the start of the buffer.
     fn is_dense(op: &DeviceOp<'_>, operand: &Operand<'_>) -> bool {
         operand.offset == 0
-            && operand.descriptor.dtype.is_float()
+            && operand.descriptor.plain().is_some_and(DType::is_float)
             && (!operand.is_constant || op.rows == 1)
     }
 

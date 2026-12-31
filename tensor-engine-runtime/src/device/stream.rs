@@ -68,7 +68,7 @@ fn fits<D: Device>(
             && kept(id)
             && plan.byte_len[i] >= budget
             && graph.descriptor(id).is_some_and(|d| {
-                d.dtype == tensor_engine_core::DType::Float32 && d.shape.len() == 2
+                d.plain() == Some(tensor_engine_core::DType::Float32) && d.shape.len() == 2
             })
             && ir
                 .nodes()

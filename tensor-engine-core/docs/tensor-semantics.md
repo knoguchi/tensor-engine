@@ -51,6 +51,10 @@ bytes. Multiply each signed value by the block scale to recover its weight.
 For higher ranks, the leading axes enumerate these matrices in row-major order.
 GGUF files use the same blocks and the same name.
 
+`descriptor.dtype` does not tell how the bytes are stored. Code that reads
+elements from a buffer has to check `descriptor.plain()`, which is the element
+type of `Plain` tensors and `None` for encoded ones.
+
 ## Column codecs
 
 The blocks of a ClickHouse column can be compressed with codecs. These are not
