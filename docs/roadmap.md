@@ -20,7 +20,7 @@ can exercise both backends and report any fallback.
 | A | [Implemented in #180](validation.md#metal-fusion-on-the-m4-pro) | Metal expression fusion and matrix epilogues | Compare fused and separate operations across logical rows. Check placement, dispatch count and temporary bytes for bias and activation. |
 | A | Open | Metal ALP and T64 operations | Compare decoding and direct reductions with CPU on partial blocks and exceptional values. Report any precision restrictions. |
 | A | [Implemented in #181](validation.md#metal-plan-reuse-and-resident-weather-fields) | Reuse Metal execution plans and keep Runge–Kutta state resident | Replay new inputs, rebuild on shape, budget or output mode changes and compare trajectories, copies and live bytes with #180. |
-| A | Open | Overlap Metal transfers and computation | Check completion ordering, buffer lifetime and peak bytes for concurrent uploads, compute and readbacks under different budgets. |
+| A | [Implemented in #182](validation.md#metal-transfer-overlap) | Overlap Metal transfers and computation | Check input lookahead at different budgets, readback fences and lifetimes, then measure overlap and peak bytes for wind and weather. |
 | B | Open | Resident packed Granite inference on Metal | Exercise Q8_0 prefill and decode, paged KV reuse, continuous batching and cancellation. Compare with CPU and record actual placement. |
 
 ### Validation work

@@ -22,8 +22,8 @@ pub use model::{
 };
 
 pub use tensor::{
-    te_cancel, te_model_run, te_tensor, te_tensor_create, te_tensor_read, te_tensor_release,
-    te_tensor_type,
+    te_cancel, te_model_run, te_readback, te_readback_wait, te_tensor, te_tensor_create,
+    te_tensor_read, te_tensor_read_async, te_tensor_release, te_tensor_type,
 };
 
 use std::any::Any;

@@ -73,16 +73,32 @@ impl Queue {
 
     /// Waits for all operations, and returns the first error.
     pub fn wait(&mut self) -> Result<(), TensorError> {
+        self.wait_with_transfers(None)
+    }
+
+    pub fn wait_with_transfers(&mut self, pool: Option<&Pool>) -> Result<(), TensorError> {
         self.commit();
+        if let Some(pool) = pool {
+            // Give Metal a chance to start before short CPU copies. Never
+            // wait for a kernel to finish before starting an independent copy.
+            let batch = std::mem::take(&mut pool.memory().transfers);
+            if !batch.is_empty() {
+                if let Some(command) = self.committed.first() {
+                    command.waitUntilScheduled();
+                }
+                batch.drain();
+            }
+        }
         let mut result = Ok(());
         for command in self.committed.drain(..) {
             command.waitUntilCompleted();
+            crate::timeline::gpu(&command);
             result = result.and(check_completed(&command));
         }
         result
     }
 
-    fn commit(&mut self) {
+    pub fn commit(&mut self) {
         self.end_encoding();
         self.encoded = 0;
         if let Some(command) = self.command.take() {
@@ -115,6 +131,7 @@ struct Free {
 #[derive(Default)]
 struct Memory {
     free: Vec<Free>,
+    transfers: crate::transfer::Transfers,
     uploaded: u64,
     downloaded: u64,
     live: usize,
@@ -127,6 +144,9 @@ struct Memory {
 pub(super) struct Pool(Arc<Mutex<Memory>>, bool);
 
 impl Pool {
+    pub fn schedule(&self, fence: &crate::Readback) {
+        self.memory().transfers.submit(fence);
+    }
     pub fn enable_trace(&mut self) {
         self.1 = true;
     }

@@ -60,9 +60,25 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
+        let start = crate::timeline::start();
         let buffer = self.graph_buffer_with(data.as_slice::<i8>()?)?;
+        crate::timeline::copied(start, "up", buffer.len);
         self.pool.upload(buffer.len);
         Ok(buffer)
+    }
+
+    fn prefetch_input(
+        &mut self,
+        data: BufferView<'_>,
+        limit: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if data.byte_len() > limit {
+            return Ok(None);
+        }
+        // Flush the preceding producer without a wait. The host fills a
+        // distinct shared allocation while the GPU processes that batch.
+        self.pending.borrow_mut().commit();
+        tensor_engine_runtime::Device::upload(self, data).map(Some)
     }
 
     fn download(&mut self, buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
@@ -167,7 +183,10 @@ impl Device {
         if self.pending.borrow().is_idle() {
             return Ok(());
         }
-        let result = self.pending.borrow_mut().wait();
+        let result = self
+            .pending
+            .borrow_mut()
+            .wait_with_transfers(Some(&self.pool));
         self.pool.finished();
         // SAFETY: the GPU has finished all operations. The buffer has one
         // number, and only the GPU and this function use it.
@@ -274,7 +293,9 @@ impl GraphBuffer {
         let bytes = unsafe {
             std::slice::from_raw_parts(self.buffer.contents().as_ptr().cast::<u8>(), data.len())
         };
+        let start = crate::timeline::start();
         data.copy_from_slice(bytes);
+        crate::timeline::copied(start, "down", data.len());
         self.pool.download(data.len());
         Ok(())
     }

@@ -44,10 +44,17 @@ int field(uint64_t n, const void *data, te_tensor **out, te_error *err) {
     return te_tensor_create(&value, out, err);
 }
 
-int resident_step(te_model *model, int fields, int results,
+int resident_step_with_read(te_model *model, int fields, int results,
                   const te_tensor **inputs, te_tensor **outputs,
+                  const te_tensor *read, void *dest, uint64_t bytes,
                   uint64_t *peak, te_error *err) {
+    te_readback *fence = NULL;
+    if (read) {
+        int status = te_tensor_read_async(read, dest, bytes, &fence, err);
+        if (status) return status;
+    }
     int status = te_model_run(model, inputs, fields, outputs, results, NULL, NULL, err);
+    te_readback_wait(fence);
     record_peak(peak);
     return status;
 }

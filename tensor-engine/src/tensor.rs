@@ -224,9 +224,37 @@ pub unsafe extern "C" fn te_tensor_read(
     byte_len: u64,
     error: *mut te_error,
 ) -> i32 {
+    // SAFETY: same contract, no deferred access.
+    unsafe { te_tensor_read_async(tensor, data, byte_len, std::ptr::null_mut(), error) }
+}
+
+/// Completion fence for a copy into caller-owned storage.
+pub struct te_readback {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    _copy: tensor_engine_metal::Readback,
+}
+
+/// Like te_tensor_read, with optional deferred completion.
+///
+/// # Safety
+/// Same as te_tensor_read. A non-null fence must point to writable space
+/// for one pointer. Keep the destination allocated and exclusively available
+/// to the engine until te_readback_wait consumes the returned fence.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_tensor_read_async(
+    tensor: *const te_tensor,
+    data: *mut c_void,
+    byte_len: u64,
+    fence: *mut *mut te_readback,
+    error: *mut te_error,
+) -> i32 {
     let outcome = catch(|| {
         // SAFETY: guaranteed by the caller.
         let tensor = unsafe { tensor.as_ref() }.ok_or_else(|| null("tensor"))?;
+        if !fence.is_null() {
+            // SAFETY: caller supplies writable pointer storage.
+            unsafe { fence.write(std::ptr::null_mut()) };
+        }
         let expected = tensor.byte_len()?;
         if size(byte_len)? != expected {
             return Err(TensorError::new(
@@ -246,10 +274,33 @@ pub unsafe extern "C" fn te_tensor_read(
             data.write_bytes(0, expected);
             std::slice::from_raw_parts_mut(data.cast::<u8>(), expected)
         };
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if !fence.is_null()
+            && let Storage::Device(source) = &tensor.storage
+        {
+            // SAFETY: the tensor holds a completed result, and the caller
+            // owns the destination until the fence has been consumed.
+            let copy = unsafe { source.read_async(data)? };
+            // SAFETY: non-null writable output pointer.
+            unsafe { fence.write(Box::into_raw(Box::new(te_readback { _copy: copy }))) };
+            return Ok(());
+        }
         tensor.read(data)
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }
+}
+
+/// Complete a read and free its fence. NULL is a synchronous completion.
+///
+/// # Safety
+/// The fence is null or a live, exclusively owned te_tensor_read_async result.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_readback_wait(fence: *mut te_readback) {
+    if !fence.is_null() {
+        // SAFETY: the caller transfers ownership exactly once.
+        drop(unsafe { Box::from_raw(fence) });
+    }
 }
 
 /// Frees a tensor.
@@ -379,6 +430,9 @@ impl Deref for Value<'_> {
 
 /// Results of the steps, joined along the first axis.
 struct Collected {
+    // Drop the fence before the destination on cancellation or failure.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pending: Option<tensor_engine_metal::Readback>,
     descriptor: TensorDescriptor,
     data: Vec<u8>,
     held: Held,
@@ -399,6 +453,8 @@ impl Collected {
         }
         Ok(Self {
             descriptor,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            pending: None,
             data: Vec::new(),
             held: hold(Space::Host, 0),
         })
@@ -413,6 +469,8 @@ impl Collected {
             ));
         }
         all[0] += new[0];
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        drop(self.pending.take());
         let old = self.data.len();
         let bytes = value.byte_len()?;
         self.data.try_reserve(bytes).map_err(|error| {
@@ -423,10 +481,19 @@ impl Collected {
         })?;
         self.held.resize(self.data.capacity());
         self.data.resize(old + bytes, 0);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Storage::Device(source) = &value.storage {
+            // SAFETY: results are complete. The fence precedes data in drop
+            // order, and we drain it before any resize or export.
+            self.pending = Some(unsafe { source.read_async(&mut self.data[old..])? });
+            return Ok(());
+        }
         value.read(&mut self.data[old..])
     }
 
     fn finish(self) -> Result<te_tensor, TensorError> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        drop(self.pending);
         let _held = hold(Space::Host, self.data.len());
         let mut memory = Memory::zeroed(self.data.len())?;
         memory.bytes_mut().copy_from_slice(&self.data);

@@ -489,6 +489,20 @@ int32_t te_tensor_read(const te_tensor *tensor,
                        uint64_t byte_len,
                        te_error *error);
 
+/*
+ * Schedule a read of an immutable result alongside the next GPU work.
+ * A NULL fence argument requests a synchronous read. On success a non-NULL
+ * argument receives a fence, possibly NULL for an immediate copy (CPU/CUDA).
+ * The source may be released. Keep data allocated and untouched until
+ * te_readback_wait returns, including on cancellation of subsequent work.
+ * Waiting completes the copy even if no other commands were submitted.
+ */
+typedef struct te_readback te_readback;
+int32_t te_tensor_read_async(const te_tensor *tensor, void *data, uint64_t byte_len,
+                             te_readback **fence, te_error *error);
+/* Consume exactly once. NULL is ignored. */
+void te_readback_wait(te_readback *fence);
+
 /* Frees a tensor that no call is using. NULL is ignored. */
 void te_tensor_release(te_tensor *tensor);
 

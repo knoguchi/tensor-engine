@@ -36,7 +36,17 @@ class Snapshot(Mapping):
 
 
 def simulate(
-    a, steps, dt, dx, dz, gpu=False, *, observe=None, metrics=None, resident=None
+    a,
+    steps,
+    dt,
+    dx,
+    dz,
+    gpu=False,
+    *,
+    observe=None,
+    metrics=None,
+    resident=None,
+    overlap=True,
 ):
     if resident is None:
         resident = gpu and sys.platform == "darwin"
@@ -67,10 +77,25 @@ def simulate(
             for k in STATE + ["total"]:
                 values[k] = Field.create(plans[0], a[k])
         view = Snapshot(values) if resident else a
+        ahead = None
         for step in range(steps):
             values.update({old: values[k] for old, k in zip(BASE, STATE)})
-            for plan in (*plans, micro):
+            if ahead is not None:
+                values.update(ahead)
+            else:
+                values.update(
+                    plans[0].resident(values) if resident else plans[0](values)
+                )
+            ahead = None
+            for plan in (*plans[1:], micro):
                 values.update(plan.resident(values) if resident else plan(values))
+            if resident and overlap and step + 1 < steps:
+                # RK1 reads the new state but never the Courant diagnostic.
+                # Keep its outputs private until all current-step checks pass.
+                next_inputs = values.copy()
+                next_inputs.update({old: values[k] for old, k in zip(BASE, STATE)})
+                ahead = plans[0].resident(next_inputs, read=values["courant"])
+                del next_inputs
             if not view["courant"].max() < 0.75:
                 raise ValueError("sedimentation needs substeps; reduce dt")
             if observe is not None:

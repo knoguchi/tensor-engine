@@ -155,16 +155,28 @@ class Runner:
         ):
             raise ValueError("invalid Float32 field")
 
-    def resident(self, state):
+    def resident(self, state, read=None):
         if not self.model or not self.gpu:
             raise RuntimeError("requires an open GPU model")
         args = [state[k] for k in self.fields]
         inputs = (c.c_void_p * len(args))(*(a.ptr for a in args))
         outputs = (c.c_void_p * len(self.graph.outputs))()
-        if self.lib.resident_step(
-            self.model, len(args), len(outputs), inputs, outputs, self.peak, self.error
+        dst = np.empty(self.shape, dtype=np.float32) if read is not None else None
+        if self.lib.resident_step_with_read(
+            self.model,
+            len(args),
+            len(outputs),
+            inputs,
+            outputs,
+            read.ptr if read is not None else None,
+            c.c_void_p(dst.ctypes.data) if dst is not None else None,
+            c.c_uint64(dst.nbytes if dst is not None else 0),
+            self.peak,
+            self.error,
         ):
             raise RuntimeError(self.error.value)
+        if read is not None:
+            read.host = dst
         result = {k: Field(self, ptr) for k, ptr in zip(self.graph.outputs, outputs)}
         if not self.peak[1]:
             raise RuntimeError("GPU fallback")
