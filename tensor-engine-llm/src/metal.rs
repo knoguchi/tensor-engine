@@ -10,8 +10,10 @@ use std::{
 };
 
 type Handle<T> = Retained<ProtocolObject<T>>;
+type Dispatch<'a> = dyn FnMut(&str, usize, &[&Buffer], &[usize]) + 'a;
 type Buffer = Handle<dyn MTLBuffer>;
 const PAGE: usize = 16;
+const MAX_PARTS: usize = 64;
 
 #[derive(Default, Clone)]
 struct Sequence {
@@ -51,6 +53,7 @@ pub struct MetalGranite {
     k: Buffer,
     v: Buffer,
     mixed: Buffer,
+    partials: Buffer,
     ids: Buffer,
     order: Buffer,
     tiles: Buffer,
@@ -77,7 +80,8 @@ fn tile_bound(routes: usize) -> usize {
 
 fn threads(name: &str) -> usize {
     match name {
-        "expert_tiles" | "expert_mm" => 128,
+        "expert_tiles" | "tiled_mm" => 128,
+        "route" => 256,
         _ => 32,
     }
 }
@@ -134,11 +138,13 @@ impl MetalGranite {
         for name in [
             "embed",
             "expert_tiles",
-            "expert_mm",
+            "tiled_mm",
             "rms",
             "product",
             "rotate_store",
             "attend",
+            "merge_attention",
+            "flash_prefill",
             "route",
             "glu",
             "residual",
@@ -196,12 +202,13 @@ impl MetalGranite {
             k: floats(capacity * kv_width)?,
             v: floats(capacity * kv_width)?,
             mixed: floats(tokens)?,
+            partials: floats(count(&[model.size("heads"), pages.min(MAX_PARTS), 66])?)?,
             ids: floats(routes)?,
             order: floats(routes)?,
             tiles: floats(4 * tile_bound(routes))?,
             prob: floats(routes)?,
             gate: floats(activations)?,
-            up: floats(activations)?,
+            up: floats(used * hidden)?,
             down: floats(count(&[routes, e])?)?,
             scores: floats(count(&[capacity.min(pages), vocab])?)?,
             out: floats(capacity)?,
@@ -281,7 +288,8 @@ impl MetalGranite {
                 .as_ptr()
                 .copy_from_nonoverlapping(meta.as_ptr(), meta.len())
         };
-        let launches = objc2::rc::autoreleasepool(|_| self.run(rows, requests.len()))?;
+        let launches =
+            objc2::rc::autoreleasepool(|_| self.run(rows, requests.len(), meta[1] as usize + 1))?;
         // SAFETY: the completed greedy kernel wrote one ID per request.
         let result = unsafe {
             std::slice::from_raw_parts(self.out.contents().cast::<u32>().as_ptr(), requests.len())
@@ -296,7 +304,7 @@ impl MetalGranite {
         Ok(result)
     }
 
-    fn run(&self, rows: usize, batch: usize) -> Result<usize> {
+    fn run(&self, rows: usize, batch: usize, first_len: usize) -> Result<usize> {
         let cmd = self
             .queue
             .commandBuffer()
@@ -343,6 +351,24 @@ impl MetalGranite {
             &[embedding, &self.meta, &self.x],
             &[e, e * self.vocab, bits("embedding_scale")],
         );
+        let dense =
+            |dispatch: &mut Dispatch<'_>, x: &Buffer, weight: &Buffer, y: &Buffer, n: usize| {
+                if rows > 1 {
+                    dispatch(
+                        "tiled_mm",
+                        rows.div_ceil(32) * n.div_ceil(64),
+                        &[x, weight, y, &self.order, &self.tiles],
+                        &[e, n, e * n, 0, rows],
+                    );
+                } else {
+                    dispatch(
+                        "product",
+                        n,
+                        &[x, weight, y, &self.ids],
+                        &[e, n, e * n, 0, 1],
+                    );
+                }
+            };
         for layer in 0..m.size("layers") {
             let w = |key: &str| &self.weights[&format!("blk.{layer}.{key}.weight")];
             dispatch(
@@ -356,12 +382,7 @@ impl MetalGranite {
                 ("attn_k", kv * 64, &self.k),
                 ("attn_v", kv * 64, &self.v),
             ] {
-                dispatch(
-                    "product",
-                    rows * n,
-                    &[&self.norm, w(key), y, &self.ids],
-                    &[e, n, e * n, 0, 1],
-                );
+                dense(&mut dispatch, &self.norm, w(key), y, n);
             }
             let base = layer * self.pages * PAGE;
             dispatch(
@@ -370,18 +391,47 @@ impl MetalGranite {
                 &[&self.q, &self.k, &self.v, &self.kv, &self.meta],
                 &[heads, kv, base, bits("rope_base")],
             );
+            // Rows in one Flash Attention tile must share a page table.
+            let flash = batch == 1 && rows > 1;
+            let parts = if rows == 1 {
+                first_len.div_ceil(PAGE).min(MAX_PARTS)
+            } else {
+                1
+            };
             dispatch(
-                "attend",
-                rows * heads,
-                &[&self.q, &self.kv, &self.meta, &self.mixed],
-                &[heads, kv, base, bits("attention_scale")],
+                if flash { "flash_prefill" } else { "attend" },
+                if flash {
+                    rows.div_ceil(8) * heads
+                } else {
+                    rows * heads * parts
+                },
+                &[
+                    &self.q,
+                    &self.kv,
+                    &self.meta,
+                    if parts > 1 {
+                        &self.partials
+                    } else {
+                        &self.mixed
+                    },
+                ],
+                &[
+                    heads,
+                    kv,
+                    base,
+                    bits("attention_scale"),
+                    if flash { rows } else { parts },
+                ],
             );
-            dispatch(
-                "product",
-                rows * e,
-                &[&self.mixed, w("attn_output"), &self.q, &self.ids],
-                &[e, e, e * e, 0, 1],
-            );
+            if parts > 1 {
+                dispatch(
+                    "merge_attention",
+                    heads,
+                    &[&self.partials, &self.mixed],
+                    &[parts],
+                );
+            }
+            dense(&mut dispatch, &self.mixed, w("attn_output"), &self.q, e);
             dispatch(
                 "residual",
                 rows * e / 32,
@@ -412,17 +462,25 @@ impl MetalGranite {
             }
             for (key, x, y, k, n, mode) in [
                 ("ffn_gate_exps", &self.norm, &self.gate, e, h, 1),
-                ("ffn_up_exps", &self.norm, &self.up, e, h, 1),
+                // Multi-row up applies SiLU to gate and multiplies in place.
+                (
+                    "ffn_up_exps",
+                    &self.norm,
+                    if grouped { &self.gate } else { &self.up },
+                    e,
+                    h,
+                    if grouped { 3 } else { 1 },
+                ),
                 ("ffn_down_exps", &self.gate, &self.down, h, e, 2),
             ] {
-                if mode == 2 {
+                if mode == 2 && !grouped {
                     dispatch("glu", routes * h / 32, &[&self.gate, &self.up], &[]);
                 }
                 let params = [k, n, 32 * e * h, mode, used];
                 if grouped {
                     dispatch(
-                        "expert_mm",
-                        tile_bound(routes) * (n / 32),
+                        "tiled_mm",
+                        tile_bound(routes) * n.div_ceil(64),
                         &[x, w(key), y, &self.order, &self.tiles],
                         &params,
                     );

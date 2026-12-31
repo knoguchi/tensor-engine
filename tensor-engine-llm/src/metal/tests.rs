@@ -1,27 +1,32 @@
 use super::*;
 
-// Compare every scattered value, including tiles with only one valid row.
-// Integer inputs and power-of-two scales make the reference exact.
-#[test]
-fn grouped_products_preserve_route_order() {
-    let device = MTLCreateSystemDefaultDevice().unwrap();
-    let options = MTLCompileOptions::new();
-    #[allow(deprecated)]
-    options.setFastMathEnabled(false);
-    let lib = device
-        .newLibraryWithSource_options_error(
-            &NSString::from_str(include_str!("../../kernels/granite.metal")),
-            Some(&options),
-        )
-        .unwrap();
-    let queue = device.newCommandQueue().unwrap();
-    let allocate = |n| {
-        device
+struct Fixture {
+    device: Handle<dyn MTLDevice>,
+    lib: Handle<dyn MTLLibrary>,
+    queue: Handle<dyn MTLCommandQueue>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let device = MTLCreateSystemDefaultDevice().unwrap();
+        let options = MTLCompileOptions::new();
+        #[allow(deprecated)]
+        options.setFastMathEnabled(false);
+        let lib = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(include_str!("../../kernels/granite.metal")),
+                Some(&options),
+            )
+            .unwrap();
+        let queue = device.newCommandQueue().unwrap();
+        Self { device, lib, queue }
+    }
+    fn allocate(&self, n: usize) -> Buffer {
+        self.device
             .newBufferWithLength_options(n, MTLResourceOptions::StorageModeShared)
             .unwrap()
-    };
-    let upload = |data: &[u8]| {
-        let b = allocate(data.len());
+    }
+    fn upload(&self, data: &[u8]) -> Buffer {
+        let b = self.allocate(data.len());
         // SAFETY: the new shared allocation has exactly data.len() bytes.
         unsafe {
             b.contents()
@@ -30,9 +35,48 @@ fn grouped_products_preserve_route_order() {
                 .copy_from_nonoverlapping(data.as_ptr(), data.len())
         };
         b
-    };
+    }
+    fn launch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        name: &str,
+        groups: usize,
+        buffers: &[&Buffer],
+        words: [u32; 5],
+    ) {
+        let function = self
+            .lib
+            .newFunctionWithName(&NSString::from_str(name))
+            .unwrap();
+        let pipeline = self
+            .device
+            .newComputePipelineStateWithFunction_error(&function)
+            .unwrap();
+        enc.setComputePipelineState(&pipeline);
+        for (i, b) in buffers.iter().enumerate() {
+            // SAFETY: buffers match the test kernels and live through completion.
+            unsafe { enc.setBuffer_offset_atIndex(Some(b), 0, i) };
+        }
+        // SAFETY: the kernel copies these five parameter words during encoding.
+        unsafe {
+            enc.setBytes_length_atIndex(NonNull::from(&words).cast(), size_of_val(&words), 8)
+        };
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads(name)));
+    }
+}
+
+// Compare every scattered value, including tiles with only one valid row.
+// Integer inputs and power-of-two scales make the reference exact.
+#[test]
+fn grouped_products_preserve_route_order() {
+    let gpu = Fixture::new();
     let k = 64;
-    let n = 96;
+    let n: usize = 96;
     let used = 2;
     let size = 32 * k * n;
     let mut weights: Vec<u8> = (0..size)
@@ -42,54 +86,31 @@ fn grouped_products_preserve_route_order() {
     for block in 0..size / 32 {
         weights.extend(if block % 2 == 0 { 0x3c00u16 } else { 0x3800u16 }.to_le_bytes());
     }
-    let w = upload(&weights);
+    let w = gpu.upload(&weights);
     for rows in [2, 31, 32, 33, 65] {
         // A hot expert and two alternating experts leave 29 empty buckets.
         let ids: Vec<u32> = (0..rows).flat_map(|r| [31, (r % 2) as u32]).collect();
         let routes = ids.len();
-        let id_buffer = upload(&ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
-        let order = allocate(routes * 4);
-        let tiles = allocate(tile_bound(routes) * 16);
+        let id_buffer = gpu.upload(&ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+        let order = gpu.allocate(routes * 4);
+        let tiles = gpu.allocate(tile_bound(routes) * 16);
         let x: Vec<f32> = (0..routes * k).map(|i| (i % 13) as f32 - 6.).collect();
-        let input = upload(&x.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
-        let y = allocate(4 * routes * n);
+        let input = gpu.upload(&x.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+        let y = gpu.allocate(4 * routes * n);
         for mode in [1, 2] {
-            let cmd = queue.commandBuffer().unwrap();
+            let cmd = gpu.queue.commandBuffer().unwrap();
             let enc = cmd.computeCommandEncoder().unwrap();
-            let launch = |name: &str, groups, buffers: &[&Buffer], words: [u32; 5]| {
-                let function = lib.newFunctionWithName(&NSString::from_str(name)).unwrap();
-                let pipeline = device
-                    .newComputePipelineStateWithFunction_error(&function)
-                    .unwrap();
-                enc.setComputePipelineState(&pipeline);
-                for (i, b) in buffers.iter().enumerate() {
-                    // SAFETY: buffers match the test kernels and live through completion.
-                    unsafe { enc.setBuffer_offset_atIndex(Some(b), 0, i) };
-                }
-                // SAFETY: the kernel copies these five parameter words during encoding.
-                unsafe {
-                    enc.setBytes_length_atIndex(
-                        NonNull::from(&words).cast(),
-                        size_of_val(&words),
-                        8,
-                    )
-                };
-                let size = |width| MTLSize {
-                    width,
-                    height: 1,
-                    depth: 1,
-                };
-                enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads(name)));
-            };
-            launch(
+            gpu.launch(
+                &enc,
                 "expert_tiles",
                 1,
                 &[&id_buffer, &order, &tiles],
                 [routes as u32, 0, 0, 0, 0],
             );
-            launch(
-                "expert_mm",
-                tile_bound(routes) * (n / 32),
+            gpu.launch(
+                &enc,
+                "tiled_mm",
+                tile_bound(routes) * n.div_ceil(64),
                 &[&input, &w, &y, &order, &tiles],
                 [k as u32, n as u32, size as u32, mode, used as u32],
             );
@@ -118,6 +139,94 @@ fn grouped_products_preserve_route_order() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn paged_attention_matches_serial_scan() {
+    let gpu = Fixture::new();
+    let floats = |n: usize| {
+        gpu.upload(
+            &(0..n)
+                .flat_map(|i| (((i * 37 + i / 137) % 127) as f32 / 32. - 2.).to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    };
+    for (rows, prefix) in [
+        (2usize, 0),
+        (7, 13),
+        (8, 8),
+        (9, 15),
+        (33, 16),
+        (1, 16),
+        (1, 1030),
+        (1, 4096),
+    ] {
+        let pages = (rows + prefix).div_ceil(PAGE);
+        let mut table: Vec<u32> = (0..rows)
+            .flat_map(|i| [0, (prefix + i) as u32, (3 * rows) as u32])
+            .collect();
+        table.extend((0..pages as u32).rev());
+        let meta = gpu.upload(
+            &table
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let len = rows * 4 * 64;
+        let q = floats(len);
+        let kv = floats((1 + pages) * PAGE * 2 * 2 * 64);
+        let expected = gpu.allocate(len * 4);
+        let actual = gpu.allocate(len * 4);
+        let params = |last: usize| [4, 2, PAGE as u32, 0.125f32.to_bits(), last as u32];
+        let cmd = gpu.queue.commandBuffer().unwrap();
+        let enc = cmd.computeCommandEncoder().unwrap();
+        gpu.launch(
+            &enc,
+            "attend",
+            rows * 4,
+            &[&q, &kv, &meta, &expected],
+            params(1),
+        );
+        if rows > 1 {
+            gpu.launch(
+                &enc,
+                "flash_prefill",
+                rows.div_ceil(8) * 4,
+                &[&q, &kv, &meta, &actual],
+                params(rows),
+            );
+        } else {
+            let parts = pages.min(MAX_PARTS);
+            let tmp = gpu.allocate(4 * parts * 66 * 4);
+            gpu.launch(
+                &enc,
+                "attend",
+                4 * parts,
+                &[&q, &kv, &meta, &tmp],
+                params(parts),
+            );
+            gpu.launch(
+                &enc,
+                "merge_attention",
+                4,
+                &[&tmp, &actual],
+                [parts as u32, 0, 0, 0, 0],
+            );
+        }
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        for i in 0..len {
+            // SAFETY: both completed dispatches wrote len contiguous Float32 values.
+            let read = |b: &Buffer| unsafe { *b.contents().cast::<f32>().as_ptr().add(i) };
+            let (a, b) = (read(&actual), read(&expected));
+            assert!(
+                (a - b).abs() < 1e-4,
+                "rows={rows} prefix={prefix} index={i} {a} vs {b}"
+            );
         }
     }
 }

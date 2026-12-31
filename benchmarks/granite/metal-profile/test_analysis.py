@@ -1,4 +1,5 @@
 """CPU-only checks for replay and overlapping Metal compute passes."""
+import csv
 from contextlib import redirect_stdout
 from io import StringIO
 import unittest
@@ -13,11 +14,25 @@ class Profiles(unittest.TestCase):
             analyze(HERE / 'm4-pro')
         self.assertEqual(output.getvalue().encode(), (HERE / 'summary.csv').read_bytes())
 
-    def test_grouped_replay(self):
-        output = StringIO(newline="")
-        with redirect_stdout(output):
-            analyze(HERE / 'grouped', te_only=True)
-        self.assertEqual(output.getvalue().encode(), (HERE / 'grouped.csv').read_bytes())
+    def test_te_replay(self):
+        for name in ('grouped', 'flash'):
+            with self.subTest(name=name):
+                output = StringIO(newline="")
+                with redirect_stdout(output):
+                    analyze(HERE / name, te_only=True)
+                self.assertEqual(output.getvalue().encode(), (HERE / f'{name}.csv').read_bytes())
+
+    def test_flash_predictions(self):
+        with (HERE.parent / 'metal-189.csv').open() as source:
+            cpu = {int(r['prompt']): r['predictions'] for r in csv.DictReader(source)
+                   if r['backend'] == 'cpu'}
+        for file, lengths in [('flash-times.csv', sorted(cpu)), ('flash-rested.csv', [2048, 4096])]:
+            with (HERE / file).open() as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual([(int(r['trial']), int(r['prompt'])) for r in rows],
+                             [(t, n) for t in range(1, 4) for n in lengths])
+            for row in rows:
+                self.assertEqual(row['predictions'], cpu[int(row['prompt'])])
 
     def test_overlap(self):
         def sample(op, a, b):
