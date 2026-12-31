@@ -92,10 +92,20 @@ impl Contraction {
         x: &[f32],
         w: &[f32],
         out: &mut [u8],
-    ) -> Result<(usize, usize), TensorError> {
+        pipeline: bool,
+    ) -> Result<(usize, usize, usize), TensorError> {
         let [m, k, n] = self.shape;
         let [height, depth, width] = self.tile;
         let _device = hold(Space::Device, self.peak);
+        if pipeline
+            && depth >= 2
+            && depth < k
+            && let Some((up, peak)) =
+                device.pipeline_contraction(self.shape, self.tile, x, w, out)?
+        {
+            debug_assert!(peak <= self.peak);
+            return Ok((up, 4 * m * n, peak));
+        }
         let mut left = Vec::new();
         let mut right = Vec::new();
         let mut tile = Vec::new();
@@ -179,7 +189,7 @@ impl Contraction {
                 flush(device, acc.as_ref().unwrap())?;
             }
         }
-        Ok((up, down))
+        Ok((up, down, self.peak))
     }
 }
 
