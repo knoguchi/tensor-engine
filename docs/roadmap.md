@@ -43,7 +43,8 @@ storage plan as the source of truth for aliases, consumers and exports.
    Future work should assess the cost over a sequence of requests.
    [Branch prefetch](../benchmarks/performance/README.md#branch-prefetch)
    starts GPU-to-CPU transfers at the producer across graph branches.
-   Next, schedule input uploads from dependency and lifetime information.
+   [Input prefetch](../benchmarks/performance/README.md#host-input-prefetch)
+   overlaps uploads with the preceding kernel under a device budget.
    The runtime
    [splits rows across CPU and GPU](../benchmarks/performance/README.md#sharing-a-tiled-matmul)
    for calibrated shapes and
@@ -67,7 +68,7 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, fourteen are implemented and five have a prototype
+Of the 19 items in the review, fifteen are implemented and four have a prototype
 or partial coverage. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
@@ -81,7 +82,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Cost-based device placement | S | Implemented | #82, #85 [Opt-in placement for calibrated shapes](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement) |
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
-| Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Branch prefetch covers intermediate GPU-to-CPU edges. Plan uploads and eviction together |
+| Asynchronous transfers and prefetch | S | Implemented | #75–77 overlap batches. Tiled MatMul overlaps transfers. Branch prefetch covers intermediate GPU-to-CPU edges. Host input prefetch uses completion events and planned eviction |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
 | Products exceeding GPU capacity | S | Implemented | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verified oversized intermediates and [shared Float32 weights](../benchmarks/performance/README.md#streaming-shared-weights-along-k). [Q8_0 and Int8](../benchmarks/performance/README.md#streaming-quantized-weights) also stream. Float64 uses double accumulation |
 | CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
@@ -97,14 +98,14 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Eight remain open.
+deliverable and the evidence needed to close it. Seven remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
 | Oversized products | S | Plan panels by encoding and stream Q8_0 and Int8 shared matrices. Compare with CPU fallback above physical VRAM. | [Implemented and measured](../benchmarks/performance/README.md#streaming-quantized-weights) |
 | Oversized products | S | Stream Float64 panels with double accumulation. Check against CPU across memory budgets. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#streaming-a-shared-matrix-along-k) |
 | Transfers | S | Give the branch scheduler tile lifetimes. Test eviction during overlapping producer and consumer tiles. | [Implemented and measured](../benchmarks/performance/README.md#overlapping-producer-and-consumer-tiles) |
-| Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | Open |
+| Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | [Implemented and measured](../benchmarks/performance/README.md#host-input-prefetch) |
 | Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | Open |
 | Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | Open |
 | Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | Open |
@@ -176,9 +177,9 @@ uses the CPU for `Float64` operations.
 2. **CPU and GPU cooperation.** The opt-in [branch scheduler](../tensor-engine-runtime/docs/memory-management.md#independent-branches)
    submits ready device work before independent CPU work and delays
    CPU reads of device results. Under pressure it compares live buffers,
-   evictions and transfers across topological orders. Next, price the critical path including
-   transfer dependencies, then prefetch inputs with explicit completion
-   events. Compare against the same placements in graph order.
+   evictions and transfers across topological orders. Input uploads can
+   start one step early. Next, price the critical path including transfer
+   dependencies. Compare against the same placements in graph order.
 3. **Oversized tensors.** #122 covers dense Float32 products with shared
    weights. At 2048 rows with a 2048×1024 matrix and 4 MiB budget,
    calibrated traversal cut uploads from 88 to 54 MiB. Pipelining overlapped

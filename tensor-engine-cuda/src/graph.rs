@@ -1,9 +1,9 @@
 use super::{BLOCK, Device, driver_error, error};
 use cudarc::cublas::Gemm;
-use cudarc::driver::PinnedHostSlice;
 use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
+use cudarc::driver::{CudaEvent, PinnedHostSlice};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
@@ -116,6 +116,58 @@ impl Upload {
         if let Self::Pinned { pending, .. } = self {
             *pending = false;
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InputQueue {
+    queue: Option<(Arc<CudaStream>, CudaEvent)>,
+}
+
+impl InputQueue {
+    fn submit(
+        &mut self,
+        compute: &Arc<CudaStream>,
+        bytes: &[i8],
+        limit: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        let len = bytes.len();
+        if len == 0 || len > limit {
+            return Ok(None);
+        }
+        if self.queue.is_none() {
+            let ctx = compute.context();
+            let stream = ctx
+                .new_stream()
+                .map_err(|e| driver_error("create input stream", &e))?;
+            let done = ctx
+                .new_event(None)
+                .map_err(|e| driver_error("create input event", &e))?;
+            self.queue = Some((stream, done));
+        }
+        let (copy, done) = self.queue.as_ref().unwrap();
+        let words = len.div_ceil(4);
+        // SAFETY: the transfer initializes every logical byte.
+        let mut storage = unsafe { copy.alloc::<f32>(words) }
+            .map_err(|e| driver_error("allocate prefetched input", &e))?;
+        // SAFETY: the allocation includes padding to the next whole word.
+        let mut dst = unsafe { storage.transmute_mut::<i8>(len) }.unwrap();
+        // Let the CUDA driver stage pageable memory. Even a pinned caller
+        // may reuse its bytes immediately on return, so fence just the copy.
+        if let Err(e) = copy
+            .memcpy_htod(bytes, &mut dst)
+            .and_then(|()| done.record(copy))
+            .and_then(|()| done.synchronize())
+        {
+            let _ = copy.synchronize();
+            return Err(driver_error("prefetch graph input", &e));
+        }
+        // SAFETY: both queues belong to the same context. Transfer unique
+        // ownership of the completed allocation with its original word count.
+        let values = unsafe { compute.upgrade_device_ptr::<f32>(storage.leak(), words) };
+        let mut buffer = GraphBuffer::from_values(values);
+        buffer.bytes = len;
+        Ok(Some(buffer))
     }
 }
 
@@ -820,6 +872,18 @@ impl tensor_engine_runtime::Device for Device {
             .memcpy_htod(staged, &mut dst)
             .map_err(|e| driver_error("queue graph input", &e))?;
         Ok(buffer)
+    }
+
+    fn prefetch_input(
+        &mut self,
+        data: BufferView<'_>,
+        limit: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if self.recording.is_some() {
+            return Ok(None);
+        }
+        self.graph_inputs
+            .submit(&self.stream, data.as_slice::<i8>()?, limit)
     }
 
     fn prefetch(&mut self, buffer: &mut GraphBuffer, limit: usize) -> Result<bool, TensorError> {

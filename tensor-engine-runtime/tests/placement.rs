@@ -34,6 +34,7 @@ impl Drop for Allocation {
 struct Mock {
     events: Vec<Event>,
     prefetched: Vec<(usize, Vec<f32>)>,
+    early_inputs: Vec<(usize, usize)>,
     live: Rc<Cell<usize>>,
     peak: usize,
     queued: usize,
@@ -87,6 +88,17 @@ impl Device for Mock {
         self.events.push(Upload(values.clone()));
         self.check("upload")?;
         Ok(self.allocate(values, 0))
+    }
+
+    fn prefetch_input(
+        &mut self,
+        data: BufferView<'_>,
+        limit: usize,
+    ) -> Result<Option<Allocation>, TensorError> {
+        self.check("input prefetch")?;
+        assert!(data.byte_len() <= limit);
+        self.early_inputs.push((self.queued, data.byte_len()));
+        self.upload(data).map(Some)
     }
 
     fn prefetch(&mut self, buffer: &mut Allocation, _limit: usize) -> Result<bool, TensorError> {
@@ -3059,4 +3071,99 @@ fn consumer_only_tile_is_exported_before_a_reusable_weight() {
         assert_eq!(session.cached_bytes(), 4);
         assert_eq!(values, [vec![8.; rows], vec![26.; rows]]);
     }
+}
+
+#[test]
+fn input_lookahead_protects_active_storage_and_evicts_only_demand_victims() {
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (per_row y Float32)
+    (let* ((a (add x w)) (b (add a a))) (output (add b y))))"
+        .parse()
+        .unwrap();
+    let inputs = [
+        batch(&[1.; 4], 1, false),
+        batch(&[2.; 4], 1, true),
+        batch(&[3.; 4], 1, false),
+    ];
+    let g = graph
+        .resolve(&inputs.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    for (budget, limit, early, evictions) in [
+        (52, 0, false, 1),
+        (52, 15, false, 1),
+        (52, 16, true, 1),
+        (68, 16, true, 0),
+        (51, 16, false, 0),
+    ] {
+        let mut gpu = Mock {
+            workspace: 4,
+            ..Default::default()
+        };
+        let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+        session.set_input_prefetch_limit(limit);
+        let mut values = [0f32; 4];
+        session
+            .execute(
+                &g,
+                &inputs,
+                &[None, Some([1; 16]), None],
+                &mut [TensorBatchOutput {
+                    descriptor: inputs[0].descriptor.clone(),
+                    rows: 1,
+                    data: MutableBufferView::from_slice(&mut values),
+                }],
+                budget,
+            )
+            .unwrap();
+        assert_eq!(values, [9.; 4]);
+        let s = session.resources();
+        assert_eq!(s.evictions, evictions);
+        assert_eq!(s.prefetched_input_bytes, usize::from(early) * 16);
+        assert_eq!(s.spill_bytes + s.reload_bytes, 0);
+        assert!(s.peak_bytes <= budget);
+        if early {
+            assert_eq!(session.device().early_inputs, [(2, 16)]);
+        }
+        if budget >= 52 {
+            assert_eq!((s.uploaded_bytes, s.downloaded_bytes), (48, 16));
+        }
+        drop(session);
+        assert_eq!(gpu.live.get(), 0);
+    }
+}
+
+#[test]
+fn failed_input_prefetch_drains_the_producer_and_releases_storage() {
+    let graph: Graph = "(graph (per_row x Float32) (per_row y Float32)
+    (output (add (add x x) y)))"
+        .parse()
+        .unwrap();
+    let inputs = [batch(&[1.; 4], 1, false), batch(&[2.; 4], 1, false)];
+    let g = graph
+        .resolve(&inputs.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    let mut gpu = Mock {
+        fail: Some("input prefetch"),
+        ..Default::default()
+    };
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_input_prefetch_limit(16);
+    let mut values = [0f32; 4];
+    let error = session
+        .execute(
+            &g,
+            &inputs,
+            &[],
+            &mut [TensorBatchOutput {
+                descriptor: inputs[0].descriptor.clone(),
+                rows: 1,
+                data: MutableBufferView::from_slice(&mut values),
+            }],
+            48,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Internal);
+    assert_eq!(session.resources(), Default::default());
+    drop(session);
+    assert_eq!(gpu.live.get(), 0);
+    assert_eq!(gpu.drains, 1);
 }

@@ -1,4 +1,5 @@
 //! Synchronous execution with a single optional device and CPU fallback.
+mod inputs;
 mod stream;
 use super::{
     FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
@@ -84,6 +85,17 @@ pub trait Device {
     /// through completion. The default performs the normal blocking upload.
     fn enqueue_input(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError> {
         self.upload(data)
+    }
+    /// After the preceding kernel has been enqueued, copy a host input on
+    /// a separate queue. Own staging until completion and order subsequent
+    /// kernels after the transfer before returning the buffer. Decline
+    /// before submission if the input exceeds the lookahead byte limit.
+    fn prefetch_input(
+        &mut self,
+        _data: BufferView<'_>,
+        _limit: usize,
+    ) -> Result<Option<Self::Buffer>, TensorError> {
+        Ok(None)
     }
     /// Optionally start a readback of this immutable result. Keep the
     /// transfer alive until download or buffer destruction, even on errors.
@@ -450,6 +462,7 @@ pub struct DeviceSession<'d, D: Device> {
     branch_overlap: bool,
     tile_overlap: bool,
     prefetch_limit: usize,
+    input_prefetch_limit: usize,
     matmul_tiling: bool,
     k_tiling: bool,
     tile_pipeline: bool,
@@ -480,6 +493,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             branch_overlap: false,
             tile_overlap: false,
             prefetch_limit: 0,
+            input_prefetch_limit: 0,
             matmul_tiling: false,
             k_tiling: false,
             tile_pipeline: false,
@@ -534,6 +548,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// device. Other graphs retain ordinary streaming. Off by default.
     pub fn set_tile_overlap(&mut self, enabled: bool) {
         self.tile_overlap = enabled;
+    }
+
+    /// Stage host inputs for the next device operation on a separate
+    /// queue. The limit bounds early upload bytes per step independently
+    /// of pinned readback storage. Zero disables input prefetch (the default).
+    pub fn set_input_prefetch_limit(&mut self, bytes: usize) {
+        self.input_prefetch_limit = bytes;
     }
 
     /// Enable early device-to-host transfers for CPU edges during branch
@@ -1069,6 +1090,27 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 || decisions.as_ref().is_some_and(|d| !d[id.index()])
                 || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
         };
+        let classify =
+            |id: ValueId, node: &Node, reads: &[ValueId]| -> Result<Option<usize>, TensorError> {
+                if host_step(id, reads) {
+                    return Ok(None);
+                }
+                if plan.fused.get(id.index()).is_some_and(Option::is_some) {
+                    return Ok(Some(0));
+                }
+                let (selection, converted) = selection_of(plan, node).unzip();
+                let values = selection
+                    .into_iter()
+                    .flatten()
+                    .chain(node.operands().filter(|_| selection.is_none()));
+                let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+                let op = operation(graph, id, &operands, rows)?;
+                Ok(if selection.is_some() {
+                    self.device.selected_workspace(&op)
+                } else {
+                    self.device.workspace(&op)
+                })
+            };
         let mut prefetch = Vec::new();
         let schedule = if self.branch_overlap
             && !cpu
@@ -1084,29 +1126,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 |v| weight_key(v).is_some(),
                 &mut prefetch,
                 transfer.as_ref().map_or(&[], |t| t.consumer),
-                |id, node, reads| {
-                    if host_step(id, reads) {
-                        return Ok(None);
-                    }
-                    if plan.fused.get(id.index()).is_some_and(Option::is_some) {
-                        return Ok(Some(0));
-                    }
-                    let (selection, converted) = selection_of(plan, node).unzip();
-                    let values = selection
-                        .into_iter()
-                        .flatten()
-                        .chain(node.operands().filter(|_| selection.is_none()));
-                    let operands = operands_of(graph, plan, inputs, values, converted.flatten());
-                    let op = operation(graph, id, &operands, rows)?;
-                    Ok(if selection.is_some() {
-                        self.device.selected_workspace(&op)
-                    } else {
-                        self.device.workspace(&op)
-                    })
-                },
+                classify,
             )?
         } else {
             None
+        };
+        let uploads = if self.input_prefetch_limit > 0
+            && budget > 0
+            && !cpu
+            && self.profile.is_none()
+            && resident.is_none()
+        {
+            inputs::lookahead(plan, schedule.as_ref(), classify, &placement)?
+        } else {
+            Vec::new()
         };
         let device = &mut *self.device;
         let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
@@ -1226,6 +1259,45 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     && device.prefetch(&mut result, self.prefetch_limit)?
                 {
                     placement.stats.prefetched_bytes += plan.byte_len[id.index()];
+                }
+                if let Some(Some(next)) = uploads.get(id.index()) {
+                    let mut free = placement.remaining() - plan.byte_len[id.index()] - workspace;
+                    let mut staging = self.input_prefetch_limit;
+                    for &owner in &next.reads {
+                        let Node::Input { index } = *ir.node(owner) else {
+                            continue;
+                        };
+                        let bytes = plan.byte_len[owner.index()];
+                        if placement.get(owner).is_some() || bytes == 0 || bytes > staging {
+                            continue;
+                        }
+                        if bytes > free {
+                            free += placement.make_input_room(
+                                next,
+                                bytes - free,
+                                id,
+                                &reads,
+                                position,
+                                |v| weight_key(v).is_some(),
+                                |v| host.available(v),
+                                plan,
+                            );
+                        }
+                        if bytes <= free
+                            && let Some(buffer) = device
+                                .prefetch_input(inputs[index].data, self.input_prefetch_limit)?
+                        {
+                            free -= bytes;
+                            staging -= bytes;
+                            uploaded += bytes;
+                            placement.stats.prefetched_input_bytes += bytes;
+                            if weight_key(owner).is_some() {
+                                placement.insert_kept(owner, Arc::new(buffer));
+                            } else {
+                                placement.insert(owner, Arc::new(buffer));
+                            }
+                        }
+                    }
                 }
                 placement.insert(id, Arc::new(result));
                 placement.account_workspace(workspace);

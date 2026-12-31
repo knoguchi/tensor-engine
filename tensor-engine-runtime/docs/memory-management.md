@@ -863,6 +863,32 @@ Resident calls and per-operation profiling keep graph order. The scheduler
 does not split an operation or predict concurrent elapsed time. Planning
 runs on each enabled call, so compare both modes on representative inputs.
 
+### Prefetching host inputs
+
+Call `session.set_input_prefetch_limit(bytes)` to allow up to that many
+bytes of early uploads per step. Zero disables the feature by default.
+The limit is independent of readback staging and the device budget.
+The runtime looks one operation ahead in graph order or the selected
+branch order. CPU consumers, cached inputs, already resident owners and
+unsupported calls need no speculative upload. Profiling and resident
+execution use their usual paths.
+
+The current operation keeps its inputs, output and workspace. If there is
+too little room, the planner simulates the next operation after releasing
+last readers. It can advance clean evictions that the next operation
+already needs. It never spills a live result just to start a transfer
+early. Inputs that cannot fit stay on the demand path.
+
+CUDA submits the copy to a separate stream after launching the preceding
+kernel. The driver manages staging. The host waits on the copy completion
+event before returning the buffer, so the source can be reused safely.
+The previous kernel can continue during that wait. Uploads themselves
+are serialized. A backend can decline before submitting any work.
+
+`prefetched_input_bytes` in `DeviceResources` and `StreamStats` is a
+subset of `uploaded_bytes`. See the [paired CUDA trials](../../benchmarks/performance/README.md#host-input-prefetch)
+for the difference between early bytes and actual overlap.
+
 ### Overlapping row tiles
 
 Enable both `set_branch_overlap(true)` and `set_tile_overlap(true)` on a

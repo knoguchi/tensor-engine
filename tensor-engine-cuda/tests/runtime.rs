@@ -663,3 +663,59 @@ fn double_panels_accumulate_on_device() {
         assert_eq!(result, expected);
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn host_input_events_order_changing_inputs_across_budgets() {
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+    session.set_branch_overlap(true);
+    let graph: tensor_engine_ir::Graph = "(graph (per_row x Float32) (per_row y Float32)
+        (per_row z Float32) (let* ((a (add x x)) (b (add y z))) (output (add a b))))"
+        .parse()
+        .unwrap();
+    for n in [17, 786437, 31] {
+        let types = std::array::from_fn::<_, 3, _>(|_| TensorDescriptor::new(DType::Float32, [n]));
+        let g = graph.resolve(&types).unwrap();
+        let mut result = vec![0f32; n];
+        for step in 1..=4 {
+            let data = [
+                vec![step as f32; n],
+                vec![step as f32 + 5.; n],
+                (0..n).map(|i| (i % 31) as f32).collect(),
+            ];
+            let inputs = std::array::from_fn::<_, 3, _>(|i| TensorBatch {
+                descriptor: types[i].clone(),
+                rows: 1,
+                is_constant: false,
+                data: BufferView::from_slice(&data[i]),
+            });
+            let limit = if step % 2 == 1 { 8 * n } else { 4 * n };
+            session.set_input_prefetch_limit(limit);
+            session
+                .execute(
+                    &g,
+                    &inputs,
+                    &[],
+                    &mut [TensorBatchOutput {
+                        descriptor: types[0].clone(),
+                        rows: 1,
+                        data: MutableBufferView::from_slice(&mut result),
+                    }],
+                    16 * n,
+                )
+                .unwrap();
+            let stats = session.resources();
+            assert_eq!(stats.prefetched_input_bytes, limit);
+            assert_eq!(stats.uploaded_bytes, 12 * n);
+            assert_eq!(stats.downloaded_bytes, 4 * n);
+            assert_eq!(stats.peak_bytes, 16 * n);
+            assert!(
+                result
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &v)| v == (step * 3 + 5 + i % 31) as f32)
+            );
+        }
+    }
+}
