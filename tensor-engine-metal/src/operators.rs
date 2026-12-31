@@ -10,6 +10,7 @@ use tensor_engine_runtime::strided::{Call, elements};
 const THREADS: usize = 256;
 
 pub(super) struct Operators {
+    sum_partial: Pipeline,
     wide: Pipeline,
     map: Pipeline,
     gather_32: Pipeline,
@@ -40,6 +41,7 @@ impl Operators {
         pipeline: impl Fn(&str) -> Result<Pipeline, TensorError>,
     ) -> Result<Self, TensorError> {
         Ok(Self {
+            sum_partial: pipeline("sum_partial")?,
             wide: pipeline("wide_arithmetic")?,
             map: pipeline("strided_map")?,
             gather_32: pipeline("gather_32")?,
@@ -74,6 +76,7 @@ impl Operators {
                 .all(|pipeline| pipeline.maxTotalThreadsPerThreadgroup() >= THREADS)
         };
         match call {
+            Call::SumPartial { .. } => fits(&[&self.sum_partial]),
             Call::Wide(_) | Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
             Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
             Call::Reduce { .. } => fits(&[&self.reduce_groups]),
@@ -138,6 +141,15 @@ impl Device {
             (lines as usize).div_ceil(THREADS / pipeline.threadExecutionWidth())
         };
         match *call {
+            Call::SumPartial { dtype, len, inner } => {
+                self.groups(
+                    encoder,
+                    &kernels.sum_partial,
+                    &[inputs[0], out],
+                    &[dtype, len, inner],
+                    count / 2,
+                );
+            }
             Call::Wide(params) => {
                 let y = inputs.get(1).unwrap_or(&inputs[0]);
                 self.step(

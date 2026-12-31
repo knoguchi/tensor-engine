@@ -112,6 +112,7 @@ fn write_parameters(
         | Node::MatMul { .. }
         | Node::Unary { .. }
         | Node::Binary { .. }
+        | Node::SumPartial { .. }
         | Node::Softmax { .. }
         | Node::Cumulative { .. }
         | Node::Contains { .. }
@@ -140,6 +141,7 @@ fn name(node: &Node) -> &'static str {
             BinaryOp::Equal => "equal",
             BinaryOp::Keep => "keep",
         },
+        Node::SumPartial { .. } => "sum_partial",
         Node::ReduceSum { .. } => "reduce_sum",
         Node::Reduce { op, .. } => match op {
             ReduceOp::Max => "reduce_max",

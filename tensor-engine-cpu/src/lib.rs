@@ -13,6 +13,8 @@ mod q8;
 )]
 mod vector;
 mod widen;
+#[doc(hidden)]
+pub use widen::sum_partial;
 
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};

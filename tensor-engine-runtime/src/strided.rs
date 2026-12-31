@@ -110,6 +110,11 @@ pub struct Wide {
 #[derive(Clone, Copy, Debug)]
 pub enum Call {
     Wide(Wide),
+    SumPartial {
+        dtype: u32,
+        len: u32,
+        inner: u32,
+    },
     /// One launch, or two for `concat`.
     Map(Strided, Option<Strided>),
     MatMul {
@@ -411,6 +416,23 @@ impl Call {
             })
         };
         match (op.node, op.operands) {
+            (Node::SumPartial { .. }, [a])
+                if whole(0) && !a.is_converted && (!a.is_constant || op.rows == 1) =>
+            {
+                let ty = plain(0)?;
+                let (&len, tail) = a.descriptor.shape.split_first()?;
+                if len == 0
+                    || op.output.plain() != Some(DType::UInt64)
+                    || op.output.shape.split_first() != Some((&2, tail))
+                {
+                    return None;
+                }
+                Some(Self::SumPartial {
+                    dtype: ty as u32,
+                    len: len as u32,
+                    inner: tail.iter().product::<usize>() as u32,
+                })
+            }
             (Node::Binary { op: code, .. }, [a, b])
                 if integer && matches!(code, BinaryOp::Add | BinaryOp::Mul) =>
             {

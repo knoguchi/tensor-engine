@@ -61,7 +61,10 @@ fn footprint(
     for (i, d) in g.output_descriptors().iter().enumerate() {
         let bytes = aligned(d.byte_size(rows)?)?;
         size = add(size, bytes)?;
-        if !matches!(merges.get(i), None | Some(TileMerge::Append)) {
+        if matches!(merges.get(i), Some(TileMerge::WideSum(_))) {
+            // Two words per partial, at most two more for the accumulator.
+            size = add(size, bytes.checked_mul(2).ok_or_else(overflow)?)?;
+        } else if !matches!(merges.get(i), None | Some(TileMerge::Append)) {
             // Merge holds a native partial and an f64 accumulator.
             size = add(size, bytes.checked_mul(3).ok_or_else(overflow)?)?;
         }
@@ -167,14 +170,22 @@ impl Run<'_> {
                 })?)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut outputs = full
-            .output_descriptors()
+        // The tile graph returns two planes of words. Sinks and later
+        // stages see the original single-plane operator result.
+        let mut results = full.output_descriptors().to_vec();
+        for (desc, kind) in results.iter_mut().zip(merges) {
+            if let TileMerge::WideSum(dtype) = kind {
+                desc.dtype = *dtype;
+                desc.shape[0] = 1;
+            }
+        }
+        let mut outputs = results
             .iter()
             .map(|d| Block::new(d.byte_size(count)?))
             .collect::<Result<Vec<_>, _>>()?;
         let mut states = merges
             .iter()
-            .zip(full.output_descriptors())
+            .zip(&results)
             .map(|(&kind, d)| Merge::new(kind, d, 0))
             .collect::<Result<Vec<_>, _>>()?;
         for start in (0..extent).step_by(width) {
@@ -256,6 +267,7 @@ impl Run<'_> {
                         self.emit(i, offset, b.view(n).as_slice()?)?;
                     }
                 } else {
+                    let d = &results[i];
                     state.collect(d, start == 0)?;
                     if start + len == extent {
                         let n = d.byte_size(1)?;

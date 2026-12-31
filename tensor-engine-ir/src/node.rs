@@ -133,6 +133,12 @@ pub enum Node {
         lhs: ValueId,
         rhs: ValueId,
     },
+    /// Internal leading-axis reduction. Two UInt64 planes carry a wide
+    /// partial per lane. Only the streaming planner creates this node.
+    #[doc(hidden)]
+    SumPartial {
+        input: ValueId,
+    },
     /// Keeps `axis` with size 1.
     ReduceSum {
         input: ValueId,
@@ -221,6 +227,7 @@ impl Node {
             Node::Contains { set, input } => (Some(set), Some(input)),
             Node::Gather { input, indices, .. } => (Some(input), Some(indices)),
             Node::Unary { input, .. }
+            | Node::SumPartial { input }
             | Node::ReduceSum { input, .. }
             | Node::Reduce { input, .. }
             | Node::Cumulative { input, .. }

@@ -6,6 +6,26 @@ session can move live values, schedule independent branches and optionally
 [tile Float32 and Float64 products](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](backends.md) lists supported operations and types.
 
+## Next milestones
+
+Use the same graph and inputs across budgets. A split must preserve
+operator boundaries, including the point at which an integer result
+saturates. Keep the physical CUDA peer experiment on hold.
+
+| Priority | Status | Deliverable | Acceptance check |
+| --- | --- | --- | --- |
+| S | [Implemented in #169](../benchmarks/performance/README.md#precision-across-sum-tiles) | Carry wide partials across `reduce_sum` tiles | Check cancellation and saturation across budgets, offsets and uneven tails on CPU, CUDA and Metal |
+| S | Open | Split same-type integer matrix products along K | Compare all eight types against full products, including cancellation beyond 128 bits, final saturation and operands larger than VRAM |
+| S | Open | Plan graph tiles on arbitrary axes | Propagate ranges through transposes, broadcasts, branches and reductions. Check outputs, traffic and both memory budgets |
+| S | Open | Stream shared weights larger than host RAM from storage | Read only requested panels, bound staging space, and check cancellation and retry against a reproducible source |
+| A | Open | Include resident keyed weights in joint placement and fusion | Compare cold, warm and evicted states against exhaustive planning on small graphs |
+| A | Open | Consume ALP and T64 blocks directly in operators | Compare against explicit decoding for correctness, temporary bytes and time on partial blocks |
+| A | Open | Close CPU, CUDA and Metal operator coverage gaps | Test the type and operator matrix with placement assertions and publish any required fallbacks |
+
+The next integer product milestone needs an accumulator sized for the
+product and the contraction length. The two-word sum in #169 suffices
+for addition but cannot cover every possible signed Int64 dot product.
+
 ## Single-GPU runtime milestones
 
 The original review has no actionable Open items. Physical CUDA expert

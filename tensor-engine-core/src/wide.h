@@ -110,3 +110,91 @@ extern "C" __global__ void wide_arithmetic(const unsigned char *a,
 #undef WFN
 #undef WMEM
 #undef WREF
+
+// Cross-tile sums use two words per lane. No intermediate clamp or
+// rounding to the external dtype. Each group owns a single lane.
+#ifdef __METAL_VERSION__
+#define PARTIAL_SYNC threadgroup_barrier(mem_flags::mem_threadgroup)
+#define PARTIAL_SHARED threadgroup
+kernel void sum_partial(device const uchar *x [[buffer(0)]],
+    device ulong *out [[buffer(1)]], constant uint *p [[buffer(2)]],
+    uint i [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]])
+{
+    const unsigned dtype=p[0], len=p[1], inner=p[2];
+#else
+#define PARTIAL_SYNC __syncthreads()
+#define PARTIAL_SHARED __shared__
+extern "C" __global__ void sum_partial(const unsigned char *x, WU *out,
+    unsigned dtype, unsigned len, unsigned inner)
+{
+    const unsigned i=blockIdx.x, t=threadIdx.x;
+#endif
+    const WU start=WU(i/inner)*len*inner+i%inner;
+    const WU dest=WU(i/inner)*2*inner+i%inner;
+    if (dtype==1) {
+#ifdef __METAL_VERSION__
+        threadgroup float3 a[256];
+        float3 v(0,0,1);
+        for (WU j=t;j<len;j+=256)
+            v=sum_pair(v,float3(((device const float*)x)[start+j*inner],0,1));
+        a[t]=v;
+        for (unsigned d=128;d;d/=2) {
+            PARTIAL_SYNC;
+            if (t<d) a[t]=sum_pair(a[t],a[t+d]);
+        }
+        if (!t) {
+            out[dest]=WU(as_type<uint>(a[0].x)) | (WU(as_type<uint>(a[0].y))<<32);
+            out[dest+inner]=as_type<uint>(a[0].z);
+        }
+#else
+        __shared__ double a[256];
+        double v=0;
+        for (WU j=t;j<len;j+=256) v+=((const float*)x)[start+j*inner];
+        a[t]=v;
+        for (unsigned d=128;d;d/=2) {
+            PARTIAL_SYNC;
+            if (t<d) a[t]+=a[t+d];
+        }
+        if (!t) {
+            out[dest]=__double_as_longlong(a[0]);
+            out[dest+inner]=0;
+        }
+#endif
+        return;
+    }
+    PARTIAL_SHARED WU lo[256], hi[256];
+    WU l=0,h=0;
+#ifdef __METAL_VERSION__
+#define READ(T) ((device const T*)x)[at]
+#else
+#define READ(T) ((const T*)x)[at]
+#endif
+    for (WU j=t;j<len;j+=256) {
+        WU at=start+j*inner, v=0;
+        switch (dtype) {
+            case 3: v=READ(unsigned); break;
+            case 5: v=READ(signed char); break;
+            case 6: v=x[at]; break;
+            case 7: v=READ(short); break;
+            case 8: v=READ(int); break;
+            case 9: v=READ(WS); break;
+            case 10: v=READ(unsigned short); break;
+            case 11: v=READ(WU); break;
+        }
+        l+=v;
+        h+=(l<v);
+        if (dtype!=11) h-=v>>63;
+    }
+#undef READ
+    lo[t]=l; hi[t]=h;
+    for (unsigned d=128;d;d/=2) {
+        PARTIAL_SYNC;
+        if (t<d) {
+            lo[t]+=lo[t+d];
+            hi[t]+=hi[t+d]+(lo[t]<lo[t+d]);
+        }
+    }
+    if (!t) { out[dest]=lo[0]; out[dest+inner]=hi[0]; }
+}
+#undef PARTIAL_SYNC
+#undef PARTIAL_SHARED

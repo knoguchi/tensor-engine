@@ -29,6 +29,7 @@ fn rewrite(mut node: Node, ids: &[Option<ValueId>]) -> Option<Node> {
             remap(input)?;
         }
         Node::Unary { input, .. }
+        | Node::SumPartial { input }
         | Node::ReduceSum { input, .. }
         | Node::Reduce { input, .. }
         | Node::Cumulative { input, .. }

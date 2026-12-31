@@ -6235,3 +6235,71 @@ in bytes. Run from the repository root on Linux with CUDA.
 cargo run --release --locked -p tensor-engine-cuda --example u8_product > run.csv
 python3 benchmarks/performance/uint8-matmul/summarize.py run.csv
 ```
+
+## Precision across sum tiles
+
+#169 compares `execute_host_stream` with develop at `fe32290` (#168).
+The test uses one 32,771-element row. For Float32 and Float64 the three
+nonzero terms are 16,777,216, 1 and −16,777,216. The reference is 1.
+Int8 uses 100, 100 and −100. Int64 uses MAX, 7 and −MAX. The middle
+term moves between index 1 and the two positions straddling the first
+baseline split. For a single tile the last two positions precede the
+final term. Inputs and output buffers live in the callbacks.
+
+| Same-budget outcomes | #168 | #169 |
+| --- | ---: | ---: |
+| Exact result | 81 | 144 |
+| Float32 returned 0 instead of 1 | 18 | 0 |
+| Integer split unsupported | 45 | 0 |
+
+The 144 cases cover three backends, four types, four budgets and three
+positions. The Mac ran CPU and Metal. CUDA ran on black. Metal Float64
+uses CPU fallback. The CPU run sets device budget to zero. Other runs set
+host and device budgets to the same value. Each cell below shows **#168 →
+#169** median elapsed time in µs for Float32, including reads, transfers,
+merging and writes. The two executables ran separately. Small timing
+differences may include host load.
+
+| Budget | Tiles | CPU | CUDA | Metal |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 33 | 40.04 → 38.83 | 455.82 → 446.52 | 3336.04 → 3262.50 |
+| 16 KiB | 9 | 29.96 → 28.42 | 154.09 → 147.13 | 1012.83 → 935.42 |
+| 64 KiB | 3 | 28.92 → 27.54 | 66.85 → 75.63 | 334.33 → 348.42 |
+| 512 KiB | 1 | 24.67 → 24.71 | 31.79 → 31.99 | 113.79 → 111.46 |
+
+At 64 KiB CUDA took 13.13% longer. Device readback increased from 4 to
+16 bytes per Float32 partial. The timing does not isolate the contribution
+of transfers. At equal budgets the host reservation stayed at the limit for
+the three split cases. The new tile holds six fewer Float32 inputs. At
+4 KiB, device peak fell from 4,060 to 4,048 bytes. The single-tile case
+kept 131,104 host bytes and 131,088 device bytes. Peaks are conservative
+host tensor reservations and logical live device bytes. They exclude
+callbacks, driver pools and backend-private workspace.
+
+A second #169 sweep added 24 bytes to the three split budgets. This
+restored the original widths of 1,014, 4,086 and 16,374 elements. All
+27 matched-boundary results were exact, compared with 9 on #168. At
+fixed boundaries the extra cost was 24 host bytes and 12 device bytes
+per scalar Float32 sum on GPU. At 4 KiB the previously unsupported Int64
+case used 66 tiles and took 48.00 µs on CPU, 845.53 µs on CUDA and
+6,427.88 µs on Metal. There is no baseline time for rejected calls.
+
+Each process warms once and records the median of nine calls per case.
+For the same-budget Mac runs, five rounds alternate executable order.
+Take the median per position across processes and then across the three
+positions. CUDA and the matched-boundary sweep use one process per version.
+The [summary](tile-sum/summary.csv) includes peaks in bytes and timings
+for all types. The [baseline](tile-sum/base.csv), [new](tile-sum/wide.csv)
+and [matched](tile-sum/match.csv) samples report nanoseconds. Empty timing
+fields denote unsupported cases.
+
+Copy `tensor-engine/examples/tile_sum.rs` into the same path on #168.
+Run the first command on Mac and the second on black for each revision.
+Append `-- --matched` only on #169. The last command regenerates the table
+from the saved samples.
+
+```sh
+cargo run --locked --release -p tensor-engine --example tile_sum
+cargo run --locked --release -p tensor-engine --example tile_sum --features cuda
+python3 benchmarks/performance/tile-sum/summarize.py
+```

@@ -7,6 +7,8 @@ use tensor_engine_core::DType;
 pub enum TileMerge {
     Append,
     Sum,
+    /// Merge wide partials and restore the original result type once.
+    WideSum(DType),
     Reduce(ReduceOp),
     /// Three consecutive outputs: shifted exponentials, local maximum and sum.
     Softmax,
@@ -36,7 +38,17 @@ impl ResolvedGraph<'_> {
         let mut merges = Vec::new();
         for &id in ir.outputs() {
             let (input, merge) = match *self.node(id) {
-                Node::ReduceSum { input, axis: 0 } => (input, TileMerge::Sum),
+                Node::ReduceSum { input, axis: 0 } => {
+                    let ty = self.descriptor(input)?.plain()?;
+                    (
+                        input,
+                        if ty == DType::Float64 {
+                            TileMerge::Sum
+                        } else {
+                            TileMerge::WideSum(ty)
+                        },
+                    )
+                }
                 Node::Reduce { input, axis: 0, op } => (input, TileMerge::Reduce(op)),
                 Node::Softmax { input } if self.descriptor(input)?.rank() == 1 => {
                     (input, TileMerge::Softmax)
@@ -46,10 +58,12 @@ impl ResolvedGraph<'_> {
                     continue;
                 }
             };
-            if !matches!(
-                self.descriptor(input)?.dtype,
-                DType::Float32 | DType::Float64
-            ) {
+            if !matches!(merge, TileMerge::WideSum(_))
+                && !matches!(
+                    self.descriptor(input)?.dtype,
+                    DType::Float32 | DType::Float64
+                )
+            {
                 return None;
             }
             extent = Some(*self.descriptor(input)?.shape.first()?);
@@ -156,6 +170,12 @@ impl ResolvedGraph<'_> {
                         ty.shape = ShapeConstraint::Unknown;
                     }
                     builder.input(ty, ir.cardinality(id));
+                }
+                // Replace in place so duplicate exports share one allocation.
+                Node::ReduceSum { input, axis: 0 }
+                    if ends.contains(&id) && graph.descriptor(*input)?.dtype != DType::Float64 =>
+                {
+                    builder.operator(Node::SumPartial { input: *input }).ok()?;
                 }
                 Node::Reshape { input, .. } if ir.is_required(id) && !shared(id) => {
                     let dims = std::iter::once(Dim::Same(0))

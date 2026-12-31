@@ -158,3 +158,43 @@ pub(super) fn nd(
     }
     ops::dispatch_integer!(out.descriptor.dtype, run(a, b, indices, out))
 }
+
+/// Write two planes of partials. Integers use two's complement, floats
+/// store the sum as binary64 and a zero tag. Never round to the input dtype.
+pub fn sum_partial(
+    input: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn run<T: Element>(
+        input: &TensorBatch<'_>,
+        out: &mut TensorBatchOutput<'_>,
+        sum: impl Fn(std::iter::StepBy<std::iter::Skip<std::slice::Iter<'_, T>>>) -> u128,
+    ) -> Result<(), TensorError> {
+        let x = Rows::<T>::new(input)?;
+        for_each_row(out, |r, dst: &mut [MaybeUninit<u64>]| {
+            let line = x.row(r);
+            let dst_width = dst.len() / 2;
+            assert_eq!(dst.len(), dst_width * 2);
+            let (lo, hi) = dst.split_at_mut(dst_width);
+            for (i, (l, h)) in lo.iter_mut().zip(hi).enumerate() {
+                let v = sum(line.iter().skip(i).step_by(dst_width));
+                l.write(v as u64);
+                h.write((v >> 64) as u64);
+            }
+            Ok(())
+        })
+    }
+    fn int<T: Integer>(
+        input: &TensorBatch<'_>,
+        out: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        run::<T>(input, out, |v| v.map(|&x| x.into()).sum::<i128>() as u128)
+    }
+    match input.descriptor.dtype {
+        DType::Float32 => run::<f32>(input, out, |v| {
+            v.map(|&x| f64::from(x)).sum::<f64>().to_bits() as u128
+        }),
+        DType::Float64 => run::<f64>(input, out, |v| v.sum::<f64>().to_bits() as u128),
+        t => ops::dispatch_integer!(t, int(input, out)),
+    }
+}

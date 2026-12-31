@@ -139,6 +139,7 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
                 _ => float(operands[0]),
             }
         }
+        Node::SumPartial { .. } => Ok(DType::UInt64),
         Node::ReduceSum { .. } => Ok(operands[0]),
         Node::Unary { .. }
         | Node::Reduce { .. }
@@ -207,6 +208,11 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
         }
         Node::Contains { .. } => Ok(operands[1].to_vec()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]).ok_or_else(mismatch),
+        Node::SumPartial { .. } => {
+            let mut shape = operands[0].to_vec();
+            *shape.first_mut().ok_or_else(mismatch)? = 2;
+            Ok(shape)
+        }
         Node::ReduceSum { axis, .. } | Node::Reduce { axis, .. } => {
             let mut shape = operands[0].to_vec();
             *shape.get_mut(*axis).ok_or_else(mismatch)? = 1;
