@@ -1,5 +1,7 @@
 #![doc = include_str!("../docs/memory-management.md")]
 
+mod budgets;
+pub use budgets::{DeviceBudgets, DeviceLease, DeviceUsage};
 mod buffer;
 mod cost;
 pub mod dense;

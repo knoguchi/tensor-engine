@@ -728,6 +728,40 @@ Operations that read their storage run on the CPU. Later operations that
 read the resulting tensors can still use the device. Passing `[]` restores
 automatic placement.
 
+## Ownership across devices
+
+Create one `DeviceBudgets` pool for a set of device IDs and byte limits.
+Share clones between cooperating sessions. Use a consistent ID per physical
+device, even when several workers submit on different streams. Independent
+pools do not see each other's reservations.
+
+```rust
+use tensor_engine_runtime::DeviceBudgets;
+let pool = DeviceBudgets::new(&[(0, 1024), (1, 512)]).unwrap();
+let owner = pool.reserve(&[(0, 512), (1, 384), (0, 128)]).unwrap();
+assert_eq!(owner.bytes(0), 640);
+assert!(pool.reserve(&[(0, 128), (1, 256)]).is_err());
+assert_eq!(pool.usage(0).unwrap().reserved, 640);
+drop(owner);
+assert_eq!(pool.usage(1).unwrap().reserved, 0);
+```
+
+A reservation combines repeated IDs and checks every device under one
+lock. Unknown IDs, arithmetic overflow or insufficient space leave all
+counters unchanged. Allocate after admission. Keep the non-cloneable
+`DeviceLease` alive until the last use of its resources. In a struct,
+declare it after the buffers it covers. Dropping the lease returns all
+charges, including when initialization fails. No device work runs under
+the pool lock. `usage(id)` reports the limit, current reservation and
+peak reservation in bytes. These are logical commitments and can include
+capacity for future allocations. Leave headroom for driver overhead,
+allocator pools and workloads outside this pool.
+
+[Granite expert batches](../../tensor-engine-llm/README.md#device-budgets-for-expert-batches)
+use separate leases for rank allocations, coordinator scratch and each
+live sequence. Tests exercise concurrent reservations on two logical
+devices and cancellation and retry on a CUDA device.
+
 ## Share a budget across models
 
 For serialized host-output graphs on one device, choose the scope of

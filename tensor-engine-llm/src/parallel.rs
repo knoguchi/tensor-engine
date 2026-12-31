@@ -101,6 +101,8 @@ pub(in crate::granite) struct Parallel {
     external: Option<Box<dyn ExternalExperts>>,
     pub(super) primary_bytes: usize,
     ranks: Vec<Rank>,
+    // Released after the rank allocations and the session's shared bank.
+    _reservation: Option<tensor_engine_runtime::DeviceLease>,
     e: usize,
     used: usize,
     dims: Vec<(u32, u32)>,
@@ -116,6 +118,7 @@ impl Parallel {
         peers: &[(usize, usize)],
         rows: usize,
         mut external: Option<Box<dyn ExternalExperts>>,
+        budgets: Option<&tensor_engine_runtime::DeviceBudgets>,
     ) -> Result<Self, TensorError> {
         let count = peers.len() + 1 + usize::from(external.is_some());
         let e = model.granite.model.size("embedding");
@@ -165,7 +168,7 @@ impl Parallel {
             }
         }
         let first = (device.graph_stream().context().ordinal(), budget);
-        let mut ranks = Vec::new();
+        let mut plans = Vec::new();
         let mut primary_bytes = 0;
         for (i, (ordinal, limit)) in std::iter::once(first)
             .chain(peers.iter().copied())
@@ -199,7 +202,37 @@ impl Parallel {
             if i == 0 {
                 primary_bytes = bytes;
             }
-            let worker = Device::with_ordinal(ordinal)?;
+            plans.push((
+                ranges,
+                lengths,
+                ExpertRankStats {
+                    ordinal,
+                    shared_bytes: local_shared,
+                    expert_bytes: weights,
+                    workspace_bytes: workspace,
+                    ..Default::default()
+                },
+            ));
+        }
+        // Validate the entire sharding before opening any worker context.
+        // Several ranks can name the same physical device.
+        let reservation = budgets
+            .map(|pool| {
+                let charges = plans
+                    .iter()
+                    .map(|(_, _, s)| {
+                        (
+                            s.ordinal,
+                            s.shared_bytes + s.expert_bytes + s.workspace_bytes,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                pool.reserve(&charges)
+            })
+            .transpose()?;
+        let mut ranks = Vec::new();
+        for (ranges, lengths, stats) in plans {
+            let worker = Device::with_ordinal(stats.ordinal)?;
             let context = worker.graph_stream().context();
             let stream = context.new_stream().map_err(error)?;
             let module = context
@@ -235,16 +268,10 @@ impl Parallel {
                 hidden: alloc(lengths[2])?,
                 temp: alloc(lengths[3])?,
                 output: alloc(lengths[4])?,
-                stats: ExpertRankStats {
-                    ordinal,
-                    shared_bytes: local_shared,
-                    expert_bytes: weights,
-                    workspace_bytes: workspace,
-                    ..Default::default()
-                },
+                stats,
                 stream,
             });
-            ranks[i].stream.synchronize().map_err(error)?;
+            ranks.last().unwrap().stream.synchronize().map_err(error)?;
         }
         device
             .graph_stream()
@@ -261,6 +288,7 @@ impl Parallel {
             external,
             gather: module.load_function("expert_gather").map_err(error)?,
             scatter: module.load_function("expert_scatter").map_err(error)?,
+            _reservation: reservation,
             primary_bytes,
             ranks,
             e,
@@ -545,6 +573,7 @@ impl Parallel {
             usize::MAX,
             &[(device.graph_stream().context().ordinal(), usize::MAX)],
             rows,
+            None,
             None,
         )?;
         let rank = &mut control.ranks[1];

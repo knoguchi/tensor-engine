@@ -2539,3 +2539,34 @@ copy payloads, including primary-local copies. For both sharded runs,
 global IDs, local IDs and the output permutation. The extra dispatch
 work increased elapsed time on one GPU. Compute Sanitizer memcheck
 reported zero errors.
+
+## Device ownership and retry
+
+PR #161 used two ranks per batch on GPU 0 of black (RTX 4070 Ti SUPER)
+with the Granite Q8 export from [mixed graph replay](#mixed-graph-replay).
+Each batch had two slots, 16 rows per chunk and a 12-page pool limit.
+Run from the repository root with the export in `model/`.
+
+```sh
+cargo test --locked --release -p tensor-engine-llm --features cuda --lib device_ownership -- --ignored --nocapture
+cargo test --locked -p tensor-engine-runtime --lib budgets
+```
+
+| Reservation | Bytes |
+| --- | ---: |
+| Both ranks including shared weights and rank workspace | 1,423,592,896 |
+| Maximum iteration workspace on primary | 3,501,480 |
+| Each KV page including its table entry | 1,572,872 |
+| One batch with three pages reserved | 1,431,812,992 |
+| Two batches sharing three pages | 2,858,907,368 |
+| After dropping the last batch | 0 |
+
+The test denies admission before shard allocation and after rank setup,
+then forces a page limit failure on the second sequence during both initial
+allocation and prefix growth. Retry matches uninterrupted predictions.
+With two batches, cancelling one request frees capacity for the other.
+The surviving batch finishes after the first drops. Compute Sanitizer
+memcheck with full leak checking reported zero errors and zero leaked bytes.
+
+The runtime tests use two distinct logical device IDs and eight concurrent
+callers. Physical multi-GPU transfers remain unverified on this single-GPU host.
