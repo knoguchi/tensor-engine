@@ -66,19 +66,20 @@ step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value
 ## Operator reference
 
 Axes are zero-based. Floating types are `Float32` and `Float64`. Plain types
-also include `UInt32`, `Int8` and `UInt8`. Unless specified, an operation preserves
+also include the integers `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`,
+`UInt32` and `UInt64`. Unless specified, an operation preserves
 the input dtype. Parameters such as axes and lengths are integer literals.
 
 | Expression | Result and constraints |
 | --- | --- |
 | `(scalar dtype number)` | A floating-point scalar of the given type. |
-| `(add a b)`, `(mul a b)` | Elementwise sum or product with broadcasting. Floating operands must match. One operand may be a numeric literal. |
+| `(add a b)`, `(mul a b)` | Elementwise sum or product with broadcasting. Operand types must match. For floats one operand may be a numeric literal. |
 | `(max a b)`, `(min a b)` | Elementwise larger or smaller number, with the operands of `add`. If one is NaN, the other one. |
 | `(less a b)`, `(equal a b)` | Elementwise comparison, with the operands of `add`. One if it is true and zero otherwise, in the type of the operands. False for NaN. |
 | `(keep a b)` | `a` where `b` is not zero, and negative zero elsewhere, with the operands of `add`. Negative zero changes no sum, so `(add (keep a c) (keep b (equal c 0)))` selects `a` or `b` by the condition `c`, also if they are infinite or NaN. |
 | `(exp x)`, `(sqrt x)`, `(reciprocal x)`, `(abs x)` | Elementwise exponential, square root, reciprocal or absolute value of a floating tensor. |
 | `(matmul a b)` | Matrix product. See the shape rules below. |
-| `(reduce_sum x axis)` | Sum a floating tensor along an axis and keep that dimension at size one. |
+| `(reduce_sum x axis)` | Sum a tensor along an axis and keep that dimension at size one. |
 | `(reduce_max x axis)`, `(reduce_min x axis)`, `(reduce_prod x axis)` | Largest or smallest element, or product, along an axis of a floating tensor, which stays at size one. The first two ignore NaNs, unless there is no number. |
 | `(cumulative_sum x)`, `(cumulative_max x)`, `(cumulative_min x)` | For each element of a floating tensor, the sum, largest or smallest of those up to it along the last axis. NaNs are as in the reductions. |
 | `(softmax x)` | Normalize each slice along the last axis of a floating tensor. An all-negative-infinity slice yields NaNs. |
@@ -102,13 +103,18 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `gather` | yes | yes | yes | yes | yes | yes |
 | `convert`, from and to | yes | yes | yes | yes | yes |  |
 | `dequantize` |  |  |  | yes |  | yes |
-| Arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |
+| `add`, `mul`, `reduce_sum`, same-type `matmul` | yes | yes | yes | yes | yes |  |
+| Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |
 | `matmul`, `Float32` on the left | yes |  |  | yes |  | yes |
 | `matmul`, `Float64` on the left |  | yes |  |  |  |  |
 | `contains`, and the indices of `gather` |  |  | yes |  |  |  |
 
-Operators that move elements accept every plain type. Operators that calculate
-accept floating types, and `convert` makes them available for the others:
+The integers without a column are like `UInt8`. `Q8_0` in the place of a type
+declares `Float32` elements with that [encoding](../../tensor-engine-core/docs/tensor-semantics.md#encodings).
+
+Operators that move elements and the four same-type arithmetic operators
+accept every plain type. Integer results [saturate at each operator boundary](../../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision).
+Use `convert` to request a different output type or to call a float-only operator.
 
 ```lisp
 (graph (per_row image UInt8)
@@ -121,7 +127,7 @@ This also holds between integer types. `convert` to a floating type rounds to
 the nearest number, and `Float64` numbers beyond the range of `Float32` become
 infinite.
 
-`Q8_0` stores blocks instead of single elements. Use `dequantize` for it.
+`Q8_0` stores blocks instead of single elements. Use `dequantize` to get them.
 
 ## Shape rules
 
@@ -135,11 +141,11 @@ dimensions or dimensions of one expand to match the other operand.
 - A vector on the left requires a rank-two right operand. Insert a size-one
   row axis to multiply against a batch of matrices.
 
-`matmul` accepts matching floating types. A `Float32` left operand can also
+`matmul` accepts matching plain types. A `Float32` left operand can also
 use `Int8` or `Q8_0` weights. The result has the left operand's type.
 For per-column scales use `(mul (matmul x weights) scales)` with plain `Int8`.
 
-A product with `Int8` or `Q8_0` weights also rounds the left operand to 8 bits,
+A Float32 product with `Int8` or `Q8_0` weights also rounds the left operand to 8 bits,
 in groups of 32 elements. `(matmul x (dequantize weights))` does not round it.
 With plain `Int8` weights, the CPU and CUDA backends compute this product from
 the `Int8` elements, without memory for a `Float32` copy of the weights, unless

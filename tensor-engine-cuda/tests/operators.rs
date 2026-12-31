@@ -3,8 +3,8 @@
 #![cfg(target_os = "linux")]
 
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError,
+    BufferView, DType, Encoding, ErrorCode, MutableBufferView, Q8Block, TensorBatch,
+    TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_cuda::{Cones, Device, Expressions};
 use tensor_engine_ir::Graph;
@@ -88,10 +88,14 @@ impl Input {
             Data::F32(data) => (DType::Float32, BufferView::from_slice(data)),
             Data::I8(data) => (DType::Int8, BufferView::from_slice(data)),
             Data::U32(data) => (DType::UInt32, BufferView::from_slice(data)),
-            Data::Q8(data) => (DType::Q8_0, BufferView::from_slice(data)),
+            Data::Q8(data) => (DType::Float32, BufferView::from_slice(data)),
+        };
+        let encoding = match self.data {
+            Data::Q8(_) => Encoding::Q8_0,
+            _ => Encoding::Plain,
         };
         TensorBatch {
-            descriptor: TensorDescriptor::new(dtype, self.shape.as_slice()),
+            descriptor: TensorDescriptor::encoded(dtype, encoding, self.shape.as_slice()),
             data,
             rows,
             is_constant: self.shared,

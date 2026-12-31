@@ -1,6 +1,7 @@
-//! Host-backed F32 matrix products. Keep K intact so tiles never need
-//! cross-device accumulation or partial sums.
+//! Host-backed matrix products.
+mod contraction;
 use crate::{CostModel, Device, DeviceOp, Operand, cost::TileCosts};
+pub(crate) use contraction::Contraction;
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
@@ -20,7 +21,7 @@ pub struct Tiles {
     pub(crate) ns: Option<u128>,
 }
 
-// Rebuild the same operation with dense tile descriptors, including tails.
+// Preserve the physical format even for the last, shorter panel.
 fn product<T>(
     op: &DeviceOp<'_>,
     rows: usize,
@@ -28,11 +29,13 @@ fn product<T>(
     cols: usize,
     apply: impl FnOnce(&DeviceOp<'_>) -> T,
 ) -> T {
-    let weight = TensorDescriptor::new(DType::Float32, [k, cols]);
-    let output = TensorDescriptor::new(DType::Float32, [cols]);
+    let input = TensorDescriptor::new(op.operands[0].descriptor.dtype, [k]);
+    let rhs = op.operands[1].descriptor;
+    let weight = TensorDescriptor::encoded(rhs.dtype, rhs.encoding, [k, cols]);
+    let output = TensorDescriptor::new(op.output.dtype, [cols]);
     let operands = [
         Operand {
-            descriptor: op.operands[0].descriptor,
+            descriptor: &input,
             offset: 0,
             is_constant: false,
             is_converted: false,
@@ -58,7 +61,7 @@ fn halves(size: usize) -> impl Iterator<Item = usize> {
 }
 
 // At most two distinct shapes per axis, independent of the number of tiles.
-fn parts(len: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
+pub(crate) fn parts(len: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
     [(step, len / step), (len % step, 1)]
         .into_iter()
         .filter(|&(size, _)| size != 0)
@@ -117,8 +120,8 @@ impl Tiles {
             || !b.is_constant
             || a.is_converted
             || b.is_converted
-            || a.descriptor.dtype != DType::Float32
-            || b.descriptor.dtype != DType::Float32
+            || a.descriptor.plain() != Some(DType::Float32)
+            || b.descriptor.plain() != Some(DType::Float32)
             || op.output.dtype != DType::Float32
             || op.output.shape != [n]
             || k != *inner

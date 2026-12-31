@@ -1,5 +1,8 @@
 //! Placement of recorded operations by minimum s-t cut.
+mod joint;
+mod panels;
 use crate::{Device, DeviceOp, Operand, Plan, placement::Placement};
+pub use joint::{JointCosts, JointSearch, JointStats};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +29,7 @@ type SharingKey = MatmulWorkload;
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
+    panels: panels::PanelCosts,
     active_tiles: AtomicUsize,
     active_mix: Mutex<Vec<SharingKey>>,
     mixed: BTreeMap<Vec<SharingKey>, Mix>,
@@ -693,7 +697,17 @@ impl CostModel {
         self.downloads.insert(bytes, ns);
     }
 
-    fn lookup(&self, op: &DeviceOp<'_>) -> Option<(u64, u64)> {
+    pub(super) fn branch_transfers(&self, bytes: usize) -> Option<(u64, u64)> {
+        if self.uploads.is_empty() || self.downloads.is_empty() {
+            return None;
+        }
+        Some((
+            copy_ns(&self.uploads, bytes).round() as u64,
+            copy_ns(&self.downloads, bytes).round() as u64,
+        ))
+    }
+
+    pub(super) fn lookup(&self, op: &DeviceOp<'_>) -> Option<(u64, u64)> {
         let [n] = *op.output.shape.as_slice() else {
             return None;
         };
@@ -704,7 +718,7 @@ impl CostModel {
             || op
                 .operands
                 .iter()
-                .any(|v| v.offset != 0 || v.descriptor.dtype != DType::Float32)
+                .any(|v| v.offset != 0 || v.descriptor.plain() != Some(DType::Float32))
             || op.operands[0].is_constant
         {
             return None;
@@ -808,40 +822,7 @@ impl CostModel {
             cut.edge(HOST, i + 2, if fits { gpu.into() } else { INF });
             cut.edge(i + 2, GPU, cpu.into());
         }
-        for &out in ir.outputs() {
-            readers[plan.storage[out.index()].index()].push(HOST);
-        }
-        for (id, node) in ir.nodes() {
-            let i = id.index();
-            if readers[i].is_empty() {
-                continue;
-            }
-            let producer = if matches!(node, Node::Input { .. }) {
-                if placement.get(id).is_some() {
-                    continue;
-                }
-                HOST
-            } else {
-                i + 2
-            };
-            // One auxiliary vertex per direction charges each *owner*
-            // once even when the value fans out through multiple views.
-            let up = n + 2 + i;
-            let down = 2 * n + 2 + i;
-            let bytes = plan.byte_len[i];
-            if readers[i].iter().any(|&r| r != HOST) {
-                cut.edge(producer, up, (*self.uploads.get(&bytes)?).into());
-                for &r in &readers[i] {
-                    cut.edge(up, r, INF);
-                }
-            }
-            if producer != HOST {
-                cut.edge(down, producer, (*self.downloads.get(&bytes)?).into());
-                for &r in &readers[i] {
-                    cut.edge(r, down, INF);
-                }
-            }
-        }
+        self.transfer_edges(plan, placement, &mut readers, &mut cut)?;
         let (host, lower_bound) = cut.solve();
         let mut decisions: Vec<_> = host[2..2 + n].iter().map(|&v| !v).collect();
         if steps.len() > 1 && !placement.fits_all(max_workspace) {
@@ -876,6 +857,52 @@ impl CostModel {
         }
         Some(decisions)
     }
+    fn transfer_edges<B>(
+        &self,
+        plan: &Plan<'_>,
+        placement: &Placement<'_, B>,
+        readers: &mut [Vec<usize>],
+        cut: &mut Cut,
+    ) -> Option<()> {
+        let ir = plan.graph.graph();
+        let n = readers.len();
+        for &out in ir.outputs() {
+            readers[plan.storage[out.index()].index()].push(HOST);
+        }
+        for (id, node) in ir.nodes() {
+            let i = id.index();
+            if readers[i].is_empty() {
+                continue;
+            }
+            let producer = if matches!(node, Node::Input { .. }) {
+                if placement.get(id).is_some() {
+                    continue;
+                }
+                HOST
+            } else {
+                i + 2
+            };
+            // One auxiliary vertex per direction charges each *owner*
+            // once even when the value fans out through multiple views.
+            let up = n + 2 + i;
+            let down = 2 * n + 2 + i;
+            let bytes = plan.byte_len[i];
+            if readers[i].iter().any(|&r| r != HOST) {
+                cut.edge(producer, up, (*self.uploads.get(&bytes)?).into());
+                for &r in &readers[i] {
+                    cut.edge(up, r, INF);
+                }
+            }
+            if producer != HOST {
+                cut.edge(down, producer, (*self.downloads.get(&bytes)?).into());
+                for &r in &readers[i] {
+                    cut.edge(r, down, INF);
+                }
+            }
+        }
+        Some(())
+    }
+
     /// Simulate a complete call, including cache hits, final exports and
     /// host copies that survive subsequent device-side eviction.
     fn estimate<B>(
@@ -958,11 +985,13 @@ const GPU: usize = 1;
 // Every finite path includes a u64 cost. Larger capacities represent constraints.
 const INF: u128 = u128::MAX / 2;
 
+#[derive(Clone)]
 struct Edge {
     to: usize,
     reverse: usize,
     left: u128,
 }
+#[derive(Clone)]
 struct Cut(Vec<Vec<Edge>>);
 impl Cut {
     fn new(n: usize) -> Self {

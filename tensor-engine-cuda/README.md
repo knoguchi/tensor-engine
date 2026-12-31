@@ -88,7 +88,8 @@ Make `libcublas.so` discoverable by the dynamic loader before opening
 the device. Check `Device::has_cublas()` to confirm initialization.
 A graph profile reports the implementation in `OpProfile::kernel`.
 The logical device budget excludes CUDA context and library overhead.
-Selected matrix banks, quantized weights and F64 keep separate paths.
+Selected matrix banks and quantized weights keep separate paths. Graphs use
+cuBLAS DGEMM for F64 products, and `Device::matmul` a kernel of the crate.
 
 ## Dense Int8 products
 
@@ -453,6 +454,13 @@ host staging storage for the maximum input, IDs and output when both
 transfer directions are enabled. Allow additional host memory for all
 returned vectors. See the [three-stage measurements](../benchmarks/performance/README.md#grouped-download-overlap).
 
+## Encoded columns
+
+`Decoder` decodes blocks of the ClickHouse codecs `ALP` and `T64` from device
+memory to device memory. It queues two kernels on a stream of the caller: one
+finds the parts of each block, and one decodes a part of at least 4096 bytes
+with 256 threads. `tensor_engine_cpu::codec` decodes the same blocks on the CPU.
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
@@ -466,7 +474,8 @@ initial zero fill. Profiling still waits after each operation.
 
 ### Repeated batches with CUDA Graphs
 
-For a fixed Float32 DAG, call `GraphPipeline::new` with a mutable device,
+For a fixed DAG, use `GraphPipeline::new` for Float32 or
+`GraphPipeline::new_f64` for Float64. Pass a mutable device,
 the resolved graph, shared input slices in declaration order, allowed positive
 row counts and a device byte budget. Submit an ordered slice of `GraphBatch`
 values, each with a planned row count and per-row input slices in declaration
@@ -487,7 +496,9 @@ the pipeline drains before continuing. A single slot still permits replay.
 overhead. `pinned_bytes()` counts host staging only. `graph_count()` counts
 executables. Construction fails if even one full slot cannot fit. Use
 `DeviceSession` for mixed placement or unsupported graphs. Replay requires
-nonempty Float32 tensors, per-row inputs and computed per-row outputs.
+nonempty tensors of one floating type, per-row inputs and computed per-row
+outputs. Use `DeviceSession` for mixed types such as Float64 with UInt32
+indices. See the [Float64 comparison](../benchmarks/performance/README.md#float64-graphs-on-cuda).
 It supports dense CUDA kernels, reshape aliases and strided operations
 requiring no extra workspace, including reductions and softmax.
 

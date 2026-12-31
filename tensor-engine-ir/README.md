@@ -32,7 +32,7 @@ shares the same weights and bias across all rows.
 - **`loop`** runs the graph step by step, for example once per generated token. See [Loops](docs/graph-language.md#loops).
 - A comment starts with `;` and ends with the line.
 
-The types are `Float32`, `Float64`, `UInt32`, `Int8`, `UInt8` and `Q8_0`.
+The types are `Float32`, `Float64`, the integers from `Int8` to `UInt64`, and `Q8_0` for `Float32` weights in blocks of 8-bit numbers.
 
 The [operator reference](docs/graph-language.md#operator-reference) covers shape rules,
 broadcasting, matrix products, indexing and 8-bit weights.

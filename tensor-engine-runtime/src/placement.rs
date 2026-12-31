@@ -1,4 +1,7 @@
 //! Placement policy for immutable buffers. All IDs are storage owners, never views.
+mod critical;
+pub(super) use critical::Prices;
+use critical::Timeline;
 use std::collections::{BTreeMap, VecDeque};
 use tensor_engine_core::TensorError;
 use tensor_engine_core::memory::{Held, Space, hold};
@@ -24,8 +27,23 @@ struct Resident<B> {
 /// overhead and buffers outside the runtime budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceResources {
+    /// Estimated makespan in ns (ordinary, selected) at fixed placements.
+    /// None if the branch comparison was unavailable.
+    pub branch_ns: Option<(u128, u128)>,
+    /// K-tiled products actually executed using double buffering.
+    pub k_pipelines: usize,
+    /// Maximum active K products sharing this model at a scheduling decision.
+    pub k_sessions: usize,
     /// High water mark including retained inputs, outputs and operation workspace.
     pub peak_bytes: usize,
+    /// Logical device-to-host bytes queued ahead of CPU readers.
+    pub prefetched_bytes: usize,
+    /// Uploads issued one operation early, included in uploaded_bytes.
+    pub prefetched_input_bytes: usize,
+    /// Logical uploads during host execution, including tiled products.
+    pub uploaded_bytes: usize,
+    /// Logical downloads including spills and final host exports.
+    pub downloaded_bytes: usize,
     /// Cached bytes matching required input slots, keys and descriptors at
     /// call entry. A later eviction can still force a new upload.
     pub matched_weight_bytes: usize,
@@ -38,16 +56,20 @@ pub struct DeviceResources {
 }
 
 pub(super) struct Placement<'a, B> {
+    pinned: Vec<bool>,
     sizes: &'a [usize],
     budget: usize,
     used: usize,
     pub stats: DeviceResources,
+    pub(crate) query: Option<std::sync::Arc<crate::query::Signal>>,
     evicted: Vec<bool>,
     resident: BTreeMap<usize, Resident<B>>,
     /// Whether the buffers take memory, and are not only planned.
     is_real: bool,
     // Reader positions in reverse order. Outputs live through final export.
     readers: Vec<Vec<usize>>,
+    // Indexed by execution position, just like the reader lists.
+    consumers: Vec<bool>,
 }
 
 impl<'a, B> Placement<'a, B> {
@@ -64,24 +86,34 @@ impl<'a, B> Placement<'a, B> {
             uses.reverse();
         }
         Self {
+            pinned: Vec::new(),
             sizes: &plan.byte_len,
             budget,
             used: 0,
             stats: DeviceResources::default(),
+            query: None,
             evicted: Vec::new(),
             resident: BTreeMap::new(),
             is_real: true,
             readers,
+            consumers: Vec::new(),
         }
+    }
+
+    pub fn pin(&mut self, id: ValueId) {
+        self.pinned.resize(self.sizes.len(), false);
+        self.pinned[id.index()] = true;
     }
 
     /// Copy only bookkeeping. Planning must never retain or move real buffers.
     pub fn snapshot(&self) -> Placement<'a, ()> {
         Placement {
+            pinned: self.pinned.clone(),
             sizes: self.sizes,
             budget: self.budget,
             used: self.used,
             stats: self.stats,
+            query: None,
             evicted: Vec::new(),
             resident: self
                 .resident
@@ -97,6 +129,7 @@ impl<'a, B> Placement<'a, B> {
                 .collect(),
             is_real: false,
             readers: self.readers.clone(),
+            consumers: self.consumers.clone(),
         }
     }
 
@@ -161,6 +194,12 @@ impl<'a, B> Placement<'a, B> {
     pub fn account_workspace(&mut self, workspace: usize) {
         debug_assert!(workspace <= self.budget - self.used);
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.used + workspace);
+        if let Some(query) = &self.query {
+            query.resize(self.used + workspace);
+            if workspace != 0 {
+                query.resize(self.used);
+            }
+        }
     }
 
     pub fn evict(&mut self, id: ValueId, downloaded: usize) {
@@ -176,6 +215,9 @@ impl<'a, B> Placement<'a, B> {
     pub fn remove(&mut self, id: ValueId) -> Option<B> {
         let resident = self.resident.remove(&id.index())?;
         self.used -= self.sizes[id.index()];
+        if let Some(query) = &self.query {
+            query.resize(self.used);
+        }
         Some(resident.buffer)
     }
 
@@ -186,9 +228,13 @@ impl<'a, B> Placement<'a, B> {
         &mut self,
         plan: &Plan<'_>,
         retained: impl Fn(ValueId) -> bool,
+        prefetch: &mut [bool],
+        consumers: &[bool],
+        prices: Option<Prices>,
         classify: impl Fn(ValueId, &Node, &[ValueId]) -> Result<Option<usize>, TensorError>,
     ) -> Result<Option<Schedule>, TensorError> {
         let ir = plan.graph.graph();
+        self.consumers = consumers.to_vec();
         let ids: Vec<_> = ir.nodes().map(|(id, _)| id).collect();
         let mut dependencies = vec![Vec::new(); ids.len()];
         let mut workspace = vec![None; ids.len()];
@@ -216,6 +262,33 @@ impl<'a, B> Placement<'a, B> {
         if gpu_count == 0 || gpu_count == count {
             return Ok(None);
         }
+        // Mark crossings once per backing allocation. An immediate CPU
+        // reader has no intervening work to hide a readback behind.
+        let mut mark_crossings = |order: &[ValueId]| {
+            if prefetch.is_empty() {
+                return;
+            }
+            prefetch.fill(false);
+            let mut next: Option<usize> = None;
+            for &id in order.iter().rev() {
+                let i = id.index();
+                if !ir.is_required(id) || plan.skip[i] {
+                    continue;
+                }
+                if next.is_some_and(|j| workspace[j].is_none() && dependencies[j].contains(&id)) {
+                    prefetch[i] = false;
+                }
+                if workspace[i].is_none() {
+                    for &owner in &dependencies[i] {
+                        if workspace[owner.index()].is_some() {
+                            prefetch[owner.index()] = true;
+                        }
+                    }
+                }
+                next = Some(i);
+            }
+        };
+        mark_crossings(&ids);
         let pressure = !self.fits_all(workspace.iter().flatten().copied().max().unwrap_or(0));
         let priority = |i: usize| match (workspace[i], waits[i]) {
             (Some(_), _) => 0,
@@ -248,29 +321,36 @@ impl<'a, B> Placement<'a, B> {
                 }
                 order
             };
+        let candidates = prices
+            .as_ref()
+            .map(|prices| prices.orders(self, plan, &ids, &dependencies, &workspace, &pending));
         let compact = pressure.then(|| build(true, pending.clone(), ready.clone()));
         let mut order = build(false, pending, ready);
         if order.len() != count {
             return Ok(None);
         }
-        if let Some(compact) = compact {
-            let original: Vec<_> = ids
-                .into_iter()
+        let estimate = |steps: &[ValueId], model: Option<&Prices>| {
+            self.replay(plan, steps, &dependencies, &workspace, &retained, model)
+        };
+        let original = || {
+            ids.iter()
+                .copied()
                 .filter(|&id| ir.is_required(id) && !plan.skip[id.index()])
-                .collect();
-            if order == original && compact == original {
+                .collect::<Vec<_>>()
+        };
+        if let Some(compact) = compact {
+            let original = original();
+            if order == original && compact == original && candidates.is_none() {
                 return Ok(None);
             }
-            let estimate =
-                |steps: &[ValueId]| self.replay(plan, steps, &dependencies, &workspace, &retained);
-            let baseline = estimate(&original);
+            let baseline = estimate(&original, None);
             let mut best = baseline.score();
             let mut selected = None;
             for candidate in std::iter::once(&order).chain((compact != order).then_some(&compact)) {
                 if candidate == &original {
                     continue;
                 }
-                let cost = estimate(candidate);
+                let cost = estimate(candidate, None);
                 if cost.no_worse_than(&baseline)
                     && (cost.score() < best || (selected.is_none() && cost.score() == best))
                 {
@@ -278,15 +358,36 @@ impl<'a, B> Placement<'a, B> {
                     selected = Some(candidate);
                 }
             }
-            let Some(winner) = selected else {
-                return Ok(None);
+            order = match selected {
+                None => original,
+                Some(winner) if winner == &compact => compact,
+                _ => order,
             };
-            if winner == &compact {
-                order = compact;
+        }
+        if let Some(candidates) = candidates {
+            let baseline = estimate(&order, prices.as_ref());
+            let mut best = baseline.elapsed;
+            let graph_order = original();
+            let mut winner = &order;
+            for (i, candidate) in candidates.iter().chain([&graph_order]).enumerate() {
+                if *candidate == order || candidates[..i].contains(candidate) {
+                    continue;
+                }
+                let cost = estimate(candidate, prices.as_ref());
+                if cost.elapsed < best && cost.no_worse_than(&baseline) {
+                    best = cost.elapsed;
+                    winner = candidate;
+                }
             }
-        } else if order.windows(2).all(|w| w[0].index() < w[1].index()) {
+            if best < baseline.elapsed {
+                order = winner.clone();
+            }
+            self.stats.branch_ns = Some((baseline.elapsed, best));
+        }
+        if order.windows(2).all(|w| w[0].index() < w[1].index()) {
             return Ok(None);
         }
+        mark_crossings(&order);
         self.reindex(&dependencies, &order);
         Ok(Some(Schedule { order, workspace }))
     }
@@ -294,6 +395,9 @@ impl<'a, B> Placement<'a, B> {
     fn reindex(&mut self, dependencies: &[Vec<ValueId>], order: &[ValueId]) {
         // Rebuild last-reader positions in the new order. A view and its
         // source share an entry even when their uses change relative order.
+        if !self.consumers.is_empty() {
+            self.consumers = order.iter().map(|id| self.consumers[id.index()]).collect();
+        }
         for uses in &mut self.readers {
             uses.clear();
         }
@@ -313,7 +417,9 @@ impl<'a, B> Placement<'a, B> {
         dependencies: &[Vec<ValueId>],
         workspace: &[Option<usize>],
         retained: &impl Fn(ValueId) -> bool,
+        prices: Option<&Prices>,
     ) -> Traffic {
+        let mut time = Timeline::default();
         let mut state = self.snapshot();
         state.reindex(dependencies, order);
         let ir = plan.graph.graph();
@@ -336,14 +442,67 @@ impl<'a, B> Placement<'a, B> {
                     } else {
                         self.sizes[v.index()]
                     };
+                    if spill > 0
+                        && let Some(p) = prices
+                    {
+                        time.copy(p.down[v.index()]);
+                    }
                     down += spill as u128;
                     host[v.index()] = true;
                     state.evict(v, spill);
                 }
                 for &v in reads {
                     if state.get(v).is_none() {
+                        if let Some(p) = prices {
+                            time.copy(p.up[v.index()]);
+                        }
                         up += self.sizes[v.index()] as u128;
                         state.insert(v, ());
+                    }
+                }
+                if let Some(p) = prices {
+                    time.device(p.ops[i].1);
+                    if p.prefetch > 0
+                        && let Some(&next) = order.get(position + 1)
+                        && let Some(workspace) = workspace[next.index()]
+                    {
+                        let next = crate::device::inputs::Next {
+                            reads: dependencies[next.index()].clone(),
+                            output: self.sizes[next.index()],
+                            workspace,
+                        };
+                        let mut free = state.remaining() - self.sizes[i] - w;
+                        let mut staging = p.prefetch;
+                        for &v in &next.reads {
+                            let j = v.index();
+                            let bytes = self.sizes[j];
+                            if !matches!(ir.node(v), Node::Input { .. })
+                                || state.get(v).is_some()
+                                || bytes == 0
+                                || bytes > staging
+                            {
+                                continue;
+                            }
+                            if bytes > free {
+                                free += state.make_input_room(
+                                    &next,
+                                    bytes - free,
+                                    id,
+                                    reads,
+                                    position,
+                                    retained,
+                                    |v| host[v.index()],
+                                    plan,
+                                );
+                            }
+                            if bytes <= free {
+                                free -= bytes;
+                                staging -= bytes;
+                                up += bytes as u128;
+                                time.host += u128::from(p.up[j]);
+                                state.insert(v, ());
+                            }
+                        }
                     }
                 }
                 state.insert(id, ());
@@ -351,9 +510,15 @@ impl<'a, B> Placement<'a, B> {
             } else {
                 for &v in reads {
                     if !host[v.index()] {
+                        if let Some(p) = prices {
+                            time.copy(p.down[v.index()]);
+                        }
                         down += self.sizes[v.index()] as u128;
                         host[v.index()] = true;
                     }
+                }
+                if let Some(p) = prices {
+                    time.host += u128::from(p.ops[i].0);
                 }
                 host[i] = true;
             }
@@ -369,6 +534,9 @@ impl<'a, B> Placement<'a, B> {
         for output in ir.outputs() {
             let i = plan.storage[output.index()].index();
             if !host[i] {
+                if let Some(p) = prices {
+                    time.copy(p.down[i]);
+                }
                 down += self.sizes[i] as u128;
                 host[i] = true;
             }
@@ -379,6 +547,7 @@ impl<'a, B> Placement<'a, B> {
             .map(|&v| retained(v) && state.get(v).is_some())
             .collect();
         Traffic {
+            elapsed: time.elapsed(),
             up,
             down,
             kept,
@@ -422,14 +591,21 @@ impl<'a, B> Placement<'a, B> {
             .resident
             .values()
             .map(|resident| resident.id)
-            .filter(|id| !reads.contains(id))
+            .filter(|id| {
+                !reads.contains(id) && !self.pinned.get(id.index()).copied().unwrap_or(false)
+            })
             .collect();
         candidates.sort_by_key(|&id| {
             let next = self.readers[id.index()]
                 .last()
                 .copied()
                 .unwrap_or(usize::MAX);
-            std::cmp::Reverse((has_host(id), next))
+            // A tile needed only by the host consumer must cross once
+            // anyway. Export it before discarding a reusable device copy.
+            let handoff = !self.consumers.is_empty()
+                && !self.readers[id.index()].is_empty()
+                && self.readers[id.index()].iter().all(|&p| self.consumers[p]);
+            std::cmp::Reverse((handoff, has_host(id), next))
         });
         let mut victims = Vec::new();
         for id in candidates {
@@ -439,11 +615,12 @@ impl<'a, B> Placement<'a, B> {
                 break;
             }
         }
-        Some(victims)
+        (other <= room).then_some(victims)
     }
 }
 
 struct Traffic {
+    elapsed: u128,
     up: u128,
     down: u128,
     kept: Vec<bool>,

@@ -28,17 +28,11 @@ impl TestFloat for f64 {
 }
 
 fn unknown<T: Element>() -> TensorType {
-    TensorType {
-        dtype: T::DTYPE,
-        shape: ShapeConstraint::Unknown,
-    }
+    TensorType::new(T::DTYPE, ShapeConstraint::Unknown)
 }
 
 fn fixed<T: Element>(shape: &[usize]) -> TensorType {
-    TensorType {
-        dtype: T::DTYPE,
-        shape: ShapeConstraint::Fixed(shape.to_vec()),
-    }
+    TensorType::new(T::DTYPE, ShapeConstraint::Fixed(shape.to_vec()))
 }
 
 /// A graph with unknown shapes and the given inputs.

@@ -5,7 +5,11 @@
 
 mod granite;
 mod ir;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+mod partitioned;
 mod weights;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+pub use partitioned::{AttentionShape, KvShard, PartitionedAttention};
 
 pub use granite::{DeviceGranite, Granite, Session};
 pub use ir::Op;
@@ -15,4 +19,7 @@ pub use ir::Op;
 struct Readme;
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
-pub use granite::{GraniteQ8, Q8Session};
+pub use granite::{
+    BatchToken, ContinuousBatch, ExpertRankStats, ExternalExperts, GraniteQ8, KvPagePool,
+    KvPageStats, PreparedQ8, Q8Session,
+};

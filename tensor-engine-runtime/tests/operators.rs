@@ -94,7 +94,7 @@ fn run(graph: &Graph, operands: &[Operand], rows: usize) -> Result<Vec<Data>, Te
     let mut results: Vec<_> = resolved
         .output_descriptors()
         .iter()
-        .map(|ty| Data::new(ty.dtype, ty.byte_size(rows).unwrap() / ty.dtype.block().1))
+        .map(|ty| Data::new(ty.dtype, ty.byte_size(rows).unwrap() / ty.block().1))
         .collect();
     let mut outputs: Vec<_> = results
         .iter_mut()
@@ -110,10 +110,7 @@ fn run(graph: &Graph, operands: &[Operand], rows: usize) -> Result<Vec<Data>, Te
 }
 
 fn unknown(dtype: DType) -> TensorType {
-    TensorType {
-        dtype,
-        shape: ShapeConstraint::Unknown,
-    }
+    TensorType::new(dtype, ShapeConstraint::Unknown)
 }
 
 fn build(op: &str, builder: &mut GraphBuilder, v: &[ValueId]) -> Result<ValueId, TensorError> {
@@ -323,7 +320,7 @@ fn invalid_operands_are_rejected_when_the_graph_is_built() {
             .iter()
             .map(|&(dtype, shape)| {
                 let shape = ShapeConstraint::Fixed(shape.to_vec());
-                builder.input(TensorType { dtype, shape }, PerRow)
+                builder.input(TensorType::new(dtype, shape), PerRow)
             })
             .collect();
         let error = build(op, &mut builder, &ids).unwrap_err();
@@ -340,8 +337,8 @@ fn invalid_operands_are_rejected_when_the_graph_is_built() {
         &[(Float32, &[2]), (Float32, &[2])],
         "gather 0",
     );
-    check(UnsupportedDType, &[(UInt32, &[2]), (UInt32, &[2])], "mul");
-    for op in ["exp", "softmax", "reduce_sum 0", "top_k_indices 1"] {
+
+    for op in ["exp", "softmax", "top_k_indices 1"] {
         check(UnsupportedDType, &[(UInt32, &[2])], op);
     }
     check(ShapeMismatch, &[(Float32, &[2]), (Float32, &[3])], "add");

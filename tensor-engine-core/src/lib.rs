@@ -3,8 +3,10 @@
 mod accelerator;
 mod batch;
 mod buffer;
+pub mod codec;
 mod descriptor;
 mod dtype;
+mod encoding;
 mod error;
 mod matmul;
 pub mod memory;
@@ -14,6 +16,7 @@ pub use batch::{TensorBatch, TensorBatchOutput};
 pub use buffer::{BufferView, MutableBufferView};
 pub use descriptor::TensorDescriptor;
 pub use dtype::{DType, Element, Q8Block};
+pub use encoding::Encoding;
 pub use error::{ErrorCode, TensorError};
 pub use matmul::{MatmulDims, infer_matmul, infer_matmul_dtype, validate_matmul};
 
@@ -21,3 +24,7 @@ pub use matmul::{MatmulDims, infer_matmul, infer_matmul_dtype, validate_matmul};
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+/// Shared CUDA and Metal implementation of the integer graph operators.
+#[doc(hidden)]
+pub const WIDE_KERNEL: &str = include_str!("wide.h");

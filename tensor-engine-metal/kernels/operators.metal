@@ -1,11 +1,61 @@
 // Operators of graphs. Compiled without fast math, for NaN and infinity.
 
-/// The conversions between `Float32`, `UInt32`, `Int8` and `UInt8`, which have
-/// the numbers 0 to 3. The octal digits of `op` are the types of `a` and `out`.
-/// Integers saturate, and NaN becomes 0.
+/// Writes an integer to an element of the type `to`. `v` has its bits, and is
+/// the integer itself unless it is negative.
+inline void store_integer(uint to, ulong v, bool negative, device void *out, ulong z)
+{
+    const long s = long(v);
+    switch (to) {
+        case 0: ((device float *)out)[z] = negative ? float(s) : float(v); break;
+        case 1: ((device uint *)out)[z] = negative ? 0u : uint(min(v, 0xfffffffful)); break;
+        case 2: ((device char *)out)[z] = char(negative ? max(s, -128l) : long(min(v, 127ul))); break;
+        case 3: ((device uchar *)out)[z] = negative ? 0 : uchar(min(v, 255ul)); break;
+        case 5: ((device short *)out)[z] = short(negative ? max(s, -32768l) : long(min(v, 32767ul))); break;
+        case 6: ((device int *)out)[z] = int(negative ? max(s, -2147483648l) : long(min(v, 2147483647ul))); break;
+        case 7: ((device long *)out)[z] = negative ? s : long(min(v, 0x7ffffffffffffffful)); break;
+        case 8: ((device ushort *)out)[z] = negative ? 0 : ushort(min(v, 65535ul)); break;
+        default: ((device ulong *)out)[z] = negative ? 0 : v; break;
+    }
+}
+
+/// Like `convert`, if one of the types has a number from 5 on.
+inline void convert_integer(uint from, uint to, device const void *a, ulong x, device void *out, ulong z)
+{
+    if (from == 0) {
+        const float v = ((device const float *)a)[x];
+        const bool negative = v <= -1.0f;
+        // Both comparisons are false for NaN.
+        const ulong bits = negative
+            ? (v <= -0x1p63f ? 1ul << 63 : ulong(long(v)))
+            : (v >= 0x1p64f ? ~0ul : v > 0.0f ? ulong(v) : 0ul);
+        store_integer(to, bits, negative, out, z);
+        return;
+    }
+    long v = 0;
+    switch (from) {
+        case 1: v = ((device const uint *)a)[x]; break;
+        case 2: v = ((device const char *)a)[x]; break;
+        case 3: v = ((device const uchar *)a)[x]; break;
+        case 5: v = ((device const short *)a)[x]; break;
+        case 6: v = ((device const int *)a)[x]; break;
+        case 7: v = ((device const long *)a)[x]; break;
+        case 8: v = ((device const ushort *)a)[x]; break;
+        default: v = long(((device const ulong *)a)[x]); break;
+    }
+    store_integer(to, ulong(v), v < 0 && from != 9, out, z);
+}
+
+/// `Float32`, `UInt32`, `Int8` and `UInt8` have the numbers 0 to 3, and `Int16`,
+/// `Int32`, `Int64`, `UInt16` and `UInt64` the numbers 5 to 9. The hexadecimal
+/// digits of `op` are the types of `a` and `out`. Integers saturate, and NaN
+/// becomes 0.
 inline void convert(uint op, device const void *a, ulong x, device void *out, ulong z)
 {
-    const uint from = op >> 3 & 7, to = op & 7;
+    const uint from = op >> 4 & 15, to = op & 15;
+    if (from > 3 || to > 3) {
+        convert_integer(from, to, a, x, out, z);
+        return;
+    }
     if (from == 0) {
         const float v = ((device const float *)a)[x];
         // The conversion is undefined for numbers that the type does not have.
@@ -28,8 +78,8 @@ inline void convert(uint op, device const void *a, ulong x, device void *out, ul
     }
 }
 
-// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and 14
-// copies 8. Codes from 64 convert.
+// Codes 0 to 4 match elementwise_f32. 5 copies 32 bits of any type, and 14,
+// 15 and 16 copy 8, 16 and 64 bits. Codes from 256 convert.
 kernel void strided_map(
     device const float *a [[buffer(0)]],
     device const float *b [[buffer(1)]],
@@ -52,8 +102,10 @@ kernel void strided_map(
         case 11: out[at.z] = b[at.y] == 0.0f ? -0.0f : a[at.x]; break;
         case 12: out[at.z] = fabs(a[at.x]); break;
         case 14: ((device uchar *)out)[at.z] = ((device const uchar *)a)[at.x]; break;
+        case 15: ((device ushort *)out)[at.z] = ((device const ushort *)a)[at.x]; break;
+        case 16: ((device ulong *)out)[at.z] = ((device const ulong *)a)[at.x]; break;
         default:
-            if (s.op >= 64) convert(s.op, a, at.x, out, at.z);
+            if (s.op >= 256) convert(s.op, a, at.x, out, at.z);
             break;
     }
 }
@@ -83,6 +135,10 @@ kernel void gather(
 
 template [[host_name("gather_32")]] kernel void gather<uint>(
     device const uint *, device const uint *, device uint *, device atomic_uint &, constant Gather &, uint);
+template [[host_name("gather_64")]] kernel void gather<ulong>(
+    device const ulong *, device const uint *, device ulong *, device atomic_uint &, constant Gather &, uint);
+template [[host_name("gather_16")]] kernel void gather<ushort>(
+    device const ushort *, device const uint *, device ushort *, device atomic_uint &, constant Gather &, uint);
 template [[host_name("gather_8")]] kernel void gather<uchar>(
     device const uchar *, device const uint *, device uchar *, device atomic_uint &, constant Gather &, uint);
 
@@ -133,7 +189,31 @@ inline float group_max(float value, threadgroup float *shared, uint simd, uint s
     return value;
 }
 
-/// Adds along one axis in order, in one thread for each result.
+// Keep a compensated pair and a power-of-two scale. Scaling only near
+// overflow lets a later opposite term bring a large sum back into range.
+inline float3 sum_pair(float3 a, float3 b) {
+    float scale = max(a.z,b.z);
+    float2 x = a.xy * (a.z/scale), y = b.xy * (b.z/scale);
+    float s = x.x + y.x;
+    if (isinf(s) && isfinite(x.x) && isfinite(y.x)) {
+        x *= 0.5f;
+        y *= 0.5f;
+        scale *= 2;
+        s = x.x + y.x;
+    }
+    if (!isfinite(s)) return float3(s,0,scale);
+    float v = s - x.x;
+    float error = ((x.x - (s-v)) + (y.x-v)) + (x.y+y.y);
+    float hi = s+error;
+    return float3(hi,error-(hi-s),scale);
+}
+
+inline float3 sum_lanes(float3 x, uint lanes) {
+    for (uint d=lanes/2; d; d/=2)
+        x = sum_pair(x, simd_shuffle_xor(x,ushort(d)));
+    return x;
+}
+
 kernel void sum_threads(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
@@ -141,12 +221,11 @@ kernel void sum_threads(
     uint i [[thread_position_in_grid]])
 {
     x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
-    float sum = 0.0f;
-    for (uint j = 0; j < p.len; j++) sum += x[ulong(j) * p.inner];
-    out[i] = sum;
+    float3 sum(0,0,1);
+    for (uint j = 0; j < p.len; j++) sum = sum_pair(sum,float3(x[ulong(j)*p.inner],0,1));
+    out[i] = sum.x*sum.z;
 }
 
-/// With a SIMD group for each result.
 kernel void sum_simds(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
@@ -155,28 +234,39 @@ kernel void sum_simds(
 {
     const uint i = group * simds + simd;
     if (i >= p.count) return;
-    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
-    float sum = 0.0f;
-    for (uint j = lane; j < p.len; j += lanes) sum += x[ulong(j) * p.inner];
-    sum = simd_sum(sum);
-    if (lane == 0) out[i] = sum;
+    x += p.parts > 1 ? ulong(i)*p.len*4 : ulong(i / p.inner)*p.len*p.inner + i%p.inner;
+    float3 sum(0,0,1);
+    for (uint j = lane; j < p.len; j += lanes) {
+        float3 next = p.parts > 1 ? ((device const float3 *)x)[j]
+                                  : float3(x[ulong(j)*p.inner],0,1);
+        sum = sum_pair(sum,next);
+    }
+    sum = sum_lanes(sum,lanes);
+    if (lane == 0) out[i] = sum.x*sum.z;
 }
 
-/// With `parts` threadgroups for each result. Each writes its own sum.
 kernel void sum_groups(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
     constant Lines &p [[buffer(2)]],
     THREAD)
 {
-    threadgroup float shared[SIMDS];
+    threadgroup float3 shared[SIMDS];
     const uint i = group / p.parts;
     const uint2 range = part_of(p.len, p.parts, group % p.parts);
     x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
-    float sum = 0.0f;
-    for (uint j = range.x + thread_index; j < range.y; j += threads) sum += x[ulong(j) * p.inner];
-    sum = group_sum(sum, shared, simd, simds, lane);
-    if (thread_index == 0) out[group] = sum;
+    float3 sum(0,0,1);
+    for (uint j = range.x + thread_index; j < range.y; j += threads)
+        sum = sum_pair(sum,float3(x[ulong(j)*p.inner],0,1));
+    sum = sum_lanes(sum,lanes);
+    if (lane==0) shared[simd]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index==0) {
+        sum=shared[0];
+        for(uint j=1;j<simds;j++) sum=sum_pair(sum,shared[j]);
+        if(p.parts>1) ((device float3 *)out)[group]=sum;
+        else out[group] = sum.x*sum.z;
+    }
 }
 
 /// The codes of `Call::Reduce` and `Call::Cumulative`, which are in `k`.

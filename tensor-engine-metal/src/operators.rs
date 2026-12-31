@@ -10,8 +10,12 @@ use tensor_engine_runtime::strided::{Call, elements};
 const THREADS: usize = 256;
 
 pub(super) struct Operators {
+    sum_partial: Pipeline,
+    wide: Pipeline,
     map: Pipeline,
     gather_32: Pipeline,
+    gather_64: Pipeline,
+    gather_16: Pipeline,
     gather_8: Pipeline,
     sum_threads: Pipeline,
     sum_simds: Pipeline,
@@ -37,8 +41,12 @@ impl Operators {
         pipeline: impl Fn(&str) -> Result<Pipeline, TensorError>,
     ) -> Result<Self, TensorError> {
         Ok(Self {
+            sum_partial: pipeline("sum_partial")?,
+            wide: pipeline("wide_arithmetic")?,
             map: pipeline("strided_map")?,
             gather_32: pipeline("gather_32")?,
+            gather_64: pipeline("gather_64")?,
+            gather_16: pipeline("gather_16")?,
             gather_8: pipeline("gather_8")?,
             sum_threads: pipeline("sum_threads")?,
             sum_simds: pipeline("sum_simds")?,
@@ -68,7 +76,8 @@ impl Operators {
                 .all(|pipeline| pipeline.maxTotalThreadsPerThreadgroup() >= THREADS)
         };
         match call {
-            Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
+            Call::SumPartial { .. } => fits(&[&self.sum_partial]),
+            Call::Wide(_) | Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
             Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
             Call::Reduce { .. } => fits(&[&self.reduce_groups]),
             Call::Cumulative { .. } => fits(&[&self.cumulative_groups]),
@@ -132,6 +141,25 @@ impl Device {
             (lines as usize).div_ceil(THREADS / pipeline.threadExecutionWidth())
         };
         match *call {
+            Call::SumPartial { dtype, len, inner } => {
+                self.groups(
+                    encoder,
+                    &kernels.sum_partial,
+                    &[inputs[0], out],
+                    &[dtype, len, inner],
+                    count / 2,
+                );
+            }
+            Call::Wide(params) => {
+                let y = inputs.get(1).unwrap_or(&inputs[0]);
+                self.step(
+                    encoder,
+                    &kernels.wide,
+                    &[inputs[0], y, out],
+                    &params,
+                    [count, 1, 1],
+                );
+            }
             Call::Map(first, second) => {
                 let y = inputs.get(1).unwrap_or(&inputs[0]);
                 let second = second.map(|space| (space, *y));
@@ -154,12 +182,13 @@ impl Device {
                 selected,
                 input_step,
                 index_step,
-                bytes,
+                width,
             } => {
-                let pipeline = if bytes {
-                    &kernels.gather_8
-                } else {
-                    &kernels.gather_32
+                let pipeline = match width {
+                    1 => &kernels.gather_8,
+                    2 => &kernels.gather_16,
+                    4 => &kernels.gather_32,
+                    _ => &kernels.gather_64,
                 };
                 let params = Gather {
                     outer,
@@ -400,7 +429,7 @@ impl Device {
                 self.groups(encoder, &kernels.sum_groups, &[x, out], &params, groups);
                 return Ok(());
             }
-            let partial = self.graph_buffer(groups * 4)?;
+            let partial = self.graph_buffer(groups * 16)?;
             self.groups(
                 encoder,
                 &kernels.sum_groups,

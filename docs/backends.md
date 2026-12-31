@@ -10,6 +10,7 @@ a single matrix product than for a graph.
 | Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
 | Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
 | Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
+| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode` or CUDA `Decoder` | The decoded column, in memory of the caller |
 
 ## Direct matrix products
 
@@ -17,9 +18,9 @@ a single matrix product than for a graph.
 |---|---|---|:---:|:---:|:---:|
 | `Float32` | `Float32` | `Float32` | yes | yes | yes |
 | `Float32` | `Int8` | `Float32` | yes | yes | yes |
-| `Float32` | `Q8_0` | `Float32` | yes | yes | yes |
+| `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes |
 | `Float64` | `Float64` | `Float64` | yes | yes | no |
-| `Int8` | `Int8` | | no | no | no |
+| Any integer | Same integer | Same integer | yes | no | no |
 
 | Backend | Operating systems | Hardware | Tested on |
 |---|---|---|---|
@@ -28,6 +29,11 @@ a single matrix product than for a graph.
 | Metal | macOS | GPU with Metal support | Apple M4 Pro |
 
 ## Graph execution
+
+CPU, CUDA and Metal graphs support same-type integer `add`, `mul`,
+`reduce_sum` and dense `matmul` with [widened intermediates](../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision).
+Use graph execution for integer products on the GPU. Metal sessions
+run Float64 operators on the CPU.
 
 Start with the [Rust classifier](../tensor-engine-runtime/README.md#example).
 Pass a mutable CUDA or Metal device and a byte budget to `execute_on`.
@@ -55,6 +61,29 @@ multi-row products. The shape selects the implementation. For example,
 the last-token vocabulary projection uses GEMV even during prefill.
 See the [Granite comparison](../benchmarks/granite/README.md#dense-cuda-products)
 for measured operation counts and throughput.
+
+### UInt8 inputs on CUDA
+
+With CUDA `Expressions` enabled, the following graph can load bytes
+directly into a Float32 product.
+
+```lisp
+(graph (per_row x UInt8) (shared w Float32)
+  (output (matmul (convert x Float32) w)))
+```
+
+Use a vector or matrix on the left and a shared plain K×N matrix on the
+right. The conversion must feed only this product and cannot be an output.
+The runtime can decline fusion for views or insufficient device memory.
+There is no quantization scale. Every byte converts exactly to Float32.
+
+The default uses a vector kernel for up to eight total matrix rows,
+counting all logical rows. For larger inputs, explicit conversion keeps
+the regular dense product available. To minimize tensor storage, request
+`Expressions::new(&cones).with_epilogues(EpilogueMode::Fused)`. This
+enables a tiled product that converts bytes while filling shared memory.
+`EpilogueMode::Separate` keeps the conversion separate. Both overrides
+also apply to bias and activation fusion. See the [measurements](../benchmarks/performance/README.md#uint8-inputs-on-cuda).
 
 ### MatMul epilogues on CUDA
 
@@ -106,11 +135,15 @@ CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selecte
 
 ### Any operator on CUDA
 
-The backend has kernels for every operator on `Float32`, for products with
-`Int8` and Q8_0 matrices, and for `convert` and the operators that move
-elements on `UInt32`, `Int8` and `UInt8`. They
-accept view offsets, broadcasts and many rows. `Float64`, `gather` and
-`dequantize` on Q8_0, `contains`, and `top_k` with k above 64 use the CPU. A product with
+CUDA runs elementwise arithmetic, matrix products, reductions, cumulative
+operations, softmax and top-k in `Float32` and `Float64`. Double products
+use cuBLAS DGEMM when the layout permits it. Top-k compares the original
+doubles and returns `UInt32` indices. Use `convert` to change precision.
+Movement and conversion also support all integers.
+The CPU handles `gather` and `dequantize` on Q8_0, `contains`, and
+`top_k` when both k exceeds 64 and the last axis exceeds 2048.
+
+Use `Float32` for products with `Int8` or Q8_0 matrices. A product with
 an 8-bit matrix gives the same result as on the CPU up to the order in which
 the CPU adds. `(matmul x (dequantize w))` with an `Int8` matrix has kernels of
 its own, which convert the elements while they multiply. They read matrices that
@@ -119,8 +152,9 @@ its own, which convert the elements while they multiply. They read matrices that
 ### Expressions on CUDA
 
 Small operations take longer to launch than to compute. `Expressions` finds
-chains of elementwise operators in any graph and computes each result element
-in one launch. It reads through `reshape`, `slice` and `transpose`, writes the
+chains of elementwise `Float32` operators in any graph and computes each result
+element in one launch. It also takes in `convert` from `Int8` and `UInt8`.
+It reads through `reshape`, `slice` and `transpose`, writes the
 parts of nested `concat` in place, and takes in the operand of `reduce_sum`.
 An operator joins a chain only if nothing else reads its result. Results are
 the same as without fusion, except that sums over 32 elements or more can be
@@ -146,8 +180,9 @@ The portable IR and serialized model stay unchanged.
 ## Any operator on Metal
 
 Metal has the same kernels as [CUDA](#any-operator-on-cuda), with the same
-limits. `(matmul x (dequantize w))` converts the whole matrix first, and
-expressions are not fused.
+limits, except those for `Float64`: the CPU runs all operations with it.
+`(matmul x (dequantize w))` converts the whole matrix first, and expressions
+are not fused.
 
 ## C and C++ callers
 

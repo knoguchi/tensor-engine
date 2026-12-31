@@ -16,7 +16,7 @@ launching work and transferring weights.
 | Oversized matrix | `stream` | Independent column tiles of a wider Float32 product | Four row splits |
 | Calibration | [Operator costs](#operator-costs-for-device-placement) | Individual operations, transfers and synchronization | CPU and CUDA by residency |
 | Runtime placement | `budget` | Two products, two squares and a sum with live intermediates | Automatic, including CPU fallback |
-| Application | [ClickHouse](#concurrent-clickhouse-tensor-queries) | Concurrent tensor_run queries on one GPU | 1 to 32 clients |
+| Application | [ClickHouse](#concurrent-clickhouse-tensor-queries) | Concurrent queries with a tensor graph on one GPU | 1 to 32 clients |
 | Application | [Granite](../granite/README.md) | Fixed-token prompt processing and decoding against llama.cpp | CPU, budgeted CUDA, full CUDA llama.cpp |
 
 The [fixed-split harness](../../tensor-engine-cuda/examples/performance/cases.rs)
@@ -1725,7 +1725,7 @@ another run use the same procedure as #78 with the new report script.
 ## ClickHouse Granite inference
 
 The [Granite comparison](clickhouse_llm/README.md) covers the SQL path
-through `llm_generate_q8` and `tensor_run` at six prompt lengths. It records
+through `llm_generate_q8` and `tensorGraphEvaluate` at six prompt lengths. It records
 prefill and decode rates, query duration, explicit GPU transfers and the
 memory counters from #88. Run `python3 benchmarks/performance/clickhouse_llm/report.py`
 to check the saved results and export CSV.
@@ -1740,7 +1740,8 @@ request, a 1024-row block, an in-memory input table and a MergeTree weight
 table. The query runs 32 successive Float32 products with a shared 512 × 512
 identity matrix. Each row contains 512 copies of its row number. Every
 response must sum the first output coordinate to 523776. The query cache is
-off. This exercises the ordinary DeviceSession path used by tensor_run.
+off. This exercises the ordinary DeviceSession path used by
+`tensorGraphEvaluate`.
 The optional recorded GraphPipeline is not used.
 
 Each client warms up with three requests before a barrier. Each concurrency
@@ -4249,6 +4250,51 @@ done
 python3 benchmarks/performance/branch_pressure.py "$out"
 ```
 
+## Overlapping producer and consumer tiles
+
+On black (RTX 4070 Ti SUPER, driver 595.112.07, i7-14700KF), multiply
+16,385 rows of 512 Float32 elements by a keyed 512×512 matrix. The GPU
+squares the result and doubles it twice. A host-only input is added to
+both the original product and the final doubled value on the CPU.
+This keeps the product live across the second branch.
+
+Each pair compares the existing serial row loop with
+[`set_tile_overlap(true)`](../../tensor-engine-runtime/docs/memory-management.md#overlapping-row-tiles)
+in the same release binary. Both enable branch scheduling, start with an
+empty session cache and verify identical outputs. Alternate the order,
+discard two warmup pairs and report medians of eleven pairs. Timing covers
+the entire streaming call including planning, worker startup and drain.
+Peak counts logical device storage including workspace and cached weights.
+Concurrent time measures wall time shared by the two stages, including
+host work and transfers. It does not measure GPU utilization.
+
+| MiB | Tiles | Median ms | Time change | Concurrent ms | Evictions | Spill MiB | Peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 129 / 65 | 20.390 / 13.963 | -31.52% | 9.601 | 0 / 64 | 0 / 32 | 1.75 / 2 |
+| 4 | 43 / 22 | 18.340 / 17.119 | -6.66% | 9.954 | 0 / 21 | 0 / 31.5 | 3.25 / 4 |
+| 8 | 19 / 10 | 20.968 / 15.852 | -24.40% | 9.801 | 0 / 9 | 0 / 31.5 | 6.25 / 8 |
+| 16 | 9 / 5 | 18.679 / 20.250 | +8.41% | 10.743 | 0 / 4 | 0 / 30 | 12.25 / 16 |
+| 32 | 5 / 5 | 18.399 / 18.376 | -0.13% | 0.000 | 0 / 0 | 0 / 0 | 24.25 / 24.25 |
+| 64 | 3 / 3 | 19.983 / 19.978 | -0.02% | 0.000 | 0 / 0 | 0 / 0 | 48.25 / 48.25 |
+| 128 | 2 / 2 | 17.962 / 17.929 | -0.18% | 0.000 | 0 / 0 | 0 / 0 | 96.25 / 96.25 |
+
+Every call uploaded 34,605,056 bytes and downloaded 67,112,960 bytes.
+A spill advanced the readback of the first product. No evicted value
+needed a reload. The 2 MiB case saved 31.52% with twice as many rows per
+full tile. At 16 MiB, 10.743 ms of concurrent work still left an 8.41%
+regression. The timings combine wider tiles and concurrent execution, so
+they do not isolate the contribution of each change. At 32–128 MiB the
+candidate had fewer than three full tiles and used the serial path.
+Small differences there reflect planning and run-to-run variation.
+
+Verify [the saved trials](history/branch-tiles/black.csv) with
+`python3 benchmarks/performance/branch_tiles.py`. To measure another CUDA host:
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example branch_tiles > tiles.csv
+python3 benchmarks/performance/branch_tiles.py tiles.csv
+```
+
 ## Tiled products under a device budget
 
 On black (RTX 4070 Ti SUPER), #122 compares the same session with
@@ -5026,6 +5072,10 @@ root run `bash benchmarks/performance/run_mixed.sh "$(mktemp -d)"`.
 
 ## Shared device budgets
 
+These measurements cover the original #136 experiment based on #133.
+The integrated version shares accounting with `DeviceBudgets`. The
+historical timings do not measure the revised implementation.
+
 On black, reuse the [mixed-shape pairs](#mixed-shape-contention),
 calibration and independent-session results from #133. Keep each
 session's request fixed. Full reserves from the sum of all requests.
@@ -5094,3 +5144,1357 @@ Replay with `python3 -B benchmarks/performance/shared_budget.py` using
 | Limited | 4 | -14.51% | +6.41% | +6.18% | +0.00% | +0.00% | -3.68 |
 | Limited | 8 | -4.00% | -3.86% | -7.26% | +0.00% | +0.00% | -3.05 |
 | Limited | All | -13.48% | +34.71% | +3.54% | +0.00% | +0.00% | -3.05 |
+
+## Branch prefetch
+
+A GPU add feeds both a CPU matrix product and a chain of GPU matrix
+products. A final GPU add joins the two results. The CPU product reads
+a host-only weight. The GPU chain reuses a resident normalized Walsh
+matrix, keeping its output nonzero even at depth 32. Both modes submit
+the GPU chain before calling the CPU product. Blocking downloads the
+shared input after the chain. Early starts the readback when the fork
+is produced. Its pinned host allowance equals one intermediate.
+
+On black (RTX 4070 Ti SUPER), alternate mode order for 15 pairs per
+process, discard three warmup pairs and pool three processes. Each
+time is the median of 36 calls. Check every result against CPU. GPU
+peak counts logical device allocations. A separate Nsight Systems run
+checks uploads and downloads including weight initialization. Overlap
+is the median fraction of the early readback interval concurrent with a
+kernel over three pairs. It excludes CPU computation.
+
+| Rows | Width | GPU products | Blocking µs | Early µs | Time Δ | GPU peak MiB | D2H KiB | Early copy overlap |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 512 | 1 | 224.1 | 212.1 | -5.34% | 1.188 | 128 | 0.0% |
+| 32 | 512 | 8 | 295.4 | 243.3 | -17.61% | 1.188 | 128 | 0.0% |
+| 32 | 512 | 32 | 536.6 | 373.5 | -30.40% | 1.188 | 128 | 0.0% |
+| 128 | 512 | 1 | 581.5 | 579.4 | -0.36% | 1.750 | 512 | 0.0% |
+| 128 | 512 | 8 | 648.3 | 597.1 | -7.90% | 1.750 | 512 | 0.0% |
+| 128 | 512 | 32 | 871.0 | 722.8 | -17.01% | 1.750 | 512 | 0.0% |
+| 256 | 1024 | 1 | 3856.5 | 4015.7 | +4.13% | 7.000 | 2048 | 41.6% |
+| 256 | 1024 | 8 | 4042.3 | 4014.7 | -0.68% | 7.000 | 2048 | 68.6% |
+| 256 | 1024 | 32 | 4588.9 | 3851.3 | -16.07% | 7.000 | 2048 | 68.5% |
+
+The deep chains save 16–30% even when the readback completes before
+the next GPU kernel. The CPU can consume it without draining the chain.
+The shallow 256-row case costs 4.13% more despite partial DMA overlap.
+These are synthetic branch timings. The option stays disabled by default.
+
+Replay the stored intervals and samples with
+`python3 -B benchmarks/performance/branch_prefetch.py`. To repeat on CUDA:
+
+```sh
+out=$(mktemp -d)
+cargo build --locked --release -p tensor-engine-cuda --example branch_prefetch
+bin=target/release/examples/branch_prefetch
+for i in 1 2 3; do "$bin" > "$out/run$i.csv"; done
+nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+    -o "$out/dag" "$bin" --trace
+python3 -B benchmarks/performance/branch_prefetch.py "$out"
+```
+
+## Shared model weights
+
+Run on a CUDA host with the same device for both modes.
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example shared_weights > weights.csv
+python3 benchmarks/performance/shared_weights.py weights.csv
+```
+
+On black (RTX 4070 Ti SUPER), each synthetic model computes `(x W) V`
+with 32 rows, width 1024 and two Float32 matrices of 4 MiB each.
+All models share W and each has a different V. Compare isolated
+`ModelCache` with WeightCost against `SharedModelCache` with allocation
+LRU. This measures both policies end to end. It includes admission,
+transfers, execution and readback. Each trial starts with empty weight
+caches on a warmed device and sums 16 serialized round-robin calls.
+Alternate mode order, discard two warmup trials per mode and report the
+median of ten. Every output matched the first result for that model exactly.
+
+[Saved traces](history/shared-weights/black.csv) show isolated → shared.
+Traffic is cumulative. Peak counts live tensor and workspace bytes including
+idle weights, excluding allocator reserves, context and host staging.
+
+| Models | Budget MiB | Time ms | Change | H2D MiB | D2H MiB | Peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8.25 | 1.627 → 1.633 | +0.32% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 12.25 | 1.619 → 1.636 | +1.02% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 20.25 | 1.609 → 1.618 | +0.54% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 36.25 | 1.618 → 1.628 | +0.60% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 1 | 64.25 | 1.615 → 1.618 | +0.19% | 10 → 10 | 2 → 2 | 8.25 → 8.25 |
+| 2 | 8.25 | 9.889 → 5.729 | -42.06% | 130 → 70 | 2 → 2 | 8.25 → 8.25 |
+| 2 | 12.25 | 6.066 → 1.875 | -69.08% | 74 → 14 | 2 → 2 | 12.25 → 12.25 |
+| 2 | 20.25 | 2.134 → 1.873 | -12.23% | 18 → 14 | 2 → 2 | 16.25 → 12.25 |
+| 2 | 36.25 | 2.137 → 1.876 | -12.23% | 18 → 14 | 2 → 2 | 16.25 → 12.25 |
+| 2 | 64.25 | 2.149 → 1.877 | -12.67% | 18 → 14 | 2 → 2 | 16.25 → 12.25 |
+| 4 | 8.25 | 10.068 → 5.855 | -41.85% | 130 → 70 | 2 → 2 | 8.25 → 8.25 |
+| 4 | 12.25 | 10.055 → 5.825 | -42.07% | 130 → 70 | 2 → 2 | 12.25 → 12.25 |
+| 4 | 20.25 | 10.006 → 2.460 | -75.41% | 130 → 22 | 2 → 2 | 20.25 → 20.25 |
+| 4 | 36.25 | 3.616 → 2.743 | -24.13% | 34 → 22 | 2 → 2 | 32.25 → 20.25 |
+| 4 | 64.25 | 3.602 → 2.756 | -23.49% | 34 → 22 | 2 → 2 | 32.25 → 20.25 |
+| 8 | 8.25 | 10.608 → 6.302 | -40.59% | 130 → 70 | 2 → 2 | 8.25 → 8.25 |
+| 8 | 12.25 | 10.603 → 6.324 | -40.36% | 130 → 70 | 2 → 2 | 12.25 → 12.25 |
+| 8 | 20.25 | 10.508 → 6.274 | -40.30% | 130 → 70 | 2 → 2 | 20.25 → 20.25 |
+| 8 | 36.25 | 11.224 → 4.454 | -60.32% | 130 → 38 | 2 → 2 | 36.25 → 36.25 |
+| 8 | 64.25 | 6.786 → 4.713 | -30.55% | 66 → 38 | 2 → 2 | 64.25 → 36.25 |
+
+Four models fit at 20.25 MiB with sharing, eliminating repeated weight
+uploads after the first round. Eight models need 36.25 MiB instead of
+64.25 MiB. At the tightest budget only the common weight survives a model
+switch. One model has no duplicate weight and takes 0.19–1.02% longer.
+These gains depend on the fraction of shared weights and the access order.
+
+The CUDA runtime test `shared_weights_cancel_after_submission_and_release_last_owner`
+cancels after the second kernel submission, verifies a drain and reuse by
+the original model, then counts live CUDA buffers after each release.
+Compute Sanitizer memcheck reported zero errors on black.
+
+## Critical path branch scheduling
+
+On black (RTX 4070 Ti SUPER, i7-14700KF, CPU affinity 2), compare graph
+order, the existing device-first branch scheduler and the opt-in
+[critical-path scheduler](../../tensor-engine-runtime/docs/memory-management.md#critical-paths-at-fixed-placements).
+Reuse the saved #81 calibration for scheduling only. Force the branch
+reading H onto the CPU in every mode. The benchmark records every GPU
+operation ID and checks identical placements and exact output equality.
+The two prefetch options are off. Each call starts with an empty session
+cache and uses the same output memory. Timing includes planning, transfers,
+execution and export. Rotate the three modes, discard three warmup rounds
+and report the median of 21 rounds per mode.
+
+For rows M and matrix shape K×N, A = XW and B = Y + Y. X is M×K,
+W is shared and Y and H are M×N. The five graphs exercise different edges.
+
+- **fork** returns A, B and H + H.
+- **join** returns (A + B) + (H + H).
+- **cross** returns (A + H) + B, with a GPU to CPU to GPU round trip.
+- **fanout** returns A, B, Y × Y elementwise and H + H.
+- **chain** multiplies A by W three more times and returns that result,
+  B and H + H. This requires K = N.
+
+The selected order changed in 31 of 42 cases. Relative to the existing
+scheduler, median time change across cases was +0.15%. The 4096-row
+chain at 32 MiB saved 7.48%, with peak device storage rising by 1 MiB.
+The 1024-row join at 32 MiB took 5.21% longer despite a predicted gain.
+The estimates omit planning and assume isolated operation costs compose.
+These data do not support enabling the policy by default.
+
+Each triple below gives graph order / legacy / critical. A single counter
+means all three matched. Change compares critical with legacy. Transfer
+bytes, spills, reloads and eviction counts matched between those two
+policies in every case. Peak is logical device memory including workspace.
+
+| Graph | Rows × K × N | Budget MiB | Graph / legacy / critical µs | Change | H2D MiB | D2H MiB | Evictions | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fork | 256×512×512 | 2 | 361.9 / 360.6 / 365.6 | +1.39% | 2 | 1 | 0 | 2 |
+| fork | 256×512×512 | 2.5 | 362.1 / 361.0 / 359.5 | -0.43% | 2 | 1 | 0 | 2 / 2 / 2.5 |
+| fork | 256×512×512 | 128 | 361.8 / 360.8 / 357.8 | -0.85% | 2 | 1 | 0 | 2 / 2 / 2.5 |
+| fork | 1024×512×2048 | 24 | 3139.4 / 3199.1 / 3153.7 | -1.42% | 14 | 16 | 0 | 24 / 24 / 22 |
+| fork | 1024×512×2048 | 32 | 3113.0 / 3099.6 / 3091.8 | -0.25% | 14 | 16 | 0 | 24 / 24 / 22 |
+| fork | 1024×512×2048 | 128 | 3085.6 / 3083.9 / 3108.0 | +0.78% | 14 | 16 | 0 | 24 / 24 / 22 |
+| fork | 4096×512×512 | 24 | 3363.5 / 3401.2 / 3380.1 | -0.62% | 17 | 16 | 0 | 24 |
+| fork | 4096×512×512 | 32 | 3404.7 / 3462.3 / 3478.7 | +0.47% | 17 | 16 | 0 | 24 / 24 / 25 |
+| fork | 4096×512×512 | 128 | 3373.0 / 3400.9 / 3382.1 | -0.55% | 17 | 16 | 0 | 24 / 24 / 25 |
+| join | 256×512×512 | 2 | 322.9 / 327.9 / 332.5 | +1.41% | 2.5 | 0.5 | 0 | 2 |
+| join | 256×512×512 | 2.5 | 320.3 / 326.3 / 330.8 | +1.38% | 2.5 | 0.5 | 0 | 2 / 2 / 2.5 |
+| join | 256×512×512 | 128 | 318.7 / 320.0 / 317.6 | -0.75% | 2.5 | 0.5 | 0 | 2 / 2 / 2.5 |
+| join | 1024×512×2048 | 24 | 2973.2 / 2977.9 / 3132.9 | +5.20% | 22 | 8 | 0 | 24 |
+| join | 1024×512×2048 | 32 | 2953.2 / 2951.7 / 3105.4 | +5.21% | 22 | 8 | 0 | 24 |
+| join | 1024×512×2048 | 128 | 2981.4 / 2970.9 / 3107.9 | +4.61% | 22 | 8 | 0 | 24 |
+| join | 4096×512×512 | 24 | 3255.0 / 3242.9 / 3230.3 | -0.39% | 25 | 8 | 0 | 24 |
+| join | 4096×512×512 | 32 | 3250.7 / 3234.5 / 3222.9 | -0.36% | 25 | 8 | 0 | 24 / 24 / 25 |
+| join | 4096×512×512 | 128 | 3337.9 / 3339.3 / 3339.7 | +0.01% | 25 | 8 | 0 | 24 / 24 / 25 |
+| cross | 256×512×512 | 2 | 386.8 / 382.7 / 392.0 | +2.42% | 2.5 | 1 | 0 | 2 |
+| cross | 256×512×512 | 2.5 | 381.2 / 377.9 / 386.3 | +2.23% | 2.5 | 1 | 0 | 2 |
+| cross | 256×512×512 | 128 | 378.4 / 378.5 / 382.0 | +0.92% | 2.5 | 1 | 0 | 2 |
+| cross | 1024×512×2048 | 24 | 7133.9 / 7082.5 / 7112.7 | +0.43% | 22 | 16 | 0 | 24 |
+| cross | 1024×512×2048 | 32 | 7118.7 / 7159.6 / 7122.0 | -0.52% | 22 | 16 | 0 | 24 |
+| cross | 1024×512×2048 | 128 | 7128.7 / 7147.2 / 7108.0 | -0.55% | 22 | 16 | 0 | 24 |
+| cross | 4096×512×512 | 24 | 7823.1 / 7823.2 / 7832.6 | +0.12% | 25 | 16 | 0 | 24 |
+| cross | 4096×512×512 | 32 | 7846.4 / 7796.6 / 7848.5 | +0.67% | 25 | 16 | 0 | 24 |
+| cross | 4096×512×512 | 128 | 7758.1 / 7738.7 / 7753.1 | +0.19% | 25 | 16 | 0 | 24 |
+| fanout | 256×512×512 | 2 | 365.3 / 365.0 / 371.0 | +1.65% | 2 | 1.5 | 0 | 2 |
+| fanout | 256×512×512 | 2.5 | 361.2 / 361.2 / 367.9 | +1.85% | 2 | 1.5 | 0 | 2 |
+| fanout | 256×512×512 | 128 | 362.5 / 362.8 / 359.8 | -0.85% | 2 | 1.5 | 0 | 2 / 2 / 3 |
+| fanout | 1024×512×2048 | 24 | 4932.9 / 4917.7 / 4963.9 | +0.94% | 14 | 24 | 1 | 24 |
+| fanout | 1024×512×2048 | 32 | 3909.8 / 3907.3 / 3871.1 | -0.93% | 14 | 24 | 0 | 32 / 32 / 30 |
+| fanout | 1024×512×2048 | 128 | 3871.9 / 3905.5 / 3897.3 | -0.21% | 14 | 24 | 0 | 32 / 32 / 30 |
+| fanout | 4096×512×512 | 24 | 5184.3 / 5155.7 / 5182.8 | +0.53% | 17 | 24 | 1 | 24 |
+| fanout | 4096×512×512 | 32 | 4152.8 / 4152.6 / 4165.3 | +0.31% | 17 | 24 | 0 | 32 |
+| fanout | 4096×512×512 | 128 | 4193.0 / 4226.6 / 4180.6 | -1.09% | 17 | 24 | 0 | 32 / 32 / 33 |
+| chain | 256×512×512 | 2 | 464.4 / 351.8 / 353.3 | +0.43% | 3 / 2 / 2 | 1 | 2 / 0 / 0 | 2 |
+| chain | 256×512×512 | 2.5 | 337.2 / 352.9 / 345.5 | -2.12% | 2 | 1 | 0 | 2.5 / 2 / 2.5 |
+| chain | 256×512×512 | 128 | 334.5 / 334.4 / 343.0 | +2.58% | 2 | 1 | 0 | 2.5 |
+| chain | 4096×512×512 | 24 | 4606.3 / 3612.8 / 3613.1 | +0.01% | 18 / 17 / 17 | 16 | 2 / 0 / 0 | 24 |
+| chain | 4096×512×512 | 32 | 3334.0 / 3573.5 / 3306.1 | -7.48% | 17 | 16 | 0 | 25 / 24 / 25 |
+| chain | 4096×512×512 | 128 | 3289.5 / 3296.0 / 3266.8 | -0.89% | 17 | 16 | 0 | 25 |
+
+Run `python3 benchmarks/performance/critical_path.py` to verify the
+[saved trials](history/critical-path/black.csv). To reproduce on black:
+
+```sh
+python3 benchmarks/performance/placement.py > calibration.txt
+cargo build --release --locked -p tensor-engine-cuda --example critical_path
+taskset -c 2 target/release/examples/critical_path < calibration.txt > critical.csv
+python3 benchmarks/performance/critical_path.py critical.csv
+```
+
+## Host input prefetch
+
+On black (RTX 4070 Ti SUPER, driver 595.112.07, i7-14700KF), three
+independent Float32 N×N matrix products feed two additions. Both modes use
+the same CUDA graph order and branch scheduling with an empty weight cache
+per call. The device persists across trials. Only the
+[input prefetch limit](../../tensor-engine-runtime/docs/memory-management.md#prefetching-host-inputs)
+changes, from zero to four matrices. Inputs change between pairs.
+Each timed call includes planning, transfers and final synchronization.
+The example alternates the run order, checks exact output equality, discards
+three warmup pairs and reports the median of 21 pairs per budget.
+
+Transfers, eviction counts, spills, reloads and peak logical device bytes
+matched across modes in every trial. Early bytes are part of H2D. The
+smallest budget leaves no room for an early copy in either shape.
+
+| N | Budget MiB | Demand ms | Prefetch ms | Time change | H2D / D2H MiB | Early MiB | Evictions | Peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 12 | 5.010 | 5.000 | -0.20% | 36 / 16 | 0 | 6 | 12 |
+| 1024 | 16 | 3.165 | 3.132 | -1.05% | 28 / 8 | 4 | 4 | 16 |
+| 1024 | 20 | 2.344 | 2.312 | -1.38% | 24 / 4 | 12 | 2 | 20 |
+| 1024 | 24 | 2.346 | 2.301 | -1.93% | 24 / 4 | 16 | 1 | 24 |
+| 1024 | 28 | 2.342 | 2.293 | -2.08% | 24 / 4 | 16 | 0 | 28 |
+| 2048 | 48 | 27.002 | 26.953 | -0.18% | 144 / 64 | 0 | 6 | 48 |
+| 2048 | 64 | 13.115 | 13.215 | +0.76% | 112 / 32 | 16 | 4 | 64 |
+| 2048 | 80 | 10.423 | 10.013 | -3.93% | 96 / 16 | 48 | 2 | 80 |
+| 2048 | 96 | 10.255 | 9.366 | -8.67% | 96 / 16 | 64 | 1 | 96 |
+| 2048 | 112 | 10.859 | 10.085 | -7.12% | 96 / 16 | 64 | 0 | 112 |
+
+The largest reduction was 8.67% at 2048 and 96 MiB. At 64 MiB the same
+shape took 0.76% longer. The experiment does not establish a benefit at
+every budget. Zero-prefetch rows show timing variation and planning cost.
+
+A separate Nsight Systems run includes warmups. The only kernels ran on
+one compute stream. Summing intersections with the input stream gives
+4.384 ms of overlap in 70.002 ms of 4 MiB copies and 69.814 ms in
+309.665 ms of 16 MiB copies. These are device intervals, excluding host
+staging. The host waits on the copy event before submitting the consumer.
+
+Verify the [paired trials](history/input-prefetch/black.csv) and
+[copy intervals](history/input-prefetch/dma.csv) by running the two Python
+scripts below without arguments. To reproduce on a CUDA host:
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example input_prefetch > inputs.csv
+python3 benchmarks/performance/input_prefetch.py inputs.csv
+nsys profile --trace=cuda --sample=none --cpuctxsw=none -o inputs target/release/examples/input_prefetch
+nsys export --type sqlite -o inputs.sqlite inputs.nsys-rep
+python3 benchmarks/performance/input_prefetch_dma.py inputs.sqlite dma.csv
+```
+
+## Whole-graph streaming
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB physical VRAM), compare
+`DeviceSession::execute` with `execute_streaming` at the same device
+budget. Both start with an empty session and pass one immutable weight
+key. Each timed call includes planning, transfers, compute and host outputs.
+Check every element against its exact integer-valued result.
+
+- **fork** expands one scalar per logical row to N columns by matrix
+  multiplication. Two branches double and square that intermediate.
+  Return the sum of the joined vector and the sum of the original vector.
+- **wide** uses one logical row. Multiply an M×1 input by a 1×N weight,
+  then reduce the N columns. At M = 262,145 and N = 16,384 the single
+  intermediate contains 4,294,983,680 Float32 elements (16,384.0625 MiB).
+  Neither the inputs nor the reduced output approach VRAM capacity.
+
+The small cases alternate order across four pairs. Report medians after
+discarding the first pair. For the largest graph the whole execution
+falls back to CPU and consumes over 16 GiB of host scratch. Run it once
+at 256 MiB to limit system memory pressure. For streaming show medians
+of three subsequent calls after one warmup at each budget. The 256 MiB
+first call took 404.09 ms. The 1,024 MiB run has no paired whole sample.
+
+Transfer counters include final exports. Peak GPU and host columns report
+logical device storage including retained weights, and tracked host scratch,
+respectively. They exclude caller buffers, driver pools, CUDA context,
+host staging and library-private allocations. A zero host peak means no
+tracked scratch. A zero GPU peak here indicates CPU fallback.
+
+| Graph | Rows | M | N | Budget MiB | Mode | Tiles | ms | H2D KiB | D2H KiB | GPU MiB | Host MiB |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fork | 4097 | 1 | 4096 | 32 | Whole | 1 | 95.59 | 0.00 | 0.00 | 0.000 | 256.062 |
+| fork | 4097 | 1 | 4096 | 32 | Stream | 9 | 5.02 | 32.00 | 32.01 | 31.953 | 0.000 |
+| fork | 4097 | 1 | 4096 | 128 | Whole | 1 | 140.64 | 131136.00 | 65584.01 | 64.047 | 256.062 |
+| fork | 4097 | 1 | 4096 | 128 | Stream | 3 | 6.15 | 32.00 | 32.01 | 127.953 | 0.000 |
+| fork | 8193 | 1 | 8192 | 32 | Whole | 1 | 590.64 | 0.00 | 0.00 | 0.000 | 1024.125 |
+| fork | 8193 | 1 | 8192 | 32 | Stream | 33 | 21.34 | 64.00 | 64.01 | 31.906 | 0.000 |
+| fork | 8193 | 1 | 8192 | 128 | Whole | 1 | 594.90 | 0.00 | 0.00 | 0.000 | 1024.125 |
+| fork | 8193 | 1 | 8192 | 128 | Stream | 9 | 24.22 | 64.00 | 64.01 | 127.906 | 0.000 |
+| wide | 1 | 16385 | 4096 | 32 | Whole | 1 | 153.16 | 0.00 | 0.00 | 0.000 | 256.031 |
+| wide | 1 | 16385 | 4096 | 32 | Stream | 9 | 5.49 | 80.00 | 64.00 | 31.992 | 0.000 |
+| wide | 1 | 16385 | 4096 | 128 | Whole | 1 | 152.57 | 0.00 | 0.00 | 0.000 | 256.031 |
+| wide | 1 | 16385 | 4096 | 128 | Stream | 3 | 6.13 | 80.00 | 64.00 | 128.000 | 0.000 |
+| wide | 1 | 262145 | 16384 | 256 | Whole | 1 | 9034.69 | 0.00 | 0.00 | 0.000 | 16384.125 |
+| wide | 1 | 262145 | 16384 | 256 | Stream | 65 | 355.36 | 1088.00 | 1024.00 | 255.953 | 0.000 |
+| wide | 1 | 262145 | 16384 | 1024 | Stream | 17 | 346.66 | 1088.00 | 1024.00 | 1024.000 | 0.000 |
+
+The wide case at 256 MiB takes 355.36 ms across 65 tiles, compared with
+9,034.69 ms for the single CPU fallback. H2D consists of the input and
+one shared weight upload. D2H contains only the reduced result. The speed
+ratio reflects a change of execution device and the avoidance of a full
+host intermediate. It does not estimate a kernel speedup. In the 4,097-row
+fork at 128 MiB, whole execution uses both devices and transfers over
+192 MiB. Streaming keeps both branches on the GPU with about 64 KiB
+of total transfers.
+
+Replay the archive with `python3 -B benchmarks/performance/graph_stream.py`.
+To collect new timings on Linux with CUDA, ensure the host has at least
+19 GiB available before running the large baseline.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example graph_stream
+bin=target/release/examples/graph_stream
+"$bin" > "$out/small.csv"
+"$bin" --large > "$out/wide.csv"
+nice -n 10 "$bin" --large --baseline > "$out/base.csv"
+python3 -B benchmarks/performance/graph_stream.py "$out"
+```
+
+## Cross-tile reductions and softmax
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB), compare whole execution with
+`execute_streaming`. Both start with empty sessions. The old planner
+cannot split either graph across its reduction domain and executes the
+whole operation on CPU under these budgets.
+
+- **sum** multiplies an M×1 column by a shared 1×N vector of ones and
+  sums the M rows into N outputs. The input cycles through values 1–4 in the
+  input column. The table counts elements of the matrix product.
+  Streaming uploads the column and one copy of the shared vector,
+  then downloads N partial sums per tile.
+- **softmax** normalizes one vector of M×N logits. Values are zero except
+  for 40, 41 and 42 at the beginning, middle and end. Check every
+  probability against a Float64 formula and check total probability.
+  This sparse pattern lets Linux use shared zero pages for much of the
+  input. The full output is resident on the host. Pre-fill outputs before
+  timing each mode. The maximum relative error was below 1e-6.
+
+The smaller cases use (M, N) of (4,097, 4,096) and (16,385, 4,096).
+Alternate four pairs and report median time after dropping the first
+pair. For (262,145, 16,384), the matrix or vector spans 16,384.0625 MiB,
+exceeding physical VRAM. Run each large case once, whole first at
+256 MiB and streaming at both budgets. No second whole measurement was
+taken at 1,024 MiB. Large timing ratios are single observations.
+
+Timing includes planning, transfers and host merging. GPU peaks are
+logical runtime allocations including retained weights. Host scratch
+counts tracked temporary buffers and summary storage. Both columns
+exclude caller inputs and outputs, allocator pools and driver resources.
+A zero GPU peak means CPU fallback. H2D and D2H are logical payloads
+including exports. The softmax return payload adds two floats per tile.
+
+| Op | Elements | Budget MiB | Mode | Tiles | ms | H2D MiB | D2H MiB | GPU MiB | Host scratch MiB |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| softmax | 16,781,312 | 16 | Whole | 1 | 9.469 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 16,781,312 | 16 | Stream | 9 | 23.451 | 64.016 | 64.016 | 16.000 | 8.000 |
+| softmax | 16,781,312 | 32 | Whole | 1 | 9.491 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 16,781,312 | 32 | Stream | 5 | 24.261 | 64.016 | 64.016 | 32.000 | 16.000 |
+| softmax | 67,112,960 | 16 | Whole | 1 | 39.692 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 67,112,960 | 16 | Stream | 33 | 95.566 | 256.016 | 256.016 | 16.000 | 8.000 |
+| softmax | 67,112,960 | 32 | Whole | 1 | 39.570 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 67,112,960 | 32 | Stream | 17 | 98.054 | 256.016 | 256.016 | 32.000 | 16.000 |
+| softmax | 4,294,983,680 | 256 | Whole | 1 | 3953.218 | 0.000 | 0.000 | 0.000 | 0.000 |
+| softmax | 4,294,983,680 | 256 | Stream | 129 | 10864.027 | 16384.062 | 16384.063 | 256.000 | 128.001 |
+| softmax | 4,294,983,680 | 1024 | Stream | 33 | 11075.378 | 16384.062 | 16384.063 | 1024.000 | 512.000 |
+| sum | 16,781,312 | 16 | Whole | 1 | 19.169 | 0.000 | 0.000 | 0.000 | 64.031 |
+| sum | 16,781,312 | 16 | Stream | 5 | 0.243 | 0.031 | 0.078 | 16.000 | 0.047 |
+| sum | 16,781,312 | 32 | Whole | 1 | 19.340 | 0.000 | 0.000 | 0.000 | 64.031 |
+| sum | 16,781,312 | 32 | Stream | 3 | 1.319 | 0.031 | 0.047 | 32.000 | 0.047 |
+| sum | 67,112,960 | 16 | Whole | 1 | 79.271 | 0.000 | 0.000 | 0.000 | 256.031 |
+| sum | 67,112,960 | 16 | Stream | 17 | 0.807 | 0.078 | 0.266 | 16.000 | 0.047 |
+| sum | 67,112,960 | 32 | Whole | 1 | 78.925 | 0.000 | 0.000 | 0.000 | 256.031 |
+| sum | 67,112,960 | 32 | Stream | 9 | 5.279 | 0.078 | 0.141 | 32.000 | 0.047 |
+| sum | 4,294,983,680 | 256 | Whole | 1 | 5965.471 | 0.000 | 0.000 | 0.000 | 16384.125 |
+| sum | 4,294,983,680 | 256 | Stream | 65 | 386.965 | 1.063 | 4.062 | 256.000 | 0.188 |
+| sum | 4,294,983,680 | 1024 | Stream | 17 | 344.368 | 1.063 | 1.062 | 1024.000 | 0.188 |
+
+At 256 MiB the large sum drops from 5.965 s to 0.387 s. Tiling keeps
+the expanded matrix on device in pieces and avoids 16 GiB of CPU
+scratch. Standalone softmax rises from 3.953 s to 10.864 s. Both the
+input and output cross PCIe, and the host rescales the output. The
+same direction holds for the smaller softmax cases. Use ordinary CPU
+execution for this standalone host-to-host workload when latency is
+the priority. These results do not measure a device-resident softmax.
+
+Replay with `python3 -B benchmarks/performance/stream_reduce.py`. To
+repeat on Linux with CUDA, allow at least 19 GiB available host RAM
+before starting the large case.
+
+```sh
+out=$(mktemp -d)
+cargo build --locked --release -p tensor-engine-cuda --example stream_reduce
+bin=target/release/examples/stream_reduce
+"$bin" > "$out/timings.csv"
+nice -n 10 "$bin" --large > "$out/large.csv"
+python3 -B benchmarks/performance/stream_reduce.py "$out"
+```
+
+## Interior reductions and softmax
+
+The two graphs use the inputs from [cross-tile reductions and softmax](#cross-tile-reductions-and-softmax)
+but have different consumers. Whole runs use ordinary execution, the
+fallback for these graphs in #139. Stream includes graph specialization,
+all passes, transfers, host merging and the final consumer. Both start
+with empty sessions. Check each result against a Float64 formula.
+The largest recorded relative error is below 1e-6.
+
+- **sum** computes the square root of each column sum after an M×1 by
+  1×N matrix product. Whole materializes the matrix and sums it on the
+  host, then uses the GPU for the square root. Stream downloads one
+  N-element partial per tile and uploads the merged result for square root.
+- **softmax** returns the largest probability of one vector of M×N
+  logits. The three nonzero values are 40, 41 and 42 at the beginning,
+  middle and end. Whole uses the CPU for both operations. Stream reads
+  the logits three times for the maximum, shifted sum and normalized
+  maximum. Each tile returns one Float32 scalar.
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB VRAM), use M×N of 4,097×4,096
+and 16,385×4,096 for the small cases. Alternate four pairs, discard
+the first pair and take medians. The large case uses 262,145×16,384
+elements (16,384.0625 MiB), exceeding physical VRAM. Record one call
+per mode at 256 MiB, then one streaming call at 1,024 MiB. These large
+observations do not measure run-to-run variation. The sparse host input
+can use OS zero pages.
+
+H2D and D2H include final exports. GPU peak and host scratch are logical
+runtime counters. They exclude caller buffers, driver allocations,
+library-private scratch and graph metadata. In particular the softmax
+input remains host-backed. Tile counts include all passes.
+
+| Op | Elements | Budget MiB | Mode | Tiles | ms | H2D MiB | D2H bytes | GPU MiB | Host scratch bytes |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| softmax | 16,781,312 | 16 | Whole | 1 | 28.257 | 0.000 | 0 | 0.000 | 67,125,248 |
+| softmax | 16,781,312 | 16 | Stream | 23 | 19.182 | 192.047 | 92 | 16.000 | 32 |
+| softmax | 16,781,312 | 32 | Whole | 1 | 28.315 | 0.000 | 0 | 0.000 | 67,125,248 |
+| softmax | 16,781,312 | 32 | Stream | 13 | 26.498 | 192.047 | 52 | 32.000 | 32 |
+| softmax | 67,112,960 | 16 | Whole | 1 | 121.925 | 0.000 | 0 | 0.000 | 268,451,840 |
+| softmax | 67,112,960 | 16 | Stream | 83 | 74.549 | 768.047 | 332 | 16.000 | 32 |
+| softmax | 67,112,960 | 32 | Whole | 1 | 120.835 | 0.000 | 0 | 0.000 | 268,451,840 |
+| softmax | 67,112,960 | 32 | Stream | 43 | 103.024 | 768.047 | 172 | 32.000 | 32 |
+| softmax | 4,294,983,680 | 256 | Whole | 1 | 8594.200 | 0.000 | 0 | 0.000 | 17,179,934,720 |
+| softmax | 4,294,983,680 | 256 | Stream | 323 | 7610.441 | 49152.189 | 1,292 | 256.000 | 32 |
+| softmax | 4,294,983,680 | 1024 | Stream | 83 | 7602.468 | 49152.188 | 332 | 1024.000 | 32 |
+| sum | 16,781,312 | 16 | Whole | 1 | 20.062 | 0.016 | 16,384 | 0.031 | 67,141,632 |
+| sum | 16,781,312 | 16 | Stream | 6 | 0.291 | 0.047 | 98,304 | 16.000 | 65,536 |
+| sum | 16,781,312 | 32 | Whole | 1 | 20.376 | 0.016 | 16,384 | 0.031 | 67,141,632 |
+| sum | 16,781,312 | 32 | Stream | 4 | 1.312 | 0.047 | 65,536 | 32.000 | 65,536 |
+| sum | 67,112,960 | 16 | Whole | 1 | 88.612 | 0.016 | 16,384 | 0.031 | 268,468,224 |
+| sum | 67,112,960 | 16 | Stream | 18 | 0.840 | 0.094 | 294,912 | 16.000 | 65,536 |
+| sum | 67,112,960 | 32 | Whole | 1 | 88.540 | 0.016 | 16,384 | 0.031 | 268,468,224 |
+| sum | 67,112,960 | 32 | Stream | 10 | 5.316 | 0.094 | 163,840 | 32.000 | 65,536 |
+| sum | 4,294,983,680 | 256 | Whole | 1 | 5130.435 | 0.062 | 65,536 | 0.125 | 17,180,000,256 |
+| sum | 4,294,983,680 | 256 | Stream | 66 | 382.078 | 1.125 | 4,325,376 | 256.000 | 262,144 |
+| sum | 4,294,983,680 | 1024 | Stream | 18 | 344.418 | 1.125 | 1,179,648 | 1024.000 | 262,144 |
+
+At 256 MiB, executing the large sum graph in stages cuts time from
+5.130 s to 0.382 s and tracked host scratch from 16 GiB to 256 KiB.
+The large softmax graph takes 7.610 s versus 8.594 s. Its intermediate
+probabilities stay within each tile, reducing host scratch to 32 bytes
+at the cost of 48 GiB of uploads. The standalone softmax in #139
+returns every probability, so its timing is not a baseline for this graph.
+
+Replay with `python3 -B benchmarks/performance/stream_reduce.py --stages`.
+For a new run allow at least 19 GiB available host memory for the
+large whole-graph baseline.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example stream_stages
+bin=target/release/examples/stream_stages
+"$bin" > "$out/small.csv"
+nice -n 10 "$bin" --large > "$out/large.csv"
+python3 -B benchmarks/performance/stream_reduce.py --stages "$out"
+```
+
+## Streaming shared weights along K
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB), compare the existing M/N
+planner with CUDA tile pipelining (mode 0) against K tiling with cuBLAS
+accumulation (mode 1). Both use the same binary, host-backed Float32
+inputs, no calibration and a complete host output. Times cover
+`DeviceSession::execute`, including planning, packing, transfers and
+synchronization. Device creation, input generation and verification are
+outside the clock. Memory and traffic are in MiB. Peak is the runtime's
+logical live device storage, excluding driver pools, CUDA context,
+pinned staging and caller RAM. Both modes transferred the same bytes.
+
+| M × K × N | Budget | M/N ms | K ms | Time change | H2D / D2H | Peak M/N / K |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 × 65537 × 257 | 4 | 12.718 | 5.614 | -55.86% | 64.501 / 0.001 | 3.750 / 4.000 |
+| 1 × 65537 × 257 | 16 | 9.983 | 4.689 | -53.03% | 64.501 / 0.001 | 15.750 / 15.999 |
+| 8 × 8193 × 1024 | 4 | 3.757 | 2.724 | -27.50% | 32.254 / 0.031 | 3.973 / 4.000 |
+| 8 × 8193 × 1024 | 16 | 3.663 | 2.340 | -36.11% | 32.254 / 0.031 | 15.986 / 15.999 |
+| 128 × 4097 × 2048 | 4 | 4.010 | 3.371 | -15.93% | 34.008 / 1.000 | 3.999 / 3.997 |
+| 128 × 4097 × 2048 | 16 | 3.631 | 2.874 | -20.84% | 34.008 / 1.000 | 15.990 / 16.000 |
+| 4 × 65537 × 65536 | 512 | 1714.742 | 1406.554 | -17.97% | 16385.250 / 1.000 | 511.789 / 511.781 |
+| 4 × 65537 × 65536 | 1024 | 1705.128 | 1417.070 | -16.89% | 16385.250 / 1.000 | 1023.828 / 1023.812 |
+
+The 65,537 × 65,536 matrix alone occupies 16,384.25 MiB and has more
+than 2³² elements. Both paths upload it once per call. K panels read
+contiguous weight rows directly and retain the accumulator between
+calls to GEMM. M/N tiling packs column strips on the host. The measurements
+compare the two complete paths and do not isolate packing time.
+Neither path needs to download intermediate partials on this GPU.
+
+[Small samples](history/stream-weights/small.csv) alternate order for
+seven pairs per condition. Report the median after dropping the first
+pair. [Large samples](history/stream-weights/large.csv) include both
+pairs in opposite orders, so the median averages two observations.
+Treat these as directional results. Each run checks every output against
+an integer dot product using periodic columns, including tail panels.
+Replay with `python3 benchmarks/performance/stream_weights.py`.
+
+For a fresh comparison, allow at least 19 GiB of available host RAM for
+the large input. The dense matrix is materialized on the host.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example stream_weights
+bin=target/release/examples/stream_weights
+"$bin" > "$out/small.csv"
+nice -n 10 "$bin" --large > "$out/large.csv"
+python3 benchmarks/performance/stream_weights.py "$out"
+```
+
+## Overlapping K panel transfers
+
+Compare opt-in double buffering on black with the [saved synchronous
+K results](history/stream-weights/small.csv) and [oversized
+samples](history/stream-weights/large.csv) from #141. The RTX 4070 Ti
+SUPER has 16,376 MiB of physical memory. The largest weight alone
+occupies 16,384.25 MiB of host RAM. Times include staging, transfers,
+computation and synchronization. Each small median uses six calls after
+one warmup. Both large calls count, including initial pinned allocation.
+Separate runs can differ in system load. All outputs matched the same
+integer oracle.
+
+Traffic, budget and logical device peak are in MiB. Both paths upload
+X and W once and return one output. Peak excludes driver pools, context
+and host staging. W overlap divides concurrent kernel and weight DMA
+time by weight DMA time. Kernel overlap divides the same intersection
+by kernel time. Both were zero on the synchronous path. Each rate uses
+one separate Nsight Systems capture per condition and mode, including
+startup. The earlier CSV files did not record overlap.
+
+| M × K × N | Budget | #141 ms | Pipeline ms | Change | H2D / D2H | Peak sync / pipe | W overlap | Kernel overlap |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 × 65537 × 257 | 4 | 5.614 | 6.215 | +10.69% | 64.501 / 0.001 | 4.000 / 3.999 | 2.99% | 95.10% |
+| 1 × 65537 × 257 | 16 | 4.689 | 6.066 | +29.39% | 64.501 / 0.001 | 15.999 / 15.998 | 1.83% | 97.17% |
+| 8 × 8193 × 1024 | 4 | 2.724 | 2.862 | +5.07% | 32.254 / 0.031 | 4.000 / 4.000 | 3.49% | 90.80% |
+| 8 × 8193 × 1024 | 16 | 2.340 | 3.102 | +32.54% | 32.254 / 0.031 | 15.999 / 15.999 | 2.88% | 93.02% |
+| 128 × 4097 × 2048 | 4 | 3.371 | 3.220 | -4.49% | 34.008 / 1.000 | 3.997 / 3.988 | 7.22% | 91.46% |
+| 128 × 4097 × 2048 | 16 | 2.874 | 3.382 | +17.68% | 34.008 / 1.000 | 16.000 / 15.991 | 4.44% | 86.51% |
+| 4 × 65537 × 65536 | 512 | 1406.554 | 1177.620 | -16.28% | 16385.250 / 1.000 | 511.781 / 511.531 | 2.65% | 98.24% |
+| 4 × 65537 × 65536 | 1024 | 1417.070 | 1261.117 | -11.01% | 16385.250 / 1.000 | 1023.812 / 1023.562 | 2.52% | 96.87% |
+
+The two largest cases improved by 11–16%. Almost all kernel time
+coincided with copies, yet only 2.5–2.7% of weight transfer time
+coincided with kernels. Overlap alone cannot explain the time savings.
+The pipeline also changes host staging, device allocation reuse and
+submission ordering. Five of six smaller cases slowed down. Packing
+into pinned slots and issuing more GEMMs add work even when they
+overlap. Keep synchronous K tiling as the default.
+
+Replay [saved samples and CUDA activity](history/k-panel-pipeline/small.csv)
+with `python3 -B benchmarks/performance/k_pipeline.py`. The compressed
+traces contain start and end nanoseconds, activity kind (0 kernel, 1 H2D,
+2 D2H), bytes and stream ID. The report checks copy totals and identifies
+W copies by submission order for these single-output-tile cases.
+
+To collect fresh data on Linux with cuBLAS, Nsight Systems and at
+least 19 GiB available host memory, run the following from the root.
+
+```bash
+set -e
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example stream_weights
+bin=target/release/examples/stream_weights
+for size in small large; do
+    args=()
+    if [[ $size == large ]]; then args+=(--large); fi
+    nice -n 10 "$bin" "${args[@]}" --pipeline > "$out/$size.csv"
+    for mode in sync async; do
+        flags=(--trace)
+        if [[ $mode == async ]]; then flags+=(--pipeline); fi
+        nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+            -o "$out/$size-$mode" "$bin" "${args[@]}" "${flags[@]}"
+    done
+done
+python3 -B benchmarks/performance/k_pipeline.py "$out"
+```
+
+## Automatic K panel scheduling
+
+On black, the runtime chose between the two K schedules using
+[independent calibration](history/k-panel-cost/calibration.csv). Only
+the automatic path was timed and traced again. The synchronous and
+double-buffered references use the stored #141 and #142 samples and
+the paired Nsight Systems activity from #142. Neither reference time
+enters the model.
+
+Time and peak columns list **#141 / #142 / automatic**. Deltas compare
+automatic time to each saved time. Overlap columns list **#142 / automatic**.
+The #141 path had zero overlap. W overlap and kernel overlap divide the
+intersection of weight DMA and kernels by their respective active durations.
+H2D and D2H bytes were identical across all paths. Traffic, logical GPU
+peak and budget use MiB. Peak excludes host staging and CUDA driver pools.
+
+| M × K × N | Budget | Auto | Time ms | vs #141 / #142 | H2D / D2H | Peak | W overlap | Kernel overlap |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 × 65537 × 257 | 4 | sync | 5.614 / 6.215 / 5.517 | -1.73% / -11.22% | 64.501 / 0.001 | 4.000 / 3.999 / 4.000 | 2.99% / 0.00% | 95.10% / 0.00% |
+| 1 × 65537 × 257 | 16 | sync | 4.689 / 6.066 / 4.679 | -0.20% / -22.87% | 64.501 / 0.001 | 15.999 / 15.998 / 15.999 | 1.83% / 0.00% | 97.17% / 0.00% |
+| 8 × 8193 × 1024 | 4 | sync | 2.724 / 2.862 / 2.667 | -2.11% / -6.84% | 32.254 / 0.031 | 4.000 / 4.000 / 4.000 | 3.49% / 0.00% | 90.80% / 0.00% |
+| 8 × 8193 × 1024 | 16 | sync | 2.340 / 3.102 / 2.273 | -2.86% / -26.71% | 32.254 / 0.031 | 15.999 / 15.999 / 15.999 | 2.88% / 0.00% | 93.02% / 0.00% |
+| 128 × 4097 × 2048 | 4 | async | 3.371 / 3.220 / 3.240 | -3.90% / +0.62% | 34.008 / 1.000 | 3.997 / 3.988 / 3.988 | 7.22% / 7.18% | 91.46% / 91.48% |
+| 128 × 4097 × 2048 | 16 | sync | 2.874 / 3.382 / 2.795 | -2.77% / -17.37% | 34.008 / 1.000 | 16.000 / 15.991 / 16.000 | 4.44% / 0.00% | 86.51% / 0.00% |
+| 4 × 65537 × 65536 | 512 | async | 1406.554 / 1177.620 / 1172.939 | -16.61% / -0.40% | 16385.250 / 1.000 | 511.781 / 511.531 / 511.531 | 2.65% / 2.64% | 98.24% / 98.24% |
+| 4 × 65537 × 65536 | 1024 | async | 1417.070 / 1261.117 / 1261.304 | -10.99% / +0.01% | 16385.250 / 1.000 | 1023.812 / 1023.562 / 1023.562 | 2.52% / 2.52% | 96.87% / 96.87% |
+
+The model selected the faster historical path in all eight cases,
+including different schedules at 4 and 16 MiB for the same 128-row
+input. This is one device and a small set of shapes. Small timings
+are medians of six calls after one warmup. Each large timing averages
+two calls including cold allocation. Treat small differences between
+runs of the same path as inconclusive. Each overlap rate uses one
+separate profiled call per shape and budget. The 16,384.25 MiB weight
+exceeds the 16,376 MiB of VRAM on black.
+
+The probe measures nine samples after three warmups at each size.
+Synchronous uploads include allocation and a fence after release.
+Pinned transfers alternate slots, with and without concurrent staging.
+The median completed 1 × 1 GEMM took 6,289 ns, including submission
+and synchronization. The 1,024³ resident product took 87,176 ns.
+The [runtime guide](../../tensor-engine-runtime/docs/memory-management.md#automatic-k-panel-selection)
+describes the warm cost comparison and its limitations.
+
+Replay the [small](history/k-panel-cost/small.csv) and
+[large](history/k-panel-cost/large.csv) measurements and compressed
+Nsight intervals with `python3 -B benchmarks/performance/k_panel_cost.py`.
+Mode 1 records synchronous execution and mode 2 records actual double
+buffering. Recalibrate per machine. For a fresh run on Linux allow
+at least 19 GiB available host RAM for the large product.
+
+```bash
+set -e
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example k_calibration --example stream_weights
+target/release/examples/k_calibration > "$out/calibration.csv"
+bin=target/release/examples/stream_weights
+for size in small large; do
+    args=("--auto=$out/calibration.csv")
+    if [[ $size == large ]]; then args+=(--large); fi
+    nice -n 10 "$bin" "${args[@]}" > "$out/$size.csv"
+    nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+        -o "$out/$size-auto" "$bin" --trace "${args[@]}"
+done
+python3 -B benchmarks/performance/k_panel_cost.py "$out"
+```
+
+## Pinned memory and concurrent K panels
+
+On black, compare the warm-only cost model from #143 with a model
+that charges for missing pinned slots and concurrent transfers.
+Both use the [same single-session calibration](history/k-panel-cost/calibration.csv).
+New probes measure [allocation and initialization](history/k-panel-pressure/allocation.csv)
+and [two concurrent sessions](history/k-panel-pressure/pair.csv).
+The median for one 256 MiB allocation was 57.55 ms. For 512 MiB it
+was 111.09 ms. Each allocation sample excludes freeing the buffer.
+The concurrent probe starts both workers together for each measured
+copy and averages their respective quartiles. See the
+[runtime guide](../../tensor-engine-runtime/docs/memory-management.md#pinned-capacity-and-concurrent-transfers)
+for the selection rule.
+
+Single-session references use the saved #143 CSVs and traces. #143
+only profiled the first call, so its repeat overlap is unknown.
+No paired results were saved in #143. The paired control uses the
+same binary with only the #143 calibration, disabling the new charges.
+Workers share a read-only weight and a cost model. Each has a separate
+CUDA stream, device instance, pinned cache and GPU budget. Start and
+end barriers are outside the measured interval. Every output element
+is checked against the same integer reference.
+
+Time and GPU peak show old / new per session. Time is median latency
+and peak is maximum logical live device storage. All sizes are in MiB.
+H2D / D2H traffic is identical in both versions. Pinned is the maximum
+new retained host capacity after a call, separate from GPU peak and the
+caller-owned weight. S means synchronous and A means asynchronous.
+A/S indicates that different workers used different schedules.
+
+For small cases repeat latency covers calls 2–7. The oversized weight
+occupies 16,384.25 MiB against 16,376 MiB physical VRAM. Its repeat is
+call 2. The paired 1 GiB case shows four individual calls to expose
+deferred allocation. Nsight Systems captures run separately. The two
+overlap percentages are the intersection divided by weight DMA duration
+and by kernel duration, respectively. Match activities to the submitting
+thread before intersecting intervals. Report the median across workers
+for each traced call. Small repeat traces cover call 2 only. Scheduling
+order can differ between timing and tracing.
+
+If a separate trace used a different mix of modes, the trace modes
+appear in parentheses. Repeat means the same session was called again.
+A worker can still allocate its first pinned slots on that call.
+
+### 1 concurrent session
+
+| M×K×N | Budget | Call | Mode | Time ms | Change | H2D / D2H | GPU peak | Pinned | Old overlap % | New overlap % |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1×65537×257 | 4 | first | S | 33.643 / 33.671 | +0.08% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 4 | repeat | S | 5.517 / 5.548 | +0.56% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | — | 0.00 / 0.00 |
+| 1×65537×257 | 16 | first | S | 4.806 / 4.769 | -0.78% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 16 | repeat | S | 4.679 / 4.696 | +0.37% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | — | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | first | S | 4.564 / 4.622 | +1.28% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | repeat | S | 2.667 / 2.659 | -0.27% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | — | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | first | S | 2.397 / 2.416 | +0.82% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | repeat | S | 2.273 / 2.284 | +0.48% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | — | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | first | S | 6.376 / 6.036 | -5.33% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | 7.18 / 91.48 | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | repeat | S | 3.240 / 3.380 | +4.33% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | — | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | first | S | 3.735 / 3.679 | -1.50% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | repeat | S | 2.795 / 2.795 | +0.02% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | — | 0.00 / 0.00 |
+| 4×65537×65536 | 512 | first | A | 1241.070 / 1235.664 | -0.44% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | 2.64 / 98.24 | 2.64 / 98.24 |
+| 4×65537×65536 | 512 | repeat | A | 1104.807 / 1109.804 | +0.45% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | — | 2.67 / 99.71 |
+| 4×65537×65536 | 1024 | first | A | 1377.118 / 1357.779 | -1.40% | 16385.250 / 1.000 | 1023.562 / 1023.562 | 1022.562 | 2.52 / 96.87 | 2.51 / 96.87 |
+| 4×65537×65536 | 1024 | repeat | A | 1145.489 / 1150.310 | +0.42% | 16385.250 / 1.000 | 1023.562 / 1023.562 | 1022.562 | — | 2.59 / 99.85 |
+
+### 2 concurrent sessions
+
+| M×K×N | Budget | Call | Mode | Time ms | Change | H2D / D2H | GPU peak | Pinned | Old overlap % | New overlap % |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1×65537×257 | 4 | first | S | 39.935 / 37.683 | -5.64% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 4 | repeat | S | 8.836 / 8.728 | -1.23% | 64.501 / 0.001 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 16 | first | S | 12.017 / 14.178 | +17.98% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 1×65537×257 | 16 | repeat | S | 9.521 / 9.454 | -0.71% | 64.501 / 0.001 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | first | S | 7.471 / 7.304 | -2.24% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 4 | repeat | S | 5.319 / 4.267 | -19.76% | 32.254 / 0.031 | 4.000 / 4.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | first | S | 6.461 / 4.592 | -28.94% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 8×8193×1024 | 16 | repeat | S | 4.952 / 4.848 | -2.11% | 32.254 / 0.031 | 15.999 / 15.999 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | first | S | 12.023 / 8.354 | -30.52% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | 0.18 / 2.22 | 0.00 / 0.00 |
+| 128×4097×2048 | 4 | repeat | S | 5.497 / 5.681 | +3.36% | 34.008 / 1.000 | 3.988 / 3.997 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | first | S | 8.558 / 8.196 | -4.23% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 128×4097×2048 | 16 | repeat | S | 5.453 / 5.884 | +7.91% | 34.008 / 1.000 | 16.000 / 16.000 | 0.000 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 4×65537×65536 | 512 | first | A | 2416.771 / 2408.502 | -0.34% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | 0.03 / 1.13 | 0.02 / 0.82 |
+| 4×65537×65536 | 512 | repeat | A | 2200.405 / 2199.306 | -0.05% | 16385.250 / 1.000 | 511.531 / 511.531 | 510.531 | 0.00 / 0.00 | 0.00 / 0.00 |
+| 4×65537×65536 | 1024 | 1 | A/S | 2701.846 / 2401.322 | -11.12% | 16385.250 / 1.000 | 1023.562 / 1023.812 | 1022.562 | 0.04 / 1.59 | 1.21 / 49.92 |
+| 4×65537×65536 | 1024 | 2 | A/S | 2284.053 / 2237.538 | -2.04% | 16385.250 / 1.000 | 1023.562 / 1023.812 | 1022.562 | 0.00 / 0.00 | 1.16 / 49.13 |
+| 4×65537×65536 | 1024 | 3 | A/S | 2281.877 / 2218.597 | -2.77% | 16385.250 / 1.000 | 1023.562 / 1023.812 | 1022.562 | 0.00 / 0.00 | 1.16 / 49.93 |
+| 4×65537×65536 | 1024 | 4 | A | 2282.192 / 2468.090 | +8.15% | 16385.250 / 1.000 | 1023.562 / 1023.562 | 1022.562 | 0.00 / 0.00 | 0.06 / 2.47 |
+
+At 1 GiB per session, mean latency over eight calls changed from 2387.492 to 2331.387 ms (-2.35%). The sum of the slower worker times across four rounds changed from 9586.323 to 10152.125 ms (+5.90%).
+
+For the 128-row case at 4 MiB, the new model avoided pinned allocation.
+First-call latency fell 5.33% alone and 30.52% in the pair, but repeat
+latency rose 4.33% and 3.36% respectively. Changes with the same schedule
+can be substantial in one-shot samples. For example both policies ran
+synchronously for the paired single-row 16 MiB case, yet first latency
+rose 17.98%. Treat these comparisons as observations on one host.
+
+At 1 GiB per session the paired workers initially diverged. One worker
+ran synchronously for three rounds. In round four it entered first,
+saw no contention and allocated 1,022.56 MiB of pinned memory. The
+other worker reused its existing slots. The per-call model can defer
+setup and increase the time to finish a batch. The slower-worker sum
+above approximates lockstep completion and excludes barrier overhead.
+
+Replay [timings](history/k-panel-pressure/large-pair.csv),
+[trace metadata](history/k-panel-pressure/large-pair-trace.csv) and
+the compressed kernel and transfer intervals with
+`python3 -B benchmarks/performance/k_pressure.py`. To repeat on black
+with the same #143 calibration, use the following from the repository
+root with at least 22 GiB available RAM, CUDA and Nsight Systems.
+
+```bash
+bash benchmarks/performance/run_k_pressure.sh "$(mktemp -d)/results"
+```
+
+## GPU query queue
+
+The [runtime queue](../../tensor-engine-runtime/docs/memory-management.md#scheduling-concurrent-queries)
+on black uses two independent CUDA streams, a shared 12 MiB budget,
+6 MiB per query and up to 32 waiters. Each client issues one request
+at a time. A request runs four consecutive dense Float32 products of
+a 256 × 1,024 input and a shared 1,024 × 1,024 identity matrix. It uploads
+5 MiB and downloads 1 MiB. The identity permits exact output verification.
+Weights are uploaded per request. Device creation and host data generation
+are outside the timed interval.
+
+Each client warms up three times and measures 32 calls after a start
+barrier. Throughput uses the span from first start through last return.
+Latency includes admission, graph execution and host output. p95 and p99
+use nearest ranks. Wait measures submission through device assignment.
+Peak is the queue's aggregate logical live memory high-water mark, including
+workspace. Reserved is the largest sum of simultaneous admission budgets.
+Both exclude CUDA context, backend caches and driver pools.
+
+| Clients | Queries/s | p50 ms | p95 ms | p99 ms | Wait p95 ms | Peak MiB | Reserved MiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1586.9 | 0.627 | 0.650 | 0.653 | 0.000 | 6.0 | 6.0 |
+| 2 | 1946.5 | 1.034 | 1.093 | 1.163 | 0.000 | 11.0 | 12.0 |
+| 4 | 2153.4 | 1.826 | 2.018 | 2.218 | 1.065 | 11.0 | 12.0 |
+| 8 | 2067.8 | 3.758 | 4.439 | 4.610 | 3.375 | 11.0 | 12.0 |
+| 16 | 2065.2 | 7.619 | 9.219 | 10.920 | 8.124 | 11.0 | 12.0 |
+| 32 | 2092.7 | 15.064 | 17.550 | 19.456 | 16.435 | 11.0 | 12.0 |
+
+Cancellation through worker return took 51.88 µs at the median (49.36–57.99 µs). Maximum absolute change in CUDA free memory was 0 bytes.
+
+At four clients throughput reached 2,153 queries/s. Further concurrency
+mostly increased waiting. At 32 clients the queue held the logical peak
+to 11 MiB with 12 MiB reserved. This is one workload and one run.
+
+The separate cancellation test uses a single slot and a single waiter.
+In all five trials the queue rejected a third request, removed the waiting
+request before any submissions and cancelled a 1,024-operation graph
+after one submission. The active query held 6 MiB when cancelled. After
+draining, running and waiting counts, reservations and logical bytes were
+zero. The CUDA free-memory reading matched the pre-query reading. Every
+trial then completed a full-budget query and checked its output. The
+cancellation time includes joining the active worker. A kernel already
+in flight can extend this interval.
+
+Replay [2,016 calls](history/query-queue/queries.csv) and
+[five cancellation trials](history/query-queue/cancel.csv) with
+`python3 -B benchmarks/performance/query_queue.py`. For a new run on
+Linux with CUDA and cuBLAS use the following from the repository root.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example query_queue
+bin=target/release/examples/query_queue
+"$bin" --cancel > "$out/cancel.csv"
+"$bin" > "$out/queries.csv"
+python3 -B benchmarks/performance/query_queue.py "$out"
+```
+
+## Float64 graphs on CUDA
+
+Run `cargo run --release --locked -p tensor-engine-cuda --example graph_f64`
+on Linux with CUDA. [All 105 trials](history/float64/black.csv) ran on
+black with an Intel Core i7-14700KF and a GeForce RTX 4070 Ti SUPER.
+Times are medians in microseconds over seven calls after one warm-up.
+Each call starts and ends on the host. CUDA uses `DeviceSession` without
+cache keys. Replay uses `GraphPipeline::new_f64` with shared weights
+uploaded during construction. Timings exclude graph construction and
+capture and include per-row transfers. The warm-up checks device placement.
+
+Each row is a vector of the given width. Map computes exp((x + 1e-13) × x).
+Sum and softmax operate within each row. Matmul uses a square shared matrix
+of the given width. Pipeline adds a scalar to that product and applies
+softmax. Both GPU paths check every element against the CPU with absolute
+error at most 1e-12 × (1 + |CPU|). The last column gives the largest
+observed absolute error across both paths and all trials.
+
+| Graph | Rows × width | CPU µs | CUDA µs | Replay µs | Max error |
+|---|---:|---:|---:|---:|---:|
+| map | 1 × 128 | 1.45 | 24.88 | 17.47 | 2.2e-16 |
+| map | 64 × 256 | 50.03 | 55.24 | 40.25 | 2.2e-16 |
+| map | 512 × 512 | 1395.70 | 388.47 | 527.97 | 2.2e-16 |
+| sum | 1 × 128 | 0.40 | 12.67 | 17.53 | 5.6e-16 |
+| sum | 64 × 256 | 1.50 | 25.08 | 35.32 | 8.9e-16 |
+| sum | 512 × 512 | 25.77 | 161.75 | 272.99 | 1.7e-15 |
+| softmax | 1 × 128 | 0.93 | 15.00 | 17.38 | 3.5e-18 |
+| softmax | 64 × 256 | 53.27 | 45.03 | 40.78 | 2.6e-18 |
+| softmax | 512 × 512 | 795.04 | 407.39 | 556.08 | 1.3e-18 |
+| matmul | 1 × 128 | 1.41 | 28.55 | 17.39 | 7.2e-16 |
+| matmul | 64 × 256 | 137.99 | 135.07 | 97.67 | 0 |
+| matmul | 512 × 512 | 3434.11 | 977.81 | 960.81 | 0 |
+| pipeline | 1 × 128 | 2.50 | 41.08 | 17.30 | 1e-17 |
+| pipeline | 64 × 256 | 194.54 | 151.97 | 98.85 | 1.4e-17 |
+| pipeline | 512 × 512 | 4819.35 | 1036.10 | 1021.68 | 5.2e-18 |
+
+Replay was 4.72 times as fast as the CPU on the largest pipeline.
+The CPU won all three sums and every single-row case. Replay also took
+longer than eager CUDA on the largest map and softmax. These measurements
+cover a single batch per call and do not measure overlap between batches.
+
+## Streaming quantized weights
+
+Compare the same host-backed graph on black before and after adding
+[encoding-aware K tiling](../../tensor-engine-runtime/docs/memory-management.md#streaming-a-shared-matrix-along-k).
+The CPU is an Intel Core i7-14700KF. The GeForce RTX 4070 Ti SUPER reports
+16,376 MiB of physical VRAM. The 32,768 × 532,480 weights alone take
+17.266 GiB in Q8_0 or 16.250 GiB in Int8. Both exceed physical VRAM in
+their stored form. The driver materializes one complete weight in host RAM
+at a time.
+
+Both revisions enable K and M/N tiling with no calibration or cache keys.
+In #152 (`5e2a62a`) the product runs on the CPU when the matrix exceeds
+the budget. Those rows have zero device transfers and zero device peak.
+The 32 MiB cases fit on the GPU in both revisions and exercise ordinary
+placement. In particular, their Q8_0 results include the change to a warp
+reading adjacent blocks of one column. The new tiled path remains opt-in.
+
+Each time covers a synchronous `DeviceSession::execute` call including
+planning, host packing, transfers and output assembly. It excludes data
+generation, graph resolution and device creation. After one warm-up per
+case, report the median of seven calls for small weights or three for
+oversized weights. Runs used separate release binaries on a shared host,
+without exclusive access. Treat small differences with caution.
+
+All sizes below are MiB. Arrows show #152 → current, with a single number
+when both are equal. The peak counts live device buffers and kernel
+workspace charged by Tensor Engine. It excludes CUDA context, allocator
+reserves and unrelated processes. [Raw trials](history/encoded-tiles/black.csv)
+also include tracked host scratch, excluding inputs and outputs.
+
+The oversized cases uploaded the physical weight once plus one copy of
+the activations. CUDA returned only the finished output. With eight rows
+the time fell by about 30% for Q8_0 and 76% for Int8. With four rows Q8_0
+took 12% longer than CPU fallback. A larger budget did not consistently
+improve performance. The one-row products at 1 and 4 MiB also favored the
+CPU. The worst case went from 0.184 ms to 1.296 ms because the streamed
+path transferred 8.531 MiB and launched multiple panels for a single row.
+The planner minimizes data movement among tile plans. It does not predict
+whether CPU fallback would finish sooner.
+
+| Storage | M × K × N | Budget | #152 ms | Stream ms | Change | H2D | D2H | GPU peak |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Q8_0 | 1 × 8192 × 1024 | 1 | 0.184 | 1.296 | +603.19% | 0.000 → 8.531 | 0.000 → 0.004 | 0.000 → 0.572 |
+| Q8_0 | 1 × 8192 × 1024 | 4 | 0.182 | 0.785 | +331.31% | 0.000 → 8.531 | 0.000 → 0.004 | 0.000 → 2.166 |
+| Q8_0 | 1 × 8192 × 1024 | 32 | 0.723 | 0.605 | -16.25% | 8.531 | 0.004 | 8.544 |
+| Q8_0 | 16 × 4096 × 4096 | 1 | 4.212 | 2.623 | -37.72% | 0.000 → 17.250 | 0.000 → 0.250 | 0.000 → 0.859 |
+| Q8_0 | 16 × 4096 × 4096 | 4 | 4.229 | 1.939 | -54.16% | 0.000 → 17.250 | 0.000 → 0.250 | 0.000 → 2.477 |
+| Q8_0 | 16 × 4096 × 4096 | 32 | 3.067 | 1.557 | -49.23% | 17.250 | 0.250 | 17.570 |
+| Q8_0 | 128 × 8192 × 2048 | 1 | 31.939 | 11.195 | -64.95% | 0.000 → 25.000 | 0.000 → 1.000 | 0.000 → 0.766 |
+| Q8_0 | 128 × 8192 × 2048 | 4 | 32.178 | 6.575 | -79.57% | 0.000 → 21.000 | 0.000 → 1.000 | 0.000 → 2.556 |
+| Q8_0 | 128 × 8192 × 2048 | 32 | 15.838 | 4.484 | -71.69% | 21.000 | 1.000 | 23.125 |
+| Int8 | 1 × 8192 × 1024 | 1 | 0.196 | 0.811 | +313.99% | 0.000 → 8.031 | 0.000 → 0.004 | 0.000 → 0.978 |
+| Int8 | 1 × 8192 × 1024 | 4 | 0.195 | 0.634 | +225.38% | 0.000 → 8.031 | 0.000 → 0.004 | 0.000 → 3.993 |
+| Int8 | 1 × 8192 × 1024 | 32 | 0.644 | 0.578 | -10.28% | 8.031 | 0.004 | 8.044 |
+| Int8 | 16 × 4096 × 4096 | 1 | 5.921 | 1.856 | -68.66% | 0.000 → 16.250 | 0.000 → 0.250 | 0.000 → 0.888 |
+| Int8 | 16 × 4096 × 4096 | 4 | 5.854 | 1.330 | -77.28% | 0.000 → 16.250 | 0.000 → 0.250 | 0.000 → 3.948 |
+| Int8 | 16 × 4096 × 4096 | 32 | 1.313 | 1.201 | -8.56% | 16.250 | 0.250 | 16.570 |
+| Int8 | 128 × 8192 × 2048 | 1 | 45.004 | 4.978 | -88.94% | 0.000 → 24.000 | 0.000 → 1.000 | 0.000 → 0.756 |
+| Int8 | 128 × 8192 × 2048 | 4 | 44.530 | 2.363 | -94.69% | 0.000 → 20.000 | 0.000 → 1.000 | 0.000 → 2.568 |
+| Int8 | 128 × 8192 × 2048 | 32 | 2.086 | 1.555 | -25.43% | 20.000 | 1.000 | 22.125 |
+| Q8_0 | 4 × 32768 × 532480 | 256 | 1236.616 | 1379.968 | +11.59% | 0.000 → 17680.500 | 0.000 → 8.125 | 0.000 → 138.829 |
+| Q8_0 | 4 × 32768 × 532480 | 1024 | 1230.153 | 1379.842 | +12.17% | 0.000 → 17680.500 | 0.000 → 8.125 | 0.000 → 553.395 |
+| Int8 | 4 × 32768 × 532480 | 256 | 2596.153 | 1260.688 | -51.44% | 0.000 → 16640.500 | 0.000 → 8.125 | 0.000 → 251.884 |
+| Int8 | 4 × 32768 × 532480 | 1024 | 2610.426 | 1498.335 | -42.60% | 0.000 → 16640.500 | 0.000 → 8.125 | 0.000 → 1015.664 |
+| Q8_0 | 8 × 32768 × 532480 | 256 | 2206.616 | 1541.263 | -30.15% | 0.000 → 17681.000 | 0.000 → 16.250 | 0.000 → 139.533 |
+| Q8_0 | 8 × 32768 × 532480 | 1024 | 2196.342 | 1542.409 | -29.77% | 0.000 → 17681.000 | 0.000 → 16.250 | 0.000 → 277.785 |
+| Int8 | 8 × 32768 × 532480 | 256 | 5096.555 | 1210.043 | -76.26% | 0.000 → 16641.000 | 0.000 → 16.250 | 0.000 → 243.768 |
+| Int8 | 8 × 32768 × 532480 | 1024 | 5107.527 | 1214.773 | -76.22% | 0.000 → 16641.000 | 0.000 → 16.250 | 0.000 → 520.039 |
+
+### Reproduce the comparison
+
+Copy `tensor-engine-cuda/examples/encoded_tiles.rs` into a checkout of
+`5e2a62a`. Run the following commands in both trees, adding `--baseline`
+after the argument separator only in the older tree. The flag identifies
+the reference and checks its fallback behavior. The two large runs each
+need about 21 GiB of available host memory.
+
+```sh
+cargo run --locked --release -p tensor-engine-cuda --example encoded_tiles --
+cargo run --locked --release -p tensor-engine-cuda --example encoded_tiles -- --large
+cargo run --locked --release -p tensor-engine-cuda --example encoded_tiles -- --large-eight
+```
+
+Combine standard output with one CSV header and run
+`python3 benchmarks/performance/encoded_tiles.py path/to/combined.csv`.
+Without an argument the script checks the saved measurements. Every
+activation group reaches 127 and all Q8_0 scales equal one. This permits
+an exact integer reference for all output elements across seven periodic
+columns. The hardware tests also use fractional inputs, varying scales,
+odd column counts and incomplete Int8 groups.
+
+## Joint placement and fusion
+
+On black (Core i7-14700KF, RTX 4070 Ti SUPER, driver 595.112.07),
+the [joint planner](../../tensor-engine-runtime/docs/memory-management.md#joint-placement-and-fusion)
+matched the exhaustive minimum **estimated** cost in all 81 cases.
+Every bounded search finished without truncation. The oracle enumerated
+placements and simulated each with the same costs and eviction policy.
+It executed the winning plan. This establishes optimality for the priced
+choices in graph order. Wall time can differ from the model.
+
+Run the [example](../../tensor-engine-cuda/examples/joint.rs) on Linux.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example joint
+target/release/examples/joint >black.csv 2>prices.csv
+```
+
+- [Results](history/joint/black.csv) include one row per shape, budget
+  and mode. Transfer columns and peak are logical device bytes per call.
+  Evictions include clean discards. CPU and GPU columns count operations
+  after pruning. Fused operations are included in GPU. Empty fields
+  indicate unavailable search statistics for the previous planner.
+- [Prices](history/joint/prices.csv) use the byte count as index for
+  copies and the graph value ID for compute and region decisions.
+  Budget zero denotes calibration shared across budgets. Region flags
+  record the earlier planner's preference before capacity checks.
+
+The two Float32 projections share a shifted input and each apply bias
+and square. Fork exports both projections. Join adds their softmaxes.
+Export also returns the first projection and the shared input after
+shifting. Each graph runs 8, 64 and 512 rows at K×N of 64×64, 128×512
+and 512×128. One panel occupies 4 × (rows × K + K × N + N + rows × N)
+bytes. All calls use unkeyed host inputs. Each output was compared
+with CPU. Maximum absolute error was 7.46e-9 or less.
+
+The previous planner uses 12 alternating pairs per region with earlier
+choices fixed. Joint and exhaustive planning use medians from 15 samples
+of synchronous compute and copies. Calibration and candidate discovery
+are outside the timings. Planning is the median of seven preparations.
+Execution uses the last prepared plan for three warmups and 21 timed
+host-to-host calls. Each mode runs in a separate block in oracle, joint,
+then previous order. Small differences may reflect timing noise.
+
+| Budget | Median plan µs | Median execution µs | Paired change | Transfer MiB | Evictions | Mean peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Half panel | 1.72 → 15.61 | 161.10 → 131.41 | −15.39% | 5.93 → 1.50 | 4 → 1 | 162.70 → 56.89 |
+| One panel | 1.52 → 34.44 | 127.11 → 116.86 | −30.12% | 25.91 → 19.99 | 35 → 10 | 533.45 → 454.37 |
+| 128 MiB | 1.48 → 33.35 | 101.39 → 94.71 | −13.41% | 23.47 → 18.00 | 0 → 0 | 854.27 → 738.16 |
+| All | 1.53 → 22.87 | 119.49 → 110.78 | −16.68% | 55.31 → 39.49 | 39 → 11 | 516.81 → 416.47 |
+
+Arrows run from previous to joint. Paired change is the median percentage
+across matched cases. Transfers and evictions sum one call per case.
+The highest peak stayed at 4.25 MiB. Five individual peaks increased.
+The joint planner selected CPU alone in 51 cases, mixed execution in 25
+and GPU alone in five. Fourteen plans used fusion. Exhaustive preparation
+took 82.92 µs at the median.
+
+Prepared execution improved in 70 cases. The largest regression was
+6.02% on the 64-row 512×128 join with 128 MiB. Moving eight operations
+to CPU doubled downloads from 32 to 64 KiB. The remaining two operations
+ran on GPU. Synchronous prices omit the benefit of asynchronous submission.
+Adding the measured preparation cost once to N times each median execution
+time gives 48 wins at N=1, 64 at N=10 and 70 at N=100. Joint preparation
+remains opt-in.
+
+## Streaming beyond host memory
+
+On black, Linux reported 32,092,368 KiB of RAM (30.61 GiB). The RTX 4070
+Ti SUPER had a 128 MiB logical device budget. The [host stream](../../tensor-engine-runtime/docs/memory-management.md#streaming-beyond-host-memory)
+processed 33 GiB of generated Float32 input and checked every output
+against an exact formula. The original `execute_streaming` API needs
+contiguous host buffers for both input and output. These cases would
+require over 66 GiB of host buffer space. We did not attempt the
+full-buffer run at that size. No baseline time is extrapolated.
+
+| 33 GiB input | Time | H2D | D2H | Host peak | GPU peak | Peak RSS | Tiles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Independent rows | 14.12 s | 33 GiB | 33 GiB | 64 MiB | 64 MiB | 393.10 MiB | 1,057 |
+| Sum then add | 19.90 s | 66 GiB | 33 GiB | 96 MiB | 96 MiB | 424.93 MiB | 1,410 |
+
+The independent graph adds each 4,096-element row to itself. The other
+graph adds the sum of a single vector to every element. The first pass
+merges partial sums. The second rereads the same source and applies the
+summary. Alternating positive and negative integers cancel in pairs,
+and the final unpaired value gives a sum of one.
+
+### Direct comparison on smaller inputs
+
+Each cell below gives a median over three fresh processes. Host and GPU
+peaks count tensor bytes including input, output and tracked scratch.
+Linux VmHWM includes the entire process, including CUDA initialization.
+GPU figures exclude allocator pools and driver overhead. H2D and D2H
+count logical transfers. All sizes below are MiB, rounded.
+
+| Graph | Input | Host budget | Time ms | H2D | D2H | Host peak | GPU peak | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rows | 32 | Original | 29.56 | 32 | 32 | 64 | 64 | 391 |
+| Rows | 32 | 12 | 16.44 | 32 | 32 | 8 | 8 | 374 |
+| Rows | 32 | 96 | 35.33 | 32 | 32 | 64 | 64 | 393 |
+| Rows | 256 | Original | 257.04 | 256 | 256 | 512 | 128 | 841 |
+| Rows | 256 | 12 | 114.06 | 256 | 256 | 8 | 8 | 374 |
+| Rows | 256 | 96 | 130.66 | 256 | 256 | 64 | 64 | 393 |
+| Sum then add | 32 | Original | 31.09 | 32 | 32 | 64 | 64 | 391 |
+| Sum then add | 32 | 12 | 24.82 | 64 | 32 | 12 | 12 | 374 |
+| Sum then add | 32 | 96 | 50.68 | 64 | 32 | 64 | 64 | 393 |
+| Sum then add | 256 | Original | 275.55 | 512 | 256 | 512 | 128 | 841 |
+| Sum then add | 256 | 12 | 150.13 | 512 | 256 | 12 | 12 | 374 |
+| Sum then add | 256 | 96 | 202.70 | 512 | 256 | 96 | 96 | 423 |
+
+At 32 MiB the original sum graph fits on GPU in one pass. The conservative
+host reservation for the stream includes possible CPU results. At 96 MiB
+the extra tail element pushes that reservation above budget, triggering
+two passes and a second upload. The 256 MiB sum requires two passes
+under both policies. Timings include allocation, generation, execution
+and verification. The generated source and validating sink exclude disk
+I/O. Changes in elapsed time also reflect buffer reuse and CPU cache effects.
+
+### Reproduction
+
+Run [host-stream.sh](host-stream.sh) from the workspace root. Omit
+`--large` to skip the two 33 GiB cases, which each ran once. The script
+rotates the smaller policies between trials. CUDA setup precedes the timer.
+
+```sh
+benchmarks/performance/host-stream.sh --large > host-stream.csv
+```
+
+The [raw samples](history/host-stream/black.csv) record nanoseconds and
+bytes. The input size column is nominal MiB. Rows adds one extra row
+and Sum adds one extra element to exercise the tail. Host budget zero
+identifies the original API. See the [generator and sink](../../tensor-engine-cuda/examples/host_stream.rs).
+
+## Widened arithmetic
+
+#167 checks [arithmetic precision](../../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision)
+with the same 60 cases on both hosts. Each case runs on the CPU first
+and then through a device session. The test checks the output type, exact
+expected values and recorded execution device.
+
+| Host | Native GPU cases | CPU fallback | Matched expected results |
+| --- | ---: | ---: | ---: |
+| black, CUDA | 60 | 0 | 60 |
+| Mac, Metal | 56 | 4 Float64 | 60 |
+
+The 48 integer cases include positive and negative saturation, broadcasting,
+and signed dot products that cancel after a partial sum exceeds 128 bits.
+The 12 floating cases include infinity on overflow and cancellation in
+Float32 sums of lengths 3, 65, 513 and 8193. Exact agreement here does
+not imply bitwise equality for arbitrary floating inputs. CUDA Compute
+Sanitizer memcheck reported zero errors for the fixture.
+
+Run the corresponding command on each host.
+
+```sh
+cargo test --locked -p tensor-engine-metal --test types widened_arithmetic
+cargo test --locked --release -p tensor-engine-cuda --test types widened_arithmetic -- --ignored
+```
+
+## UInt8 inputs on CUDA
+
+#168 compares the [same graph](../../docs/backends.md#uint8-inputs-on-cuda)
+on black (RTX 4070 Ti SUPER) with explicit CUDA conversion and forced
+fusion. The default fuses up to eight total rows. The tiled kernel saved
+memory but lost time in 13 of 15 larger cases. The largest slowdown was
+64 rows at K×N = 1024×1024, from 59.364 to 144.669 µs.
+
+| Rows | Median time change across shapes | Range | Default |
+| ---: | ---: | ---: | --- |
+| 1 | −20.00% | −20.53% to −16.90% | Fused |
+| 8 | −27.86% | −32.83% to −3.77% | Fused |
+| 64 | +10.54% | −2.60% to +143.70% | Separate |
+| 512 | +9.42% | +2.02% to +51.47% | Separate |
+| 2048 | +3.98% | −7.55% to +32.73% | Separate |
+
+Each of the five row counts ran with 64×64, 127×259, 512×128, 128×512
+and 1024×1024 weights. Ten blocks alternated which mode ran first.
+Each mode warmed a fresh session twice per block, checking placement
+and fusion on the first call. Each shape uses the median of 50 timed
+host calls per mode, including planning, UInt8 upload and Float32
+download. Profiling was off for timing. The input data was deterministic.
+
+For M rows both modes uploaded MK bytes and downloaded 4MN bytes per
+timed call. The shared weights stayed resident. DeviceSession peak live
+tensor bytes fell by 3MK in every case, since explicit execution releases
+the byte input before the product. The largest relative saving was 57.14%
+at 2048×512×128, from 5.25 to 2.25 MiB. These counters exclude driver
+and allocator pools and do not measure internal GPU traffic.
+
+The last result of each block was checked against explicit execution.
+Eight shapes agreed exactly. Float32 accumulation order can vary.
+The largest absolute difference was 0.003052 and the largest difference
+divided by max(1, abs(reference)) was 0.000750 rounded up. All passed
+the bound 0.05 + 0.00001 × abs(reference). Separate CUDA tests check
+exact integer-valued products against CPU results, including tails,
+broadcast inputs, a second consumer and an exported conversion.
+
+[Raw samples](uint8-matmul/black.csv) and [per-shape results](uint8-matmul/summary.csv)
+include times in ns and µs respectively, and memory and transfer counts
+in bytes. Run from the repository root on Linux with CUDA.
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example u8_product > run.csv
+python3 benchmarks/performance/uint8-matmul/summarize.py run.csv
+```
+
+## Precision across sum tiles
+
+#169 compares `execute_host_stream` with develop at `fe32290` (#168).
+The test uses one 32,771-element row. For Float32 and Float64 the three
+nonzero terms are 16,777,216, 1 and −16,777,216. The reference is 1.
+Int8 uses 100, 100 and −100. Int64 uses MAX, 7 and −MAX. The middle
+term moves between index 1 and the two positions straddling the first
+baseline split. For a single tile the last two positions precede the
+final term. Inputs and output buffers live in the callbacks.
+
+| Same-budget outcomes | #168 | #169 |
+| --- | ---: | ---: |
+| Exact result | 81 | 144 |
+| Float32 returned 0 instead of 1 | 18 | 0 |
+| Integer split unsupported | 45 | 0 |
+
+The 144 cases cover three backends, four types, four budgets and three
+positions. The Mac ran CPU and Metal. CUDA ran on black. Metal Float64
+uses CPU fallback. The CPU run sets device budget to zero. Other runs set
+host and device budgets to the same value. Each cell below shows **#168 →
+#169** median elapsed time in µs for Float32, including reads, transfers,
+merging and writes. The two executables ran separately. Small timing
+differences may include host load.
+
+| Budget | Tiles | CPU | CUDA | Metal |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 33 | 40.04 → 38.83 | 455.82 → 446.52 | 3336.04 → 3262.50 |
+| 16 KiB | 9 | 29.96 → 28.42 | 154.09 → 147.13 | 1012.83 → 935.42 |
+| 64 KiB | 3 | 28.92 → 27.54 | 66.85 → 75.63 | 334.33 → 348.42 |
+| 512 KiB | 1 | 24.67 → 24.71 | 31.79 → 31.99 | 113.79 → 111.46 |
+
+At 64 KiB CUDA took 13.13% longer. Device readback increased from 4 to
+16 bytes per Float32 partial. The timing does not isolate the contribution
+of transfers. At equal budgets the host reservation stayed at the limit for
+the three split cases. The new tile holds six fewer Float32 inputs. At
+4 KiB, device peak fell from 4,060 to 4,048 bytes. The single-tile case
+kept 131,104 host bytes and 131,088 device bytes. Peaks are conservative
+host tensor reservations and logical live device bytes. They exclude
+callbacks, driver pools and backend-private workspace.
+
+A second #169 sweep added 24 bytes to the three split budgets. This
+restored the original widths of 1,014, 4,086 and 16,374 elements. All
+27 matched-boundary results were exact, compared with 9 on #168. At
+fixed boundaries the extra cost was 24 host bytes and 12 device bytes
+per scalar Float32 sum on GPU. At 4 KiB the previously unsupported Int64
+case used 66 tiles and took 48.00 µs on CPU, 845.53 µs on CUDA and
+6,427.88 µs on Metal. There is no baseline time for rejected calls.
+
+Each process warms once and records the median of nine calls per case.
+For the same-budget Mac runs, five rounds alternate executable order.
+Take the median per position across processes and then across the three
+positions. CUDA and the matched-boundary sweep use one process per version.
+The [summary](tile-sum/summary.csv) includes peaks in bytes and timings
+for all types. The [baseline](tile-sum/base.csv), [new](tile-sum/wide.csv)
+and [matched](tile-sum/match.csv) samples report nanoseconds. Empty timing
+fields denote unsupported cases.
+
+Copy `tensor-engine/examples/tile_sum.rs` into the same path on #168.
+Run the first command on Mac and the second on black for each revision.
+Append `-- --matched` only on #169. The last command regenerates the table
+from the saved samples.
+
+```sh
+cargo run --locked --release -p tensor-engine --example tile_sum
+cargo run --locked --release -p tensor-engine --example tile_sum --features cuda
+python3 benchmarks/performance/tile-sum/summarize.py
+```
+
+## Integer products across K panels
+
+#170 compares `DeviceSession::execute` on black (RTX 4070 Ti SUPER,
+16,376 MiB reported VRAM) with develop at `17bc9d7` (#169). Both runs
+enabled K tiling. All full products exceeded their GPU budgets. #169
+used its ordinary CPU fallback for matching integer types. That path
+recorded zero device bytes, zero transfers and zero tracked host scratch.
+The comparison measures end-to-end host calls including panel staging,
+synchronization and returning the result. The direct CPU tiled API is
+tested for correctness separately.
+
+### Weight larger than physical VRAM
+
+The Int64 product has M = 1, K = 32,769 and N = 65,536. The weight
+occupies 17,180,393,472 bytes (16 GiB + 512 KiB). Linux supplies zero
+pages for untouched rows. Seven weight rows contain values. Both methods
+read the dense layout and the CUDA path transfers every byte. This
+tests device capacity and arithmetic, with less physical host RAM than
+a fully populated random matrix would require. The first three terms
+sum to three times Int64::MAX squared. The final three cancel them.
+The middle term supplies the column index minus 32,768. All 65,536
+results matched in each run.
+
+| GPU budget | #169 CPU | #170 CUDA | Speedup | Peak device | Peak host scratch |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 MiB | 16.255 s | 1.808 s | 8.99× | 255.50 MiB | 1.50 MiB |
+| 512 MiB | 15.139 s | 1.109 s | 13.65× | 511.51 MiB | 1.50 MiB |
+
+Each CUDA call uploaded 17,180,655,624 bytes including the left operand
+and downloaded 1,572,864 bytes of completed accumulators. Each budget
+ran once per revision, in ascending order. Page faults and warm caches
+can affect the two times. Peaks are logical device reservations and
+tracked host scratch. They exclude caller tensors, process memory, driver
+pools and stack variables.
+
+### Smaller products
+
+Each row below covers all eight types. Speedup is baseline elapsed time
+divided by panel elapsed time, using medians of five calls after one
+warm-up per case. All results matched an independent Int128 reference.
+The host uploads and downloads are bytes per call.
+
+| M × K × N | Budget | Faster on GPU | Speedup range | H2D | D2H | Device peak bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 × 257 × 67 | 8 KiB | 0/8 | 0.073–0.328× | 17,990–143,920 | 4,824 | 6,368–8,184 |
+| 3 × 257 × 67 | 16 KiB | 0/8 | 0.186–0.727× | 17,990–143,920 | 4,824 | 16,024–16,376 |
+| 8 × 1,025 × 129 | 32 KiB | 1/8 | 0.253–1.585× | 140,425–1,123,400 | 24,768 | 27,612–32,440 |
+| 8 × 1,025 × 129 | 64 KiB | 8/8 | 1.621–5.991× | 140,425–1,123,400 | 24,768 | 65,320–65,460 |
+
+The worst regression was Int64 at 8 KiB, 38.18 to 525.56 µs. K tiling
+remains opt-in. [Runtime details](../../tensor-engine-runtime/docs/memory-management.md#integer-products-along-k)
+describe accumulator storage and fallback. CPU, CUDA and Metal tests
+compare unsplit and split products for all types, including uneven tails,
+overflow, cancellation in both directions, and saturation at the output.
+
+[Summary](integer-panels/summary.csv), [baseline](integer-panels/base.csv),
+[panels](integer-panels/panel.csv), [large baseline](integer-panels/base-large.csv)
+and [large panels](integer-panels/panel-large.csv) include transfer counters
+and memory peaks. Copy `tensor-engine-cuda/examples/integer_panels.rs`
+into the same path on #169 and append `--baseline` to both executable
+calls there. Run the summary command on #170.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example integer_panels
+target/release/examples/integer_panels
+target/release/examples/integer_panels --large
+python3 benchmarks/performance/integer-panels/summarize.py
+```
+
+## Graph tiles on arbitrary axes
+
+#171 compares one logical Float32 row on black (RTX 4070 Ti SUPER,
+16,376 MiB). Transpose an N × 1 vector or an N × M matrix, broadcast
+add a [1, M, 1] bias and fork into minimum and maximum over N. The
+matrix layout requires strided reads when splitting M. Every trial
+checked both outputs exactly against the input pattern. Separate
+CPU, Metal and CUDA tests compare a rank-three fork and an interior
+sum against unsplit execution, with two logical rows and uneven tails.
+
+Times are median wall milliseconds after one warm-up, five samples for
+small cases and two for oversized cases. Arrows go from #170 to #171.
+Traffic combines both PCIe directions in bytes. Peaks are runtime-tracked
+live tensor bytes, excluding caller buffers and driver allocations.
+
+| Input | M × N | Budget MiB | ms | H2D + D2H | GPU peak | Host scratch peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Vector | 513 × 257 | 1 | 0.035 → 0.037 | 7,184 | 531,468 | 0 |
+| Vector | 2049 × 1025 | 4 | 0.971 → 0.144 | 8,200 → 36,888 | 8,200 → 4,194,284 | 8,405,008 → 16,368 |
+| Vector | 2049 × 1025 | 16 | 0.060 → 0.060 | 28,688 | 8,417,292 | 0 |
+| Matrix | 513 × 257 | 1 | 0.115 → 0.150 | 531,468 → 533,520 | 531,468 → 1,048,540 | 1,054,736 → 529,376 |
+| Matrix | 2049 × 1025 | 4 | 4.964 → 1.182 | 0 → 8,425,488 | 0 → 4,192,244 | 16,801,808 → 2,101,248 |
+| Matrix | 2049 × 1025 | 32 | 0.628 → 0.621 | 8,425,488 | 16,809,996 | 0 |
+| Vector | 65536 × 65537 | 128 | 316.714 → 386.713 | 34,603,524 | 133,697,516 → 133,959,668 | 0 → 268,272 |
+| Vector | 65536 × 65537 | 512 | 363.427 → 379.267 | 9,437,316 | 536,362,988 → 536,625,140 | 0 → 286,704 |
+
+The largest broadcast result alone occupies 16 GiB + 256 KiB.
+For safety #170 used caller-side panels of the same graph on these
+two rows. A full CPU fallback could exhaust host RAM. Both revisions
+ran 129 and 33 tiles respectively and transferred the same bytes.
+Automatic partitioning was 22.10% and 4.36% slower. The additional
+manual leading-axis rewrite in base.csv removes the transpose and is
+excluded from the main comparison. At 4 MiB automatic partitioning
+avoided a CPU fallback and reduced time by 85.20% and 76.19%.
+At 1 MiB the matrix case became 30.94% slower with two tiles. The
+planner checks capacity and does not predict the cost of strided copies.
+
+[Summary and directional counters](axis-tiles/summary.csv).
+Copy [the benchmark](../../tensor-engine-cuda/examples/axis_tiles.rs)
+to #170 and run the first three commands there. Save the files together
+with the two #171 runs in benchmarks/performance/axis-tiles.
+
+```sh
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --baseline > base.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --baseline --strided > base-strided.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --panels > panels.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles > axis.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --strided > axis-strided.csv
+python3 benchmarks/performance/axis-tiles/summarize.py
+```

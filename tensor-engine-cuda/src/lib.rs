@@ -7,7 +7,7 @@
 //! device, runs the kernels, waits for the stream and copies the result back.
 //! The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The supported operands are the same as for `tensor_engine_cpu::matmul`:
+//! The direct API supports these operands. Use graphs for integer results.
 //! `Float32` times `Float32`, `Int8` or `Q8_0`, and `Float64` times `Float64`.
 //! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
@@ -21,10 +21,12 @@
 
 #![cfg(target_os = "linux")]
 
+mod codec;
+pub use codec::{Decoder, EncodedBlock};
 mod expression;
 mod graph;
 mod graph_pipeline;
-pub use graph_pipeline::{GraphBatch, GraphPipeline};
+pub use graph_pipeline::{GraphBatch, GraphPipeline, RowGraphs};
 mod grouped;
 mod grouped_graph;
 pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};
@@ -52,8 +54,8 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError, infer_matmul,
+    DType, Element, Encoding, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch,
+    TensorBatchOutput, TensorDescriptor, TensorError, infer_matmul,
 };
 
 /// Compiled CUDA kernels. The quantizer rounds groups of up to 32 values.
@@ -81,6 +83,8 @@ pub struct Device {
     graph_upload: graph::Upload,
     tile_pipeline: Option<tile_pipeline::Pipeline>,
     graph_readback: graph::Readback,
+    graph_prefetch: graph::Prefetch,
+    graph_inputs: graph::InputQueue,
     graph_outputs: Vec<(tensor_engine_ir::ValueId, GraphBuffer)>,
     graph_kernel: Option<&'static str>,
     gemv: CudaFunction,
@@ -102,7 +106,7 @@ pub struct Device {
     /// Whether a kernel that writes `status` was queued since the last check.
     check_status: bool,
     /// Sums of the parts of long sums, for the next launch on the stream.
-    partial_sums: CudaSlice<f32>,
+    partial_sums: CudaSlice<f64>,
     /// The same for the parts of long lines of `top_k`.
     partial_keys: CudaSlice<u64>,
 }
@@ -413,16 +417,7 @@ impl Device {
     }
 
     fn open(ordinal: usize, external_stream: Option<CUstream>) -> Result<Self, TensorError> {
-        // Without the libraries, cudarc panics instead of returning an error.
-        // Check first, so that callers without a GPU get an error.
-        // SAFETY: the checks only try to load the libraries.
-        if !unsafe { cudarc::driver::sys::is_culib_present() } {
-            return Err(error(
-                ErrorCode::ResourceExhausted,
-                "no CUDA driver library (libcuda)",
-            ));
-        }
-        let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
+        let context = open_context(ordinal)?;
         let stream = match external_stream {
             // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
             // and outlives the device.
@@ -447,7 +442,7 @@ impl Device {
             .alloc_zeros::<u32>(1)
             .map_err(|e| driver_error("allocate index status", &e))?;
         let partial_sums = stream
-            .alloc_zeros::<f32>(strided::MAX_PARTS as usize)
+            .alloc_zeros::<f64>(strided::MAX_PARTS as usize)
             .map_err(|e| driver_error("allocate partial sums", &e))?;
         let partial_keys = stream
             .alloc_zeros::<u64>(strided::PARTIAL_KEYS)
@@ -465,6 +460,8 @@ impl Device {
             graph_upload: Default::default(),
             tile_pipeline: None,
             graph_readback: Default::default(),
+            graph_prefetch: Default::default(),
+            graph_inputs: Default::default(),
             graph_outputs: Vec::new(),
             graph_kernel: None,
             gemv: function("gemv_f32")?,
@@ -484,13 +481,13 @@ impl Device {
     }
 
     /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, `Float64`, `Int8` or `Q8_0`. The row count of
+    /// type is `Float32`, also encoded as `Q8_0`, `Float64` or `Int8`. The row count of
     /// `matrix` is not kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
         if !matches!(
             descriptor.dtype,
-            DType::Float32 | DType::Float64 | DType::Int8 | DType::Q8_0
+            DType::Float32 | DType::Float64 | DType::Int8
         ) {
             return Err(error(
                 ErrorCode::UnsupportedDType,
@@ -511,10 +508,12 @@ impl Device {
         }
         matrix.check("matrix")?;
         let buffer = match descriptor.dtype {
+            _ if descriptor.encoding == Encoding::Q8_0 => {
+                Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?)
+            }
             DType::Float32 => Buffer::F32(self.upload_values(matrix.data.as_slice::<f32>()?)?),
             DType::Float64 => Buffer::F64(self.upload_values(matrix.data.as_slice::<f64>()?)?),
-            DType::Int8 => Buffer::I8(self.upload_values(matrix.data.as_slice::<i8>()?)?),
-            _ => Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?),
+            _ => Buffer::I8(self.upload_values(matrix.data.as_slice::<i8>()?)?),
         };
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),
@@ -533,6 +532,12 @@ impl Device {
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
+        if !result.dtype.is_float() {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "integer MatMul requires graph execution",
+            ));
+        }
         if output.descriptor != result {
             return Err(error(
                 ErrorCode::OutputMismatch,
@@ -786,6 +791,19 @@ fn write_output<T: Scalar>(
         slot.write(value);
     }
     Ok(())
+}
+
+fn open_context(ordinal: usize) -> Result<Arc<CudaContext>, TensorError> {
+    // Without the libraries, cudarc panics instead of returning an error.
+    // Check first, so that callers without a GPU get an error.
+    // SAFETY: the checks only try to load the libraries.
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        return Err(error(
+            ErrorCode::ResourceExhausted,
+            "no CUDA driver library (libcuda)",
+        ));
+    }
+    CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))
 }
 
 fn to_u32(value: usize) -> Result<u32, TensorError> {

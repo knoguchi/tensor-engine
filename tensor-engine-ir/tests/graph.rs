@@ -1,17 +1,17 @@
-use tensor_engine_core::{DType, ErrorCode, TensorDescriptor};
+use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor};
 use tensor_engine_ir::{Cardinality, Graph, GraphBuilder, Node, ShapeConstraint, TensorType};
 
 use Cardinality::{PerRow, Shared};
 use DType::{Float32, Float64};
 
 fn ty(dtype: DType, shape: Option<&[usize]>) -> TensorType {
-    TensorType {
+    TensorType::new(
         dtype,
-        shape: match shape {
+        match shape {
             Some(shape) => ShapeConstraint::Fixed(shape.to_vec()),
             None => ShapeConstraint::Unknown,
         },
-    }
+    )
 }
 
 fn single_matmul(lhs: TensorType, rhs: TensorType) -> Result<Graph, ErrorCode> {
@@ -160,16 +160,25 @@ fn resolve_checks_inputs_and_infers_the_output() {
 
 #[test]
 fn q8_columns_need_whole_blocks_at_build_and_resolution() {
-    let dtype = DType::Q8_0;
-    let err = single_matmul(ty(Float32, None), ty(dtype, Some(&[31, 2]))).unwrap_err();
+    let q8 = |shape: Option<&[usize]>| TensorType {
+        encoding: Encoding::Q8_0,
+        ..ty(Float32, shape)
+    };
+    let err = single_matmul(ty(Float32, None), q8(Some(&[31, 2]))).unwrap_err();
     assert_eq!(err, ErrorCode::ShapeMismatch);
-    let graph = single_matmul(ty(Float32, None), ty(dtype, None)).unwrap();
+    let graph = single_matmul(ty(Float32, None), q8(None)).unwrap();
     let resolve = |n| {
         graph.resolve(&[
             TensorDescriptor::new(Float32, [n]),
-            TensorDescriptor::new(dtype, [n, 2]),
+            TensorDescriptor::encoded(Float32, Encoding::Q8_0, [n, 2]),
         ])
     };
+    // A plain matrix is another type.
+    let plain = [[32].as_slice(), &[32, 2]].map(|shape| TensorDescriptor::new(Float32, shape));
+    assert_eq!(
+        graph.resolve(&plain).unwrap_err().code(),
+        ErrorCode::InputMismatch
+    );
     assert_eq!(resolve(31).unwrap_err().code(), ErrorCode::ShapeMismatch);
     assert_eq!(resolve(32).unwrap().output_descriptors()[0].shape, [2]);
 }

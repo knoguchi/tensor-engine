@@ -2323,3 +2323,297 @@ python3 -B benchmarks/granite/prompt_sweep.py --model "$M" --llama-build "$B" \
   --reuse-llama benchmarks/performance/history/granite-pr63.json.gz \
   --output auto-down.json.gz
 ```
+
+## Mixed graph replay
+
+PR #160 runs Granite 3.1 1B A400M Instruct Q8_0 on black (RTX 4070 Ti
+SUPER) with Q8_1 activations, ordered Down and a 6 GiB budget. Every
+step includes generic dense and grouped CUDA products where applicable,
+plus embedding, rotary, KV updates, attention, routing and token selection.
+The prepared modes share a fixed KV capacity of prompt length plus 128,
+a persistent input and output, and scratch reused between shapes.
+
+- **direct** submits each kernel separately with prepared buffers.
+- **existing** uses the previous Q8Session step path. It allocates prefill
+  scratch, grows contiguous KV and captures decode on demand after reset.
+- **replay** records the entire prompt and one decode step as two CUDA
+  graphs once. Reset keeps both executables and their bindings.
+
+Use the same Q8 export as the paged KV benchmark. The recorded
+`weights.bin` SHA-256 is
+`647eb0fb183483e336d008983916dbc9723555e80009fcac8a43731157802670`.
+
+```sh
+cargo build --release --locked -p tensor-engine-llm --features cuda --example granite_replay
+bin=target/release/examples/granite_replay
+$bin --check
+$bin > replay.csv
+python3 benchmarks/granite/replay.py replay.csv
+```
+
+[Raw measurements](history/replay/black.csv) include the first pass.
+Rates use the median elapsed time of five subsequent passes, each starting
+with an empty prefix and using repeated `tokens.txt` inputs, followed by
+128 teacher-forced steps. Timing includes the token upload and prediction
+readback. Setup follows weight upload and is excluded from rates. Existing
+mode performs setup inside the timed steps. Peak counts live weights, KV
+including overlapping growth, I/O and scratch. It excludes CUDA context,
+graph metadata and allocator reserves.
+
+| Prompt | Mode | Setup ms | Prefill tok/s | Decode tok/s | Peak MiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 128 | direct | 0.106 | 27022.5 | 656.58 | 1387.18 |
+| 128 | existing | 0.000 | 25836.6 | 749.84 | 1390.69 |
+| 128 | replay | 1.519 | 28227.1 | 752.60 | 1387.18 |
+| 512 | direct | 0.215 | 62911.9 | 610.55 | 1447.96 |
+| 512 | existing | 0.000 | 53902.4 | 692.00 | 1498.69 |
+| 512 | replay | 1.030 | 64468.6 | 695.16 | 1447.96 |
+| 1024 | direct | 0.370 | 82804.5 | 566.56 | 1528.99 |
+| 1024 | existing | 0.000 | 63837.1 | 635.25 | 1642.69 |
+| 1024 | replay | 1.356 | 83979.5 | 638.67 | 1528.99 |
+| 2048 | direct | 0.705 | 77397.0 | 499.21 | 1691.10 |
+| 2048 | existing | 0.000 | 60667.2 | 550.32 | 1930.69 |
+| 2048 | replay | 1.568 | 78162.3 | 556.16 | 1691.10 |
+| 4096 | direct | 1.334 | 70007.2 | 403.79 | 2015.31 |
+| 4096 | existing | 0.000 | 56068.5 | 435.83 | 2506.69 |
+| 4096 | replay | 2.240 | 70105.2 | 440.61 | 2015.31 |
+
+Replay improved decode by 9.12–14.62% over direct submission. Against
+existing decode replay, the difference was 0.37–1.10%. At 4096 tokens,
+prefill improved 25.03% over existing execution and 0.14% over prepared
+direct execution. Most of the gain there came from persistent buffers.
+The small differences may be within run-to-run variation. Both prepared
+modes used the same logical peak, 19.60% below existing at 4096 tokens.
+
+Each mode matched all 3,225 measured predictions against the corresponding
+direct warmup. The separate check changes inputs after reset, appends
+different prepared shapes, rejects invalid requests and verifies graph
+counts. Compute Sanitizer memcheck reported zero errors.
+
+## Paged KV cache
+
+PR #146 compares contiguous and paged KV on black (RTX 4070 Ti SUPER,
+16,376 MiB, Linux, CUDA 13.1) with Granite 3.1 1B A400M Instruct Q8_0.
+Each worker owns a 3 GiB Q8 session with ordered Down, its own weights
+and a private stream. Workers share the page pool. Inputs repeat
+`tokens.txt` for the prompt and 128 teacher-forced decode steps.
+
+Run from the repository root with an empty output directory named `model`
+or use a previously exported Q8 model there.
+
+```sh
+python3 tensor-engine-llm/examples/granite/export.py "$MODEL" model --q8
+cargo build --locked --release -p tensor-engine-llm --features cuda --example paged_kv
+bin=target/release/examples/paged_kv
+$bin --cancel > cancel.csv
+$bin > paged.csv
+$bin --large-paged > large.csv
+python3 benchmarks/granite/paged_kv.py < paged.csv
+python3 benchmarks/granite/paged_kv.py < large.csv
+```
+
+Each cell shows contiguous → paged. Throughput is the median of three
+aggregate rates measured from the first start to the last completion of
+each phase. Workers warm up once and synchronize before both phases.
+Trials alternate execution order and trim idle pages between runs.
+Decode includes the first capture and cache growth. Peak is the sum of
+session high-water marks for device buffers, including weights, workspace
+and simultaneous old and new KV allocations. It bounds concurrent live
+buffer usage and excludes CUDA runtime and allocator overhead. Final KV
+includes the address table. Times varied on the shared GPU, especially
+for short prompts. Small timing differences are inconclusive.
+
+| Queries | Prompt | Prefill tok/s | Decode tok/s | Peak MiB | Final KV MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 128 | 12453.2 → 23164.0 (+86.0%) | 592.2 → 551.8 (-6.8%) | 1390.7 → 1379.0 (-0.8%) | 24.0 → 24.0 (+0.0%) |
+| 1 | 512 | 26407.6 → 26196.6 (-0.8%) | 285.1 → 283.9 (-0.4%) | 1498.7 → 1436.0 (-4.2%) | 96.0 → 60.0 (-37.5%) |
+| 1 | 1024 | 33438.6 → 33433.9 (-0.0%) | 279.4 → 269.8 (-3.4%) | 1642.7 → 1517.0 (-7.7%) | 192.0 → 108.0 (-43.7%) |
+| 1 | 2048 | 39260.7 → 33418.2 (-14.9%) | 265.1 → 248.7 (-6.2%) | 1930.7 → 1679.1 (-13.0%) | 384.0 → 204.0 (-46.9%) |
+| 1 | 4096 | 43449.3 → 35572.0 (-18.1%) | 300.3 → 227.9 (-24.1%) | 2506.7 → 2003.3 (-20.1%) | 768.0 → 396.0 (-48.4%) |
+| 2 | 128 | 13962.1 → 18292.0 (+31.0%) | 384.7 → 363.4 (-5.5%) | 2781.4 → 2757.9 (-0.8%) | 48.0 → 48.0 (+0.0%) |
+| 2 | 512 | 29499.3 → 29465.9 (-0.1%) | 344.8 → 335.3 (-2.8%) | 2997.4 → 2871.9 (-4.2%) | 192.0 → 120.0 (-37.5%) |
+| 2 | 1024 | 47957.4 → 54095.5 (+12.8%) | 525.7 → 453.4 (-13.7%) | 3285.4 → 3034.0 (-7.7%) | 384.0 → 216.0 (-43.7%) |
+| 2 | 2048 | 46096.0 → 55948.6 (+21.4%) | 401.4 → 392.2 (-2.3%) | 3861.4 → 3358.2 (-13.0%) | 768.0 → 408.0 (-46.9%) |
+| 2 | 4096 | 44634.0 → 43988.3 (-1.4%) | 339.4 → 318.4 (-6.2%) | 5013.4 → 4006.6 (-20.1%) | 1536.0 → 792.0 (-48.4%) |
+| 4 | 128 | 27533.1 → 23083.4 (-16.2%) | 675.5 → 607.8 (-10.0%) | 5562.8 → 5515.8 (-0.8%) | 96.0 → 96.0 (+0.0%) |
+| 4 | 512 | 67563.2 → 67517.7 (-0.1%) | 874.4 → 843.8 (-3.5%) | 5994.8 → 5743.8 (-4.2%) | 384.0 → 240.0 (-37.5%) |
+| 4 | 1024 | 79829.7 → 78629.0 (-1.5%) | 785.5 → 765.4 (-2.6%) | 6570.8 → 6068.0 (-7.7%) | 768.0 → 432.0 (-43.7%) |
+| 4 | 2048 | 73309.8 → 73114.9 (-0.3%) | 682.2 → 649.7 (-4.8%) | 7722.8 → 6716.4 (-13.0%) | 1536.0 → 816.0 (-46.9%) |
+| 4 | 4096 | — → 36700.8 | — → 264.9 | — → 8013.2 | — → 1584.0 |
+
+The contiguous four-query run at 4096 tokens failed with
+`CUDA_ERROR_OUT_OF_MEMORY` during decode. Its growth may require 10,027 MiB
+across sessions. The separate paged run started with 9,420 MiB free and
+completed all three trials. Use `--large-both` to compare both modes on
+a GPU with more free memory. Paging reduced peak bytes by up to 20.1%
+in paired cases. Decode throughput fell in all 14 pairs. The contiguous
+path remains the default.
+
+The [paired trials](history/paged-kv/paged.csv) and
+[large paged run](history/paged-kv/large.csv) recorded one capture per
+sequence and no prediction mismatches. The large run used a single
+contiguous session as the reference. The [cancellation check](history/paged-kv/cancel.csv)
+filled three pages, verified that the next allocation failed, cancelled
+a sequence after a decode launch and recovered both its pages. The
+surviving sequence retried successfully and the restarted sequence
+reused the other page. Both matched the contiguous reference. Drop and
+reset returned all three pages and trim released the idle storage.
+
+## Continuous batching
+
+PR #147 ran on black with the Granite Q8 model and GPU from the
+[paged KV test](#paged-kv-cache). With the exported model under
+`model/` at the repository root, run the following commands.
+
+```sh
+cargo run --release --locked -p tensor-engine-llm --features cuda --example continuous_batch
+cargo test --release --locked -p tensor-engine-llm --features cuda --example continuous_batch -- --ignored
+```
+
+Sixteen requests cycle through prompt lengths 17, 65, 128 and 31 and
+generation lengths 16, 32, 8 and 24. Each available slot takes the next
+request before the next step. Each prompt contributes up to 64 rows.
+The [single-run measurements](history/continuous-batch/black.csv) include
+admission, prefill and generation of 320 tokens. They exclude model
+upload, batch construction and reference checks. All rows use the new
+batch API, including the one-slot case.
+
+| Slots | Iterations | Elapsed ms | Generated tokens/s | Peak active pages | Pages reused |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 328 | 561.0 | 570 | 9 | 75 |
+| 2 | 164 | 502.5 | 637 | 15 | 69 |
+| 4 | 91 | 361.7 | 885 | 23 | 61 |
+| 8 | 57 | 248.5 | 1288 | 40 | 44 |
+
+The staggered test adds a long prompt during decode, cancels a later
+prompt after one chunk, recovers four pages and reuses its slot for an
+EOS-terminated request. All 17 emitted tokens matched independent
+generation. No pages remained active.
+
+On the 16-request workload, the single-slot run matched 315/320 tokens
+from independent unchunked sessions. The two-, four- and eight-slot runs
+each matched 293/320. Feeding each actual prefix back into the independent
+session raised agreement to 318/320 and 315/320 respectively. A changed
+greedy prediction also changes later inputs. To test isolation with
+multi-row kernels, the example runs each prompt alongside a separate
+companion request. All three multi-slot runs matched that control on
+320/320 tokens. Chunking and switching between single-row and grouped
+kernels can change results. Exact equivalence across those paths remains
+unverified.
+
+## Expert parallelism
+
+PR #148 compares the existing ordered continuous batch with the same
+workload split across expert workers. The [saved run](history/expert-parallel/black.csv)
+used black's single RTX 4070 Ti SUPER. Each rank had its own stream and
+weight shard on ordinal zero. Physical peer transfers, link throughput
+and multi-GPU speedup remain untested.
+
+Use the exported Granite model from the [paged KV test](#paged-kv-cache).
+The example runs the unsharded control and each successive prefix of the
+peer list. The default list is `0,0`. With two physical GPUs, use the
+second command to select ordinal 1 as a peer of ordinal 0.
+
+```sh
+cargo run --release --locked -p tensor-engine-llm --features cuda --example expert_parallel
+TE_EXPERT_PEERS=1 cargo run --release --locked -p tensor-engine-llm --features cuda --example expert_parallel
+```
+
+The workload mixes prefill and decode with four slots, 64-row prompt
+chunks, cancellation and replacement. Elapsed time covers a single run
+after loading weights. All 41 generated tokens, request IDs and finish
+flags matched the control. The control required a budget above 1 GiB
+and ran with 3 GiB. Each distributed rank had a 1 GiB budget. Total
+weight storage remained 1,420,500,160 bytes in each configuration.
+
+| Ranks | Elapsed ms | Expert MiB by rank | Routes by rank | Input MiB by rank | Output MiB by rank |
+| ---: | ---: | --- | --- | --- | --- |
+| 1 | 63.64 | 1224 | — | — | — |
+| 2 | 74.71 | 612 / 612 | 39519 / 40689 | 43.33 / 44.62 | 154.37 / 158.94 |
+| 3 | 74.50 | 420.75 / 420.75 / 382.50 | 27563 / 26945 / 25700 | 30.23 / 29.54 / 28.20 | 107.67 / 105.25 / 100.39 |
+
+The primary also held 130.69 MiB of shared weights. Each worker reserved
+about 11.43 MiB of expert workspace. Input and output are logical CUDA
+copy payloads, including primary-local copies. For both sharded runs,
+80,208 routes required 962,496 bytes of explicit host transfers for
+global IDs, local IDs and the output permutation. The extra dispatch
+work increased elapsed time on one GPU. Compute Sanitizer memcheck
+reported zero errors.
+
+## Device ownership and retry
+
+PR #161 used two ranks per batch on GPU 0 of black (RTX 4070 Ti SUPER)
+with the Granite Q8 export from [mixed graph replay](#mixed-graph-replay).
+Each batch had two slots, 16 rows per chunk and a 12-page pool limit.
+Run from the repository root with the export in `model/`.
+
+```sh
+cargo test --locked --release -p tensor-engine-llm --features cuda --lib device_ownership -- --ignored --nocapture
+cargo test --locked -p tensor-engine-runtime --lib budgets
+```
+
+| Reservation | Bytes |
+| --- | ---: |
+| Both ranks including shared weights and rank workspace | 1,423,592,896 |
+| Maximum iteration workspace on primary | 3,501,480 |
+| Each KV page including its table entry | 1,572,872 |
+| One batch with three pages reserved | 1,431,812,992 |
+| Two batches sharing three pages | 2,858,907,368 |
+| After dropping the last batch | 0 |
+
+The test denies admission before shard allocation and after rank setup,
+then forces a page limit failure on the second sequence during both initial
+allocation and prefix growth. Retry matches uninterrupted predictions.
+With two batches, cancelling one request frees capacity for the other.
+The surviving batch finishes after the first drops. Compute Sanitizer
+memcheck with full leak checking reported zero errors and zero leaked bytes.
+
+The runtime tests use two distinct logical device IDs and eight concurrent
+callers. Physical multi-GPU transfers remain unverified on this single-GPU host.
+
+## Partitioned attention
+
+Run the [comparison](../../tensor-engine-llm/examples/partitioned_attention.rs)
+on a Linux CUDA host with GPU 0 available.
+
+```sh
+cargo run --release --locked -p tensor-engine-llm --features cuda --example partitioned_attention
+```
+
+On black (one RTX 4070 Ti SUPER), each partition owned a separate KV
+allocation and stream on GPU 0. The complete cache used one stream and
+normalized directly. Both paths used Float32 for Q, K, V, scores, softmax
+and accumulation. An independent two-pass CPU implementation checked both.
+
+Across [40 cases](history/partitioned-attention/black.csv), the largest
+absolute difference between CUDA outputs was 1.1921e-7 and the largest
+relative L2 difference was 1.2675e-6. Against CPU, the maximum absolute
+errors were 1.3411e-7 (complete) and 1.4902e-7 (partitioned). All were
+below the absolute tolerance of 2e-5. The masks exposed all keys, growing
+prefixes, sparse subsets, only the last key or no keys. Fully hidden
+rows and empty caches returned exact zeros. A separate test checked
+scores of ±10000 and masked NaNs. Cancellation after the first submission
+and a denied scratch reservation both allowed retry with the same KV.
+
+Each call processed four query rows with eight query heads. Times below
+are medians of seven calls after one warmup with all keys visible. They
+include scratch allocation, query and mask uploads, computation, copies,
+result download and synchronization. Initial KV upload is excluded.
+
+| KV lengths | Width | KV heads | Complete µs | Split µs | Complete peak B | Split peak B | Partial B/query |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 + 0 | 32 | 1 | 12.72 | 31.50 | 8201 | 29714 | 1088 |
+| 0 + 1 + 0 | 64 | 2 | 22.93 | 53.01 | 17412 | 84502 | 4224 |
+| 1 + 29 + 2 + 33 | 32 | 8 | 21.64 | 54.23 | 141572 | 188676 | 3264 |
+| 64 + 64 | 64 | 2 | 31.54 | 41.69 | 147968 | 189952 | 2112 |
+| 1 + 31 + 0 + 225 | 128 | 4 | 49.27 | 84.81 | 1086468 | 1268749 | 12480 |
+| 513 + 2 + 509 | 256 | 2 | 176.92 | 127.01 | 4263936 | 4527616 | 16512 |
+| 1 + 255 + 768 + 3072 | 64 | 4 | 409.26 | 344.32 | 8421376 | 8513536 | 6336 |
+| 32 × 128 | 64 | 2 | 402.47 | 440.43 | 4227072 | 5021696 | 65472 |
+
+Peaks are separate device budget high-water marks for KV and working
+buffers, excluding driver and allocator overhead. Partial bytes count the
+records from other ranks per query token, (ranks − 1) × heads × (width + 2)
+× 4. Host transfers also include one query per rank, the partitioned byte
+mask and one output. All rank copies were local. These measurements do
+not establish physical peer bandwidth or multi-GPU scaling.

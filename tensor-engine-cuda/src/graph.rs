@@ -1,8 +1,9 @@
 use super::{BLOCK, Device, driver_error, error};
-use cudarc::driver::PinnedHostSlice;
+use cudarc::cublas::Gemm;
 use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
+use cudarc::driver::{CudaEvent, PinnedHostSlice};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
@@ -118,10 +119,128 @@ impl Upload {
     }
 }
 
+#[derive(Default)]
+pub(super) struct InputQueue {
+    queue: Option<(Arc<CudaStream>, CudaEvent)>,
+}
+
+impl InputQueue {
+    fn submit(
+        &mut self,
+        compute: &Arc<CudaStream>,
+        bytes: &[i8],
+        limit: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        let len = bytes.len();
+        if len == 0 || len > limit {
+            return Ok(None);
+        }
+        if self.queue.is_none() {
+            let ctx = compute.context();
+            let stream = ctx
+                .new_stream()
+                .map_err(|e| driver_error("create input stream", &e))?;
+            let done = ctx
+                .new_event(None)
+                .map_err(|e| driver_error("create input event", &e))?;
+            self.queue = Some((stream, done));
+        }
+        let (copy, done) = self.queue.as_ref().unwrap();
+        let words = len.div_ceil(4);
+        // SAFETY: the transfer initializes every logical byte.
+        let mut storage = unsafe { copy.alloc::<f32>(words) }
+            .map_err(|e| driver_error("allocate prefetched input", &e))?;
+        // SAFETY: the allocation includes padding to the next whole word.
+        let mut dst = unsafe { storage.transmute_mut::<i8>(len) }.unwrap();
+        // Let the CUDA driver stage pageable memory. Even a pinned caller
+        // may reuse its bytes immediately on return, so fence just the copy.
+        if let Err(e) = copy
+            .memcpy_htod(bytes, &mut dst)
+            .and_then(|()| done.record(copy))
+            .and_then(|()| done.synchronize())
+        {
+            let _ = copy.synchronize();
+            return Err(driver_error("prefetch graph input", &e));
+        }
+        // SAFETY: both queues belong to the same context. Transfer unique
+        // ownership of the completed allocation with its original word count.
+        let values = unsafe { compute.upgrade_device_ptr::<f32>(storage.leak(), words) };
+        let mut buffer = GraphBuffer::from_values(values);
+        buffer.bytes = len;
+        Ok(Some(buffer))
+    }
+}
+
 enum Storage {
     Owned,
     Borrowed,
     Reusable(Scratch),
+}
+
+// The producer and the pool share each slot until the last reader or
+// eviction. Only the pool can write, and only after regaining exclusivity.
+#[derive(Default)]
+pub(super) struct Prefetch {
+    stream: Option<Arc<CudaStream>>,
+    slots: Vec<Arc<PinnedHostSlice<u8>>>,
+}
+
+impl Prefetch {
+    fn submit(&mut self, source: &mut GraphBuffer, limit: usize) -> Result<bool, TensorError> {
+        let size = source.bytes;
+        if size == 0 || size > limit || source.pending.is_some() {
+            return Ok(false);
+        }
+        let available = |s: &Arc<PinnedHostSlice<u8>>| Arc::strong_count(s) == 1;
+        let mut used: usize = self.slots.iter().map(|s| s.len()).sum();
+        let reusable = self
+            .slots
+            .iter()
+            .position(|s| available(s) && s.len() >= size);
+        let index = if let Some(i) = reusable.filter(|_| used <= limit) {
+            i
+        } else {
+            if used > limit - size {
+                self.slots.retain(|s| !available(s));
+                used = self.slots.iter().map(|s| s.len()).sum();
+                if used > limit - size {
+                    return Ok(false);
+                }
+            }
+            let ctx = source.words.stream().context();
+            // SAFETY: initialize all staging bytes before the first DMA.
+            let Ok(mut slot) = (unsafe { ctx.alloc_pinned_with_flags(size, 0) }) else {
+                return Ok(false);
+            };
+            slot.as_mut_slice()
+                .map_err(|e| driver_error("initialize prefetch", &e))?
+                .fill(0);
+            self.slots.push(Arc::new(slot));
+            self.slots.len() - 1
+        };
+        let producer = source.words.stream();
+        if self.stream.is_none() {
+            self.stream = Some(
+                producer
+                    .context()
+                    .new_stream()
+                    .map_err(|e| driver_error("create prefetch stream", &e))?,
+            );
+        }
+        let copy = self.stream.as_ref().unwrap();
+        copy.join(producer)
+            .map_err(|e| driver_error("wait for graph producer", &e))?;
+        // SAFETY: the producer writes the logical prefix before the event.
+        let bytes = unsafe { source.words.transmute::<u8>(size) }
+            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid prefetch size"))?;
+        let slot = &mut self.slots[index];
+        // Pass the pinned allocation itself so cudarc records completion
+        // on its event. A plain slice would lose that dependency.
+        copy.memcpy_dtoh(&bytes, Arc::get_mut(slot).unwrap())
+            .map_err(|e| driver_error("start graph prefetch", &e))?;
+        source.pending = Some(slot.clone());
+        Ok(true)
+    }
 }
 
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
@@ -129,11 +248,16 @@ enum Storage {
 pub struct GraphBuffer {
     words: ManuallyDrop<CudaSlice<f32>>,
     storage: Storage,
+    pending: Option<Arc<PinnedHostSlice<u8>>>,
     bytes: usize,
 }
 
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
+        // Also fence an abandoned read before recycling scratch on error.
+        if let Some(slot) = self.pending.take() {
+            let _ = slot.as_ptr();
+        }
         crate::prepare_to_free(self.words.stream());
         // SAFETY: taken exactly once, only in Drop. leak releases cudarc's
         // stream and events without freeing the caller's allocation.
@@ -168,6 +292,7 @@ impl GraphBuffer {
         let bytes = values.len() * 4;
         Self {
             words: ManuallyDrop::new(values),
+            pending: None,
             storage: Storage::Owned,
             bytes,
         }
@@ -181,6 +306,7 @@ impl GraphBuffer {
             .map_err(|e| driver_error("allocate graph output", &e))?;
         Ok(Self {
             words: ManuallyDrop::new(words),
+            pending: None,
             storage: Storage::Owned,
             bytes,
         })
@@ -256,7 +382,8 @@ impl Device {
     /// # Safety
     /// The device region must be accessible from the graph stream until
     /// the buffer and all work using it are finished. Inputs are initialized,
-    /// outputs are exclusive and must be written before being read.
+    /// outputs are exclusive and must be written before being read. The
+    /// address must also satisfy the tensor type alignment (8 for Float64).
     pub unsafe fn borrow_graph_buffer(
         &self,
         address: sys::CUdeviceptr,
@@ -270,6 +397,7 @@ impl Device {
         let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
         Some(GraphBuffer {
             words: ManuallyDrop::new(words),
+            pending: None,
             storage: Storage::Borrowed,
             bytes,
         })
@@ -430,6 +558,22 @@ impl Device {
     }
 }
 
+fn scalar64(op: &DeviceOp<'_>) -> Option<f64> {
+    match op.node {
+        tensor_engine_ir::Node::Scalar {
+            dtype: tensor_engine_core::DType::Float64,
+            value,
+        } if op.rows == 1
+            && op.output.shape.is_empty()
+            && op.operands.is_empty()
+            && op.output.dtype == tensor_engine_core::DType::Float64 =>
+        {
+            Some(*value)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
     let kernel = Kernel::select(op)?;
     // matmul_f32 uses a two-dimensional grid. CUDA grid Y is limited to 65535.
@@ -440,6 +584,68 @@ pub(super) fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
 }
 
 impl Device {
+    fn accumulate_dense<T: super::Scalar + From<u8>>(
+        &mut self,
+        (m, k, n): (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError>
+    where
+        cudarc::cublas::CudaBlas: cudarc::cublas::Gemm<T>,
+    {
+        let Some(blas) = &self.blas else {
+            return Ok(false);
+        };
+        if self.recording.is_some()
+            || out.pending.is_some()
+            || [m, k, n].iter().any(|&v| v == 0 || v > i32::MAX as usize)
+        {
+            return Ok(false);
+        }
+        for (buf, r, c) in [(x, m, k), (w, k, n), (&*out, m, n)] {
+            if !buf.is_on(self)
+                || !buf
+                    .values()
+                    .device_ptr(&self.stream)
+                    .0
+                    .is_multiple_of(align_of::<T>() as u64)
+                || r.checked_mul(c).and_then(|v| v.checked_mul(size_of::<T>()))
+                    != Some(buf.byte_len())
+            {
+                return Err(error(
+                    ErrorCode::InvalidBuffer,
+                    "invalid CUDA accumulation buffer",
+                ));
+            }
+        }
+        let shape = super::product::Shape {
+            rows: m as u32,
+            k: k as u32,
+            n: n as u32,
+            period: 0,
+        };
+        let Some(cfg) = shape.dense_config(T::from(1)) else {
+            return Ok(false);
+        };
+        {
+            // SAFETY: checked stream, alignment and exact byte counts above.
+            // The previous panel initialized all of the exclusive output.
+            let (a, b, mut y) = unsafe {
+                (
+                    x.values().transmute::<T>(m * k).unwrap(),
+                    w.values().transmute::<T>(k * n).unwrap(),
+                    out.values_mut().transmute_mut::<T>(m * n).unwrap(),
+                )
+            };
+            // SAFETY: column-major Wᵀ Xᵀ with beta = 1, in the same precision.
+            unsafe { blas.gemm(cfg, &b, &a, &mut y) }
+                .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS accumulation: {e:?}")))?;
+        }
+        self.finish_graph_step()?;
+        Ok(true)
+    }
+
     fn finish_graph_step(&mut self) -> Result<(), TensorError> {
         self.stream
             .synchronize()
@@ -474,9 +680,12 @@ impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        if scalar64(op).is_some() {
+            return Some(0);
+        }
         select(op)
             .map(|_| 0)
-            .or_else(|| Call::select(op).map(|call| call.workspace()))
+            .or_else(|| Call::select_with_float64(op).map(|call| call.workspace()))
     }
 
     fn converts_matrices(&self) -> bool {
@@ -487,10 +696,118 @@ impl tensor_engine_runtime::Device for Device {
         self.graph_kernel
     }
 
+    fn supports_integer_panels(&self) -> bool {
+        true
+    }
+    fn integer_panel(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: [&GraphBuffer; 2],
+        previous: Option<GraphBuffer>,
+    ) -> Result<GraphBuffer, TensorError> {
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid integer panel");
+        if inputs.iter().any(|b| !b.is_on(self))
+            || previous.as_ref().is_some_and(|b| {
+                !b.is_on(self) || b.pending.is_some() || !matches!(b.storage, Storage::Owned)
+            })
+        {
+            return Err(invalid());
+        }
+        let (call, bytes) = tensor_engine_runtime::strided::Wide::panel(
+            op,
+            inputs.map(GraphBuffer::byte_len),
+            previous.as_ref().map(GraphBuffer::byte_len),
+        )
+        .ok_or_else(invalid)?;
+        let mut out = match previous {
+            Some(b) => b,
+            None => GraphBuffer::uninit(&self.stream, bytes)?,
+        };
+        self.strided_into(call, op, &inputs, &mut out)?;
+        self.finish_graph_step()?;
+        Ok(out)
+    }
+
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         Selected::select(op)
             .map(|_| size_of::<u32>())
-            .or_else(|| Call::select(op).map(|call| call.workspace()))
+            .or_else(|| Call::select_with_float64(op).map(|call| call.workspace()))
+    }
+
+    fn accumulate_quantized(
+        &mut self,
+        op: &DeviceOp<'_>,
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        use tensor_engine_core::DType;
+        let Some(Call::Bytes(call)) = Call::select_with_float64(op) else {
+            return Ok(false);
+        };
+        if call.matrices != 0 || self.recording.is_some() || out.pending.is_some() {
+            return Ok(false);
+        }
+        let [a, b] = op.operands else {
+            return Ok(false);
+        };
+        if a.descriptor.plain() != Some(DType::Float32)
+            || op.output.plain() != Some(DType::Float32)
+            || a.is_constant
+            || a.descriptor.shape != [call.k as usize]
+            || op.output.shape != [call.m as usize]
+            || op.rows != call.rows as usize
+            || op.rows == 0
+            || [x, w, &*out].iter().any(|buf| !buf.is_on(self))
+            || x.byte_len() != a.descriptor.byte_size(op.rows)?
+            || w.byte_len() != b.descriptor.byte_size(1)?
+            || out.byte_len() != op.output.byte_size(op.rows)?
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid quantized panel"));
+        }
+        self.byte_product(call, &[x, w], out, true)?;
+        self.finish_graph_step()?;
+        Ok(true)
+    }
+
+    fn accumulate_matmul(
+        &mut self,
+        (m, k, n): (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        self.accumulate_dense::<f32>((m, k, n), x, w, out)
+    }
+
+    fn accumulate_matmul_f64(
+        &mut self,
+        (m, k, n): (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        self.accumulate_dense::<f64>((m, k, n), x, w, out)
+    }
+
+    fn k_pinned_capacity(&self) -> [usize; 5] {
+        self.tile_pipeline
+            .as_ref()
+            .map_or([0; 5], |p| p.capacities())
+    }
+    fn pipeline_contraction(
+        &mut self,
+        shape: [usize; 3],
+        tile: [usize; 3],
+        x: &[f32],
+        w: &[f32],
+        out: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, TensorError> {
+        if self.recording.is_some() || self.blas.is_none() {
+            return Ok(None);
+        }
+        self.finish_graph_step()?;
+        self.run_contraction(shape, tile, x, w, out)
     }
 
     fn pipeline_matmul(
@@ -508,10 +825,26 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
+        self.upload_panel(None, data)
+    }
+
+    fn upload_panel(
+        &mut self,
+        previous: Option<GraphBuffer>,
+        data: BufferView<'_>,
+    ) -> Result<GraphBuffer, TensorError> {
         // Transfers preserve the bit pattern. The selected kernel reads
         // UInt32 indices with __float_as_uint.
         let bytes = data.as_slice::<i8>()?;
-        let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
+        let mut buffer = match previous.filter(|b| {
+            b.is_on(self)
+                && b.bytes == bytes.len()
+                && b.pending.is_none()
+                && matches!(b.storage, Storage::Owned)
+        }) {
+            Some(buffer) => buffer,
+            None => GraphBuffer::uninit(&self.stream, bytes.len())?,
+        };
         if !bytes.is_empty() {
             // SAFETY: the allocation has at least `bytes.len()` bytes.
             let mut target = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
@@ -573,6 +906,26 @@ impl tensor_engine_runtime::Device for Device {
         Ok(buffer)
     }
 
+    fn prefetch_input(
+        &mut self,
+        data: BufferView<'_>,
+        limit: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if self.recording.is_some() {
+            return Ok(None);
+        }
+        self.graph_inputs
+            .submit(&self.stream, data.as_slice::<i8>()?, limit)
+    }
+
+    fn prefetch(&mut self, buffer: &mut GraphBuffer, limit: usize) -> Result<bool, TensorError> {
+        // Status-producing kernels require a checked stream drain.
+        if self.check_status || !buffer.is_on(self) || matches!(buffer.storage, Storage::Borrowed) {
+            return Ok(false);
+        }
+        self.graph_prefetch.submit(buffer, limit)
+    }
+
     fn download_output(
         &mut self,
         buffer: &GraphBuffer,
@@ -587,6 +940,16 @@ impl tensor_engine_runtime::Device for Device {
                 ErrorCode::InvalidBuffer,
                 "invalid CUDA graph download",
             ));
+        }
+        if let Some(slot) = &buffer.pending {
+            if data.len() != buffer.bytes {
+                return Err(error(ErrorCode::InvalidBuffer, "invalid prefetched length"));
+            }
+            let ready = slot
+                .as_slice()
+                .map_err(|e| driver_error("wait for prefetch", &e))?;
+            data.copy_from_slice(&ready[..data.len()]);
+            return self.check_graph_status();
         }
         // A small pageable read behind queued kernels can spend longer
         // waiting in the copy API than draining the stream first.
@@ -624,6 +987,9 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         self.graph_kernel = None;
+        if let Some(value) = scalar64(op) {
+            return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
+        }
         if op.operands.len() == 3 && Selected::select(op).is_some() {
             return self.selected_product(op, inputs);
         }
@@ -661,12 +1027,8 @@ impl Selected {
             || op.rows != 1
             || !bank.is_constant
             || op.operands.iter().any(|v| v.offset != 0)
-            || (
-                x.descriptor.dtype,
-                bank.descriptor.dtype,
-                ids.descriptor.dtype,
-                op.output.dtype,
-            ) != (Float32, Float32, UInt32, Float32)
+            || [x, bank, ids].map(|v| v.descriptor.plain()) != [Float32, Float32, UInt32].map(Some)
+            || op.output.dtype != Float32
         {
             return None;
         }
@@ -808,23 +1170,24 @@ impl Recorder<'_> {
         &mut self,
         record: impl FnOnce(&mut Device) -> Result<(), TensorError>,
     ) -> Result<CudaGraph, TensorError> {
-        let stream = &self.stream;
-        stream
-            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-            .map_err(|e| driver_error("begin CUDA capture", &e))?;
-        self.device.recording = Some(stream.clone());
+        let stream = self.stream.clone();
+        capture_stream(&stream, || self.submit(record))
+    }
+
+    pub(super) fn stream(&self) -> Arc<CudaStream> {
+        self.stream.clone()
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        record: impl FnOnce(&mut Device) -> Result<(), TensorError>,
+    ) -> Result<(), TensorError> {
+        self.device.recording = Some(self.stream.clone());
         std::mem::swap(&mut self.device.blas, &mut self.blas);
         let recorded = record(self.device);
         std::mem::swap(&mut self.device.blas, &mut self.blas);
-        // Recording queues no live work. Always end capture on submission errors.
         self.device.recording = None;
-
-        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-        recorded?;
-        let graph = graph
-            .map_err(|e| driver_error("instantiate CUDA graph", &e))?
-            .ok_or_else(|| error(ErrorCode::Internal, "empty CUDA graph"))?;
-        Ok(graph)
+        recorded
     }
 }
 
@@ -889,4 +1252,21 @@ impl Device {
         }
         Ok(())
     }
+}
+
+/// Record a sequence of generic and custom kernel submissions on a private stream.
+pub(super) fn capture_stream(
+    stream: &Arc<CudaStream>,
+    record: impl FnOnce() -> Result<(), TensorError>,
+) -> Result<CudaGraph, TensorError> {
+    stream
+        .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .map_err(|e| driver_error("begin CUDA capture", &e))?;
+    let recorded = record();
+    // Always end capture, even if a kernel submission failed.
+    let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+    recorded?;
+    graph
+        .map_err(|e| driver_error("instantiate CUDA graph", &e))?
+        .ok_or_else(|| error(ErrorCode::Internal, "empty CUDA graph"))
 }

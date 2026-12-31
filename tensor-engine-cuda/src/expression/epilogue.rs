@@ -2,10 +2,10 @@
 use super::*;
 use tensor_engine_ir::Cardinality;
 
-/// Selection policy for eligible Float32 MatMul + bias + activation chains.
+/// Selection policy for dense products with a fused input conversion or epilogue.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum EpilogueMode {
-    /// Fuse up to eight output rows or an inner dimension up to 64.
+    /// Fuse up to eight output rows. Also fuse bias and activation for K up to 64.
     #[default]
     Auto,
     /// Preserve expression fusion but leave MatMul separate.
@@ -145,7 +145,7 @@ impl Projection {
             || [x, w, b, id].iter().any(|&v| {
                 graph
                     .descriptor(v)
-                    .is_none_or(|t| t.dtype != DType::Float32)
+                    .is_none_or(|t| t.plain() != Some(DType::Float32))
             })
         {
             return None;

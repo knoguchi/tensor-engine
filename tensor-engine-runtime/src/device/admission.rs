@@ -1,21 +1,12 @@
 //! FIFO admission for host-in, host-out calls on a single shared device.
 use super::*;
-use std::sync::{Condvar, Mutex};
+use crate::{DeviceBudgets, DeviceLease};
 
 /// One logical memory limit per device, shared by reference across sessions.
 /// Includes runtime-managed buffers only. Leave headroom for driver allocations.
 pub struct SharedDeviceBudget {
-    capacity: usize,
-    state: Mutex<State>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct State {
-    next: u64,
-    serving: u64,
-    used: usize,
-    peak: usize,
+    pool: DeviceBudgets,
+    id: usize,
 }
 
 /// Admission statistics for a completed call.
@@ -26,60 +17,31 @@ pub struct Admission {
     pub waited: Duration,
 }
 
-struct Lease<'a> {
-    pool: &'a SharedDeviceBudget,
-    admission: Admission,
-}
-
 impl SharedDeviceBudget {
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity,
-            state: Mutex::default(),
-            changed: Condvar::new(),
+            pool: DeviceBudgets::new(&[(0, capacity)]).unwrap(),
+            id: 0,
         }
     }
 
-    /// Current and peak simultaneous reservations in bytes.
-    pub fn usage(&self) -> (usize, usize) {
-        let s = self.state.lock().unwrap();
-        (s.used, s.peak)
-    }
-
-    fn acquire(&self, bytes: usize) -> Result<Lease<'_>, TensorError> {
-        if bytes > self.capacity {
-            return Err(TensorError::new(
-                ErrorCode::ResourceExhausted,
-                "session budget exceeds shared device capacity",
-            ));
-        }
-        let mut s = self.state.lock().unwrap();
-        let ticket = s.next;
-        s.next = s.next.wrapping_add(1);
-        let mut start = None;
-        while ticket != s.serving || bytes > self.capacity - s.used {
-            start.get_or_insert_with(Instant::now);
-            s = self.changed.wait(s).unwrap();
-        }
-        s.used += bytes;
-        s.peak = s.peak.max(s.used);
-        s.serving = s.serving.wrapping_add(1);
-        // The following ticket may also fit before this call returns.
-        self.changed.notify_all();
-        Ok(Lease {
-            pool: self,
-            admission: Admission {
-                bytes,
-                waited: start.map_or(Duration::ZERO, |t| t.elapsed()),
-            },
+    /// Charge the same device account as existing multi-device owners.
+    pub fn from_pool(pool: &DeviceBudgets, id: usize) -> Result<Self, TensorError> {
+        pool.usage(id)?;
+        Ok(Self {
+            pool: pool.clone(),
+            id,
         })
     }
-}
 
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        self.pool.state.lock().unwrap().used -= self.admission.bytes;
-        self.pool.changed.notify_all();
+    /// Current and peak reservations, including other owners in the pool.
+    pub fn usage(&self) -> (usize, usize) {
+        let d = self.pool.usage(self.id).unwrap();
+        (d.reserved, d.peak)
+    }
+
+    fn acquire(&self, bytes: usize) -> Result<(DeviceLease, Duration), TensorError> {
+        self.pool.reserve_fifo(self.id, bytes)
     }
 }
 
@@ -121,7 +83,7 @@ impl<D: Device> DeviceSession<'_, D> {
                 waited: Duration::ZERO,
             });
         }
-        let lease = pool.acquire(bytes)?;
+        let (_lease, waited) = pool.acquire(bytes)?;
         let scoped = ScopedCache(self);
         let result = scoped.0.execute(graph, inputs, cache_keys, outputs, bytes);
         // Profiled calls normally drain per operation. Fence failed submissions too.
@@ -130,7 +92,7 @@ impl<D: Device> DeviceSession<'_, D> {
         } else {
             result?;
         }
-        Ok(lease.admission)
+        Ok(Admission { bytes, waited })
     }
 }
 
@@ -140,9 +102,10 @@ mod tests {
 
     #[test]
     fn fifo_and_reuse() {
-        let pool = SharedDeviceBudget::new(10);
+        let owners = DeviceBudgets::new(&[(0, 10), (1, 20)]).unwrap();
+        let pool = SharedDeviceBudget::from_pool(&owners, 0).unwrap();
         assert!(pool.acquire(11).is_err());
-        let first = pool.acquire(6).unwrap();
+        let first = owners.reserve(&[(0, 6), (1, 10)]).unwrap();
         let second = pool.acquire(4).unwrap();
         assert_eq!(pool.usage(), (10, 10));
         drop(second);
@@ -150,18 +113,21 @@ mod tests {
             let large = scope.spawn(|| pool.acquire(10).unwrap());
             let wait_for = |ticket| {
                 let start = Instant::now();
-                while pool.state.lock().unwrap().next != ticket {
+                while pool.pool.issued(0) != ticket {
                     assert!(start.elapsed() < Duration::from_secs(5));
                     std::thread::yield_now();
                 }
             };
-            wait_for(3);
+            wait_for(2);
+            assert!(owners.reserve(&[(0, 1), (1, 1)]).is_err());
+            assert_eq!(owners.usage(1).unwrap().reserved, 10);
+            drop(owners.reserve(&[(1, 10)]).unwrap());
             let small = scope.spawn(|| pool.acquire(1).unwrap());
-            wait_for(4);
+            wait_for(3);
             assert_eq!(pool.usage(), (6, 10));
             drop(first);
             let lease = large.join().unwrap();
-            assert!(!lease.admission.waited.is_zero());
+            assert!(!lease.1.is_zero());
             assert_eq!(pool.usage(), (10, 10));
             drop(lease);
             drop(small.join().unwrap());

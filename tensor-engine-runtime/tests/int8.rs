@@ -68,15 +68,8 @@ fn elements_can_be_moved_and_converted() {
 }
 
 #[test]
-fn there_is_no_8_bit_arithmetic() {
-    for operator in [
-        "(exp x)",
-        "(add x x)",
-        "(add x 1)",
-        "(matmul x x)",
-        "(softmax x)",
-        "(reduce_sum x 1)",
-    ] {
+fn floating_only_operations_still_reject_int8() {
+    for operator in ["(exp x)", "(add x 1)", "(softmax x)"] {
         let text = format!("(graph (shared x Int8 (2 2 2)) (output {operator}))");
         let error: TensorError = text.parse::<Graph>().unwrap_err();
         assert_eq!(error.code(), ErrorCode::UnsupportedDType, "{operator}");
@@ -170,4 +163,27 @@ fn products_of_converted_matrices_are_not_rounded() {
     let shared = "(per_row x Float32)
                   (let* ((d (dequantize w))) (output (add (matmul x d) (reduce_sum (mul d 0) 1))))";
     close(&run(shared, &[batch(&[1, 2, 2], &x)]), &rows.concat());
+}
+
+#[test]
+fn narrow_between_operations_but_only_after_each_dot_product() {
+    let graph: Graph = "(graph (shared w Int8) (shared b Int8)
+        (output (reduce_sum (add (matmul w b) b) 1)))"
+        .parse()
+        .unwrap();
+    let inputs = [
+        batch(&[2, 2, 2], &[127i8, 127, 0, 0, -128, 127, 0, 0]),
+        batch(&[2, 2], &[2i8, 2, -2, 2]),
+    ];
+    let g = graph
+        .resolve(&inputs.each_ref().map(|x| x.descriptor.clone()))
+        .unwrap();
+    let mut result = [0i8; 4];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: g.output_descriptors()[0].clone(),
+        data: MutableBufferView::from_slice(&mut result),
+        rows: 1,
+    }];
+    execute(&g, &inputs, &mut outputs).unwrap();
+    assert_eq!(result, [0, 127, -128, 2]);
 }

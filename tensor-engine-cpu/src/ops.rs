@@ -7,7 +7,7 @@ use std::mem::MaybeUninit;
 
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
+    DType, Element, Encoding, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
 };
 
 use crate::exp::Exp;
@@ -24,18 +24,33 @@ macro_rules! dispatch_float {
     };
 }
 
+macro_rules! dispatch_integer {
+    ($dtype:expr, $function:ident($($argument:expr),*)) => {
+        match $dtype {
+            DType::Int8 => $function::<i8>($($argument),*),
+            DType::Int16 => $function::<i16>($($argument),*),
+            DType::Int32 => $function::<i32>($($argument),*),
+            DType::Int64 => $function::<i64>($($argument),*),
+            DType::UInt8 => $function::<u8>($($argument),*),
+            DType::UInt16 => $function::<u16>($($argument),*),
+            DType::UInt32 => $function::<u32>($($argument),*),
+            DType::UInt64 => $function::<u64>($($argument),*),
+            other => Err($crate::ops::unsupported(other)),
+        }
+    };
+}
+pub(super) use dispatch_integer;
+
 macro_rules! dispatch {
     ($dtype:expr, $function:ident($($argument:expr),*)) => {
         match $dtype {
-            DType::UInt32 => $function::<u32>($($argument),*),
-            DType::Int8 => $function::<i8>($($argument),*),
-            DType::UInt8 => $function::<u8>($($argument),*),
-            other => dispatch_float!(other, $function($($argument),*)),
+            dtype if dtype.is_float() => dispatch_float!(dtype, $function($($argument),*)),
+            other => dispatch_integer!(other, $function($($argument),*)),
         }
     };
 }
 
-fn unsupported(dtype: DType) -> TensorError {
+pub(super) fn unsupported(dtype: DType) -> TensorError {
     TensorError::new(
         ErrorCode::UnsupportedDType,
         format!("operator does not support {dtype:?}"),
@@ -43,14 +58,14 @@ fn unsupported(dtype: DType) -> TensorError {
 }
 
 /// The elements of an operand, row by row.
-struct Rows<'a, T> {
+pub(super) struct Rows<'a, T> {
     elements: &'a [T],
     len: usize,
     is_constant: bool,
 }
 
 impl<'a, T: Element> Rows<'a, T> {
-    fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
+    pub(super) fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
         batch.check("operand")?;
         Ok(Self {
             elements: batch.data.as_slice()?,
@@ -59,14 +74,14 @@ impl<'a, T: Element> Rows<'a, T> {
         })
     }
 
-    fn row(&self, row: usize) -> &'a [T] {
+    pub(super) fn row(&self, row: usize) -> &'a [T] {
         let row = if self.is_constant { 0 } else { row };
         &self.elements[row * self.len..][..self.len]
     }
 }
 
 /// Calls `write` with each row of the output. It must initialize all of it.
-fn for_each_row<T: Element>(
+pub(super) fn for_each_row<T: Element>(
     output: &mut TensorBatchOutput<'_>,
     mut write: impl FnMut(usize, &mut [MaybeUninit<T>]) -> Result<(), TensorError>,
 ) -> Result<(), TensorError> {
@@ -101,7 +116,7 @@ fn count(shape: &[usize]) -> usize {
 }
 
 /// Sizes before, of, and after an axis.
-fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
+pub(super) fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
     (
         count(&shape[..axis]),
         shape[axis],
@@ -175,9 +190,9 @@ pub fn copy_all(
             Ok(())
         })
     }
-    match output.descriptor.dtype {
-        DType::Q8_0 => run::<Q8Block>(input, output),
-        other => dispatch!(other, run(input, output)),
+    match output.descriptor.encoding {
+        Encoding::Q8_0 => run::<Q8Block>(input, output),
+        _ => dispatch!(output.descriptor.dtype, run(input, output)),
     }
 }
 
@@ -252,9 +267,36 @@ fn truth<T: Float>(condition: bool) -> T {
     T::from_f64(f64::from(u8::from(condition)))
 }
 
+pub fn add(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    dispatch!(out.descriptor.dtype, add_values(a, b, out))
+}
+pub fn mul(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    dispatch!(out.descriptor.dtype, mul_values(a, b, out))
+}
+fn add_values<T: crate::widen::Arithmetic>(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    elementwise(a, b, out, T::plus)
+}
+fn mul_values<T: crate::widen::Arithmetic>(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    elementwise(a, b, out, T::times)
+}
+
 binary! {
-    add => |x, y| x + y;
-    mul => |x, y| x * y;
     /// The larger element. If one is NaN, the other one.
     max => |x: T, y| x.larger(y);
     /// The smaller element. If one is NaN, the other one.
@@ -268,7 +310,7 @@ binary! {
     keep => |x, y| if y == T::default() { T::from_f64(-0.0) } else { x };
 }
 
-fn elementwise<T: Float>(
+fn elementwise<T: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
@@ -380,7 +422,11 @@ pub fn reduce_sum(
             Ok(())
         })
     }
-    dispatch_float!(output.descriptor.dtype, run(input, axis, output))
+    if output.descriptor.dtype == DType::Float64 {
+        run::<f64>(input, axis, output)
+    } else {
+        crate::widen::sum(input, axis, output)
+    }
 }
 
 /// Combines the elements along `axis`. `identity` changes nothing.
@@ -779,64 +825,46 @@ pub fn gather(
         })
     }
     check_indices(indices, input.descriptor.shape[axis])?;
-    match output.descriptor.dtype {
-        DType::Q8_0 => run::<Q8Block>(input, indices, axis, output),
-        other => dispatch!(other, run(input, indices, axis, output)),
+    match output.descriptor.encoding {
+        Encoding::Q8_0 => run::<Q8Block>(input, indices, axis, output),
+        _ => dispatch!(output.descriptor.dtype, run(input, indices, axis, output)),
     }
 }
 
-/// A type that `convert` reads.
-trait Number: Element {
-    fn to_f32(self) -> f32;
-    fn to_f64(self) -> f64;
-    fn to_u32(self) -> u32;
-    fn to_i8(self) -> i8;
-    fn to_u8(self) -> u8;
+/// A type that `convert` writes.
+trait FromNumber<S> {
+    fn from_number(number: S) -> Self;
 }
 
-macro_rules! impl_number {
-    // `as` drops the fraction, takes the closest number, and makes NaN 0.
-    (float $source:ty) => {
-        impl_number!($source, |x, Target| x as Target);
-    };
-    // Between integers, `as` drops bits.
-    (integer $source:ty) => {
-        impl_number!($source, |x, Target| {
-            i64::from(x).clamp(i64::from(Target::MIN), i64::from(Target::MAX)) as Target
-        });
-    };
-    ($source:ty, |$x:ident, $target:ident| $convert:expr) => {
-        impl Number for $source {
-            fn to_f32(self) -> f32 {
-                self as f32
-            }
-            fn to_f64(self) -> f64 {
-                self as f64
-            }
-            fn to_u32(self) -> u32 {
-                type $target = u32;
-                let $x = self;
-                $convert
-            }
-            fn to_i8(self) -> i8 {
-                type $target = i8;
-                let $x = self;
-                $convert
-            }
-            fn to_u8(self) -> u8 {
-                type $target = u8;
-                let $x = self;
+macro_rules! impl_from_number {
+    ($source:ident to $($target:ident)*, $number:ident => $convert:expr) => {$(
+        impl FromNumber<$source> for $target {
+            fn from_number($number: $source) -> Self {
+                type Target = $target;
                 $convert
             }
         }
-    };
+    )*};
+    (float $($source:ident)*) => {$(
+        // `as` drops the fraction, takes the closest number, and makes NaN 0.
+        impl_from_number!(
+            $source to f32 f64 i8 i16 i32 i64 u8 u16 u32 u64, x => x as Target
+        );
+    )*};
+    (integer $($source:ident)*) => {$(
+        impl_from_number!($source to f32 f64, x => x as Target);
+        // Between integers, `as` drops bits.
+        impl_from_number!($source to i8 i16 i32 i64 u8 u16 u32 u64, x => {
+            Target::try_from(x).unwrap_or(match i128::from(x) < 0 {
+                true => Target::MIN,
+                false => Target::MAX,
+            })
+        });
+    )*};
 }
 
-impl_number!(float f32);
-impl_number!(float f64);
-impl_number!(integer u32);
-impl_number!(integer i8);
-impl_number!(integer u8);
+impl_from_number!(float f32 f64);
+impl_from_number!(integer i8 i16 i32 i64 u8 u16 u32 u64);
 
 /// The elements as numbers of the type of the output. An integer type takes the
 /// closest number that it has to the one without the fraction, and 0 for NaN.
@@ -844,29 +872,45 @@ pub fn convert(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn write<S: Element, T: Element>(
+    fn write<S: Element, T: Element + FromNumber<S>>(
         input: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
-        convert: impl Fn(S) -> T,
     ) -> Result<(), TensorError> {
         let input = Rows::<S>::new(input)?;
         for_each_row(output, |row, out| {
             for (y, &x) in out.iter_mut().zip(input.row(row)) {
-                y.write(convert(x));
+                y.write(T::from_number(x));
             }
             Ok(())
         })
     }
-    fn run<S: Number>(
+    fn run<S: Element>(
         input: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
-    ) -> Result<(), TensorError> {
+    ) -> Result<(), TensorError>
+    where
+        f32: FromNumber<S>,
+        f64: FromNumber<S>,
+        i8: FromNumber<S>,
+        i16: FromNumber<S>,
+        i32: FromNumber<S>,
+        i64: FromNumber<S>,
+        u8: FromNumber<S>,
+        u16: FromNumber<S>,
+        u32: FromNumber<S>,
+        u64: FromNumber<S>,
+    {
         match output.descriptor.dtype {
-            DType::Float32 => write(input, output, S::to_f32),
-            DType::Float64 => write(input, output, S::to_f64),
-            DType::UInt32 => write(input, output, S::to_u32),
-            DType::Int8 => write(input, output, S::to_i8),
-            DType::UInt8 => write(input, output, S::to_u8),
+            DType::Float32 => write::<S, f32>(input, output),
+            DType::Float64 => write::<S, f64>(input, output),
+            DType::Int8 => write::<S, i8>(input, output),
+            DType::Int16 => write::<S, i16>(input, output),
+            DType::Int32 => write::<S, i32>(input, output),
+            DType::Int64 => write::<S, i64>(input, output),
+            DType::UInt8 => write::<S, u8>(input, output),
+            DType::UInt16 => write::<S, u16>(input, output),
+            DType::UInt32 => write::<S, u32>(input, output),
+            DType::UInt64 => write::<S, u64>(input, output),
             other => Err(unsupported(other)),
         }
     }
@@ -880,7 +924,7 @@ pub fn dequantize(
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     assert_shape(output, &input.descriptor.shape);
-    if input.descriptor.dtype == DType::Int8 {
+    if input.descriptor.plain() == Some(DType::Int8) {
         let input = Rows::<i8>::new(input)?;
         return for_each_row(output, |row, out| {
             for (y, &x) in out.iter_mut().zip(input.row(row)) {
@@ -892,6 +936,9 @@ pub fn dequantize(
     let [.., n, m] = input.descriptor.shape[..] else {
         return Err(unsupported(input.descriptor.dtype));
     };
+    if input.descriptor.encoding != Encoding::Q8_0 {
+        return Err(unsupported(input.descriptor.dtype));
+    }
     let input = Rows::<Q8Block>::new(input)?;
     for_each_row(output, |row, out| {
         let matrices = input.row(row).chunks_exact(n / Q8Block::LEN * m);
@@ -1045,7 +1092,7 @@ fn top_k<T: Float, R: Element>(
 type Multiply<T, M> =
     fn(&[T], &[M], &mut [MaybeUninit<T>], usize, usize) -> Result<(), TensorError>;
 
-fn products<T: Float, M: Matrix<T>>(
+pub(super) fn products<T: Element, M: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     selection: Option<&TensorBatch<'_>>,
@@ -1102,6 +1149,13 @@ pub fn matmul_nd(
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
+    if !lhs.descriptor.dtype.is_float() {
+        return crate::widen::nd(lhs, rhs, selection, output);
+    }
+    if rhs.descriptor.encoding == Encoding::Q8_0 {
+        let multiply = <Q8Block as Matrix<f32>>::multiply;
+        return products(lhs, rhs, selection, output, multiply);
+    }
     match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
         (DType::Float32, DType::Float32) => {
             products(lhs, rhs, selection, output, <f32 as Matrix<f32>>::multiply)
@@ -1109,13 +1163,6 @@ pub fn matmul_nd(
         (DType::Float32, DType::Int8) => {
             products(lhs, rhs, selection, output, <i8 as Matrix<f32>>::multiply)
         }
-        (DType::Float32, DType::Q8_0) => products(
-            lhs,
-            rhs,
-            selection,
-            output,
-            <Q8Block as Matrix<f32>>::multiply,
-        ),
         (DType::Float64, DType::Float64) => {
             products(lhs, rhs, selection, output, <f64 as Matrix<f64>>::multiply)
         }
@@ -1132,9 +1179,9 @@ pub fn matmul_converted(
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    let types = (lhs.descriptor.dtype, rhs.descriptor.dtype);
-    if types != (DType::Float32, DType::Int8) {
-        return Err(unsupported(types.1));
+    let types = [lhs, rhs].map(|operand| operand.descriptor.plain());
+    if types != [Some(DType::Float32), Some(DType::Int8)] {
+        return Err(unsupported(rhs.descriptor.dtype));
     }
     if lhs.descriptor.rank() != 1 {
         return products(lhs, rhs, selection, output, int8::multiply_converted);

@@ -39,6 +39,7 @@ const B: [f32; 3] = [0.0, 0.0, -100.0];
 fn descriptor(dtype: u32, shape: &[u64]) -> te_descriptor {
     te_descriptor {
         dtype,
+        encoding: 0,
         rank: shape.len() as u32,
         shape: shape.as_ptr(),
     }
@@ -195,6 +196,7 @@ fn loads_resolves_executes_and_releases() {
         shape[..dims.len()].copy_from_slice(dims);
         te_model_result {
             dtype,
+            encoding: 0,
             rank,
             shape,
             byte_len,

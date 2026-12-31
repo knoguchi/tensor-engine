@@ -1,4 +1,6 @@
-use crate::{DType, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError};
+use crate::{
+    DType, Encoding, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+};
 
 /// Per-row dimensions of a multiplication `[k, n] × [n, m]`. A rank-1 left
 /// operand has `k == 1`.
@@ -9,20 +11,30 @@ pub struct MatmulDims {
     pub m: usize,
 }
 
-/// Returns the result dtype of `matmul`: that of the left operand. The right
-/// one has the same, or is 8-bit for `Float32`.
-pub fn infer_matmul_dtype(lhs: DType, rhs: DType) -> Result<DType, TensorError> {
+/// Returns the result dtype of `matmul`: that of the left operand, which is
+/// not encoded. The right one has the same, or is 8-bit for `Float32`.
+pub fn infer_matmul_dtype(
+    lhs: (DType, Encoding),
+    rhs: (DType, Encoding),
+) -> Result<DType, TensorError> {
+    let unsupported = |encoding: Encoding, side: &str| {
+        TensorError::new(
+            ErrorCode::UnsupportedDType,
+            format!("matmul with {encoding:?} on the {side}"),
+        )
+    };
+    let ((lhs, Encoding::Plain), (rhs, encoding)) = (lhs, rhs) else {
+        return Err(unsupported(lhs.1, "left"));
+    };
     match (lhs, rhs) {
-        (DType::Float32, DType::Float32 | DType::Int8 | DType::Q8_0) => Ok(DType::Float32),
+        (DType::Float32, DType::Float32) => Ok(DType::Float32),
+        _ if encoding != Encoding::Plain => Err(unsupported(encoding, "right")),
+        (DType::Float32, DType::Int8) => Ok(DType::Float32),
         _ if lhs != rhs => Err(TensorError::new(
             ErrorCode::DTypeMismatch,
             format!("matmul of {lhs:?} and {rhs:?}"),
         )),
-        (DType::Float64, _) => Ok(DType::Float64),
-        _ => Err(TensorError::new(
-            ErrorCode::UnsupportedDType,
-            format!("matmul of {lhs:?}"),
-        )),
+        _ => Ok(lhs),
     }
 }
 
@@ -33,9 +45,9 @@ pub fn infer_matmul(
     lhs: &TensorDescriptor,
     rhs: &TensorDescriptor,
 ) -> Result<TensorDescriptor, TensorError> {
-    let dtype = infer_matmul_dtype(lhs.dtype, rhs.dtype)?;
+    let dtype = infer_matmul_dtype((lhs.dtype, lhs.encoding), (rhs.dtype, rhs.encoding))?;
     let dims = dims(lhs, rhs)?;
-    rhs.check_blocks()?;
+    rhs.check_encoding()?;
     let shape = match lhs.rank() {
         1 => vec![dims.m],
         _ => vec![dims.k, dims.m],
@@ -72,13 +84,9 @@ pub fn validate_matmul(
     let rhs_size = rhs.descriptor.byte_size(stored(rhs))?;
     let output_size = result.byte_size(output.rows)?;
 
-    lhs.data
-        .check("lhs", lhs_size, lhs.descriptor.dtype.align())?;
-    rhs.data
-        .check("rhs", rhs_size, rhs.descriptor.dtype.align())?;
-    output
-        .data
-        .check("output", output_size, result.dtype.align())?;
+    lhs.data.check("lhs", lhs_size, lhs.descriptor.align())?;
+    rhs.data.check("rhs", rhs_size, rhs.descriptor.align())?;
+    output.data.check("output", output_size, result.align())?;
 
     dims(&lhs.descriptor, &rhs.descriptor)
 }

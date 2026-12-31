@@ -174,6 +174,7 @@ pub unsafe extern "C" fn te_tensor_create(
 pub unsafe extern "C" fn te_tensor_type(tensor: *const te_tensor) -> te_model_result {
     let mut result = te_model_result {
         dtype: 0,
+        encoding: 0,
         rank: 0,
         shape: [0; TE_MAX_RANK],
         byte_len: 0,
@@ -181,6 +182,7 @@ pub unsafe extern "C" fn te_tensor_type(tensor: *const te_tensor) -> te_model_re
     // SAFETY: guaranteed by the caller.
     if let Some(tensor) = unsafe { tensor.as_ref() } {
         result.dtype = tensor.descriptor.dtype as u32;
+        result.encoding = tensor.descriptor.encoding as u32;
         result.rank = tensor.descriptor.rank() as u32;
         for (to, &dim) in result.shape.iter_mut().zip(&tensor.descriptor.shape) {
             *to = dim as u64;

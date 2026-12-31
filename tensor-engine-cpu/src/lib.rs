@@ -1,6 +1,7 @@
 #![doc = include_str!("../docs/cpu-execution.md")]
 
 mod bytes;
+pub mod codec;
 mod exp;
 mod int8;
 pub mod ops;
@@ -11,14 +12,18 @@ mod q8;
     allow(unused)
 )]
 mod vector;
+mod widen;
+pub use widen::matmul_integer_tiled;
+#[doc(hidden)]
+pub use widen::{capped_product, sum_partial};
 
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 pub use packed::{PackedMatrix, matmul_packed};
 use tensor_engine_core::{
-    DType, Element, ErrorCode, MatmulDims, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
-    validate_matmul,
+    DType, Element, Encoding, ErrorCode, MatmulDims, Q8Block, TensorBatch, TensorBatchOutput,
+    TensorError, validate_matmul,
 };
 use vector::{Panels, Simd};
 
@@ -32,10 +37,16 @@ pub fn matmul(
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     let dims = validate_matmul(lhs, rhs, output)?;
+    // Of the encodings, `validate_matmul` accepts this one.
+    if rhs.descriptor.encoding == Encoding::Q8_0 {
+        return run::<f32, Q8Block>(lhs, rhs, output, dims);
+    }
+    if !lhs.descriptor.dtype.is_float() {
+        return widen::matmul(lhs, rhs, output, dims);
+    }
     match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
         (DType::Float32, DType::Float32) => run::<f32, f32>(lhs, rhs, output, dims),
         (DType::Float32, DType::Int8) => run::<f32, i8>(lhs, rhs, output, dims),
-        (DType::Float32, DType::Q8_0) => run::<f32, Q8Block>(lhs, rhs, output, dims),
         (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, output, dims),
         (lhs, rhs) => Err(TensorError::new(
             ErrorCode::UnsupportedDType,
@@ -232,7 +243,7 @@ fn run<T: Float, M: Matrix<T>>(
 
 /// Splits a batch into products and computes each with `multiply`, which is
 /// used like `Matrix::multiply`.
-fn run_with<T: Float, M: Matrix<T>>(
+fn run_with<T: Element, M: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,

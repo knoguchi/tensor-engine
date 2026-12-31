@@ -2,7 +2,9 @@
 
 use tensor_engine_ir::Graph;
 
+/// The columns of the table. The other integers are like `UInt8`.
 const TYPES: [&str; 6] = ["Float32", "Float64", "UInt32", "Int8", "UInt8", "Q8_0"];
+const LIKE_UINT8: [&str; 5] = ["Int16", "Int32", "Int64", "UInt16", "UInt64"];
 
 /// Expressions of `x`, which has the type of the column.
 const OPERATORS: &[(&str, &[&str])] = &[
@@ -24,15 +26,22 @@ const OPERATORS: &[(&str, &[&str])] = &[
             "(convert x UInt32)",
             "(convert x Int8)",
             "(convert x UInt8)",
+            "(convert x Int16)",
+            "(convert x Int32)",
+            "(convert x Int64)",
+            "(convert x UInt16)",
+            "(convert x UInt64)",
             "(to_uint32 x)",
         ],
     ),
     ("`dequantize`", &["(dequantize x)"]),
     (
-        "Arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k`",
+        "`add`, `mul`, `reduce_sum`, same-type `matmul`",
+        &["(add x x)", "(mul x x)", "(reduce_sum x 0)", "(matmul x x)"],
+    ),
+    (
+        "Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k`",
         &[
-            "(add x x)",
-            "(mul x x)",
             "(max x x)",
             "(min x x)",
             "(less x x)",
@@ -42,7 +51,6 @@ const OPERATORS: &[(&str, &[&str])] = &[
             "(sqrt x)",
             "(reciprocal x)",
             "(abs x)",
-            "(reduce_sum x 0)",
             "(reduce_max x 0)",
             "(reduce_min x 0)",
             "(reduce_prod x 0)",
@@ -88,6 +96,17 @@ fn the_documented_types_are_accepted() {
                     accepted,
                     "{expression} of {dtype}"
                 );
+            }
+            if dtype == "UInt8" {
+                for expression in *expressions {
+                    for other in LIKE_UINT8 {
+                        assert_eq!(
+                            accepts(expression, other),
+                            accepted,
+                            "{expression} of {other}"
+                        );
+                    }
+                }
             }
             if accepted { "yes" } else { "" }
         });

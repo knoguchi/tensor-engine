@@ -3,8 +3,8 @@
 
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MatmulAccelerator, MutableBufferView, TensorBatch,
-    TensorBatchOutput, TensorDescriptor, infer_matmul,
+    BufferView, DType, Encoding, ErrorCode, MatmulAccelerator, MutableBufferView, Q8Block,
+    TensorBatch, TensorBatchOutput, TensorDescriptor, infer_matmul,
 };
 use tensor_engine_cuda::{CachedDevice, DeviceProduct, Scalar};
 
@@ -137,4 +137,51 @@ fn wrong_sizes_are_errors() {
     let result =
         unsafe { device.matmul_on_device(&[1; 16], &product, &matrix, stream.cu_stream()) };
     assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidBuffer);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU; run with cargo test -p tensor-engine-cuda -- --ignored"]
+fn other_weights_are_rejected_before_the_upload() {
+    let mut device = CachedDevice::new().unwrap();
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let memory = stream.alloc_zeros::<f32>(34).unwrap();
+    let (data, _guard) = memory.device_ptr(&stream);
+    let lhs = TensorDescriptor::new(DType::Float32, [32]);
+    let output = TensorDescriptor::new(DType::Float32, [2]);
+    let blocks = [Q8Block {
+        scale: [0, 0x3c],
+        values: [1; 32],
+    }; 2];
+    let bytes = [1i8; 64];
+    for (descriptor, weights) in [
+        (
+            TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [32, 2]),
+            BufferView::from_slice(&blocks),
+        ),
+        (
+            TensorDescriptor::new(DType::Int8, [32, 2]),
+            BufferView::from_slice(&bytes),
+        ),
+    ] {
+        let matrix = TensorBatch {
+            descriptor,
+            data: weights,
+            rows: 1,
+            is_constant: true,
+        };
+        let product = DeviceProduct {
+            lhs: &lhs,
+            lhs_data: data,
+            lhs_bytes: 128,
+            output: &output,
+            output_data: data + 128,
+            output_bytes: 8,
+            rows: 1,
+        };
+        // SAFETY: the call fails before it uses the memory.
+        let result =
+            unsafe { device.matmul_on_device(&[1; 16], &product, &matrix, stream.cu_stream()) };
+        assert_eq!(result.unwrap_err().code(), ErrorCode::UnsupportedDType);
+        assert_eq!(device.cached_bytes(), 0);
+    }
 }

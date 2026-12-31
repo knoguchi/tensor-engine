@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [features]
+hybrid-trace = ["cuda"]
 cuda = ["dep:tensor-engine-cuda", "dep:cudarc"]
 
 [target.'cfg(target_os = "linux")'.dependencies]

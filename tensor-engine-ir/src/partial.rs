@@ -217,6 +217,11 @@ fn infer_unknown(
         Node::Unary { .. } | Node::Dequantize { .. } | Node::Convert { .. } => Some(first()),
         Node::Contains { .. } => Some(operands[1].clone()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]),
+        Node::SumPartial { .. } => {
+            let mut shape = first();
+            *shape.first_mut()? = Some(2);
+            Some(shape)
+        }
         Node::ReduceSum { axis, .. } | Node::Reduce { axis, .. } => {
             let mut shape = first();
             *shape.get_mut(*axis)? = Some(1);

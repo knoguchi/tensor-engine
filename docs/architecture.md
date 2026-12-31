@@ -16,6 +16,7 @@ can also [run on a GPU](backends.md).
 | Evaluate a batch | `tensor_engine_runtime::execute` | `te_model_execute` |
 | Keep results between calls, or run a loop | Not in the Rust API | `te_model_run` |
 | Release a graph | Drop the Rust value | `te_model_release` |
+| Decode a column | `tensor_engine_cpu::codec::decode` or the CUDA `Decoder` | `te_decode` or `te_decode_on_device` |
 
 A direct product needs no graph. Use a graph for chained operations, shared
 intermediate results, multiple outputs, or matrix products with leading dimensions.
@@ -39,7 +40,7 @@ flowchart TD
 
     softmax --> out_prob["Float32 [2]"]
     topk --> out_idx["UInt32 [1]"]
-```    
+```
 
 1. **Describe one row.** The host declares `features` as a per-row input and
    `weights` and `bias` as shared. The graph has no database row count.
@@ -64,16 +65,17 @@ the probabilities.
 | --- | --- | --- |
 | [core](../tensor-engine-core/docs/tensor-semantics.md) | Data layout, buffers, error codes, direct product validation | None |
 | [ir](../tensor-engine-ir/docs/graph-language.md) | Graph syntax, types, dependencies, shape inference | core |
-| [cpu](../tensor-engine-cpu/docs/cpu-execution.md) | Numeric kernels and CPU dispatch | core |
+| [cpu](../tensor-engine-cpu/docs/cpu-execution.md) | Numeric kernels, CPU dispatch and column decoders | core |
 | [runtime](../tensor-engine-runtime/docs/memory-management.md) | Input binding, storage planning, operator execution | core, ir, cpu |
-| [cuda](../tensor-engine-cuda/README.md) | NVIDIA kernels and matrix cache | core, runtime on Linux |
+| [cuda](../tensor-engine-cuda/README.md) | NVIDIA kernels, matrix cache and column decoder | core, ir, runtime on Linux |
 | [metal](../tensor-engine-metal/README.md) | Apple GPU kernels | core, runtime on macOS |
-| [llm](../tensor-engine-llm/README.md) | Model operations, Granite graphs and sequence state | core, ir, runtime |
+| [llm](../tensor-engine-llm/README.md) | Model operations, Granite graphs and sequence state | core, ir, runtime, optional cuda on Linux |
 | [C ABI](../tensor-engine/docs/c-api.md) | Host pointers, model handles and status codes | core, ir, cpu, runtime, optional cuda on Linux |
 
 The IR has no dependency on a device or a database. The runtime calls CPU
-kernels directly and accepts GPU implementations through its `Device` trait. The C wrapper binds weights when loading a model. Rust callers
-supply all the inputs on each execution.
+kernels directly and accepts GPU implementations through its `Device` trait. The
+C wrapper binds weights when loading a model. Rust callers supply all the inputs
+on each execution.
 
 ## What survives a call?
 

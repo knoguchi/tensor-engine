@@ -41,6 +41,7 @@
 
 - [Granite inference](../tensor-engine-llm/README.md)
 - [Benchmark against llama.cpp](../benchmarks/granite/README.md)
+- [Metal and CUDA expert split](../benchmarks/granite/history/hybrid/README.md)
 
 # Development
 

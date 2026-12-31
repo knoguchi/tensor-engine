@@ -41,8 +41,8 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use tensor_engine_core::{
-    DType, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
-    infer_matmul,
+    DType, Encoding, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    TensorError, infer_matmul,
 };
 use tensor_engine_runtime::strided::Bytes;
 
@@ -122,7 +122,8 @@ impl Device {
         exact.setFastMathEnabled(false);
         let operators = include_str!("../kernels/operators.metal");
         let bytes = include_str!("../kernels/bytes.metal");
-        let exact = library([STRIDED, operators, bytes], Some(&exact))?;
+        let operators = [operators, "\n", tensor_engine_core::WIDE_KERNEL].concat();
+        let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
         let operators = Operators::new(|name| pipeline(&exact, name))?;
         let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
         let products = include_str!("../kernels/product.metal");
@@ -148,11 +149,11 @@ impl Device {
     }
 
     /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, `Int8` or `Q8_0`. The row count of `matrix` is not
+    /// type is `Float32`, also encoded as `Q8_0`, or `Int8`. The row count of `matrix` is not
     /// kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
-        if !matches!(descriptor.dtype, DType::Float32 | DType::Int8 | DType::Q8_0) {
+        if !matches!(descriptor.dtype, DType::Float32 | DType::Int8) {
             return Err(error(
                 ErrorCode::UnsupportedDType,
                 format!("Metal matmul does not support {:?}", descriptor.dtype),
@@ -172,9 +173,11 @@ impl Device {
         }
         matrix.check("matrix")?;
         let buffer = match descriptor.dtype {
+            _ if descriptor.encoding == Encoding::Q8_0 => {
+                self.buffer_with(matrix.data.as_slice::<Q8Block>()?)?
+            }
             DType::Float32 => self.buffer_with(matrix.data.as_slice::<f32>()?)?,
-            DType::Int8 => self.buffer_with(matrix.data.as_slice::<i8>()?)?,
-            _ => self.buffer_with(matrix.data.as_slice::<Q8Block>()?)?,
+            _ => self.buffer_with(matrix.data.as_slice::<i8>()?)?,
         };
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),
@@ -193,6 +196,12 @@ impl Device {
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
+        if !result.dtype.is_float() {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "integer MatMul requires graph execution",
+            ));
+        }
         if output.descriptor != result {
             return Err(error(
                 ErrorCode::OutputMismatch,
@@ -236,13 +245,13 @@ impl Device {
 
         let mut queue = Queue::new(self.queue.clone());
         // `infer_matmul` has checked that the operand types are supported.
-        match rhs.descriptor.dtype {
-            DType::Float32 => self.product(
+        match rhs.descriptor.plain() {
+            Some(DType::Float32) => self.product(
                 &mut queue,
                 &Product::new(rows, n, m, period),
                 [&lhs_buffer, &rhs.buffer, &out_buffer],
             )?,
-            dtype => {
+            _ => {
                 let call = Bytes {
                     stored: to_u32(stored_rows)?,
                     rows,
@@ -251,7 +260,7 @@ impl Device {
                     matrices: 0,
                     repeat: 1,
                     period,
-                    is_q8: dtype == DType::Q8_0,
+                    is_q8: rhs.descriptor.encoding == Encoding::Q8_0,
                 };
                 let encoder = queue.encoder()?;
                 self.bytes(&encoder, &call, &[&lhs_buffer, &rhs.buffer], &out_buffer)?;

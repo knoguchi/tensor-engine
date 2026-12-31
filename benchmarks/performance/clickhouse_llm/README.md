@@ -10,8 +10,8 @@ It does not validate the accounting of the fallback device-buffer path.
 
 ## What changed
 
-The non-loop branch of `ExecutableFunctionTensorRun::executeImpl` in
-`src/Functions/tensor_run.cpp` builds host batches and calls
+The non-loop branch of `ExecutableFunctionTensorGraphEvaluate::executeImpl` in
+`src/Functions/tensorGraphEvaluate.cpp` builds host batches and calls
 `te_model_execute`. The GPU still runs the graph. The direct buffer API
 `te_model_execute_on_device` had **zero calls** in both builds.
 All generated token ID hashes matched between builds.

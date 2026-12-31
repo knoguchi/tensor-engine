@@ -5,6 +5,20 @@ use std::io::Read;
 use tensor_engine_core::ErrorCode;
 use tensor_engine_cuda::{GroupLayout, GroupedQ81};
 
+#[path = "batch.rs"]
+mod batch;
+#[path = "prepared.rs"]
+mod prepared;
+pub use prepared::PreparedQ8;
+#[path = "parallel.rs"]
+mod parallel;
+pub use parallel::{ExpertRankStats, ExternalExperts};
+#[path = "pages.rs"]
+mod pages;
+pub use batch::{BatchToken, ContinuousBatch};
+pub(in crate::granite) use pages::PAGE_TOKENS;
+pub use pages::{KvPagePool, KvPageStats};
+
 const EXPERT_SM80: &str = include_str!(concat!(env!("OUT_DIR"), "/expert_sm80.ptx"));
 
 /// A packed host model. Floating-point routers and normalization weights
@@ -57,6 +71,10 @@ pub(super) struct ActivationKernels {
 }
 
 pub(super) struct Q8Ops {
+    #[cfg(feature = "hybrid-trace")]
+    pub trace: Option<super::hybrid_trace::Trace>,
+    pub parallel: Option<std::cell::RefCell<parallel::Parallel>>,
+    pub paged: bool,
     pub quantize: Option<ActivationKernels>,
     pub vector: CudaFunction,
     pub matrix: CudaFunction,
@@ -68,7 +86,10 @@ pub(super) struct Q8Ops {
 
 /// A single CUDA sequence. The graph is destroyed before its weight bank.
 pub struct Q8Session<'a> {
+    peak: usize,
+    decode_work: usize,
     decoder: Decoder<'a, Device>,
+    pages: Option<pages::Pages>,
     bank: HashMap<&'a str, CudaSlice<u8>>,
     ops: Q8Ops,
     cache: Cache,
@@ -148,7 +169,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, None)
+        self.session(device, budget, None, None)
     }
 
     /// Quantize matrix inputs to Q8_1 for integer Tensor Core and DP4A products.
@@ -159,7 +180,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, Some(Down::Auto))
+        self.session(device, budget, Some(Down::Auto), None)
     }
 
     /// Always reduce experts in selection order, independent of batch size.
@@ -168,7 +189,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, Some(Down::Ordered))
+        self.session(device, budget, Some(Down::Ordered), None)
     }
 
     /// Q8_1 with atomic weighted prefill sums. Saves Down scratch, but
@@ -178,7 +199,7 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, Some(Down::Fused))
+        self.session(device, budget, Some(Down::Fused), None)
     }
 
     fn session(
@@ -186,9 +207,11 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
         down: Option<Down>,
+        parallel: Option<parallel::Parallel>,
     ) -> Result<Q8Session<'_>, TensorError> {
         let q81 = down.is_some();
-        if budget < self.bytes {
+        let bytes = parallel.as_ref().map_or(self.bytes, |p| p.primary_bytes);
+        if budget < bytes {
             return Err(exhausted());
         }
         let kernels = Kernels::new(&self.granite, device)?;
@@ -207,6 +230,10 @@ impl GraniteQ8 {
         decoder.kernels.gate_up = product("gate_up")?;
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
+            #[cfg(feature = "hybrid-trace")]
+            trace: None,
+            parallel: parallel.map(std::cell::RefCell::new),
+            paged: false,
             quantize: if let Some(down) = down {
                 let pipelined_glu = if stream.context().compute_capability().map_err(error)?.0 >= 8
                 {
@@ -240,6 +267,9 @@ impl GraniteQ8 {
         };
         let mut bank = HashMap::new();
         for (w, data) in self.granite.model.weights.iter().zip(&self.bank) {
+            if ops.parallel.is_some() && parallel::expert(&w.name) {
+                continue;
+            }
             bank.insert(
                 w.name.as_str(),
                 stream.clone_htod(data.as_slice()).map_err(error)?,
@@ -247,12 +277,15 @@ impl GraniteQ8 {
         }
         stream.synchronize().map_err(error)?;
         Ok(Q8Session {
+            pages: None,
+            peak: bytes,
+            decode_work: 0,
             decoder,
             ops,
             bank,
             cache: Cache::default(),
             budget,
-            bytes: self.bytes,
+            bytes,
         })
     }
 }
@@ -262,6 +295,10 @@ impl Q8Session<'_> {
     pub fn reset(&mut self) {
         self.decoder.invalidate();
         self.decoder.kernels.kv.reset();
+        if let Some(p) = &mut self.pages {
+            p.release();
+        }
+        self.peak = self.bytes;
         self.cache = Cache::default();
     }
     /// Resident model bytes, excluding KV and scratch.
@@ -273,20 +310,8 @@ impl Q8Session<'_> {
         self.decoder.counts
     }
 
-    /// Append a prompt or decode token and return the last row's prediction.
-    pub fn step(&mut self, tokens: &[u32]) -> Result<u32, TensorError> {
-        let d = &mut self.decoder;
-        let t = tokens.len();
-        if t == 0 || tokens.iter().any(|&id| id as usize >= d.model.vocab) {
-            return Err(TensorError::new(
-                ErrorCode::IndexOutOfRange,
-                "expected valid token IDs",
-            ));
-        }
-        if t == 1 && d.ready(self.budget, self.cache.tokens) {
-            return d.launch(tokens[0], &mut self.cache);
-        }
-        d.invalidate();
+    fn sizes(&self, t: usize, outputs: usize) -> Result<Vec<usize>, TensorError> {
+        let d = &self.decoder;
         let m = &d.model.model;
         let e = m.size("embedding");
         let kv = &d.kernels.kv;
@@ -296,7 +321,7 @@ impl Q8Session<'_> {
         if t.div_ceil(32) > 65535
             || (t * used).div_ceil(1024) > 65535
             || t * used * h.max(e) > i32::MAX as usize
-            || self.cache.tokens + t > i32::MAX as usize
+            || outputs * d.model.vocab > i32::MAX as usize
         {
             return Err(exhausted());
         }
@@ -312,7 +337,10 @@ impl Q8Session<'_> {
         };
         // Fused prefill writes packed GLU directly. The last layer still
         // needs one full F32 token's worth of selected expert outputs.
-        let hidden = if self.ops.quantize.is_some() {
+        let hidden = if self.ops.parallel.is_some() {
+            // Collect per-rank Down outputs before restoring selection order.
+            t * used * e
+        } else if self.ops.quantize.is_some() {
             (t * used * h / 32 * 9).max(used * h)
         } else {
             t * used * h
@@ -337,8 +365,8 @@ impl Q8Session<'_> {
             } else {
                 t * used * e
             },
-            d.model.vocab,
-            t * kv.width + 1,
+            outputs * d.model.vocab,
+            t * kv.width + outputs,
         ];
         if t > 1 && self.ops.quantize.is_none() {
             // Only the FP16 path materializes separate up and GLU buffers.
@@ -348,13 +376,70 @@ impl Q8Session<'_> {
             // One shared scratch bank, nine 32-bit words per block of 32 inputs.
             sizes.push((t * e).max(used * h) / 32 * 9);
         }
+        Ok(sizes)
+    }
+
+    /// Append a prompt or decode token and return the last row's prediction.
+    pub fn step(&mut self, tokens: &[u32]) -> Result<u32, TensorError> {
+        let t = tokens.len();
+        if t == 0
+            || tokens
+                .iter()
+                .any(|&id| id as usize >= self.decoder.model.vocab)
+        {
+            return Err(TensorError::new(
+                ErrorCode::IndexOutOfRange,
+                "expected valid token IDs",
+            ));
+        }
+        let d = &mut self.decoder;
+        if t == 1 && d.ready(self.budget, self.cache.tokens) {
+            if let Some(p) = &mut self.pages {
+                p.ensure(
+                    self.cache.tokens + 1,
+                    self.budget - self.bytes - self.decode_work,
+                    &mut d.kernels.kv.state.borrow_mut(),
+                )?;
+                self.peak = self
+                    .peak
+                    .max(self.bytes + self.decode_work + p.bytes() + d.kernels.kv.bytes());
+            }
+            return d.launch(tokens[0], &mut self.cache);
+        }
+        d.invalidate();
+        let sizes = self.sizes(t, 1)?;
+        let d = &mut self.decoder;
+        let kv = &d.kernels.kv;
+        let stride = kv.width * kv.kv_heads;
+        let m = &d.model.model;
+        if self.cache.tokens + t > i32::MAX as usize {
+            return Err(exhausted());
+        }
         let work = (sizes.iter().sum::<usize>() + t + 2) * 4;
         let available = self.budget - self.bytes;
         if available.saturating_sub(work) / (8 * m.size("layers") * stride) < self.cache.tokens + t
         {
             return Err(exhausted());
         }
-        kv.reserve(&mut self.cache, t, available, 0, work, || {})?;
+        if let Some(p) = &mut self.pages {
+            p.ensure(
+                self.cache.tokens + t,
+                available - work,
+                &mut kv.state.borrow_mut(),
+            )?;
+            self.peak = self.peak.max(self.bytes + work + kv.bytes() + p.bytes());
+        } else {
+            let old = kv.bytes();
+            kv.reserve(&mut self.cache, t, available, 0, work, || {})?;
+            let new = kv.bytes();
+            let overlap = if old != new && old <= available - new {
+                old
+            } else {
+                0
+            };
+            self.peak = self.peak.max(self.bytes + new + work.max(overlap));
+        }
+        self.decode_work = work;
         let bank = self.bank.iter().map(|(&name, v)| (name, v)).collect();
         if t == 1 {
             if !d.capture_bank(&bank, self.budget, &sizes, Some(&self.ops))? {
@@ -380,7 +465,11 @@ impl Q8Session<'_> {
         let run = d
             .record(
                 &bank,
-                state.data.as_mut().expect("reserved KV"),
+                &mut [Segment {
+                    data: state.data.as_mut().expect("reserved KV"),
+                    rows: t as u32,
+                    position: None,
+                }],
                 &input,
                 &mut output,
                 &mut scratch,

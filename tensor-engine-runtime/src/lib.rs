@@ -1,5 +1,7 @@
 #![doc = include_str!("../docs/memory-management.md")]
 
+mod budgets;
+pub use budgets::{DeviceBudgets, DeviceLease, DeviceUsage};
 mod buffer;
 mod cost;
 pub mod dense;
@@ -8,6 +10,8 @@ mod model_cache;
 mod packed;
 mod placement;
 mod plan;
+mod query;
+pub use query::{ModelRequest, Query, QueryQueue, QueryReport, QueueStats};
 mod scratch;
 pub mod strided;
 mod tiles;
@@ -16,10 +20,14 @@ pub use tiles::Tiles as MatmulTiles;
 pub use worker::WorkerStats;
 
 pub use buffer::{Allocation, BufferPlan};
-pub use cost::{CostModel, FusionChoice, FusionCosts, MatmulSharing, MatmulWorkload, Operation};
+pub use cost::{
+    CostModel, FusionChoice, FusionCosts, JointCosts, JointSearch, JointStats, MatmulSharing,
+    MatmulWorkload, Operation,
+};
 pub use device::{
-    Admission, Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate, OpProfile,
-    Operand, PreparedRegions, Replacement, SharedDeviceBudget, execute_on, rows_per_batch,
+    Admission, Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate,
+    HostStreamStats, OpProfile, Operand, PreparedRegions, Replacement, SharedDeviceBudget,
+    SharedModelCache, StreamStats, TileIo, execute_on, rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;
@@ -319,6 +327,7 @@ impl<'a, 'd> State<'a, 'd> {
                     _ => Err(internal(id, "has an unknown operator")),
                 }
             }
+            Node::SumPartial { input } => tensor_engine_cpu::sum_partial(&get(input)?, output),
             Node::ReduceSum { input, axis } => ops::reduce_sum(&get(input)?, axis, output),
             Node::Reduce { op, input, axis } => {
                 let input = get(input)?;

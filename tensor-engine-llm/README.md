@@ -97,8 +97,8 @@ between calls. A failed step preserves sequence state but may clear
 the device cache.
 
 CUDA handles supported dense operations and selected expert products.
-Budget for the full bank of weights for each expert projection. Standalone reductions,
-softmax and other unsupported steps run on the CPU.
+Budget for the full bank of weights for each expert projection. Reductions and
+softmax run on the device too. Steps that do not fit run on the CPU.
 Multi-token steps can stream banks through the cache. Single-token steps
 prioritize dense weights, then assign complete gate, up and down groups in
 layer order. Excess groups stay on the CPU. The runtime checks available
@@ -472,6 +472,197 @@ The packed session returns a prediction for the last row. Once every
 prompt row has updated the last layer's KV cache, the last FFN only needs
 that row. It uses the single-token router and expert kernels, leaving
 the complete KV history available for subsequent steps.
+
+## Prepared CUDA sequences
+
+For repeated prompt lengths on one CUDA device, consume a contiguous
+Q8_1 session with `session.prepare_replay(&[128, 512], 640)?`. The second
+argument limits the total tokens in a sequence. One-token decode is
+always included. Each distinct row count gets a CUDA graph, with generic
+Q8 products and model kernels in stream order. The same backend
+`RowGraphs` cache also serves the general Float32 and Float64 graph pipeline.
+
+Call `step(tokens)` with one of the prepared lengths. The token IDs and
+current position are inputs to each launch. `reset()` discards the prefix
+while keeping the executables, fixed KV capacity, weights and scratch.
+Only the new prefix is visible to attention. Drop the prepared session to
+free those resources. `graph_counts()` reports executable and launch counts.
+An unknown row count, invalid token or overlong sequence fails before upload.
+
+The plan reserves the largest required size of each scratch buffer across
+shapes. Preparation fails if the weights, fixed KV and scratch exceed the
+session budget. Use the ordinary session for variable shapes, paged KV or
+expert parallelism. Use `prepare_direct` for the same buffers with separate
+kernel launches. See the [comparison on black](../benchmarks/granite/README.md#mixed-graph-replay).
+
+## Paged KV cache
+
+Granite CUDA Q8 sessions default to contiguous storage. To bound physical
+KV capacity across independent sessions, create one pool on their device
+and enable paging before submitting tokens.
+
+```rust,ignore
+let pool = model.kv_page_pool(&device, 512)?;
+let mut session = model.cuda_session_q81(&device, 3usize << 30)?;
+session.enable_paged_kv(&pool, 4224)?;
+let prediction = session.step(&prompt)?;
+session.cancel();
+assert_eq!(pool.stats().active, 0);
+pool.trim();
+```
+
+Clone the pool for workers on the same device. Each sequence has a stable
+device address table with eight bytes per 16 tokens of maximum length.
+The pool allocates pages on demand. Each page holds all layers of F32 keys
+and values for 16 tokens. Attention follows the table directly, so growing
+the cache preserves existing pages and the captured decode graph.
+
+The session budget includes its weights, scratch, address table and active
+pages. Budget for idle pages separately using the pool limit and
+`stats().page_bytes`. If a step exceeds a limit, it returns
+`ResourceExhausted`. Retry after another sequence releases pages if the
+pool was full. Each session owns its weights and stream.
+
+Check cancellation between synchronous steps. Calling `cancel()` or
+`reset()` clears the sequence and returns its pages to the pool while
+retaining the weights and paging configuration. Dropping a session also
+returns pages. Use `trim()` to free idle pages or `disable_paged_kv()` to
+end the sequence and restore contiguous allocation. See the
+[concurrent measurements](../benchmarks/granite/README.md#paged-kv-cache).
+
+## Continuous batching
+
+On Linux with CUDA, a Granite Q8 batch shares one weight bank and page
+pool. Each request has its own history and position. The caller can
+submit and cancel requests between synchronous iterations.
+
+```rust,ignore
+// Allow eight requests, 64 prompt rows per request per step and 512 pages.
+let mut batch = model.continuous_batch(&device, 3usize << 30, 8, 64, 512)?;
+let first = batch.submit(&prompt, 128, Some(eos))?;
+let events = batch.step()?;
+let second = batch.submit(&another_prompt, 32, None)?;
+batch.cancel(first);
+while batch.active() > 0 {
+    for event in batch.step()? {
+        println!("{} {} {}", event.id, event.token, event.finished);
+    }
+}
+```
+
+Each step packs one chunk per unfinished prompt and one token per decoding
+request into shared projections and expert products. Attention uses each
+request's own page table. Greedy sampling emits the first token after the
+last prompt chunk. An empty event list can mean prefill is still running.
+EOS, the generation limit and cancellation release the slot and pages.
+
+Admission reserves enough pages for the prompt and all but the final
+generated token. Physical allocation is lazy. Keep pending prompts in
+the caller and retry after a slot or pages become available. A prompt
+that exceeds the entire pool needs a larger pool or shorter generation.
+The device budget must cover weights, the full pool, address tables and
+the largest iteration's scratch buffers. The packed path launches eagerly
+and may produce [different greedy choices](../benchmarks/granite/README.md#continuous-batching)
+from a single-session CUDA Graph.
+
+## Expert parallelism
+
+Use `GraniteQ8::expert_parallel_batch` for a continuous batch spanning
+CUDA devices. The primary owns the embeddings, attention, KV pages,
+routing, residuals and output projection. Every device, including the
+primary, owns a disjoint range of experts per layer. Ranges can differ
+by one expert. The coordinator uploads each expert's Q8 codes and scales
+only to its owner.
+
+```rust,ignore
+let primary = tensor_engine_cuda::Device::with_ordinal(0)?;
+let peers = [(1usize, 1usize << 30)];
+let mut batch = model.expert_parallel_batch(
+    &primary, 1usize << 30, &peers, 4, 64, 64,
+)?;
+batch.submit(&prompt, 32, Some(eos))?;
+while batch.active() > 0 {
+    for token in batch.step()? {
+        println!("{} {}", token.id, token.token);
+    }
+}
+println!("{:?}", batch.expert_stats());
+```
+
+Each peer entry specifies a visible CUDA ordinal and its byte budget.
+A rank is one expert worker with a dedicated stream. Give each rank
+a different ordinal for multi-GPU execution. Repeating an ordinal
+creates independent workers on one GPU for tests. Their budgets add up
+on that physical GPU. The rank count cannot exceed the smallest layer's
+expert count.
+
+The primary reads the top-k IDs to build a permutation on the host.
+A CUDA kernel gathers packed Q8_1 activations in rank order. Device
+copies send the selected inputs to each worker. The workers execute
+Gate, Up, SwiGLU and Down before returning Float32 rows. The primary
+restores the original selection order before weighted reduction. The
+CUDA driver determines the physical transport for cross-device copies.
+Each layer waits for all selected workers.
+
+`expert_stats()` returns one entry per rank. Workspace covers persistent
+expert buffers sized for worst-case routing. The primary also budgets
+for ordinary batch scratch, page tables and the KV pool. The counters
+exclude allocator overhead, initial uploads and transfers outside expert
+dispatch. See the [validation results](../benchmarks/granite/README.md#expert-parallelism).
+
+### Device budgets for expert batches
+
+Use `budgeted_expert_batch` to enforce one byte limit per visible CUDA
+ordinal across ranks and batches. The existing `expert_parallel_batch`
+continues to interpret limits per rank.
+
+```rust,ignore
+let pool = tensor_engine_runtime::DeviceBudgets::new(&[
+    (0, 2usize << 30), (1, 1usize << 30),
+])?;
+let primary = tensor_engine_cuda::Device::with_ordinal(0)?;
+let mut batch = model.budgeted_expert_batch(&primary, &pool, &[1], 4, 64, 64)?;
+let id = batch.submit(&prompt, 32, None)?;
+batch.step()?;
+batch.cancel(id);
+drop(batch);
+assert_eq!(pool.usage(1)?.reserved, 0);
+```
+
+All ranks reserve their weights and workspace together before upload.
+The primary also reserves the largest packed iteration for the batch
+lifetime. Each request reserves its maximum KV pages and address table
+on admission. The page count limit still applies. An admission failure
+leaves the request ID available for retry. Cancellation between steps
+and normal completion free the request's pages and table. This mode
+keeps no idle pages so another batch can spend the returned capacity.
+
+A failed iteration drains submitted work and drops newly allocated
+pages. Existing requests keep their reservations and committed prefixes
+for retry. Cancel requests to release those reservations immediately.
+Dropping the batch also releases its rank and scratch reservations.
+See the [CUDA ownership checks](../benchmarks/granite/README.md#device-ownership-and-retry).
+
+## Partitioned attention
+
+On Linux with the CUDA feature, construct `PartitionedAttention` with an
+`AttentionShape`, 1–32 ordered `KvShard` slices and shared `DeviceBudgets`.
+Each shard uploads Float32 keys and values once to its CUDA ordinal.
+Shards may have different lengths, including zero. Query heads must be
+a multiple of KV heads. Supported head widths are 32, 64, 128 and 256.
+
+Pass position-encoded queries and a byte mask to `run`. Keys must already
+include positional encoding. The mask covers all KV tokens in shard order
+for each query row. Zero hides a token across all heads. A fully masked
+row produces zeros. Each shard returns a local maximum, shifted weight
+sum and unnormalized weighted values. The first rank rescales these
+records to a common maximum and normalizes once. KV stays on its owner.
+
+`run_cancellable` drains submitted work before returning cancellation.
+Retry with the same resident cache or drop the plan to release it.
+This standalone operator takes a fixed KV snapshot. Granite generation
+continues to use its existing cache. See the
+[comparison and example](../benchmarks/granite/README.md#partitioned-attention).
 
 ## License
 

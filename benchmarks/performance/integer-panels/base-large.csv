@@ -1,0 +1,3 @@
+mode,dtype,m,k,n,weight_bytes,budget,trial,ns,h2d,d2h,peak_device,peak_host_scratch,matched
+baseline,Int64,1,32769,65536,17180393472,268435456,0,16255372770,0,0,0,0,65536
+baseline,Int64,1,32769,65536,17180393472,536870912,0,15139255078,0,0,0,0,65536
