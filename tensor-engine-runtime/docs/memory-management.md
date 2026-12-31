@@ -4,6 +4,47 @@ The caller owns all input and output buffers. The runtime borrows them for
 one synchronous call to `execute`, `execute_with`, `execute_packed` or `execute_on`. It allocates
 temporary storage for intermediate results and releases it before returning.
 
+## Scheduling concurrent queries
+
+Create a shared `QueryQueue::new(devices, total_bytes, max_waiting)`
+for one GPU. Each device provides an exclusive execution slot. On CUDA,
+provide separate streams for independent execution. Keep external streams
+alive until all borrowers and the queue are dropped. The
+[benchmark example](../../benchmarks/performance/README.md#gpu-query-queue)
+shows how to create two such slots.
+
+1. Create a single-use handle with `queue.query()`. It holds no reservation.
+2. Call `query.execute(graph, inputs, outputs, budget)` on a request thread.
+   The caller retains all borrowed buffers until return. The queue runs
+   a new host-output device session with the requested budget. No work
+   or allocation occurs on the GPU while the request waits.
+3. Use `QueryReport::wait` for time to admission and `resources` for
+   the call's transfers and memory. Discard outputs on any error.
+
+A request needs one free device and its full reservation. Waiters run
+in order of arrival at the admission lock. A smaller request can wait
+behind a larger one even if it fits. Zero budget, an oversized request
+or a full waiting list returns `ResourceExhausted`. Zero waiting slots
+allows immediate dispatch only. The queue mutex is released during
+execution. Existing direct execution APIs bypass this queue.
+
+Share a reference to the handle with a cancellation thread, for example
+via a scoped thread. `query.cancel()` returns true once if cancellation
+wins the race with completion. Before dispatch it removes any pending
+entry and wakes waiters. During execution the runtime checks cancellation
+at graph operation boundaries and before output downloads. Already issued
+kernels finish, so cancellation latency depends on outstanding work.
+The slot and bytes remain reserved until the device drains. Cancellation
+returns `ErrorCode::Cancelled` unless execution reports another failure.
+`submitted_ops()` counts submitted graph operations, including CPU
+fallbacks, and does not imply that a kernel has completed.
+
+Use `queue.stats()` to distinguish current and peak reservations,
+logical device bytes, running and waiting queries, cancellations and
+rejections. Logical memory counts live storage owners and workspace
+across active requests, excluding driver pools, device context,
+backend staging and caller-owned host buffers.
+
 ## Allocate for a batch
 
 Resolve the graph once per combination of input descriptors. The descriptor

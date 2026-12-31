@@ -399,6 +399,7 @@ fn declared_inputs(graph: &ResolvedGraph<'_>, inputs: &[TensorBatch<'_>]) -> boo
 /// Drop the session or call [Self::clear] to release them.
 pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
+    pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
@@ -429,6 +430,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         Self {
             device,
             fusion: None,
+            query: None,
             cache,
             age: None,
             budget_limit: usize::MAX,
@@ -939,6 +941,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         host.is_on_device = on_device.iter().map(Option::is_some).collect();
         let mut pool = Pool::default();
         let mut placement = Placement::new(ir, plan, budget);
+        placement.query = self.query.clone();
         let weight_key = |id: ValueId| {
             if cache_keys.is_empty() || ir.cardinality(id) != Cardinality::Shared {
                 return None;
@@ -1052,6 +1055,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let device = &mut *self.device;
         let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
         for (position, original) in ir.nodes().enumerate() {
+            if let Some(query) = &self.query {
+                query.check()?;
+            }
             let (id, node) = if let Some(ids) = &mut scheduled {
                 let Some(&id) = ids.next() else { break };
                 (id, ir.node(id))
@@ -1297,6 +1303,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     host.compute_host(id, plan, &mut pool, outputs)?;
                 }
             }
+            if let Some(query) = &self.query {
+                query.submitted();
+            }
             placement.stats.uploaded_bytes += uploaded;
             placement.stats.downloaded_bytes += downloaded;
             for owner in reads {
@@ -1347,6 +1356,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             }
         }
         for &id in ir.outputs().iter().take(outputs.len()) {
+            if let Some(query) = &self.query {
+                query.check()?;
+            }
             let owner = plan.storage[id.index()];
             let Some(buffer) = placement.get(owner) else {
                 continue;
