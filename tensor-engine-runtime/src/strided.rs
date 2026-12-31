@@ -24,8 +24,7 @@ fn copy_code(dtype: DType) -> u32 {
     match dtype.width() {
         1 => COPY_8,
         2 => COPY_16,
-        // A kernel for doubles copies its own elements.
-        8 if dtype != DType::Float64 => COPY_64,
+        8 => COPY_64,
         _ => COPY,
     }
 }
@@ -113,6 +112,21 @@ pub struct Wide {
 pub const INTEGER_ACC_BYTES: usize = 24;
 
 impl Wide {
+    /// Direct integer product with a shared right matrix. A shared left
+    /// matrix repeats after its stored rows, with no batch offsets.
+    pub fn direct(dtype: DType, stored_rows: u32, k: u32, m: u32) -> Self {
+        Self {
+            space: Strided {
+                op: 3,
+                ..Default::default()
+            },
+            dtype: dtype as u32,
+            rows: stored_rows,
+            k,
+            m,
+        }
+    }
+
     /// Validate the packed input geometry and the optional live accumulator.
     pub fn panel(
         op: &DeviceOp<'_>,
@@ -166,6 +180,17 @@ impl Wide {
 #[derive(Clone, Copy, Debug)]
 pub enum Call {
     Wide(Wide),
+    Contains {
+        len: u32,
+        queries: u32,
+        set_step: u32,
+        query_step: u32,
+    },
+    DequantizeQ8 {
+        n: u32,
+        m: u32,
+        stored: u32,
+    },
     SumPartial {
         dtype: u32,
         len: u32,
@@ -391,7 +416,16 @@ impl Call {
                 .iter()
                 .any(|a| a.descriptor.dtype == DType::Float64)
         {
-            if !supports_double {
+            // Moving the bits needs only a 64-bit integer lane on Metal.
+            let copy = matches!(
+                op.node,
+                Node::Gather { .. }
+                    | Node::Transpose { .. }
+                    | Node::Slice { .. }
+                    | Node::Concat { .. }
+            ) || (matches!(op.node, Node::Convert { .. })
+                && op.operands[0].descriptor.dtype == op.output.dtype);
+            if !supports_double && !copy {
                 return None;
             }
             let valid = match (op.node, op.operands) {
@@ -602,8 +636,28 @@ impl Call {
             (Node::Unary { op: code, .. }, [a]) if op.output.dtype.is_float() => {
                 map(unary_code(*code)?.into(), batched(a), start(a)?, None)
             }
+            (Node::Contains { .. }, [set, input]) if whole(0) && whole(1) => Some(Self::Contains {
+                len: elements(set.descriptor, 1) as u32,
+                queries: elements(input.descriptor, 1) as u32,
+                set_step: row_step(set) as u32,
+                query_step: row_step(input) as u32,
+            }),
+            (Node::Dequantize { .. }, [a]) if is_q8(0) && whole(0) => {
+                let &[.., n, m] = a.descriptor.shape.as_slice() else {
+                    return None;
+                };
+                Some(Self::DequantizeQ8 {
+                    n: n as u32,
+                    m: m as u32,
+                    stored: elements(a.descriptor, if a.is_constant { 1 } else { op.rows }) as u32,
+                })
+            }
             (Node::Convert { .. } | Node::Dequantize { .. }, [a]) => {
-                let code = convert_code(plain(0)?, op.output.dtype)?;
+                let code = if plain(0)? == DType::Float64 && op.output.dtype == DType::Float64 {
+                    COPY_64
+                } else {
+                    convert_code(plain(0)?, op.output.dtype)?
+                };
                 map(code, batched(a), start(a)?, None)
             }
             (Node::Transpose { permutation, .. }, [a]) => {
@@ -646,14 +700,35 @@ impl Call {
                 ))
             }
             (Node::Gather { axis, .. }, [input, indices]) if whole(0) && whole(1) => {
-                let width = plain(0)?.width() as u32;
-                let (outer, len, inner) = split(&input.descriptor.shape, *axis);
+                let shape = &input.descriptor.shape;
+                let (outer, len, inner) = split(shape, *axis);
+                // Q8_0 stores consecutive columns, each made of whole
+                // 34-byte blocks. Select matrices or columns in byte units.
+                let (outer, inner, input_step, width) = if is_q8(0) {
+                    let (block_len, block_bytes) = input.descriptor.block();
+                    let bytes =
+                        |values: usize| u32::try_from(values / block_len * block_bytes).ok();
+                    let (outer, inner) = if *axis + 1 == shape.len() {
+                        let n = shape[*axis - 1];
+                        (outer / n, n)
+                    } else {
+                        (outer, inner)
+                    };
+                    (outer, bytes(inner)?, bytes(row_step(input))?, 1)
+                } else {
+                    (
+                        outer,
+                        inner as u32,
+                        row_step(input) as u32,
+                        plain(0)?.width() as u32,
+                    )
+                };
                 Some(Self::Gather {
                     outer: outer as u32,
                     len: len as u32,
-                    inner: inner as u32,
+                    inner,
                     selected: indices.descriptor.shape.iter().product::<usize>() as u32,
-                    input_step: row_step(input) as u32,
+                    input_step,
                     index_step: row_step(indices) as u32,
                     width,
                 })

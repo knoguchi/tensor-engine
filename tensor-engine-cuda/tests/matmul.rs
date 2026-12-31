@@ -230,11 +230,7 @@ fn rejects_invalid_uploads_and_calls() {
         .err()
         .unwrap();
     assert_eq!(err.code(), ErrorCode::InputMismatch);
-    let err = device
-        .upload(&rhs(DType::UInt32, &[2, 3], true))
-        .err()
-        .unwrap();
-    assert_eq!(err.code(), ErrorCode::UnsupportedDType);
+    device.upload(&rhs(DType::UInt32, &[2, 3], true)).unwrap();
     let err = device
         .upload(&rhs(DType::Float32, &[6], true))
         .err()

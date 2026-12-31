@@ -11,7 +11,9 @@ const THREADS: usize = 256;
 
 pub(super) struct Operators {
     sum_partial: Pipeline,
-    wide: Pipeline,
+    contains: Pipeline,
+    dequantize_q8: Pipeline,
+    pub(super) wide: Pipeline,
     map: Pipeline,
     gather_32: Pipeline,
     gather_64: Pipeline,
@@ -42,6 +44,8 @@ impl Operators {
     ) -> Result<Self, TensorError> {
         Ok(Self {
             sum_partial: pipeline("sum_partial")?,
+            contains: pipeline("set_contains")?,
+            dequantize_q8: pipeline("dequantize_q8")?,
             wide: pipeline("wide_arithmetic")?,
             map: pipeline("strided_map")?,
             gather_32: pipeline("gather_32")?,
@@ -77,7 +81,12 @@ impl Operators {
         };
         match call {
             Call::SumPartial { .. } => fits(&[&self.sum_partial]),
-            Call::Wide(_) | Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
+            Call::Contains { .. }
+            | Call::DequantizeQ8 { .. }
+            | Call::Wide(_)
+            | Call::Map(..)
+            | Call::Gather { .. }
+            | Call::Bytes(_) => true,
             Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
             Call::Reduce { .. } => fits(&[&self.reduce_groups]),
             Call::Cumulative { .. } => fits(&[&self.cumulative_groups]),
@@ -150,6 +159,29 @@ impl Device {
                     count / 2,
                 );
             }
+            Call::Contains {
+                len,
+                queries,
+                set_step,
+                query_step,
+            } => {
+                self.step(
+                    encoder,
+                    &kernels.contains,
+                    &[inputs[0], inputs[1], out],
+                    &[len, queries, set_step, query_step],
+                    [count, 1, 1],
+                );
+            }
+            Call::DequantizeQ8 { n, m, stored } => {
+                self.step(
+                    encoder,
+                    &kernels.dequantize_q8,
+                    &[inputs[0], out],
+                    &[n, m, stored],
+                    [count, 1, 1],
+                );
+            }
             Call::Wide(params) => {
                 let y = inputs.get(1).unwrap_or(&inputs[0]);
                 self.step(
@@ -184,6 +216,7 @@ impl Device {
                 index_step,
                 width,
             } => {
+                let count = op.output.byte_size(op.rows)? / width as usize;
                 let pipeline = match width {
                     1 => &kernels.gather_8,
                     2 => &kernels.gather_16,

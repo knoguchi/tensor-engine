@@ -30,6 +30,8 @@ pub(super) struct Functions {
     cumulative_f64: CudaFunction,
     top_k_f64: CudaFunction,
     sum_partial: CudaFunction,
+    contains: CudaFunction,
+    dequantize_q8: CudaFunction,
     wide: CudaFunction,
     map: CudaFunction,
     matmul: CudaFunction,
@@ -77,6 +79,8 @@ impl Functions {
             cumulative_f64: function("cumulative_f64")?,
             top_k_f64: function("top_k_f64")?,
             sum_partial: function("sum_partial")?,
+            contains: function("set_contains")?,
+            dequantize_q8: function("dequantize_q8")?,
             wide: function("wide_arithmetic")?,
             map: function("strided_map")?,
             matmul: function("strided_matmul")?,
@@ -299,6 +303,38 @@ pub(super) fn blocks(count: u32) -> LaunchConfig {
 }
 
 impl Device {
+    pub(super) fn direct_integer(
+        &self,
+        lhs: &[u8],
+        weights: &CudaSlice<i8>,
+        output: &mut [u8],
+        params: tensor_engine_runtime::strided::Wide,
+        count: u32,
+    ) -> Result<(), TensorError> {
+        let x = self.upload_values(lhs)?;
+        let mut out = self
+            .stream
+            .alloc_zeros::<u8>(output.len())
+            .map_err(|e| driver_error("allocate integer output", &e))?;
+        let params = Wide(params);
+        let mut launch = self.stream.launch_builder(&self.strided.wide);
+        launch
+            .arg(&x)
+            .arg(weights)
+            .arg(&mut out)
+            .arg(&params)
+            .arg(&count);
+        // SAFETY: matmul checked both dense inputs and the exact output size.
+        unsafe { launch.launch(threads(count)) }
+            .map_err(|e| driver_error("integer product", &e))?;
+        self.stream
+            .memcpy_dtoh(&out, output)
+            .map_err(|e| driver_error("download integer product", &e))?;
+        self.stream
+            .synchronize()
+            .map_err(|e| driver_error("finish integer product", &e))
+    }
+
     /// Sum contiguous F32 values shaped [outer, len, inner] into [outer, inner].
     pub(super) fn launch_reduce_sum(
         &mut self,
@@ -471,6 +507,37 @@ impl Device {
                 // checked output. The leading-axis stride is inner.
                 launched(unsafe { call.launch(blocks(count / 2)) })?;
             }
+            Call::Contains {
+                len,
+                queries,
+                set_step,
+                query_step,
+            } => {
+                let mut launch = stream.launch_builder(&functions.contains);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[1].values())
+                    .arg(out.values_mut())
+                    .arg(&count)
+                    .arg(&len)
+                    .arg(&queries)
+                    .arg(&set_step)
+                    .arg(&query_step);
+                // SAFETY: checked UInt32 rows, with zero steps for shared inputs.
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::DequantizeQ8 { n, m, stored } => {
+                let mut launch = stream.launch_builder(&functions.dequantize_q8);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&count)
+                    .arg(&n)
+                    .arg(&m)
+                    .arg(&stored);
+                // SAFETY: validated Q8_0 matrices contain complete column blocks.
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
             Call::Wide(params) => {
                 let params = Wide(params);
                 let mut launch = stream.launch_builder(&functions.wide);
@@ -580,6 +647,7 @@ impl Device {
                 index_step,
                 width,
             } => {
+                let count = (op.output.byte_size(op.rows)? / width as usize) as u32;
                 let function = match width {
                     1 => &functions.gather_8,
                     2 => &functions.gather_16,

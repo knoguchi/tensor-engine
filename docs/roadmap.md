@@ -20,7 +20,7 @@ saturates. Keep the physical CUDA peer experiment on hold.
 | S | [Implemented in #172](../benchmarks/performance/README.md#shared-weights-from-storage) | Stream shared weights larger than host RAM from storage | Read only requested panels, bound staging space, and check cancellation and retry against a reproducible source |
 | A | [Implemented in #173](../benchmarks/performance/README.md#resident-weights-in-joint-search) | Include resident keyed weights in joint placement and fusion | Compare cold, warm and evicted states against exhaustive planning on small graphs |
 | A | [Implemented in #174](../benchmarks/performance/README.md#direct-column-reductions) | Consume ALP and T64 blocks directly in operators | Compare against explicit decoding for correctness, temporary bytes and time on partial blocks |
-| A | Open | Close CPU, CUDA and Metal operator coverage gaps | Test the type and operator matrix with placement assertions and publish any required fallbacks |
+| A | [Implemented in #175](backends.md#verified-graph-placement) | Close CPU, CUDA and Metal operator coverage gaps | Test the type and operator matrix with placement assertions and publish any required fallbacks |
 
 #170 uses three 64-bit words for a dot product. This preserves cancellation
 past the signed 128-bit range of the two-word sums in #169. GPU panels
@@ -201,7 +201,7 @@ Three rules hold for every operator:
 The device must not change what a user can write, only where it runs.
 [CUDA](backends.md#any-operator-on-cuda) runs double-precision operations and
 can replay homogeneous `Float64` graphs. [Metal](backends.md#any-operator-on-metal)
-uses the CPU for `Float64` operations.
+moves `Float64` bits on the GPU and uses the CPU for double arithmetic and conversions to or from other types.
 
 ## Evidence and remaining work
 

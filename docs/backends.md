@@ -20,7 +20,13 @@ a single matrix product than for a graph.
 | `Float32` | `Int8` | `Float32` | yes | yes | yes |
 | `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes |
 | `Float64` | `Float64` | `Float64` | yes | yes | no |
-| Any integer | Same integer | Same integer | yes | no | no |
+| Any integer | Same integer | Same integer | yes | yes | yes |
+
+The direct API reuses the graph integer kernel with a 192-bit accumulator
+and saturates once at the end. A shared left input repeats across logical
+rows. Both GPUs matched CPU products for all eight integer types with
+shared and per-row left inputs, including saturation. Direct Metal calls
+reject Float64. Use a graph session for automatic CPU fallback.
 
 | Backend | Operating systems | Hardware | Tested on |
 |---|---|---|---|
@@ -32,8 +38,8 @@ a single matrix product than for a graph.
 
 CPU, CUDA and Metal graphs support same-type integer `add`, `mul`,
 `reduce_sum` and dense `matmul` with [widened intermediates](../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision).
-Use graph execution for integer products on the GPU. Metal sessions
-run Float64 operators on the CPU.
+See [verified graph placement](#verified-graph-placement) for the operator
+matrix and the exceptions for Float64 on Metal.
 
 Start with the [Rust classifier](../tensor-engine-runtime/README.md#example).
 Pass a mutable CUDA or Metal device and a byte budget to `execute_on`.
@@ -140,8 +146,9 @@ operations, softmax and top-k in `Float32` and `Float64`. Double products
 use cuBLAS DGEMM when the layout permits it. Top-k compares the original
 doubles and returns `UInt32` indices. Use `convert` to change precision.
 Movement and conversion also support all integers.
-The CPU handles `gather` and `dequantize` on Q8_0, `contains`, and
-`top_k` when both k exceeds 64 and the last axis exceeds 2048.
+CUDA and Metal run UInt32 `contains` and Q8_0 `gather` and `dequantize`.
+The gather copies complete encoded columns or matrices. Dequantization
+reads the block scales and writes row-major Float32 values.
 
 Use `Float32` for products with `Int8` or Q8_0 matrices. A product with
 an 8-bit matrix gives the same result as on the CPU up to the order in which
@@ -179,10 +186,62 @@ The portable IR and serialized model stay unchanged.
 
 ## Any operator on Metal
 
-Metal has the same kernels as [CUDA](#any-operator-on-cuda), with the same
-limits, except those for `Float64`: the CPU runs all operations with it.
+Metal moves Float64 elements as 64-bit words, preserving their bits.
+Double arithmetic and conversions between Float64 and other types use
+the CPU in a graph session.
 `(matmul x (dequantize w))` converts the whole matrix first, and expressions
 are not fused.
+
+## Verified graph placement
+
+The [graph language](../tensor-engine-ir/docs/graph-language.md#element-types)
+defines valid operand types. A rejected combination such as integer
+`exp` needs an explicit conversion before execution. The following
+placements apply to materialized dense steps with enough memory.
+
+| Graph operation | Types | CPU | CUDA | Metal |
+| --- | --- | --- | --- | --- |
+| `reshape` | All ten plain types | View | View | View |
+| `slice`, `transpose`, `concat`, `gather` | All ten plain types | CPU | GPU | GPU |
+| `convert` | All 100 ordered pairs | CPU | GPU | GPU for 82 pairs, CPU for 18 involving a change to or from Float64 |
+| `add`, `mul`, `reduce_sum`, `matmul` | Same type, all ten | CPU | GPU | GPU except Float64 |
+| Other arithmetic, comparisons, `keep`, reductions, cumulative operators, softmax, top-k | Float32, Float64 | CPU | GPU | GPU except Float64 |
+| `contains` | UInt32 set and queries | CPU | GPU | GPU |
+| `gather` | Q8_0 with UInt32 indices | CPU | GPU | GPU |
+| `dequantize` | Int8 or Q8_0 to Float32 | CPU | GPU | GPU |
+| `matmul` | Float32 with a shared Int8 or Q8_0 matrix | CPU | GPU | GPU |
+
+**CPU fallback.** Both graph backends use the CPU for top-k when
+`k > 64` **and** the last axis exceeds 2,048. The placement test checks
+values and indices with `k = 65` and a length of 2,049. Metal also uses
+the CPU for the Float64 computations above, even when top-k returns
+UInt32 indices. A byte budget too small for the operation, an unsupported
+stride or offset, or a shape beyond kernel indexing limits can move
+other steps to CPU. For example, `contains` and `gather` require zero
+input offsets. A view has no compute step. ALP and T64 are separate CPU
+and CUDA column APIs outside graph placement.
+
+**Test results.** The [238 cases](../benchmarks/performance/history/operator-coverage/placement.csv)
+use two logical rows and a 16 MiB budget. Each graph runs first with
+`execute`, then with a profiled `DeviceSession` without optional fusion.
+The test requires exactly one recorded step on the expected device and
+zero CPU co-execution rows, or no step for a reshape. It compares copies,
+integers and encoded blocks exactly. The floating error limit is
+`tolerance × (1 + abs(reference))`, with 1e-5 for Float32 and 1e-12 for
+Float64. All cases matched. Results describe these shapes, not a guarantee
+for every layout.
+
+| Host | GPU steps | CPU steps | Views |
+| --- | ---: | ---: | ---: |
+| black, RTX 4070 Ti SUPER | 224 | 4 | 10 |
+| Apple M4 Pro | 184 | 44 | 10 |
+
+Run the corresponding command on each host to print placement per graph.
+
+```sh
+cargo test --release --locked -p tensor-engine-cuda --test types operator_coverage -- --ignored --nocapture
+cargo test --release --locked -p tensor-engine-metal --test types operator_coverage -- --nocapture
+```
 
 ## C and C++ callers
 

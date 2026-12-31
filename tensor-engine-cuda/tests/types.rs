@@ -439,3 +439,13 @@ mod storage;
 fn storage_panels() {
     storage::check(&mut Device::new().unwrap());
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/coverage.rs"]
+mod coverage;
+#[test]
+#[ignore = "requires CUDA"]
+fn operator_coverage() {
+    let mut device = Device::new().unwrap();
+    coverage::direct(&device);
+    coverage::matrix(&mut device, true);
+}
