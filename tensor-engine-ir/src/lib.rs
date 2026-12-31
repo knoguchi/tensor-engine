@@ -26,3 +26,6 @@ pub use types::{Cardinality, ShapeConstraint, TensorType};
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+mod axis;
+pub use axis::AxisTiles;

@@ -16,7 +16,7 @@ saturates. Keep the physical CUDA peer experiment on hold.
 | --- | --- | --- | --- |
 | S | [Implemented in #169](../benchmarks/performance/README.md#precision-across-sum-tiles) | Carry wide partials across `reduce_sum` tiles | Check cancellation and saturation across budgets, offsets and uneven tails on CPU, CUDA and Metal |
 | S | [Implemented in #170](../benchmarks/performance/README.md#integer-products-across-k-panels) | Split same-type integer matrix products along K | Compare all eight types against full products, including cancellation beyond 128 bits, final saturation and operands larger than VRAM |
-| S | Open | Plan graph tiles on arbitrary axes | Propagate ranges through transposes, broadcasts, branches and reductions. Check outputs, traffic and both memory budgets |
+| S | [Implemented in #171](../benchmarks/performance/README.md#graph-tiles-on-arbitrary-axes) | Plan graph tiles on arbitrary axes | Propagate ranges through transposes, broadcasts, branches and reductions. Check outputs, traffic and both memory budgets |
 | S | Open | Stream shared weights larger than host RAM from storage | Read only requested panels, bound staging space, and check cancellation and retry against a reproducible source |
 | A | Open | Include resident keyed weights in joint placement and fusion | Compare cold, warm and evicted states against exhaustive planning on small graphs |
 | A | Open | Consume ALP and T64 blocks directly in operators | Compare against explicit decoding for correctness, temporary bytes and time on partial blocks |
@@ -43,7 +43,7 @@ All four milestones below are implemented.
    outside the joint search.
 2. **Stream inputs and outputs under a host memory budget.**
    #166 adds [range-based input and output](../tensor-engine-runtime/docs/memory-management.md#streaming-beyond-host-memory)
-   for independent rows, leading-axis tiles and repeatable summary passes.
+   for independent rows, single-axis tiles and repeatable summary passes.
    On black, [33 GiB inputs](../benchmarks/performance/README.md#streaming-beyond-host-memory)
    exceeded physical RAM. Both independent rows and a reduction with a
    downstream consumer completed with a 96 MiB host tensor budget.

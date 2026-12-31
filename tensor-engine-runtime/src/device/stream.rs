@@ -178,7 +178,7 @@ fn narrow<'g>(
 
 impl<D: Device> DeviceSession<'_, D> {
     /// Stream independent logical rows through the full graph. If a single
-    /// row exceeds the budget, also try its leading tensor axis. Unsupported
+    /// row exceeds the budget, also try compatible tensor axes. Unsupported
     /// splits retain ordinary placement and CPU fallback. As with execute,
     /// discard all outputs on error. Session profile/resources cover the
     /// final tile. The return value covers the complete call.
@@ -330,6 +330,11 @@ impl<D: Device> DeviceSession<'_, D> {
                 stats.combine(s);
             }
             return Ok(stats);
+        }
+        if count == 0
+            && let Some(result) = self.axis_stream(graph, inputs, outputs, rows, budget)?
+        {
+            return Ok(result);
         }
         if count == 0
             && let Some((passes, tail)) = graph.streaming_stages()

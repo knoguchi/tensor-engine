@@ -58,7 +58,7 @@ fn barrier(
 }
 
 impl ResolvedGraph<'_> {
-    /// Ordered single-row passes for interior leading reductions and vector
+    /// Ordered single-row passes for interior reductions and vector
     /// softmax. Each pass appends its single output as an immutable input
     /// to subsequent passes. The last graph has the original output order.
     pub fn streaming_stages(&self) -> Option<(Vec<Graph>, Graph)> {
@@ -135,7 +135,7 @@ impl ResolvedGraph<'_> {
                     let global = barrier(&mut b, &mut stages, local, ty(vec![1, n]))?;
                     b.reshape(global, [Dim::Fixed(n)]).ok()?
                 }
-                Node::ReduceSum { axis: 0, .. } | Node::Reduce { axis: 0, .. } if interior => {
+                Node::ReduceSum { .. } | Node::Reduce { .. } if interior => {
                     let local = b.operator(mapped).ok()?;
                     let global = barrier(&mut b, &mut stages, local, ty(desc.shape.clone()))?;
                     // A graph output must be an operator, not an input.

@@ -6372,3 +6372,54 @@ target/release/examples/integer_panels
 target/release/examples/integer_panels --large
 python3 benchmarks/performance/integer-panels/summarize.py
 ```
+
+## Graph tiles on arbitrary axes
+
+#171 compares one logical Float32 row on black (RTX 4070 Ti SUPER,
+16,376 MiB). Transpose an N × 1 vector or an N × M matrix, broadcast
+add a [1, M, 1] bias and fork into minimum and maximum over N. The
+matrix layout requires strided reads when splitting M. Every trial
+checked both outputs exactly against the input pattern. Separate
+CPU, Metal and CUDA tests compare a rank-three fork and an interior
+sum against unsplit execution, with two logical rows and uneven tails.
+
+Times are median wall milliseconds after one warm-up, five samples for
+small cases and two for oversized cases. Arrows go from #170 to #171.
+Traffic combines both PCIe directions in bytes. Peaks are runtime-tracked
+live tensor bytes, excluding caller buffers and driver allocations.
+
+| Input | M × N | Budget MiB | ms | H2D + D2H | GPU peak | Host scratch peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Vector | 513 × 257 | 1 | 0.035 → 0.037 | 7,184 | 531,468 | 0 |
+| Vector | 2049 × 1025 | 4 | 0.971 → 0.144 | 8,200 → 36,888 | 8,200 → 4,194,284 | 8,405,008 → 16,368 |
+| Vector | 2049 × 1025 | 16 | 0.060 → 0.060 | 28,688 | 8,417,292 | 0 |
+| Matrix | 513 × 257 | 1 | 0.115 → 0.150 | 531,468 → 533,520 | 531,468 → 1,048,540 | 1,054,736 → 529,376 |
+| Matrix | 2049 × 1025 | 4 | 4.964 → 1.182 | 0 → 8,425,488 | 0 → 4,192,244 | 16,801,808 → 2,101,248 |
+| Matrix | 2049 × 1025 | 32 | 0.628 → 0.621 | 8,425,488 | 16,809,996 | 0 |
+| Vector | 65536 × 65537 | 128 | 316.714 → 386.713 | 34,603,524 | 133,697,516 → 133,959,668 | 0 → 268,272 |
+| Vector | 65536 × 65537 | 512 | 363.427 → 379.267 | 9,437,316 | 536,362,988 → 536,625,140 | 0 → 286,704 |
+
+The largest broadcast result alone occupies 16 GiB + 256 KiB.
+For safety #170 used caller-side panels of the same graph on these
+two rows. A full CPU fallback could exhaust host RAM. Both revisions
+ran 129 and 33 tiles respectively and transferred the same bytes.
+Automatic partitioning was 22.10% and 4.36% slower. The additional
+manual leading-axis rewrite in base.csv removes the transpose and is
+excluded from the main comparison. At 4 MiB automatic partitioning
+avoided a CPU fallback and reduced time by 85.20% and 76.19%.
+At 1 MiB the matrix case became 30.94% slower with two tiles. The
+planner checks capacity and does not predict the cost of strided copies.
+
+[Summary and directional counters](axis-tiles/summary.csv).
+Copy [the benchmark](../../tensor-engine-cuda/examples/axis_tiles.rs)
+to #170 and run the first three commands there. Save the files together
+with the two #171 runs in benchmarks/performance/axis-tiles.
+
+```sh
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --baseline > base.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --baseline --strided > base-strided.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --panels > panels.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles > axis.csv
+cargo run --release -p tensor-engine-cuda --example axis_tiles -- --strided > axis-strided.csv
+python3 benchmarks/performance/axis-tiles/summarize.py
+```
