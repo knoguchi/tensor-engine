@@ -57,12 +57,17 @@ fn check(device: &mut Device, body: &str, rows: usize, shapes: [&[usize]; 2], sh
 #[test]
 fn products_of_any_shape_match_the_cpu() {
     let mut device = Device::new().unwrap();
-    let shapes: [[&[usize]; 2]; 14] = [
+    let shapes: [[&[usize]; 2]; 19] = [
         [&[1, 1], &[1, 1]],
         [&[3, 5], &[5, 7]],
         [&[65, 33], &[33, 70]],
         [&[1, 300], &[300, 257]],
         [&[257, 300], &[300, 1]],
+        [&[8, 1, 128], &[8, 128, 128]],
+        [&[8, 128, 1], &[8, 1, 128]],
+        [&[3, 37, 129], &[3, 129, 1]],
+        [&[3, 37, 128], &[128, 1]],
+        [&[2, 1, 33, 65], &[1, 3, 65, 1]],
         // One matrix on a side, and a batch.
         [&[3, 40, 65], &[65, 70]],
         [&[40, 65], &[3, 65, 70]],
@@ -84,6 +89,13 @@ fn products_of_any_shape_match_the_cpu() {
         }
         let sliced = "(matmul (slice x 0 1 2) (slice y 0 2 2))";
         let shapes: [&[usize]; 2] = [&[4, 40, 65], &[5, 65, 70]];
+        check(
+            &mut device,
+            sliced,
+            rows,
+            [&[4, 40, 65], &[5, 65, 1]],
+            [false; 2],
+        );
         check(&mut device, sliced, rows, shapes, [false; 2]);
     }
 }
