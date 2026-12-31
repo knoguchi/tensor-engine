@@ -235,6 +235,16 @@ trip for an isolated operation and keep a long chain on Metal. See
 [measured placements](validation.md#automatic-float64-placement).
 `DeviceSession::new` and C backend inspection retain the capacity policy.
 
+### Transpose on Metal
+
+A standalone transpose can use 32 × 32 tiles when the input and output
+have different contiguous axes and both extents reach 32 after merging
+adjacent dimensions. Threads load contiguous input rows into padded
+threadgroup memory and write contiguous output rows. The shader moves
+integer words of the original width, including the exact bits of floating
+values. Other layouts keep the general strided path. See the
+[M4 Pro timings](validation.md#metal-transpose).
+
 ### Expressions on Metal
 
 Metal and CUDA share [fusion selection](../tensor-engine-runtime/src/expression.rs).

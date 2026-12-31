@@ -264,3 +264,118 @@ fn large_top_k() {
     let mut device = Device::new().unwrap();
     coverage::top_k(&mut device, false);
 }
+
+/// Time nine alternating permutations in one strict device graph. Only
+/// the initial upload and final correctness readback are outside the timer.
+#[test]
+#[ignore = "M4 Pro resident transpose benchmark"]
+fn transpose_benchmark() {
+    use std::{sync::Arc, time::Instant};
+    use tensor_engine_runtime::Device as _;
+    let mut gpu = Device::new().unwrap();
+    gpu.trace_graph_memory();
+    for (rows, m, n) in [
+        (1, 512, 512),
+        (1, 2048, 2048),
+        (1, 1023, 2049),
+        (16, 128, 512),
+        (1, 4096, 256),
+        (1, 256, 4096),
+    ] {
+        let mut expr = String::from("x");
+        for _ in 0..9 {
+            expr = format!("(transpose {expr} 1 0)");
+        }
+        let graph: Graph = format!("(graph (per_row x Float32) (output {expr}))")
+            .parse()
+            .unwrap();
+        let shape = TensorDescriptor::new(DType::Float32, [m, n]);
+        let g = graph.resolve(std::slice::from_ref(&shape)).unwrap();
+        let data: Vec<_> = (0..(rows * m * n) as u32).collect();
+        // execute_batch_resident uses Arc for every backend. This test
+        // keeps the Metal device and all its allocations on this thread.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let input = [Some(Arc::new(
+            tensor_engine_runtime::Device::upload(&mut gpu, BufferView::from_slice(&data)).unwrap(),
+        ))];
+        let args = [TensorBatch {
+            descriptor: shape,
+            rows,
+            is_constant: false,
+            data: BufferView::from_bytes(&[]),
+        }];
+        let mut session = DeviceSession::new(&mut gpu);
+        let mut elapsed = Vec::new();
+        let mut last = None;
+        for run in 0..13 {
+            let start = Instant::now();
+            let mut out = session
+                .execute_batch_resident(&g, &args, &input, &[], rows, BUDGET)
+                .unwrap();
+            let ns = start.elapsed().as_nanos();
+            if run > 1 {
+                elapsed.push(ns);
+            }
+            assert_eq!(session.resources().uploaded_bytes, 0);
+            assert_eq!(session.resources().downloaded_bytes, 0);
+            last = out.pop();
+        }
+        elapsed.sort_unstable();
+        let peak = session.resources().peak_bytes;
+        drop(session);
+        let mut result = vec![0u32; data.len()];
+        gpu.download_output(
+            &last.unwrap(),
+            &mut MutableBufferView::from_slice(&mut result),
+        )
+        .unwrap();
+        for (i, &v) in result.iter().enumerate() {
+            let plane = i / (m * n);
+            assert_eq!(v as usize, plane * m * n + (i % m) * n + i / m % n);
+        }
+        println!(
+            "transpose,{rows},{m},{n},{peak},{}",
+            elapsed
+                .iter()
+                .map(u128::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+}
+
+#[test]
+fn tiled_permutations_preserve_every_bit() {
+    let mut device = Device::new().unwrap();
+    for dtype in TYPES.into_iter().chain([DType::Float64]) {
+        for (shape, permutation) in [
+            (vec![32, 32], "1 0"),
+            (vec![31, 67], "1 0"),
+            (vec![3, 35, 2, 65], "3 2 0 1"),
+            (vec![2, 33, 63], "0 2 1"),
+        ] {
+            let rows = 3;
+            let descriptor = TensorDescriptor::new(dtype, shape);
+            let size = descriptor.byte_size(rows).unwrap();
+            let mut data = words(size / dtype.width(), dtype);
+            if dtype == DType::Float64 {
+                data[..4].copy_from_slice(&[0x1234, 0x7ff8_0000, 0, 0x8000_0000]);
+            }
+            let input = [TensorBatch {
+                descriptor,
+                rows,
+                is_constant: false,
+                // SAFETY: words covers size bytes and outlives both runs.
+                data: unsafe { BufferView::from_raw_parts(data.as_ptr().cast(), size) },
+            }];
+            let graph: Graph =
+                format!("(graph (per_row x {dtype:?}) (output (transpose x {permutation})))")
+                    .parse()
+                    .unwrap();
+            let (expected, _, _) = run(None, &graph, &input, rows);
+            let (actual, placement, _) = run(Some(&mut device), &graph, &input, rows);
+            assert_eq!(placement, [true]);
+            assert_eq!(expected, actual, "{dtype:?} {permutation}");
+        }
+    }
+}
