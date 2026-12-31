@@ -1,6 +1,7 @@
 //! Stream shared matrix panels along the contraction dimension. Only one output
 //! tile and one pair of input panels are live at a time.
 use super::*;
+use crate::strided::INTEGER_ACC_BYTES;
 use tensor_engine_core::{Element, Encoding, Q8Block};
 
 /// K splits preserve the 32-element activation quantization groups even
@@ -11,6 +12,7 @@ enum Layout {
     Double,
     Int8,
     Columns,
+    Integer(DType),
 }
 
 impl Layout {
@@ -26,6 +28,7 @@ impl Layout {
 
     fn bytes(self, k: usize, n: usize) -> usize {
         match self {
+            Self::Integer(ty) => ty.width() * k * n,
             Self::Dense => k * n * 4,
             Self::Double => k * n * 8,
             Self::Int8 => k * n,
@@ -35,7 +38,7 @@ impl Layout {
 
     fn group(self) -> usize {
         match self {
-            Self::Dense | Self::Double => 1,
+            Self::Dense | Self::Double | Self::Integer(_) => 1,
             Self::Int8 | Self::Columns => Q8Block::LEN,
         }
     }
@@ -62,9 +65,20 @@ impl Contraction {
             return None;
         };
         let (k, n) = (*k, *n);
-        let layout = Layout::of(b.descriptor)?;
+        let ty = a.descriptor.plain()?;
+        let integer = !ty.is_float();
+        let layout = if integer {
+            if !split_k || b.descriptor.plain() != Some(ty) || !device.supports_integer_panels() {
+                return None;
+            }
+            Layout::Integer(ty)
+        } else {
+            Layout::of(b.descriptor)?
+        };
         let group = layout.group();
-        let precision = if layout == Layout::Double {
+        let precision = if integer {
+            ty
+        } else if layout == Layout::Double {
             DType::Float64
         } else {
             DType::Float32
@@ -89,16 +103,23 @@ impl Contraction {
         let mut score = None;
         for r in halves(m) {
             for c in halves(n) {
-                let Some(room) = budget.checked_sub(word * r * c) else {
+                let result_word = if integer { INTEGER_ACC_BYTES } else { word };
+                let Some(reserved) = r
+                    .checked_mul(c)
+                    .and_then(|num| num.checked_mul(result_word))
+                else {
+                    continue;
+                };
+                let Some(room) = budget.checked_sub(reserved) else {
                     continue;
                 };
                 // The host matrix can exceed 2^32 elements. A device
                 // panel must fit its kernel's element indices.
-                if r * c > u32::MAX as usize {
+                if r * c > u32::MAX as usize || (integer && reserved > u32::MAX as usize) {
                     continue;
                 }
                 let per_group = word * r * group + layout.bytes(group, c);
-                let limit = k.min(u32::MAX as usize / r.max(c));
+                let limit = k.min(u32::MAX as usize / r.max(c) / if integer { word } else { 1 });
                 let mut d = if limit == k && word * r * k + layout.bytes(k, c) <= room {
                     k
                 } else {
@@ -134,7 +155,13 @@ impl Contraction {
                     'check: for (rows, _) in parts(m, r) {
                         for (cols, _) in parts(n, c) {
                             for (depth, _) in parts(k, d) {
-                                let bytes = word * rows * (cols + depth)
+                                let input = word * rows * depth;
+                                let bytes = result_word * rows * cols
+                                    + if integer {
+                                        input.next_multiple_of(4)
+                                    } else {
+                                        input
+                                    }
                                     + layout.bytes(depth, cols).next_multiple_of(4);
                                 let scratch =
                                     product(op, rows, depth, cols, |t| device.workspace(t));
@@ -207,6 +234,24 @@ impl Contraction {
             return Ok((up, 4 * m * n, peak, true));
         }
         match self.layout {
+            Layout::Integer(ty) => {
+                macro_rules! integer {
+                    ($t:ty) => {
+                        self.panels(device, op, x.as_slice::<$t>()?, w.as_slice::<$t>()?, out)
+                    };
+                }
+                match ty {
+                    DType::Int8 => integer!(i8),
+                    DType::Int16 => integer!(i16),
+                    DType::Int32 => integer!(i32),
+                    DType::Int64 => integer!(i64),
+                    DType::UInt8 => integer!(u8),
+                    DType::UInt16 => integer!(u16),
+                    DType::UInt32 => integer!(u32),
+                    DType::UInt64 => integer!(u64),
+                    _ => unreachable!(),
+                }
+            }
             Layout::Double => {
                 self.panels(device, op, x.as_slice::<f64>()?, w.as_slice::<f64>()?, out)
             }
@@ -235,6 +280,11 @@ impl Contraction {
         let [m, k, n] = self.shape;
         let [height, depth, width] = self.tile;
         let word = size_of::<F>();
+        let result_word = if matches!(self.layout, Layout::Integer(_)) {
+            INTEGER_ACC_BYTES
+        } else {
+            word
+        };
         let columns = self.layout == Layout::Columns;
         let mut left = Vec::new();
         let mut right = Vec::new();
@@ -253,7 +303,7 @@ impl Contraction {
                 .try_reserve_exact(depth / T::LEN * width)
                 .map_err(failure)?;
         }
-        tile.try_reserve_exact(height * width * word)
+        tile.try_reserve_exact(height * width * result_word)
             .map_err(failure)?;
         let _host = hold(
             Space::Host,
@@ -269,14 +319,16 @@ impl Contraction {
                 let c = width.min(n - col);
                 let mut acc = None;
                 let mut first = true;
-                tile.resize(r * c * word, 0u8);
+                tile.resize(r * c * result_word, 0u8);
                 let mut flush = |device: &mut D, y: &D::Buffer| -> Result<(), TensorError> {
                     device.download(y, &mut tile)?;
                     down += tile.len();
-                    for (i, src) in tile.chunks_exact(c * word).enumerate() {
+                    for (i, src) in tile.chunks_exact(c * result_word).enumerate() {
                         let start = ((row + i) * n + col) * word;
                         let dst = &mut out[start..start + c * word];
-                        if first {
+                        if let Layout::Integer(ty) = self.layout {
+                            narrow_integer(ty, src, dst);
+                        } else if first {
                             dst.copy_from_slice(src);
                         } else if F::DTYPE == DType::Float64 {
                             add_partial(dst, src, |a, b| {
@@ -319,8 +371,15 @@ impl Contraction {
                     );
                     let b = weight_slot.as_ref().unwrap();
                     up += size_of_val(weights);
+                    if matches!(self.layout, Layout::Integer(_)) {
+                        acc = Some(product(op, r, d, c, |t| {
+                            device.integer_panel(t, [a, b], acc.take())
+                        })?);
+                        continue;
+                    }
                     if let Some(y) = &mut acc {
                         let added = match self.layout {
+                            Layout::Integer(_) => unreachable!(),
                             Layout::Dense => device.accumulate_matmul((r, d, c), a, b, y)?,
                             Layout::Double => device.accumulate_matmul_f64((r, d, c), a, b, y)?,
                             Layout::Columns | Layout::Int8 => {
@@ -374,5 +433,38 @@ fn add_partial<const N: usize>(
         .zip(src.as_chunks::<N>().0)
     {
         *a = add(*a, *b);
+    }
+}
+
+/// A negative result fits i128 when its high word sign-extends bit 127.
+/// A nonnegative result above i128::MAX also exceeds every output type.
+fn narrow_integer(ty: DType, src: &[u8], dst: &mut [u8]) {
+    for (v, y) in src
+        .as_chunks::<INTEGER_ACC_BYTES>()
+        .0
+        .iter()
+        .zip(dst.chunks_exact_mut(ty.width()))
+    {
+        let word = |i: usize| u64::from_ne_bytes(v[i..i + 8].try_into().unwrap());
+        let lo = ((word(8) as u128) << 64) | u128::from(word(0));
+        let x = tensor_engine_cpu::capped_product(lo, word(16) as i64);
+        macro_rules! write {
+            ($t:ty) => {
+                y.copy_from_slice(
+                    &(x.clamp(<$t>::MIN as i128, <$t>::MAX as i128) as $t).to_ne_bytes(),
+                )
+            };
+        }
+        match ty {
+            DType::Int8 => write!(i8),
+            DType::Int16 => write!(i16),
+            DType::Int32 => write!(i32),
+            DType::Int64 => write!(i64),
+            DType::UInt8 => write!(u8),
+            DType::UInt16 => write!(u16),
+            DType::UInt32 => write!(u32),
+            DType::UInt64 => write!(u64),
+            _ => unreachable!(),
+        }
     }
 }

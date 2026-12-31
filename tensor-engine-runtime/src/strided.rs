@@ -97,6 +97,7 @@ pub struct Strided {
 
 /// GPU argument shared by CUDA and Metal. Space op 0/1 maps add/mul,
 /// 2 reduces k terms with stride m, 3 multiplies rows × k by k × m.
+/// Codes 4 and 5 initialize and extend a packed 192-bit product.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Wide {
@@ -105,6 +106,61 @@ pub struct Wide {
     pub rows: u32,
     pub k: u32,
     pub m: u32,
+}
+
+/// Three 64-bit limbs hold the exact sum even for a full address space
+/// of UInt64 products. GPU kernels use the same representation as WSum.
+pub const INTEGER_ACC_BYTES: usize = 24;
+
+impl Wide {
+    /// Validate the packed input geometry and the optional live accumulator.
+    pub fn panel(
+        op: &DeviceOp<'_>,
+        [a, b]: [usize; 2],
+        previous: Option<usize>,
+    ) -> Option<(Call, usize)> {
+        let [x, w] = op.operands else { return None };
+        let [k, n] = *w.descriptor.shape.as_slice() else {
+            return None;
+        };
+        let ty = x.descriptor.plain()?;
+        let count = op.rows.checked_mul(n)?;
+        let bytes = count.checked_mul(INTEGER_ACC_BYTES)?;
+        if !matches!(op.node, Node::MatMul { .. })
+            || ty.is_float()
+            || x.descriptor.shape != [k]
+            || op.output.shape != [n]
+            || w.descriptor.plain() != Some(ty)
+            || op.output.plain() != Some(ty)
+            || x.is_constant
+            || !w.is_constant
+            || x.offset != 0
+            || w.offset != 0
+            || x.is_converted
+            || w.is_converted
+            || k == 0
+            || count == 0
+            || a != x.descriptor.byte_size(op.rows).ok()?
+            || b != w.descriptor.byte_size(1).ok()?
+            || previous.is_some_and(|len| len != bytes)
+            || a.max(b).max(bytes) > u32::MAX as usize
+        {
+            return None;
+        }
+        Some((
+            Call::Wide(Self {
+                space: Strided {
+                    op: if previous.is_some() { 5 } else { 4 },
+                    ..Default::default()
+                },
+                dtype: ty as u32,
+                rows: op.rows as u32,
+                k: k as u32,
+                m: n as u32,
+            }),
+            bytes,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

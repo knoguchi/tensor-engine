@@ -64,6 +64,26 @@ pub trait Device {
     fn converts_matrices(&self) -> bool {
         false
     }
+    /// Supports a resident three-word accumulator for integer K panels.
+    fn supports_integer_panels(&self) -> bool {
+        false
+    }
+
+    /// Multiply packed [rows,K] and [K,N] integer panels. Initialize the
+    /// accumulator on the first call, then add without narrowing. Return
+    /// three native u64 words per output, least significant word first.
+    fn integer_panel(
+        &mut self,
+        _op: &DeviceOp<'_>,
+        _inputs: [&Self::Buffer; 2],
+        _previous: Option<Self::Buffer>,
+    ) -> Result<Self::Buffer, TensorError> {
+        Err(TensorError::new(
+            ErrorCode::UnsupportedDType,
+            "integer panels unavailable",
+        ))
+    }
+
     /// Optional implementation name for the most recent successful compute.
     /// Queried only when profiling a non-fused device operation.
     fn last_kernel(&self) -> Option<&'static str> {
@@ -597,7 +617,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     }
 
     /// Stream Float32 rows with shared Float32, Int8 or Q8_0 weights along K,
-    /// or Float64 rows with plain Float64 weights, optionally splitting
+    /// Float64 rows with Float64 weights, or matching plain integer operands, optionally splitting
     /// rows and columns too. Takes precedence over
     /// M/N tiling. Off by default. Requires host-backed execution.
     pub fn set_k_tiling(&mut self, enabled: bool) {

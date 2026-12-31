@@ -415,3 +415,11 @@ mod tile_sum;
 fn tiled_sum_precision() {
     tile_sum::check(&mut Device::new().unwrap(), true, true);
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/integer_panels.rs"]
+mod integer_panels;
+#[test]
+#[ignore = "requires CUDA"]
+fn integer_k_panels() {
+    integer_panels::all(&mut Device::new().unwrap(), true);
+}

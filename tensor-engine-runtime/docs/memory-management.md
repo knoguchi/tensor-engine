@@ -247,13 +247,14 @@ budgets can still be expensive. Tiling is disabled by default.
 Enable `session.set_k_tiling(true)` for host-backed Float32 rows of shape
 [..., K] and a shared [K, N] matrix stored as plain Float32, Int8 or Q8_0.
 Float64 rows require a plain Float64 matrix of the same dimensions.
+For integer rows, use the same plain integer type for both operands.
 This opt-in path precedes M/N tiling when ordinary device placement
 fails. It works with `execute` and `execute_streaming`. The latter
 can group logical rows even when the shared matrix exceeds the budget.
 The entire matrix must still fit in host memory.
 
 Leading dimensions become independent rows. For R rows, C columns and depth
-D, the runtime reserves (RC + RD) elements for the output and left panel at
+D, a floating-point product reserves (RC + RD) elements for the output and left panel at
 the input precision, plus the weight panel rounded up to whole words and the
 backend workspace. Every tail must fit too.
 
@@ -264,7 +265,7 @@ backend workspace. Every tail must fit too.
 | Plain Int8 | DC | All columns of each row |
 | Float32 with Q8_0 encoding | 34(D/32)C | All K blocks of each column |
 
-Direct Int8 and Q8_0 products quantize each activation row in groups of
+Float32 products with Int8 or Q8_0 weights quantize each activation row in groups of
 32. Each K panel starts on a group boundary. Only the final Int8 group
 can be short. The runtime copies complete Q8_0 blocks including their
 scales. An explicit dequantization has different rounding semantics and
@@ -282,7 +283,7 @@ panel budget, the CUDA test splits the dot product of [1, 1, 1] and
 [1, 2⁻⁴⁰, −1] into three calls. It uploads 48 bytes and downloads just
 the 8-byte result, 2⁻⁴⁰.
 
-For 8-bit weights the kernel starts from the previous Float32 result and
+For quantized 8-bit weights the kernel starts from the previous Float32 result and
 applies the next scales in K order. Only the final tile returns to the host.
 Backends declining device accumulation download each partial for host
 accumulation in the output precision. Different addition orders can change
@@ -293,6 +294,25 @@ Float64 and 8-bit panels use synchronous transfers even with
 `set_k_pipeline(true)`. There is no calibrated CPU row split for K tiling.
 See the [comparison with CPU
 fallback](../../benchmarks/performance/README.md#streaming-quantized-weights).
+
+### Integer products along K
+
+CUDA and Metal support all eight matching integer types. Int8 × Int8 uses
+exact integer products. The 32-element activation groups apply only to
+the Float32 × Int8 path. An integer panel may end at any K position.
+
+Each device tile retains a 192-bit accumulator per result across all K
+panels. A carry out of 128 bits may be canceled by later negative terms.
+The budget includes 24RC bytes plus the two input panels (RD and DC
+elements, each allocation rounded up to a four-byte boundary). Only the
+completed accumulators return to the host. The runtime saturates them
+once into the original output type. Readback therefore costs 24 bytes per
+result, independent of panel count. When no panel fits, the runtime uses
+the ordinary CPU product.
+
+Integer transfers are synchronous. Enable this path for capacity after
+checking the [comparison with CPU fallback](../../benchmarks/performance/README.md#integer-products-across-k-panels).
+Short products can take longer than the CPU path.
 
 ### Double buffering K panels
 

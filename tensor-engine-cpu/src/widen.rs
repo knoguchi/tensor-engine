@@ -198,3 +198,76 @@ pub fn sum_partial(
         t => ops::dispatch_integer!(t, int(input, out)),
     }
 }
+
+/// Same-type integer matrix product in bounded K panels. Each row scans
+/// a strip of columns in storage order, retaining the carries across panels.
+/// Scratch space is independent of K. Narrow only after the final panel.
+pub fn matmul_integer_tiled(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+    depth: std::num::NonZeroUsize,
+) -> Result<(), TensorError> {
+    fn run<T: Integer>(
+        a: &TensorBatch<'_>,
+        b: &TensorBatch<'_>,
+        out: &mut TensorBatchOutput<'_>,
+        dims: MatmulDims,
+        depth: usize,
+    ) -> Result<(), TensorError> {
+        run_with(a, b, out, dims, |x: &[T], w: &[T], y, k, n| {
+            const STRIP: usize = 32;
+            for (row, dst) in y.chunks_exact_mut(n).enumerate() {
+                for (strip, cols) in dst.chunks_mut(STRIP).enumerate() {
+                    let mut low = [0u128; STRIP];
+                    let mut high = [0i64; STRIP];
+                    for start in (0..k).step_by(depth) {
+                        for p in start..start + depth.min(k - start) {
+                            let left: i128 = x[row * k + p].into();
+                            let first = p * n + strip * STRIP;
+                            for (i, &v) in w[first..first + cols.len()].iter().enumerate() {
+                                let right: i128 = v.into();
+                                let product = (left as u128).wrapping_mul(right as u128);
+                                let (next, carry) = low[i].overflowing_add(product);
+                                // Only signed products can be negative. UInt64
+                                // products can set bit 127 without a sign.
+                                let negative = T::DTYPE != DType::UInt64 && product >> 127 != 0;
+                                high[i] += i64::from(carry) - i64::from(negative);
+                                low[i] = next;
+                            }
+                        }
+                    }
+                    for (i, slot) in cols.iter_mut().enumerate() {
+                        slot.write(T::narrow(capped_product(low[i], high[i])));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    let dims = validate_matmul(lhs, rhs, output)?;
+    if lhs.descriptor.dtype.is_float() {
+        return Err(TensorError::new(
+            ErrorCode::UnsupportedDType,
+            "integer panels require integer operands",
+        ));
+    }
+    ops::dispatch_integer!(
+        lhs.descriptor.dtype,
+        run(lhs, rhs, output, dims, depth.get())
+    )
+}
+
+/// Clamp a complete signed 192-bit product to the range of the smallest
+/// signed primitive that contains every supported integer output type.
+#[doc(hidden)]
+pub fn capped_product(low: u128, high: i64) -> i128 {
+    let lo = low as i128;
+    if high == ((lo >> 127) as i64) {
+        lo
+    } else if high < 0 {
+        i128::MIN
+    } else {
+        i128::MAX
+    }
+}
