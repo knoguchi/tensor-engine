@@ -52,6 +52,7 @@ pub(super) struct Placement<'a, B> {
     budget: usize,
     used: usize,
     pub stats: DeviceResources,
+    pub(crate) query: Option<std::sync::Arc<crate::query::Signal>>,
     evicted: Vec<bool>,
     resident: BTreeMap<usize, Resident<B>>,
     /// Whether the buffers take memory, and are not only planned.
@@ -78,6 +79,7 @@ impl<'a, B> Placement<'a, B> {
             budget,
             used: 0,
             stats: DeviceResources::default(),
+            query: None,
             evicted: Vec::new(),
             resident: BTreeMap::new(),
             is_real: true,
@@ -92,6 +94,7 @@ impl<'a, B> Placement<'a, B> {
             budget: self.budget,
             used: self.used,
             stats: self.stats,
+            query: None,
             evicted: Vec::new(),
             resident: self
                 .resident
@@ -171,6 +174,12 @@ impl<'a, B> Placement<'a, B> {
     pub fn account_workspace(&mut self, workspace: usize) {
         debug_assert!(workspace <= self.budget - self.used);
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.used + workspace);
+        if let Some(query) = &self.query {
+            query.resize(self.used + workspace);
+            if workspace != 0 {
+                query.resize(self.used);
+            }
+        }
     }
 
     pub fn evict(&mut self, id: ValueId, downloaded: usize) {
@@ -186,6 +195,9 @@ impl<'a, B> Placement<'a, B> {
     pub fn remove(&mut self, id: ValueId) -> Option<B> {
         let resident = self.resident.remove(&id.index())?;
         self.used -= self.sizes[id.index()];
+        if let Some(query) = &self.query {
+            query.resize(self.used);
+        }
         Some(resident.buffer)
     }
 

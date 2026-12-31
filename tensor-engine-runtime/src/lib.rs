@@ -8,6 +8,8 @@ mod model_cache;
 mod packed;
 mod placement;
 mod plan;
+mod query;
+pub use query::{Query, QueryQueue, QueryReport, QueueStats};
 mod scratch;
 pub mod strided;
 mod tiles;

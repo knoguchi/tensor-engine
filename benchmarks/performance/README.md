@@ -5596,3 +5596,61 @@ root with at least 22 GiB available RAM, CUDA and Nsight Systems.
 ```bash
 bash benchmarks/performance/run_k_pressure.sh "$(mktemp -d)/results"
 ```
+
+## GPU query queue
+
+The [runtime queue](../../tensor-engine-runtime/docs/memory-management.md#scheduling-concurrent-queries)
+on black uses two independent CUDA streams, a shared 12 MiB budget,
+6 MiB per query and up to 32 waiters. Each client issues one request
+at a time. A request runs four consecutive dense Float32 products of
+a 256 × 1,024 input and a shared 1,024 × 1,024 identity matrix. It uploads
+5 MiB and downloads 1 MiB. The identity permits exact output verification.
+Weights are uploaded per request. Device creation and host data generation
+are outside the timed interval.
+
+Each client warms up three times and measures 32 calls after a start
+barrier. Throughput uses the span from first start through last return.
+Latency includes admission, graph execution and host output. p95 and p99
+use nearest ranks. Wait measures submission through device assignment.
+Peak is the queue's aggregate logical live memory high-water mark, including
+workspace. Reserved is the largest sum of simultaneous admission budgets.
+Both exclude CUDA context, backend caches and driver pools.
+
+| Clients | Queries/s | p50 ms | p95 ms | p99 ms | Wait p95 ms | Peak MiB | Reserved MiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1586.9 | 0.627 | 0.650 | 0.653 | 0.000 | 6.0 | 6.0 |
+| 2 | 1946.5 | 1.034 | 1.093 | 1.163 | 0.000 | 11.0 | 12.0 |
+| 4 | 2153.4 | 1.826 | 2.018 | 2.218 | 1.065 | 11.0 | 12.0 |
+| 8 | 2067.8 | 3.758 | 4.439 | 4.610 | 3.375 | 11.0 | 12.0 |
+| 16 | 2065.2 | 7.619 | 9.219 | 10.920 | 8.124 | 11.0 | 12.0 |
+| 32 | 2092.7 | 15.064 | 17.550 | 19.456 | 16.435 | 11.0 | 12.0 |
+
+Cancellation through worker return took 51.88 µs at the median (49.36–57.99 µs). Maximum absolute change in CUDA free memory was 0 bytes.
+
+At four clients throughput reached 2,153 queries/s. Further concurrency
+mostly increased waiting. At 32 clients the queue held the logical peak
+to 11 MiB with 12 MiB reserved. This is one workload and one run.
+
+The separate cancellation test uses a single slot and a single waiter.
+In all five trials the queue rejected a third request, removed the waiting
+request before any submissions and cancelled a 1,024-operation graph
+after one submission. The active query held 6 MiB when cancelled. After
+draining, running and waiting counts, reservations and logical bytes were
+zero. The CUDA free-memory reading matched the pre-query reading. Every
+trial then completed a full-budget query and checked its output. The
+cancellation time includes joining the active worker. A kernel already
+in flight can extend this interval.
+
+Replay [2,016 calls](history/query-queue/queries.csv) and
+[five cancellation trials](history/query-queue/cancel.csv) with
+`python3 -B benchmarks/performance/query_queue.py`. For a new run on
+Linux with CUDA and cuBLAS use the following from the repository root.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example query_queue
+bin=target/release/examples/query_queue
+"$bin" --cancel > "$out/cancel.csv"
+"$bin" > "$out/queries.csv"
+python3 -B benchmarks/performance/query_queue.py "$out"
+```

@@ -53,9 +53,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    matches measured active workloads including budgets. Next, test
    staggered arrivals, alternating weights and shared admission limits.
    Track tail latency as well as throughput.
-3. **Share resources.** Once completion and ownership are explicit, share
-   immutable weights across models, enforce admission and cancellation
-   across requests and extend the allocator to multiple devices. Measure
+3. **Share resources.** The [bounded GPU query queue](../tensor-engine-runtime/docs/memory-management.md#scheduling-concurrent-queries)
+   enforces admission and cancellation for host-output graph requests.
+   Share immutable weights across models and extend the allocator to
+   multiple devices. Measure
    throughput, tail latency, transfer volume and peak bytes per device.
 4. **Validate applications.** Exercise these paths in Granite. Keep paged KV
    allocation, continuous batching and specialized kernels in the LLM crate.
@@ -63,8 +64,8 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, ten are implemented, five have a prototype
-or partial coverage and four remain open. Counts give every item
+Of the 19 items in the review, eleven are implemented, five have a prototype
+or partial coverage and three remain open. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
 
@@ -83,7 +84,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |
-| Scheduling concurrent queries | S | Open | Admission, cancellation and GPU queues |
+| Scheduling concurrent queries | S | Implemented | #145 [Bounded FIFO, memory admission and cancellation](../benchmarks/performance/README.md#gpu-query-queue) |
 | Sharing weights between models and requests | A | Partial | #90–93 share capacity. Model IDs still partition cached inputs |
 | General execution infrastructure in Granite | A | Partial | #22, #57–58 use device sessions and common products. Evaluate general replay with model-specific kernels |
 | Paged KV cache | A | Open | The [resident cache](../tensor-engine-llm/README.md#resident-kv-and-cuda-attention) needs page allocation and reclamation |
