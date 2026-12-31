@@ -1300,7 +1300,7 @@ reads a completed sum.
   Float64 and rounds once to Float32. The internal buffer uses two UInt64
   planes, 16 bytes per lane on every backend. Its second plane holds zero
   for a Float64 partial or the scale bits for a compensated pair.
-* Float64 sums retain Float64 partials. Metal runs these on CPU.
+* Float64 sums retain Float64 partials. Metal uses software binary64 for the tile sums.
   Minimum, maximum and product keep their previous floating-point merge.
   Floating-point order can still affect results, including overflow and
   underflow. Widening does not guarantee bitwise equality across all splits.

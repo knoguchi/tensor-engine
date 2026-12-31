@@ -155,7 +155,7 @@ waits for the current graph and drops the previous cache. Device selection
 applies to the whole process. Concurrent GPU calls take turns.
 
 A model with shared inputs can keep them resident until model release or
-eviction. A step such as Float64 arithmetic on Metal can run on the CPU
+eviction. A step such as Float64 square root on Metal can run on the CPU
 and transfer the values it needs. See [graph placement](../../docs/backends.md#verified-graph-placement).
 Both [CUDA](../../docs/backends.md#expressions-on-cuda) and [Metal](../../docs/backends.md#expressions-on-metal) fuse eligible expressions automatically.
 

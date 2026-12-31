@@ -1,0 +1,239 @@
+graph,M4 Pro,matches_cpu
+(graph (per_row x Float32) (output (slice x 1 1 2))),metal,true
+(graph (per_row x Float32) (output (reshape x 9))),view,true
+(graph (per_row x Float32) (output (transpose x 1 0))),metal,true
+(graph (per_row x Float32) (output (concat x x 1))),metal,true
+(graph (per_row x Float32) (output (add x x))),metal,true
+(graph (per_row x Float32) (output (mul x x))),metal,true
+(graph (per_row x Float32) (output (reduce_sum x 0))),metal,true
+(graph (per_row x Float32) (output (matmul x x))),metal,true
+(graph (per_row x Float32) (output (convert x Float32))),metal,true
+(graph (per_row x Float32) (output (convert x Float64))),cpu,true
+(graph (per_row x Float32) (output (convert x Int8))),metal,true
+(graph (per_row x Float32) (output (convert x Int16))),metal,true
+(graph (per_row x Float32) (output (convert x Int32))),metal,true
+(graph (per_row x Float32) (output (convert x Int64))),metal,true
+(graph (per_row x Float32) (output (convert x UInt8))),metal,true
+(graph (per_row x Float32) (output (convert x UInt16))),metal,true
+(graph (per_row x Float32) (output (convert x UInt32))),metal,true
+(graph (per_row x Float32) (output (convert x UInt64))),metal,true
+(graph (per_row x Float32) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x Float32) (output (max x x))),metal,true
+(graph (per_row x Float32) (output (min x x))),metal,true
+(graph (per_row x Float32) (output (less x x))),metal,true
+(graph (per_row x Float32) (output (equal x x))),metal,true
+(graph (per_row x Float32) (output (keep x x))),metal,true
+(graph (per_row x Float32) (output (exp x))),metal,true
+(graph (per_row x Float32) (output (sqrt x))),metal,true
+(graph (per_row x Float32) (output (reciprocal x))),metal,true
+(graph (per_row x Float32) (output (abs x))),metal,true
+(graph (per_row x Float32) (output (reduce_max x 0))),metal,true
+(graph (per_row x Float32) (output (reduce_min x 0))),metal,true
+(graph (per_row x Float32) (output (reduce_prod x 0))),metal,true
+(graph (per_row x Float32) (output (cumulative_sum x))),metal,true
+(graph (per_row x Float32) (output (cumulative_max x))),metal,true
+(graph (per_row x Float32) (output (cumulative_min x))),metal,true
+(graph (per_row x Float32) (output (softmax x))),metal,true
+(graph (per_row x Float32) (output (top_k_values x 2))),metal,true
+(graph (per_row x Float32) (output (top_k_indices x 2))),metal,true
+(graph (per_row x Float64) (output (slice x 1 1 2))),metal,true
+(graph (per_row x Float64) (output (reshape x 9))),view,true
+(graph (per_row x Float64) (output (transpose x 1 0))),metal,true
+(graph (per_row x Float64) (output (concat x x 1))),metal,true
+(graph (per_row x Float64) (output (add x x))),metal,true
+(graph (per_row x Float64) (output (mul x x))),metal,true
+(graph (per_row x Float64) (output (reduce_sum x 0))),metal,true
+(graph (per_row x Float64) (output (matmul x x))),metal,true
+(graph (per_row x Float64) (output (convert x Float32))),cpu,true
+(graph (per_row x Float64) (output (convert x Float64))),metal,true
+(graph (per_row x Float64) (output (convert x Int8))),cpu,true
+(graph (per_row x Float64) (output (convert x Int16))),cpu,true
+(graph (per_row x Float64) (output (convert x Int32))),cpu,true
+(graph (per_row x Float64) (output (convert x Int64))),cpu,true
+(graph (per_row x Float64) (output (convert x UInt8))),cpu,true
+(graph (per_row x Float64) (output (convert x UInt16))),cpu,true
+(graph (per_row x Float64) (output (convert x UInt32))),cpu,true
+(graph (per_row x Float64) (output (convert x UInt64))),cpu,true
+(graph (per_row x Float64) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x Float64) (output (max x x))),cpu,true
+(graph (per_row x Float64) (output (min x x))),cpu,true
+(graph (per_row x Float64) (output (less x x))),cpu,true
+(graph (per_row x Float64) (output (equal x x))),cpu,true
+(graph (per_row x Float64) (output (keep x x))),cpu,true
+(graph (per_row x Float64) (output (exp x))),cpu,true
+(graph (per_row x Float64) (output (sqrt x))),cpu,true
+(graph (per_row x Float64) (output (reciprocal x))),cpu,true
+(graph (per_row x Float64) (output (abs x))),cpu,true
+(graph (per_row x Float64) (output (reduce_max x 0))),metal,true
+(graph (per_row x Float64) (output (reduce_min x 0))),metal,true
+(graph (per_row x Float64) (output (reduce_prod x 0))),metal,true
+(graph (per_row x Float64) (output (cumulative_sum x))),cpu,true
+(graph (per_row x Float64) (output (cumulative_max x))),cpu,true
+(graph (per_row x Float64) (output (cumulative_min x))),cpu,true
+(graph (per_row x Float64) (output (softmax x))),cpu,true
+(graph (per_row x Float64) (output (top_k_values x 2))),cpu,true
+(graph (per_row x Float64) (output (top_k_indices x 2))),cpu,true
+(graph (per_row x Int8) (output (slice x 1 1 2))),metal,true
+(graph (per_row x Int8) (output (reshape x 9))),view,true
+(graph (per_row x Int8) (output (transpose x 1 0))),metal,true
+(graph (per_row x Int8) (output (concat x x 1))),metal,true
+(graph (per_row x Int8) (output (add x x))),metal,true
+(graph (per_row x Int8) (output (mul x x))),metal,true
+(graph (per_row x Int8) (output (reduce_sum x 0))),metal,true
+(graph (per_row x Int8) (output (matmul x x))),metal,true
+(graph (per_row x Int8) (output (convert x Float32))),metal,true
+(graph (per_row x Int8) (output (convert x Float64))),cpu,true
+(graph (per_row x Int8) (output (convert x Int8))),metal,true
+(graph (per_row x Int8) (output (convert x Int16))),metal,true
+(graph (per_row x Int8) (output (convert x Int32))),metal,true
+(graph (per_row x Int8) (output (convert x Int64))),metal,true
+(graph (per_row x Int8) (output (convert x UInt8))),metal,true
+(graph (per_row x Int8) (output (convert x UInt16))),metal,true
+(graph (per_row x Int8) (output (convert x UInt32))),metal,true
+(graph (per_row x Int8) (output (convert x UInt64))),metal,true
+(graph (per_row x Int8) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x UInt8) (output (slice x 1 1 2))),metal,true
+(graph (per_row x UInt8) (output (reshape x 9))),view,true
+(graph (per_row x UInt8) (output (transpose x 1 0))),metal,true
+(graph (per_row x UInt8) (output (concat x x 1))),metal,true
+(graph (per_row x UInt8) (output (add x x))),metal,true
+(graph (per_row x UInt8) (output (mul x x))),metal,true
+(graph (per_row x UInt8) (output (reduce_sum x 0))),metal,true
+(graph (per_row x UInt8) (output (matmul x x))),metal,true
+(graph (per_row x UInt8) (output (convert x Float32))),metal,true
+(graph (per_row x UInt8) (output (convert x Float64))),cpu,true
+(graph (per_row x UInt8) (output (convert x Int8))),metal,true
+(graph (per_row x UInt8) (output (convert x Int16))),metal,true
+(graph (per_row x UInt8) (output (convert x Int32))),metal,true
+(graph (per_row x UInt8) (output (convert x Int64))),metal,true
+(graph (per_row x UInt8) (output (convert x UInt8))),metal,true
+(graph (per_row x UInt8) (output (convert x UInt16))),metal,true
+(graph (per_row x UInt8) (output (convert x UInt32))),metal,true
+(graph (per_row x UInt8) (output (convert x UInt64))),metal,true
+(graph (per_row x UInt8) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x Int16) (output (slice x 1 1 2))),metal,true
+(graph (per_row x Int16) (output (reshape x 9))),view,true
+(graph (per_row x Int16) (output (transpose x 1 0))),metal,true
+(graph (per_row x Int16) (output (concat x x 1))),metal,true
+(graph (per_row x Int16) (output (add x x))),metal,true
+(graph (per_row x Int16) (output (mul x x))),metal,true
+(graph (per_row x Int16) (output (reduce_sum x 0))),metal,true
+(graph (per_row x Int16) (output (matmul x x))),metal,true
+(graph (per_row x Int16) (output (convert x Float32))),metal,true
+(graph (per_row x Int16) (output (convert x Float64))),cpu,true
+(graph (per_row x Int16) (output (convert x Int8))),metal,true
+(graph (per_row x Int16) (output (convert x Int16))),metal,true
+(graph (per_row x Int16) (output (convert x Int32))),metal,true
+(graph (per_row x Int16) (output (convert x Int64))),metal,true
+(graph (per_row x Int16) (output (convert x UInt8))),metal,true
+(graph (per_row x Int16) (output (convert x UInt16))),metal,true
+(graph (per_row x Int16) (output (convert x UInt32))),metal,true
+(graph (per_row x Int16) (output (convert x UInt64))),metal,true
+(graph (per_row x Int16) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x UInt16) (output (slice x 1 1 2))),metal,true
+(graph (per_row x UInt16) (output (reshape x 9))),view,true
+(graph (per_row x UInt16) (output (transpose x 1 0))),metal,true
+(graph (per_row x UInt16) (output (concat x x 1))),metal,true
+(graph (per_row x UInt16) (output (add x x))),metal,true
+(graph (per_row x UInt16) (output (mul x x))),metal,true
+(graph (per_row x UInt16) (output (reduce_sum x 0))),metal,true
+(graph (per_row x UInt16) (output (matmul x x))),metal,true
+(graph (per_row x UInt16) (output (convert x Float32))),metal,true
+(graph (per_row x UInt16) (output (convert x Float64))),cpu,true
+(graph (per_row x UInt16) (output (convert x Int8))),metal,true
+(graph (per_row x UInt16) (output (convert x Int16))),metal,true
+(graph (per_row x UInt16) (output (convert x Int32))),metal,true
+(graph (per_row x UInt16) (output (convert x Int64))),metal,true
+(graph (per_row x UInt16) (output (convert x UInt8))),metal,true
+(graph (per_row x UInt16) (output (convert x UInt16))),metal,true
+(graph (per_row x UInt16) (output (convert x UInt32))),metal,true
+(graph (per_row x UInt16) (output (convert x UInt64))),metal,true
+(graph (per_row x UInt16) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x Int32) (output (slice x 1 1 2))),metal,true
+(graph (per_row x Int32) (output (reshape x 9))),view,true
+(graph (per_row x Int32) (output (transpose x 1 0))),metal,true
+(graph (per_row x Int32) (output (concat x x 1))),metal,true
+(graph (per_row x Int32) (output (add x x))),metal,true
+(graph (per_row x Int32) (output (mul x x))),metal,true
+(graph (per_row x Int32) (output (reduce_sum x 0))),metal,true
+(graph (per_row x Int32) (output (matmul x x))),metal,true
+(graph (per_row x Int32) (output (convert x Float32))),metal,true
+(graph (per_row x Int32) (output (convert x Float64))),cpu,true
+(graph (per_row x Int32) (output (convert x Int8))),metal,true
+(graph (per_row x Int32) (output (convert x Int16))),metal,true
+(graph (per_row x Int32) (output (convert x Int32))),metal,true
+(graph (per_row x Int32) (output (convert x Int64))),metal,true
+(graph (per_row x Int32) (output (convert x UInt8))),metal,true
+(graph (per_row x Int32) (output (convert x UInt16))),metal,true
+(graph (per_row x Int32) (output (convert x UInt32))),metal,true
+(graph (per_row x Int32) (output (convert x UInt64))),metal,true
+(graph (per_row x Int32) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x UInt32) (output (slice x 1 1 2))),metal,true
+(graph (per_row x UInt32) (output (reshape x 9))),view,true
+(graph (per_row x UInt32) (output (transpose x 1 0))),metal,true
+(graph (per_row x UInt32) (output (concat x x 1))),metal,true
+(graph (per_row x UInt32) (output (add x x))),metal,true
+(graph (per_row x UInt32) (output (mul x x))),metal,true
+(graph (per_row x UInt32) (output (reduce_sum x 0))),metal,true
+(graph (per_row x UInt32) (output (matmul x x))),metal,true
+(graph (per_row x UInt32) (output (convert x Float32))),metal,true
+(graph (per_row x UInt32) (output (convert x Float64))),cpu,true
+(graph (per_row x UInt32) (output (convert x Int8))),metal,true
+(graph (per_row x UInt32) (output (convert x Int16))),metal,true
+(graph (per_row x UInt32) (output (convert x Int32))),metal,true
+(graph (per_row x UInt32) (output (convert x Int64))),metal,true
+(graph (per_row x UInt32) (output (convert x UInt8))),metal,true
+(graph (per_row x UInt32) (output (convert x UInt16))),metal,true
+(graph (per_row x UInt32) (output (convert x UInt32))),metal,true
+(graph (per_row x UInt32) (output (convert x UInt64))),metal,true
+(graph (per_row x UInt32) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x Int64) (output (slice x 1 1 2))),metal,true
+(graph (per_row x Int64) (output (reshape x 9))),view,true
+(graph (per_row x Int64) (output (transpose x 1 0))),metal,true
+(graph (per_row x Int64) (output (concat x x 1))),metal,true
+(graph (per_row x Int64) (output (add x x))),metal,true
+(graph (per_row x Int64) (output (mul x x))),metal,true
+(graph (per_row x Int64) (output (reduce_sum x 0))),metal,true
+(graph (per_row x Int64) (output (matmul x x))),metal,true
+(graph (per_row x Int64) (output (convert x Float32))),metal,true
+(graph (per_row x Int64) (output (convert x Float64))),cpu,true
+(graph (per_row x Int64) (output (convert x Int8))),metal,true
+(graph (per_row x Int64) (output (convert x Int16))),metal,true
+(graph (per_row x Int64) (output (convert x Int32))),metal,true
+(graph (per_row x Int64) (output (convert x Int64))),metal,true
+(graph (per_row x Int64) (output (convert x UInt8))),metal,true
+(graph (per_row x Int64) (output (convert x UInt16))),metal,true
+(graph (per_row x Int64) (output (convert x UInt32))),metal,true
+(graph (per_row x Int64) (output (convert x UInt64))),metal,true
+(graph (per_row x Int64) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x UInt64) (output (slice x 1 1 2))),metal,true
+(graph (per_row x UInt64) (output (reshape x 9))),view,true
+(graph (per_row x UInt64) (output (transpose x 1 0))),metal,true
+(graph (per_row x UInt64) (output (concat x x 1))),metal,true
+(graph (per_row x UInt64) (output (add x x))),metal,true
+(graph (per_row x UInt64) (output (mul x x))),metal,true
+(graph (per_row x UInt64) (output (reduce_sum x 0))),metal,true
+(graph (per_row x UInt64) (output (matmul x x))),metal,true
+(graph (per_row x UInt64) (output (convert x Float32))),metal,true
+(graph (per_row x UInt64) (output (convert x Float64))),cpu,true
+(graph (per_row x UInt64) (output (convert x Int8))),metal,true
+(graph (per_row x UInt64) (output (convert x Int16))),metal,true
+(graph (per_row x UInt64) (output (convert x Int32))),metal,true
+(graph (per_row x UInt64) (output (convert x Int64))),metal,true
+(graph (per_row x UInt64) (output (convert x UInt8))),metal,true
+(graph (per_row x UInt64) (output (convert x UInt16))),metal,true
+(graph (per_row x UInt64) (output (convert x UInt32))),metal,true
+(graph (per_row x UInt64) (output (convert x UInt64))),metal,true
+(graph (per_row x UInt64) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (per_row x Float32) (output (top_k_values x 65))),metal,true
+(graph (per_row x Float64) (output (top_k_values x 65))),cpu,true
+(graph (per_row x Float32) (output (top_k_indices x 65))),metal,true
+(graph (per_row x Float64) (output (top_k_indices x 65))),cpu,true
+(graph (per_row x UInt32) (per_row y UInt32) (output (contains x y))),metal,true
+(graph (shared x UInt32) (per_row y UInt32) (output (contains x y))),metal,true
+(graph (shared x Q8_0) (output (dequantize x))),metal,true
+(graph (shared x Q8_0) (per_row y UInt32) (output (gather x y 0))),metal,true
+(graph (shared x Q8_0) (per_row y UInt32) (output (gather x y 2))),metal,true
+(graph (per_row x Int8) (output (dequantize x))),metal,true
+(graph (per_row x Float32) (shared y Q8_0) (output (matmul x y))),metal,true
+(graph (per_row x Float32) (shared y Int8) (output (matmul x y))),metal,true

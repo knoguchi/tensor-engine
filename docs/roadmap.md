@@ -18,6 +18,7 @@ can exercise both backends and report any fallback.
 | S | [Implemented in #183](validation.md#backend-preflight) | Report backend limits before execution | Identify Float64 arithmetic and conversions on Metal, show the CPU steps and transfers, and allow callers to reject fallback. Preserve Float64 bits in structural operations. |
 | A | [Implemented in #184](validation.md#large-top-k) | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
 | A | [Implemented in #180](validation.md#metal-fusion-on-the-m4-pro) | Metal expression fusion and matrix epilogues | Compare fused and separate operations across logical rows. Check placement, dispatch count and temporary bytes for bias and activation. |
+| A | [Implemented in #186](validation.md#software-float64-on-metal) | Software Float64 on Metal | Check add, subtract, multiply, reductions and matrix products against CPU, including transfer bytes and latency. |
 | A | [Implemented in #185](validation.md#metal-column-codecs) | Metal ALP and T64 operations | Compare decoding and direct reductions with CPU on partial blocks and exceptional values. Report any precision restrictions. |
 | A | [Implemented in #181](validation.md#metal-plan-reuse-and-resident-weather-fields) | Reuse Metal execution plans and keep Runge–Kutta state resident | Replay new inputs, rebuild on shape, budget or output mode changes and compare trajectories, copies and live bytes with #180. |
 | A | [Implemented in #182](validation.md#metal-transfer-overlap) | Overlap Metal transfers and computation | Check input lookahead at different budgets, readback fences and lifetimes, then measure overlap and peak bytes for wind and weather. |
@@ -224,7 +225,8 @@ Three rules hold for every operator:
 The device must not change what a user can write, only where it runs.
 [CUDA](backends.md#any-operator-on-cuda) runs double-precision operations and
 can replay homogeneous `Float64` graphs. [Metal](backends.md#any-operator-on-metal)
-moves `Float64` bits on the GPU and uses the CPU for double arithmetic and conversions to or from other types.
+uses software Float64 for addition, subtraction, multiplication, reductions
+and matrix products. Conversions to and from other types still use CPU.
 
 ## Evidence and remaining work
 

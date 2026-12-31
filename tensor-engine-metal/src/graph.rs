@@ -7,7 +7,11 @@ impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        if Kernel::select(op).is_some() || Product::select(op).is_some() {
+        if super::double::scalar(op).is_some()
+            || super::double::select(op).is_some()
+            || Kernel::select(op).is_some()
+            || Product::select(op).is_some()
+        {
             return Some(0);
         }
         let call = Call::select(op).filter(|call| self.operators.support(call))?;
@@ -114,6 +118,30 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         let buffers: Vec<&SharedBuffer> = inputs.iter().map(|input| &input.buffer).collect();
+        if let Some(value) = super::double::scalar(op) {
+            check_lengths(op, inputs)?;
+            return self.graph_buffer_with(&[value]);
+        }
+        if let Some(args) = super::double::select(op) {
+            check_lengths(op, inputs)?;
+            let bytes = op.output.byte_size(op.rows)?;
+            let out = self.graph_buffer(bytes)?;
+            self.queued(|device, queue| {
+                device.step(
+                    &*queue.encoder()?,
+                    &device.double,
+                    &[
+                        buffers[0],
+                        buffers.get(1).unwrap_or(&buffers[0]),
+                        &out.buffer,
+                    ],
+                    &args,
+                    [bytes / 8, 1, 1],
+                );
+                Ok(())
+            })?;
+            return Ok(out);
+        }
         if let Some(product) = Product::select(op) {
             check_lengths(op, inputs)?;
             let out = self.graph_buffer(op.output.byte_size(op.rows)?)?;

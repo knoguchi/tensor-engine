@@ -7,9 +7,9 @@
 //! device, runs the kernels, waits for them to finish and copies the result
 //! back. The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The supported operands are same-type integers or `Float32` times `Float32`, `Int8` or `Q8_0`.
-//! Metal has no native `double`. Column codecs use integer operations to
-//! reconstruct and compare Float64 bits. For Float32 times
+//! Products support same-type integers, pairs of Float64 operands and
+//! `Float32` times `Float32`, `Int8` or `Q8_0`.
+//! Metal implements binary64 arithmetic in software. For Float32 times
 //! 8-bit weights the left rows are rounded to 8 bits in groups of 32 values,
 //! as the CPU does, and products are summed in integers. The GPU may fuse
 //! floating-point operations differently from the CPU, so results agree with
@@ -19,6 +19,7 @@
 
 mod bytes;
 mod codec;
+mod double;
 mod expression;
 mod graph;
 pub use expression::Expressions;
@@ -60,6 +61,7 @@ pub struct Device {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     product_elements: Pipeline,
+    double: Pipeline,
     column: Pipeline,
     merge_column: Pipeline,
     operators: Operators,
@@ -150,6 +152,8 @@ impl Device {
             elementwise,
             "\n",
             include_str!("../kernels/codec.metal"),
+            "\n",
+            include_str!("../kernels/double.metal"),
         ]
         .concat();
         let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
@@ -163,6 +167,7 @@ impl Device {
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
             elementwise,
+            double: pipeline(&exact, "soft_double")?,
             column: pipeline(&exact, "column")?,
             merge_column: pipeline(&exact, "merge_column")?,
             product_elements: pipeline(&library, "product_elements")?,
@@ -184,12 +189,6 @@ impl Device {
     /// kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
-        if descriptor.dtype == DType::Float64 {
-            return Err(error(
-                ErrorCode::UnsupportedDType,
-                format!("Metal matmul does not support {:?}", descriptor.dtype),
-            ));
-        }
         if descriptor.rank() != 2 {
             return Err(error(
                 ErrorCode::UnsupportedRank,
@@ -264,7 +263,7 @@ impl Device {
         to_u32(out_elements)?;
         to_u32(stored_rows.checked_mul(n as usize).ok_or_else(overflow)?)?;
 
-        if !result.dtype.is_float() {
+        if result.dtype != DType::Float32 {
             let params = tensor_engine_runtime::strided::Wide::direct(
                 result.dtype,
                 to_u32(stored_rows)?,
@@ -278,7 +277,11 @@ impl Device {
             let encoder = queue.encoder()?;
             self.step(
                 &encoder,
-                &self.operators.wide,
+                if result.dtype == DType::Float64 {
+                    &self.double
+                } else {
+                    &self.operators.wide
+                },
                 &[&a, &rhs.buffer, &out],
                 &params,
                 [out_elements, 1, 1],

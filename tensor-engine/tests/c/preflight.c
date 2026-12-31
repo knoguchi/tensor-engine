@@ -68,7 +68,7 @@ int main(void) {
     CHECK(te_gpu_set_device(0, &err) == TE_OK);
     puts("case,steps,cpu_steps,upload_bytes,download_bytes,peak_bytes,placement");
     check("transpose","(graph (per_row x Float64) (output (transpose x 1 0)))",TE_FLOAT64,bits,transposed,1024,0);
-    check("arithmetic","(graph (per_row x Float64) (let* ((t (transpose x 1 0))) (output (transpose (add t t) 1 0))))",TE_FLOAT64,x,twice,1024,fp64);
+    check("arithmetic","(graph (per_row x Float64) (let* ((t (transpose x 1 0))) (output (transpose (add t t) 1 0))))",TE_FLOAT64,x,twice,1024,0);
     check("conversion","(graph (per_row x Float32) (output (convert (convert x Float64) Float32)))",TE_FLOAT32,f,f,1024,fp64);
     check("expression","(graph (per_row x Float32) (output (mul (mul x x) x)))",TE_FLOAT32,f,cube,1024,0);
     check("fits","(graph (per_row x Float32) (output (mul x x)))",TE_FLOAT32,f,square,32,0);

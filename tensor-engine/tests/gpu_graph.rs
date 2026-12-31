@@ -375,7 +375,7 @@ fn inspect_actual_kernel_placement_and_transfers() {
     let mut gpu = Gpu::new().unwrap();
     let mut session = DeviceSession::new(&mut gpu);
     session.set_profiling(true);
-    let graph:Graph="(graph (per_row x Float64) (let* ((a (transpose x 1 0))) (output (transpose (add a a) 1 0))))".parse().unwrap();
+    let graph:Graph="(graph (per_row x Float64) (let* ((a (transpose x 1 0))) (output (transpose (abs a) 1 0))))".parse().unwrap();
     let ty = TensorDescriptor::new(DType::Float64, [2, 2]);
     let g = graph.resolve(std::slice::from_ref(&ty)).unwrap();
     let values = [1f64, -2., 3., 4.];
@@ -403,7 +403,7 @@ fn inspect_actual_kernel_placement_and_transfers() {
     }
     plan.execute(&inputs, &mut outputs, !cpu).unwrap();
     drop(plan);
-    assert_eq!(y, [2., -4., 6., 8.]);
+    assert_eq!(y, [1., 2., 3., 4.]);
     assert_eq!(session.resources(), prediction);
     assert_eq!(session.profile().len(), steps.len());
     for (actual, expected) in session.profile().iter().zip(&steps) {

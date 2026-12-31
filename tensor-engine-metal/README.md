@@ -59,8 +59,12 @@ host memory. Floating-point sums can differ slightly from CPU results.
 
 For integer products, use the same integer type on both sides. All eight
 integer types use the same wide accumulation as graph products.
-Use `Float32` with `Float32`, `Int8` or `Q8_0` weights. Metal does not
-support `Float64` matrix products.
+Use `Float32` with `Float32`, `Int8` or `Q8_0` weights. For two `Float64`
+operands, Metal uses software binary64 with a single rounding per
+multiply-add. Graphs also support `add`, `sub`, `mul`, `reduce_sum`,
+`reduce_prod`, `reduce_min` and `reduce_max` in software. These operations
+can keep intermediate results on the GPU. Isolated host calls were slower
+than CPU on the M4 Pro for all tested sizes.
 
 ## Matrix products
 

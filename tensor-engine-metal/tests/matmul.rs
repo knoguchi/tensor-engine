@@ -222,7 +222,7 @@ fn rejects_invalid_uploads_and_calls() {
         .upload(&rhs(DType::Float64, &[2, 3], true))
         .err()
         .unwrap();
-    assert_eq!(err.code(), ErrorCode::UnsupportedDType);
+    assert_eq!(err.code(), ErrorCode::InvalidBuffer);
     let err = device
         .upload(&rhs(DType::Float32, &[6], true))
         .err()

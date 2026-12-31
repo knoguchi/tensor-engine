@@ -38,7 +38,19 @@ fn check(gpu: &mut impl Device, double: bool, expr: &str, inputs: &[TensorBatch<
         .iter()
         .any(|prefix| expr.starts_with(prefix))
         || (expr.starts_with("(convert ") && desc.dtype == types[0].dtype);
+    let software = [
+        "(add ",
+        "(mul ",
+        "(matmul ",
+        "(reduce_sum ",
+        "(reduce_min ",
+        "(reduce_max ",
+        "(reduce_prod ",
+    ]
+    .iter()
+    .any(|op| expr.starts_with(op));
     let native = copy
+        || software
         || double
         || (desc.dtype != DType::Float64 && types.iter().all(|t| t.dtype != DType::Float64));
     let bytes = desc.byte_size(ROWS).unwrap();

@@ -21,14 +21,14 @@ call finishes sooner, even when every step can run on the GPU.
 | `Float32` | `Float32` | `Float32` | yes | yes | yes |
 | `Float32` | `Int8` | `Float32` | yes | yes | yes |
 | `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes |
-| `Float64` | `Float64` | `Float64` | yes | yes | no |
+| `Float64` | `Float64` | `Float64` | yes | yes | software |
 | Any integer | Same integer | Same integer | yes | yes | yes |
 
 The direct API reuses the graph integer kernel with a 192-bit accumulator
 and saturates once at the end. A shared left input repeats across logical
 rows. Both GPUs matched CPU products for all eight integer types with
-shared and per-row left inputs, including saturation. Direct Metal calls
-reject Float64. Use a graph session for automatic CPU fallback.
+shared and per-row left inputs, including saturation. Metal Float64 products
+use the same software multiply-add in direct and graph calls.
 
 | Backend | Operating systems | Hardware | Tested on |
 |---|---|---|---|
@@ -214,8 +214,12 @@ The portable IR and serialized model stay unchanged.
 ## Any operator on Metal
 
 Metal moves Float64 elements as 64-bit words, preserving their bits.
-Double arithmetic and conversions between Float64 and other types use
-the CPU in a graph session.
+For Float64, Metal implements `add`, `sub`, `mul`, sum, product, minimum
+and maximum reductions, and matrix products using integer arithmetic.
+The [M4 Pro results](validation.md#software-float64-on-metal) show the
+cost of software arithmetic and when it avoids host transfers.
+Other Float64 arithmetic and conversions between Float64 and other
+types run on CPU.
 `(matmul x (dequantize w))` converts the whole matrix first.
 
 ### Expressions on Metal
@@ -252,8 +256,10 @@ placements apply to materialized dense steps with enough memory.
 | `reshape` | All ten plain types | View | View | View |
 | `slice`, `transpose`, `concat`, `gather` | All ten plain types | CPU | GPU | GPU |
 | `convert` | All 100 ordered pairs | CPU | GPU | GPU for 82 pairs, CPU for 18 involving a change to or from Float64 |
-| `add`, `mul`, `reduce_sum`, `matmul` | Same type, all ten | CPU | GPU | GPU except Float64 |
-| Other arithmetic, comparisons, `keep`, reductions, cumulative operators, softmax, top-k | Float32, Float64 | CPU | GPU | GPU except Float64 |
+| `add`, `mul`, `reduce_sum`, `matmul` | Same type, all ten | CPU | GPU | GPU |
+| `sub` | Float32, Float64 | CPU | CPU | GPU for Float64, CPU for Float32 |
+| `reduce_min`, `reduce_max`, `reduce_prod` | Float32, Float64 | CPU | GPU | GPU |
+| Other arithmetic, comparisons, `keep`, cumulative operators, softmax, top-k | Float32, Float64 | CPU | GPU | GPU except Float64 |
 | `contains` | UInt32 set and queries | CPU | GPU | GPU |
 | `gather` | Q8_0 with UInt32 indices | CPU | GPU | GPU |
 | `dequantize` | Int8 or Q8_0 to Float32 | CPU | GPU | GPU |
@@ -272,16 +278,16 @@ this space in the placement budget. The separate CUDA GraphPipeline
 capture path only accepts operations with zero workspace.
 See the [boundary tests](validation.md#large-top-k).
 
-**CPU fallback.** Metal uses
-the CPU for the Float64 computations above, even when top-k returns
-UInt32 indices. A byte budget too small for the operation, an unsupported
+**CPU fallback.** Metal uses the CPU for Float64 top-k, including
+UInt32 index outputs. A byte budget too small for the operation, an unsupported
 stride or offset, or a shape beyond kernel indexing limits can move
 other steps to CPU. For example, `contains` and `gather` require zero
 input offsets. A view has no compute step. ALP and T64 have separate column APIs on CPU,
 CUDA and Metal. See [Metal column validation](validation.md#metal-column-codecs)
 for dispatch counts and precision.
 
-**Test results.** The [238 cases](../benchmarks/performance/cross-platform/placement-184.csv)
+**Test results.** The 238 cases on [CUDA](../benchmarks/performance/cross-platform/placement-184.csv)
+and [Metal](../benchmarks/performance/cross-platform/placement-metal-186.csv)
 use two logical rows and a 16 MiB budget. Each graph runs first with
 `execute`, then with a profiled `DeviceSession` without optional fusion.
 The test requires exactly one recorded step on the expected device and
@@ -294,7 +300,7 @@ for every layout.
 | Host | GPU steps | CPU steps | Views |
 | --- | ---: | ---: | ---: |
 | black, RTX 4070 Ti SUPER | 228 | 0 | 10 |
-| Apple M4 Pro | 186 | 42 | 10 |
+| Apple M4 Pro | 193 | 35 | 10 |
 
 Run the corresponding command on each host to print placement per graph.
 
