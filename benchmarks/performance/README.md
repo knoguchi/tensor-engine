@@ -5297,3 +5297,53 @@ bin=target/release/examples/stream_stages
 nice -n 10 "$bin" --large > "$out/large.csv"
 python3 -B benchmarks/performance/stream_reduce.py --stages "$out"
 ```
+
+## Streaming shared weights along K
+
+On black (RTX 4070 Ti SUPER, 16,376 MiB), compare the existing M/N
+planner with CUDA tile pipelining (mode 0) against K tiling with cuBLAS
+accumulation (mode 1). Both use the same binary, host-backed Float32
+inputs, no calibration and a complete host output. Times cover
+`DeviceSession::execute`, including planning, packing, transfers and
+synchronization. Device creation, input generation and verification are
+outside the clock. Memory and traffic are in MiB. Peak is the runtime's
+logical live device storage, excluding driver pools, CUDA context,
+pinned staging and caller RAM. Both modes transferred the same bytes.
+
+| M × K × N | Budget | M/N ms | K ms | Time change | H2D / D2H | Peak M/N / K |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 × 65537 × 257 | 4 | 12.718 | 5.614 | -55.86% | 64.501 / 0.001 | 3.750 / 4.000 |
+| 1 × 65537 × 257 | 16 | 9.983 | 4.689 | -53.03% | 64.501 / 0.001 | 15.750 / 15.999 |
+| 8 × 8193 × 1024 | 4 | 3.757 | 2.724 | -27.50% | 32.254 / 0.031 | 3.973 / 4.000 |
+| 8 × 8193 × 1024 | 16 | 3.663 | 2.340 | -36.11% | 32.254 / 0.031 | 15.986 / 15.999 |
+| 128 × 4097 × 2048 | 4 | 4.010 | 3.371 | -15.93% | 34.008 / 1.000 | 3.999 / 3.997 |
+| 128 × 4097 × 2048 | 16 | 3.631 | 2.874 | -20.84% | 34.008 / 1.000 | 15.990 / 16.000 |
+| 4 × 65537 × 65536 | 512 | 1714.742 | 1406.554 | -17.97% | 16385.250 / 1.000 | 511.789 / 511.781 |
+| 4 × 65537 × 65536 | 1024 | 1705.128 | 1417.070 | -16.89% | 16385.250 / 1.000 | 1023.828 / 1023.812 |
+
+The 65,537 × 65,536 matrix alone occupies 16,384.25 MiB and has more
+than 2³² elements. Both paths upload it once per call. K panels read
+contiguous weight rows directly and retain the accumulator between
+calls to GEMM. M/N tiling packs column strips on the host. The measurements
+compare the two complete paths and do not isolate packing time.
+Neither path needs to download intermediate partials on this GPU.
+
+[Small samples](history/stream-weights/small.csv) alternate order for
+seven pairs per condition. Report the median after dropping the first
+pair. [Large samples](history/stream-weights/large.csv) include both
+pairs in opposite orders, so the median averages two observations.
+Treat these as directional results. Each run checks every output against
+an integer dot product using periodic columns, including tail panels.
+Replay with `python3 benchmarks/performance/stream_weights.py`.
+
+For a fresh comparison, allow at least 19 GiB of available host RAM for
+the large input. The dense matrix is materialized on the host.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example stream_weights
+bin=target/release/examples/stream_weights
+"$bin" > "$out/small.csv"
+nice -n 10 "$bin" --large > "$out/large.csv"
+python3 benchmarks/performance/stream_weights.py "$out"
+```

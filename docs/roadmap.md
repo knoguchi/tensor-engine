@@ -21,9 +21,10 @@ storage plan as the source of truth for aliases, consumers and exports.
    [Cross-tile reductions and softmax](../benchmarks/performance/README.md#cross-tile-reductions-and-softmax)
    merge terminal results. [Interior reductions and softmax](../benchmarks/performance/README.md#interior-reductions-and-softmax)
    pass completed summaries to downstream operations and stream weighted
-   rows for a vector softmax product. Next, stream general matrix weights
-   larger than physical VRAM and partition the contraction axis.
-   Expose tile lifetimes to the branch scheduler for eviction and overlap.
+   rows for a vector softmax product.
+   [K tiling](../benchmarks/performance/README.md#streaming-shared-weights-along-k)
+   streams dense Float32 shared weights larger than physical VRAM and
+   accumulates partial products on CUDA. Next, expose tile lifetimes to the branch scheduler for eviction and overlap.
 2. **Schedule computation and transfers.** Use the same tile dependencies
    to estimate completion times on CPU workers, the device queue and copy
    engines. [CUDA tile pipelining](../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
@@ -69,7 +70,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Partial | #75–77 overlap batches. Tiled MatMul overlaps transfers. Branch prefetch covers intermediate GPU-to-CPU edges. Plan uploads and eviction together |
 | Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
-| Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Streaming verified for an intermediate beyond physical VRAM. Test oversized weights |
+| Products exceeding GPU capacity | S | Partial | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verified oversized intermediates and [shared Float32 weights](../benchmarks/performance/README.md#streaming-shared-weights-along-k). Extend to quantized panels |
 | CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
 | End-to-end ClickHouse benchmarks | S | Implemented | #80, #89 [Concurrent queries](../benchmarks/performance/README.md#concurrent-clickhouse-tensor-queries) and [inference](../benchmarks/performance/clickhouse_llm/README.md) |

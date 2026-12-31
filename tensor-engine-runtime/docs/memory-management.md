@@ -169,8 +169,8 @@ execution and reordered branch schedules take precedence.
 
 A tile of R rows and C columns needs 4(RK + KC + RC) device bytes plus
 backend workspace. The planner uses the remaining budget after live buffers
-and checks every distinct edge shape before uploading anything. No tile
-splits the reduction dimension. Unsupported plans keep CPU execution.
+and checks every distinct edge shape before uploading anything. This mode
+keeps K intact. Unsupported plans keep CPU execution.
 
 Without calibration the planner prefers fewer device calls, then fewer
 repeated uploads, then fewer column panels. Attach a `CostModel` containing
@@ -196,6 +196,29 @@ a new upload. Device profiles include tile uploads and downloads.
 By default each tile completes before the next one starts.
 The model does not price packing or scattering explicitly. Very small
 budgets can still be expensive. Tiling is disabled by default.
+
+### Streaming a shared matrix along K
+
+Enable `session.set_k_tiling(true)` to stream a host-backed dense
+Float32 product with per-row shape [..., K] and shared shape [K, N].
+This opt-in path precedes M/N tiling when ordinary device placement
+fails. It works with `execute` and `execute_streaming`. The latter
+can group logical rows even when the shared matrix exceeds the budget.
+The entire matrix must still fit in host memory.
+
+Leading dimensions become independent rows. For R rows, C columns and
+depth D, the runtime reserves 4(RC + RD + DC) device bytes plus backend
+workspace. It checks tail shapes, preferring fewer uploaded bytes, then
+fewer products and fewer column strips among the candidates. Full-width
+panels borrow contiguous weight rows. Smaller strips require packing.
+Splitting the output across rows or columns can repeat input transfers.
+
+CUDA uses cuBLAS with beta = 1 after the first partial. Only the final
+tile returns to the host. Backends declining `Device::accumulate_matmul`
+download each partial for host accumulation. The addition order can
+change Float32 rounding. This path uses synchronous transfers and no
+calibrated CPU row split. It leaves enough space for other live buffers
+and falls back when no supported tile fits.
 
 ### Overlapping tile transfers
 

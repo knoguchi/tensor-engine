@@ -2652,3 +2652,67 @@ fn streamed_softmax_product_reads_the_matching_weight_rows() {
     assert_eq!(stats.summary_passes, 3);
     assert_eq!(y, [246., 247., 248.]);
 }
+
+#[test]
+fn contraction_streams_batched_rows_and_merges_host_partials() {
+    use tensor_engine_runtime::DeviceSession;
+    let (rows, m, k, n) = (3, 2, 13, 7);
+    let x: Vec<_> = (0..rows * m * k).map(|v| (v % 9) as f32 - 4.).collect();
+    let w: Vec<_> = (0..k * n).map(|v| (v % 5) as f32 - 2.).collect();
+    let mut args = [batch(&x, rows, false), batch(&w, rows, true)];
+    args[0].descriptor.shape = vec![m, k];
+    args[1].descriptor.shape = vec![k, n];
+    for expr in ["(matmul x w)", "(add (matmul x w) (matmul x w))"] {
+        let g: Graph = format!("(graph (per_row x Float32) (shared w Float32) (output {expr}))")
+            .parse()
+            .unwrap();
+        let g = g
+            .resolve(&args.each_ref().map(|v| v.descriptor.clone()))
+            .unwrap();
+        let mut expected = vec![0f32; rows * m * n];
+        let desc = g.output_descriptors()[0].clone();
+        execute(
+            &g,
+            &args,
+            &mut [TensorBatchOutput {
+                descriptor: desc.clone(),
+                rows,
+                data: MutableBufferView::from_slice(&mut expected),
+            }],
+        )
+        .unwrap();
+        // One scalar multiply needs three words plus backend scratch.
+        for budget in [14, 15, 55, 135, 341] {
+            let mut mock = Mock {
+                matmul: true,
+                workspace: 3,
+                ..Default::default()
+            };
+            let mut session = DeviceSession::new(&mut mock);
+            session.set_k_tiling(true);
+            let mut result = vec![f32::NAN; expected.len()];
+            session
+                .execute(
+                    &g,
+                    &args,
+                    &[],
+                    &mut [TensorBatchOutput {
+                        descriptor: desc.clone(),
+                        rows,
+                        data: MutableBufferView::from_slice(&mut result),
+                    }],
+                    budget,
+                )
+                .unwrap();
+            assert_eq!(result, expected);
+            let s = session.resources();
+            assert_eq!(s.peak_bytes, session.device().peak);
+            assert!(s.peak_bytes <= budget);
+            assert_eq!(s.uploaded_bytes > 0, budget >= 15);
+            if budget == 15 {
+                assert!(s.downloaded_bytes >= rows * m * n * k * 4);
+            }
+            assert_eq!(session.device().live.get(), 0);
+        }
+    }
+}

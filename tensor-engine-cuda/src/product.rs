@@ -42,6 +42,10 @@ impl Shape {
         if self.rows <= 1 || self.k == 0 || (self.period != 0 && self.period < self.rows) {
             return None;
         }
+        self.dense_config(0.)
+    }
+
+    pub(super) fn dense_config(self, beta: f32) -> Option<GemmConfig<f32>> {
         // Row-major X W = Y is column-major Wᵀ Xᵀ = Yᵀ in the same bytes.
         let m = self.n.try_into().ok()?;
         let k = self.k.try_into().ok()?;
@@ -54,7 +58,7 @@ impl Shape {
             alpha: 1.,
             lda: m,
             ldb: k,
-            beta: 0.,
+            beta,
             ldc: m,
         })
     }
