@@ -84,3 +84,65 @@ fluid velocities, equilibrium is weight × density × (1 + 3d + 4.5d² − 1.5|u
 BGK collision relaxes toward equilibrium at rate 1 / (0.5 + 3UL/Re).
 [The C loop](resident.c) keeps the result on the device via te_model_run
 and reads it back only for samples. No CFD-specific TE operators are needed.
+
+## Follow one population through the code
+
+With the bridge built, run `python trace_step.py` in examples/lbm. Use
+`--gpu` to run the same step on CUDA. [The trace](trace_step.py) writes
+the actual TE graph to step.te and a self-contained query to step.sql.
+The tiny example uses U = 0.05, length = 1 and Re = 0.5 to make the
+relaxation rate easy to follow. It tests indexing and arithmetic.
+
+```python
+solid = np.zeros((3, 5), dtype=bool)
+solid[1, 1] = True
+links, inlet, start = setup(solid, 0.05)
+```
+
+Each of the 15 sites holds nine numbers. Index the array as
+`start[direction, y, x]`. Direction 0 is rest, 1–4 are east, north,
+west and south, and 5–8 are northeast, northwest, southwest and southeast.
+The flattened index is `direction * 15 + y * 5 + x`.
+
+At (2, 1), site 7, the eastbound population normally comes from site 6
+to the west. Site 6 is solid. [setup](lbm.py) instead takes the westbound
+population at site 7 itself. That is the bounce-back rule.
+
+```python
+assert links[1, 1, 2] == 3 * 15 + 7   # reflected, index 52
+assert links[3, 1, 2] == 3 * 15 + 8   # from the east, index 53
+```
+
+The first two lines below apply the link map and select the 15 eastbound
+values. The last two show how the generated graph computes the eastbound
+output after it has calculated density and velocity.
+
+```text
+(s (gather (concat f inlet 0) links 0))
+(p1 (slice s 0 15 15))
+(d1 (add (mul u 1.0) (mul v 0.0)))
+(h1 (add (mul p1 -0.25) (mul (mul rho 0.1388888888888889) (add base (mul d1 (add (mul d1 4.5) 3.0))))))
+```
+
+Here is the same arithmetic for one cell in [the independent check](trace_step.py).
+
+```python
+p = np.concatenate([start.ravel(), inlet])[links[:, 1, 2]].astype(float)
+rho = p.sum()
+u, v = C.T @ p / rho
+d = C @ [u, v]
+eq = W * rho * (1 + 3 * d + 4.5 * d**2 - 1.5 * (u*u + v*v))
+expected = p + 1.25 * (eq - p)
+```
+
+The trace gives density 0.9666667 and velocity (0.0172414, 0).
+The incoming 0.0952778 relaxes toward 0.1130587. Since the rate is
+1.25, it passes equilibrium and reaches **0.1175040**. The two constants
+in h1 are 1 − 1.25 and 1.25 × 1/9. The output joins h0 through h8 in
+the original order.
+
+In [resident.c](resident.c), `te_model_load` binds the fixed links and inlet.
+Each `te_model_run` consumes the previous tensor and returns a new one.
+The caller releases the old handle and assigns `state = next`.
+Only sample steps and the final step call `te_tensor_read`. In the
+[SQL version](clickhouse.md) tables take the place of those two handles.
