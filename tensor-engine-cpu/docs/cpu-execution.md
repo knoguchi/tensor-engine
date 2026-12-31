@@ -4,6 +4,13 @@ Call `matmul` for a checked direct product. It consumes two borrowed inputs
 and initializes the caller's output. The call is synchronous and uses one
 thread. Hosts can schedule independent batches on separate threads.
 
+For matching plain integer types, `matmul_integer_tiled` takes the same
+three arguments as `matmul` followed by a nonzero K depth
+(`std::num::NonZeroUsize`). It scans consecutive weight rows in panels,
+keeping 32 output columns at a time. Each dot product has a 192-bit
+accumulator. Saturation occurs after the final panel. The ordinary
+`matmul` entry point remains available as an independent reference.
+
 ## One matrix, many rows
 
 For a constant right operand, adjacent input vectors can use one larger

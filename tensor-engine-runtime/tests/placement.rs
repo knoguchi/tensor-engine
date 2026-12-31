@@ -3676,3 +3676,48 @@ fn bounded_sum_rounds_once_before_downstream_consumers() {
         }
     }
 }
+
+#[path = "common/integer_panels.rs"]
+mod integer_panels;
+#[test]
+fn integer_k_panels() {
+    integer_panels::all(&mut Mock::default(), false);
+}
+
+#[test]
+fn cpu_integer_panels_keep_tail_columns_and_rows() {
+    use std::num::NonZeroUsize;
+    let (rows, k, n) = (3, 41, 67);
+    let a: Vec<i16> = (0..rows * k).map(|i| i as i16 - 40).collect();
+    let b: Vec<i16> = (0..k * n).map(|i| (i % 19) as i16 - 9).collect();
+    let lhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Int16, [k]),
+        rows,
+        is_constant: false,
+        data: BufferView::from_slice(&a),
+    };
+    let rhs = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Int16, [k, n]),
+        rows,
+        is_constant: true,
+        data: BufferView::from_slice(&b),
+    };
+    let run = |d| {
+        let mut v = vec![0i16; rows * n];
+        let mut out = TensorBatchOutput {
+            descriptor: TensorDescriptor::new(DType::Int16, [n]),
+            rows,
+            data: MutableBufferView::from_slice(&mut v),
+        };
+        if let Some(depth) = NonZeroUsize::new(d) {
+            tensor_engine_cpu::matmul_integer_tiled(&lhs, &rhs, &mut out, depth).unwrap();
+        } else {
+            tensor_engine_cpu::matmul(&lhs, &rhs, &mut out).unwrap();
+        }
+        v
+    };
+    let expected = run(0);
+    for depth in [1, 8, 41, 55] {
+        assert_eq!(run(depth), expected);
+    }
+}

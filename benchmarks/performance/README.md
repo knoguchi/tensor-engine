@@ -6303,3 +6303,72 @@ cargo run --locked --release -p tensor-engine --example tile_sum
 cargo run --locked --release -p tensor-engine --example tile_sum --features cuda
 python3 benchmarks/performance/tile-sum/summarize.py
 ```
+
+## Integer products across K panels
+
+#170 compares `DeviceSession::execute` on black (RTX 4070 Ti SUPER,
+16,376 MiB reported VRAM) with develop at `17bc9d7` (#169). Both runs
+enabled K tiling. All full products exceeded their GPU budgets. #169
+used its ordinary CPU fallback for matching integer types. That path
+recorded zero device bytes, zero transfers and zero tracked host scratch.
+The comparison measures end-to-end host calls including panel staging,
+synchronization and returning the result. The direct CPU tiled API is
+tested for correctness separately.
+
+### Weight larger than physical VRAM
+
+The Int64 product has M = 1, K = 32,769 and N = 65,536. The weight
+occupies 17,180,393,472 bytes (16 GiB + 512 KiB). Linux supplies zero
+pages for untouched rows. Seven weight rows contain values. Both methods
+read the dense layout and the CUDA path transfers every byte. This
+tests device capacity and arithmetic, with less physical host RAM than
+a fully populated random matrix would require. The first three terms
+sum to three times Int64::MAX squared. The final three cancel them.
+The middle term supplies the column index minus 32,768. All 65,536
+results matched in each run.
+
+| GPU budget | #169 CPU | #170 CUDA | Speedup | Peak device | Peak host scratch |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 MiB | 16.255 s | 1.808 s | 8.99× | 255.50 MiB | 1.50 MiB |
+| 512 MiB | 15.139 s | 1.109 s | 13.65× | 511.51 MiB | 1.50 MiB |
+
+Each CUDA call uploaded 17,180,655,624 bytes including the left operand
+and downloaded 1,572,864 bytes of completed accumulators. Each budget
+ran once per revision, in ascending order. Page faults and warm caches
+can affect the two times. Peaks are logical device reservations and
+tracked host scratch. They exclude caller tensors, process memory, driver
+pools and stack variables.
+
+### Smaller products
+
+Each row below covers all eight types. Speedup is baseline elapsed time
+divided by panel elapsed time, using medians of five calls after one
+warm-up per case. All results matched an independent Int128 reference.
+The host uploads and downloads are bytes per call.
+
+| M × K × N | Budget | Faster on GPU | Speedup range | H2D | D2H | Device peak bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 × 257 × 67 | 8 KiB | 0/8 | 0.073–0.328× | 17,990–143,920 | 4,824 | 6,368–8,184 |
+| 3 × 257 × 67 | 16 KiB | 0/8 | 0.186–0.727× | 17,990–143,920 | 4,824 | 16,024–16,376 |
+| 8 × 1,025 × 129 | 32 KiB | 1/8 | 0.253–1.585× | 140,425–1,123,400 | 24,768 | 27,612–32,440 |
+| 8 × 1,025 × 129 | 64 KiB | 8/8 | 1.621–5.991× | 140,425–1,123,400 | 24,768 | 65,320–65,460 |
+
+The worst regression was Int64 at 8 KiB, 38.18 to 525.56 µs. K tiling
+remains opt-in. [Runtime details](../../tensor-engine-runtime/docs/memory-management.md#integer-products-along-k)
+describe accumulator storage and fallback. CPU, CUDA and Metal tests
+compare unsplit and split products for all types, including uneven tails,
+overflow, cancellation in both directions, and saturation at the output.
+
+[Summary](integer-panels/summary.csv), [baseline](integer-panels/base.csv),
+[panels](integer-panels/panel.csv), [large baseline](integer-panels/base-large.csv)
+and [large panels](integer-panels/panel-large.csv) include transfer counters
+and memory peaks. Copy `tensor-engine-cuda/examples/integer_panels.rs`
+into the same path on #169 and append `--baseline` to both executable
+calls there. Run the summary command on #170.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example integer_panels
+target/release/examples/integer_panels
+target/release/examples/integer_panels --large
+python3 benchmarks/performance/integer-panels/summarize.py
+```

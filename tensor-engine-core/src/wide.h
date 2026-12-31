@@ -16,7 +16,7 @@ typedef long long WS;
 struct WideParams { Strided space; unsigned dtype, rows, k, m; };
 
 // Unsigned limbs avoid signed overflow, including abs(INT64_MIN).
-// A signed 192-bit accumulator covers 2^32 full-width products.
+// A signed 192-bit accumulator covers an address space of full-width products.
 struct WSum { WU lo, mid, hi; };
 WFN WSum wterm(WSum s, WU x, WU y, bool sign) {
     bool nx = sign && (x >> 63), ny = sign && (y >> 63);
@@ -43,6 +43,18 @@ WFN void wide_run(WMEM const T *a, WMEM const T *b, WMEM T *out,
     const unsigned op = p.space.op;
     const WU upper = (~WU(0)) >> (64-8*sizeof(T)+unsigned(S));
     const WU lower = S ? ~upper : 0;
+    // Packed K panels. Keep all limbs resident, including through a
+    // transient overflow of 128 bits followed by cancellation.
+    if (op == 4 || op == 5) {
+        WMEM WSum *acc = (WMEM WSum *)out;
+        WSum s = {0,0,0};
+        if (op == 5) s = acc[i];
+        WU row = WU(i / p.m) * p.k;
+        for (unsigned j=0; j<p.k; ++j)
+            s = wterm(s, WU(a[row+j]), WU(b[WU(j)*p.m+i%p.m]), S);
+        acc[i] = s;
+        return;
+    }
     WU x = 0, y = 0;
     if (op == 2) {
         x = WU(i/p.m)*p.k*p.m + i%p.m;

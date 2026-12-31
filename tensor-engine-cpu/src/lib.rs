@@ -13,8 +13,9 @@ mod q8;
 )]
 mod vector;
 mod widen;
+pub use widen::matmul_integer_tiled;
 #[doc(hidden)]
-pub use widen::sum_partial;
+pub use widen::{capped_product, sum_partial};
 
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};

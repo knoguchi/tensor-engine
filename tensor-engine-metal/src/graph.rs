@@ -14,6 +14,47 @@ impl tensor_engine_runtime::Device for Device {
         Some(call.workspace())
     }
 
+    fn supports_integer_panels(&self) -> bool {
+        true
+    }
+    fn integer_panel(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: [&GraphBuffer; 2],
+        previous: Option<GraphBuffer>,
+    ) -> Result<GraphBuffer, TensorError> {
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid integer panel");
+        if inputs
+            .iter()
+            .copied()
+            .chain(previous.as_ref())
+            .any(|b| b.buffer.device() != self.device)
+        {
+            return Err(invalid());
+        }
+        let (call, bytes) = tensor_engine_runtime::strided::Wide::panel(
+            op,
+            inputs.map(|b| b.len),
+            previous.as_ref().map(|b| b.len),
+        )
+        .ok_or_else(invalid)?;
+        let out = match previous {
+            Some(b) => b,
+            None => self.graph_buffer(bytes)?,
+        };
+        self.queued(|device, queue| {
+            device.operator(
+                &queue.encoder()?,
+                op,
+                &call,
+                &inputs.map(|b| &b.buffer),
+                &out,
+            )
+        })?;
+        self.wait()?;
+        Ok(out)
+    }
+
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         self.workspace(op)
     }
