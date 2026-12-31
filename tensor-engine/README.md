@@ -123,6 +123,7 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_tensor_create`, `te_tensor_type`, `te_tensor_read`, `te_tensor_release` | copy, describe, read and free such a tensor |
 | `te_model_release` | frees the model |
 | `te_gpu_set_device` | selects the CUDA device for products with shared inputs, or the CPU with a negative index |
+| `te_decode`, `te_decode_on_device` | decode blocks of the column codecs `ALP` and `T64` |
 | `te_forget_constant` | drops the device copy of a constant with a cache key |
 | `te_gpu_set_stream` | like `te_gpu_set_device`, but runs those products on a CUDA stream the caller owns |
 

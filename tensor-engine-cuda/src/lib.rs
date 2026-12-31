@@ -21,6 +21,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod codec;
+pub use codec::{Decoder, EncodedBlock};
 mod expression;
 mod graph;
 mod graph_pipeline;
@@ -414,16 +416,7 @@ impl Device {
     }
 
     fn open(ordinal: usize, external_stream: Option<CUstream>) -> Result<Self, TensorError> {
-        // Without the libraries, cudarc panics instead of returning an error.
-        // Check first, so that callers without a GPU get an error.
-        // SAFETY: the checks only try to load the libraries.
-        if !unsafe { cudarc::driver::sys::is_culib_present() } {
-            return Err(error(
-                ErrorCode::ResourceExhausted,
-                "no CUDA driver library (libcuda)",
-            ));
-        }
-        let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
+        let context = open_context(ordinal)?;
         let stream = match external_stream {
             // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
             // and outlives the device.
@@ -788,6 +781,19 @@ fn write_output<T: Scalar>(
         slot.write(value);
     }
     Ok(())
+}
+
+fn open_context(ordinal: usize) -> Result<Arc<CudaContext>, TensorError> {
+    // Without the libraries, cudarc panics instead of returning an error.
+    // Check first, so that callers without a GPU get an error.
+    // SAFETY: the checks only try to load the libraries.
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        return Err(error(
+            ErrorCode::ResourceExhausted,
+            "no CUDA driver library (libcuda)",
+        ));
+    }
+    CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))
 }
 
 fn to_u32(value: usize) -> Result<u32, TensorError> {

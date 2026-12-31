@@ -453,6 +453,13 @@ host staging storage for the maximum input, IDs and output when both
 transfer directions are enabled. Allow additional host memory for all
 returned vectors. See the [three-stage measurements](../benchmarks/performance/README.md#grouped-download-overlap).
 
+## Encoded columns
+
+`Decoder` decodes blocks of the ClickHouse codecs `ALP` and `T64` from device
+memory to device memory. It queues two kernels on a stream of the caller: one
+finds the parts of each block, and one decodes a part of at least 4096 bytes
+with 256 threads. `tensor_engine_cpu::codec` decodes the same blocks on the CPU.
+
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime

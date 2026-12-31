@@ -1,6 +1,7 @@
 #![doc = include_str!("../docs/cpu-execution.md")]
 
 mod bytes;
+pub mod codec;
 mod exp;
 mod int8;
 pub mod ops;

@@ -2,10 +2,13 @@
 // The names match the C header.
 #![allow(non_camel_case_types)]
 
+mod codec;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod gpu;
 mod model;
 mod tensor;
+
+pub use codec::{te_decode, te_decode_on_device, te_decode_scratch_bytes, te_encoded_block};
 
 pub use model::{
     TE_MAX_RANK, TE_UNKNOWN_DIM, te_graph_shared_inputs, te_model, te_model_check_on_device,
