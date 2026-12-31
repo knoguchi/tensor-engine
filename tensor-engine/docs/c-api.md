@@ -135,6 +135,9 @@ Pass a function as `is_cancelled` to end a long loop early. The call then return
 
 ## Select a GPU
 
+> **ROCm support is experimental.** We have tested this backend only in
+> PantheonSim. We have never tested it on a physical AMD GPU.
+
 Build one backend for the host. All use the existing ABI 3 header.
 
 ```sh
