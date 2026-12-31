@@ -1,5 +1,135 @@
 # Cross-platform validation
 
+## v0.5.0 release validation
+
+**The extended weather comparison remains open.** On
+[develop at 5df4a24](https://github.com/knoguchi/tensor-engine/commit/5df4a24a4bb408e1dd891d10d140ef97f24069c2)
+all four backends agreed throughout the wind tunnel run and within the
+existing weather limits through 600 simulated seconds. At 900 and 1,200
+seconds, 48 field comparisons exceeded those limits. Extending the run
+towards 1,800 seconds triggered a stability check on all four backends.
+
+### Time and working memory
+
+Each time is the median of [three release runs](../benchmarks/performance/cross-platform/v0.5.0/times.csv).
+Each memory pair is the peak host / device bytes reported by TE, taking the
+maximum for each space over all calls and trials. The numbers exclude Python
+arrays, caller tensors outside the measured call, cached allocations and
+driver overhead. Metal uses unified memory. Zero host bytes for Metal weather
+means the measured TE calls needed no tracked host scratch space.
+
+| Backend | Wind, ms | Wind host / device bytes | Weather, ms | Weather host / device bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Apple M4 Pro CPU | 3,100.04 | 114,130,944 / 0 | 4,919.05 | 425,992 / 0 |
+| M4 Pro Metal | 932.08 | 113,246,208 / 4,521,984 | 5,672.92 | 0 / 524,288 |
+| Intel Core i7-14700KF CPU | 4,129.38 | 114,130,944 / 0 | 4,583.67 | 425,992 / 0 |
+| RTX 4070 Ti SUPER CUDA | 556.63 | 113,246,208 / 4,521,984 | 6,276.07 | 49,152 / 524,288 |
+
+**Wind tunnel.** The 256 × 96 cylinder at Reynolds number 100 ran for
+4,096 D2Q9 steps. TE collected all nine populations every 64 steps. The
+timer covers the loop and collection after one warm-up, excluding the final
+read into caller memory. The sampled history alone occupies 54 MiB.
+All 384 comparisons (64 samples × six backend pairs) were exact. Metal
+ran 3.33× and CUDA 7.42× as fast as their respective CPUs.
+
+**Weather.** A 16 × 16 × 16 warm bubble ran for 2,400 steps of 0.5 seconds.
+Timing includes Python stepping, safety checks and four checkpoint copies,
+excluding setup and file writes. The default Metal path retains fields
+between stages and overlaps readback. CUDA uses host buffers between calls.
+On this small problem Metal took 15.3% longer than the Mac CPU and CUDA
+took 36.9% longer than the Linux CPU.
+
+### Execution placement
+
+A [separate instrumented build](../benchmarks/performance/cross-platform/simulation_placement.py)
+counted executed graph operations after fusion on each call, without enabling
+synchronous runtime profiling. Every recorded output matched its uninstrumented
+counterpart. Both GPUs executed the same [operation counts](../benchmarks/performance/cross-platform/v0.5.0/placement.csv)
+with zero CPU fallback. Python control, checks and transfers still use the
+host. These counts describe materialized operations, which can issue multiple
+hardware commands.
+
+| Stage | Calls per run | CPU-only ops per call | GPU ops per call | Of which fused |
+| --- | ---: | ---: | ---: | ---: |
+| Wind loop body | 4,096 | 193 | 14 | 12 |
+| Each of three Runge–Kutta stages | 2,400 | 571 | 129 | 60 |
+| Warm rain | 2,400 | 321 | 37 | 30 |
+
+### Weather limits
+
+The [six pairwise comparisons](../benchmarks/performance/cross-platform/v0.5.0/errors.csv)
+use the [existing field tolerances](../examples/weather/compare.py) without
+relative allowances. Both CPUs agreed exactly on all ten fields at all four
+checkpoints. The table shows the largest absolute differences over all pairs.
+
+| Simulated seconds | Outside limits / 60 | Eastward wind (m/s) | Vertical wind (m/s) | Accumulated rain (mm) |
+| ---: | ---: | ---: | ---: | ---: |
+| 300 | 0 | 0.000769 | 0.00137 | 0 |
+| 600 | 0 | 0.00707 | 0.00833 | 0.00000111 |
+| 900 | 17 | 0.0632 | 0.0182 | 0.0000503 |
+| 1,200 | 31 | 0.251 | 0.0715 | 0.0000514 |
+| Limit | | 0.02 | 0.02 | 0.00001 |
+
+At 1,200 seconds, the maximum eastward wind difference against the local CPU
+was 0.251 m/s on Metal and 0.117 m/s on CUDA. All four runs kept the absolute
+[relative drift](../benchmarks/performance/cross-platform/v0.5.0/drift.csv)
+below 6.1e-8 for dry mass and 4.3e-7 for total water, including surface rain.
+
+In [separate stability runs](../benchmarks/performance/cross-platform/v0.5.0/stability.csv)
+the sedimentation Courant check failed at steps 3,208–3,217 with a 0.5 s
+step and 6,412–6,425 with a 0.25 s step. Both ranges correspond to roughly
+1,600 simulated seconds. The CSV records the last step before the check failed.
+The check rejects non-finite values as well as a maximum at or above 0.75.
+Its failure does not identify the first unstable operation. Diagnose that
+operation before extending the supported horizon or changing tolerances.
+
+### Release test coverage
+
+The serial release workspace suites passed 303 tests on macOS and 257 on
+Linux, with 89 and 164 ignored respectively. Separate runs passed 42 tests
+in the Metal-enabled tensor-engine crate and 168 tests across tensor-engine,
+tensor-engine-cuda and tensor-engine-llm with CUDA enabled. The latter used
+an exported Granite Q8_0 model and excluded the AMD-only Granite test. The
+suites overlap. The independent 40-step Float64 wind reference passed on
+all four paths. Weather dynamics passed four tests on Mac and three on Linux,
+where the Metal-only test was skipped.
+
+### Reproduce the long runs
+
+Use the same checkout and a fresh `target/long` on each host. The Mac used
+Rust 1.100.0, Python 3.13.15 and NumPy 2.6.0. Linux used Rust 1.100.0-nightly
+(e7769602a), Python 3.14.4 and NumPy 2.5.2. Generate inputs once. Set
+`REMOTE` to the Linux checkout. The [driver](../benchmarks/performance/cross-platform/simulations.py)
+keeps the short runs separate when `TE_LONG` is unset.
+
+```bash
+export TE_LONG=1
+dir=benchmarks/performance/cross-platform
+cargo build --release --locked -p tensor-engine --features metal
+python3 "$dir/simulations.py" fixtures
+ssh black "cd $REMOTE && mkdir -p target/long && cargo build --release --locked -p tensor-engine --features cuda"
+scp target/long/{initial.bin,initial.npz,sampled.te} "black:$REMOTE/target/long/"
+```
+
+Run on both hosts from the project root, with the same environment variables.
+
+```bash
+export TE_LONG=1
+dir=benchmarks/performance/cross-platform
+python3 "$dir/simulations.py" measure
+python3 "$dir/simulation_placement.py"
+python3 "$dir/simulations.py" stability 0.5
+python3 "$dir/simulations.py" stability 0.25
+```
+
+Collect the Linux snapshots on the Mac. The comparison writes all errors
+before returning a nonzero status for any tolerance violation.
+
+```bash
+scp "black:$REMOTE/target/long/black-*" target/long/
+TE_LONG=1 python3 benchmarks/performance/cross-platform/simulations.py compare
+```
+
 ## Graph transformations
 
 The [Float32 fixtures](../tensor-engine/tests/common/transforms.rs) use
