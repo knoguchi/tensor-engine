@@ -61,7 +61,7 @@ edit(te, "            enc.setComputePipelineState", '''            let label = m
                 "product" if params[3] == 1 => "gate_up",
                 "product" | "tiled_mm" if params[3] == 2 => "down",
                 "product" if params[1] == self.vocab => "output",
-                "product" | "tiled_mm" => "dense",
+                "dense_qkv" | "dense_residual" | "product" | "tiled_mm" => "dense",
                 _ => name,
             };
             let op = std::ffi::CString::new(name).unwrap();

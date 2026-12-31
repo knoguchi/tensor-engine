@@ -46,22 +46,26 @@ kernel void product(device const float *x, device const char *w, device float *y
 
 // A page keeps the 16 keys of one head adjacent, followed by the
 // corresponding values. The layer offset in p[2] is measured in tokens.
-inline uint key_row(device const uint *meta, uint row, uint pos, uint head, constant uint *p) {
-    uint page=p[2]/16+meta[meta[3*row+2]+pos/16];
-    return (page*p[1]+head)*32+pos%16;
+inline uint key_row(device const uint *meta, uint row, uint pos, uint head, uint heads, uint base) {
+    uint page=base/16+meta[meta[3*row+2]+pos/16];
+    return (page*heads+head)*32+pos%16;
+}
+
+inline float2 rope_pair(float2 v, uint pos, uint pair, float base) {
+    float theta=float(pos)*pow(base,-float(pair)/32.0f);
+    float2 a=float2(cos(theta),sin(theta));
+    return v.x*a+v.y*float2(-a.y,a.x);
 }
 
 kernel void rotate_store(device float2 *q, device const float2 *k, device const float2 *v,
                          device float2 *kv, device const uint *meta, PARAM, SIMD) {
     uint row=g/p[0], h=g%p[0], pos=meta[3*row+1];
-    float angle=float(pos)*pow(as_type<float>(p[3]),-float(lane)/32.0f);
-    float2 a=float2(cos(angle),sin(angle));
     uint j=g*32+lane;
-    q[j]=q[j].x*a+q[j].y*float2(-a.y,a.x);
+    q[j]=rope_pair(q[j],pos,lane,as_type<float>(p[3]));
     if(h<p[1]) {
         uint src=(row*p[1]+h)*32+lane;
-        uint dst=key_row(meta,row,pos,h,p)*32+lane;
-        kv[dst]=k[src].x*a+k[src].y*float2(-a.y,a.x);
+        uint dst=key_row(meta,row,pos,h,p[1],p[2])*32+lane;
+        kv[dst]=rope_pair(k[src],pos,lane,as_type<float>(p[3]));
         kv[dst+16*32]=v[src];
     }
 }
@@ -78,7 +82,7 @@ kernel void attend(device const float2 *q, device const float2 *kv, device const
     uint start=(len/parts)*part+min(part,len%parts);
     uint end=start+len/parts+uint(part<len%parts);
     for(uint t=start;t<end;++t) {
-        uint j=key_row(meta,row,t,h,p)*32+lane;
+        uint j=key_row(meta,row,t,h,p[1],p[2])*32+lane;
         float score=simd_sum(dot(query,kv[j]))*as_type<float>(p[3]);
         float next=max(score,peak), a=exp(peak-next), b=exp(score-next);
         acc=a*acc+b*kv[j+16*32];
@@ -198,54 +202,33 @@ kernel void expert_tiles(device const uint *ids, device uint *order, device uint
 // For GLU, the two 16-column halves hold gate and up for the same
 // output channels. The input panel is loaded once for both projections.
 template<bool glu>
-inline void project(device const float *x, device const char *w, device float *y,
-                    device const uint *order, device const uint4 *tiles, device const char *up,
-                    constant uint *p, uint g, uint tid, uint sg,
-                    threadgroup float *left, threadgroup float *right) {
-    constexpr uint cols=glu ? 32 : 64;
-    uint k=p[0], n=p[1], blocks=(n+cols-1)/cols, tile=g/blocks, col=g%blocks*cols;
-    // A 32-column tail duplicates the valid weight panel and skips its store.
-    uint width=min(cols,n-col);
-    // Dense Q/K/V and output projections use an implicit identity map.
-    uint4 desc;
-    if (p[3]==0) {
-        desc=uint4(0,tile*64,min(64u,p[4]-tile*64),0);
-    } else {
-        if (tile>=tiles[0].w) return;
-        desc=tiles[tile];
-    }
-
-    uint row=tid/2, j=tid%2*16;
-    // Keep intermediate GLU rows in expert order. Down reads them
-    // sequentially and scatters to the original token/route exactly once.
-    uint route=0;
-    if (row<desc.z) route=glu ? order[desc.y+row] : desc.y+row;
-    uint src=(glu ? route/p[4] : route)*k;
-    uint base=(desc.x*n+col+(row%width))*k;
+inline void multiply_tile(device const float *x, device const char *w,
+                          uint k, uint size, uint src, uint base, uint valid,
+                          uint tid, uint sg, threadgroup float *left, threadgroup float *right,
+                          thread simdgroup_float8x8 (&acc)[4][4]) {
     uint r=sg/2*32, c=sg%2*32;
-    simdgroup_float8x8 acc[4][4];
+    uint row=tid/2, j=tid%2*16;
     #pragma clang loop unroll(full)
     for (uint a=0;a<4;++a)
         #pragma clang loop unroll(full)
         for (uint b=0;b<4;++b) acc[a][b]=simdgroup_float8x8(0.0f);
 
-    device const char *w2=glu && row>=32 ? up : w;
     // Store each 8x8 fragment contiguously. Both threads covering a row
     // contribute two fragments each, in the same order as the K loop.
     uint slot=(row/8)*256+(row%8)*8;
     for (uint panel=0;panel<k;panel+=32) {
-        float scale=scale_at(w2,p[2],base+panel);
+        float scale=scale_at(w,size,base+panel);
 
         #pragma clang loop unroll(full)
         for (uint t=j;t<j+16;t+=4) {
             float4 values=*reinterpret_cast<device const float4 *>(x+src+panel+t);
-            char4 codes=*reinterpret_cast<device const char4 *>(w2+base+panel+t);
+            char4 codes=*reinterpret_cast<device const char4 *>(w+base+panel+t);
             *reinterpret_cast<threadgroup float4 *>(left+slot+(t/8)*64+(t%8))=values;
             *reinterpret_cast<threadgroup float4 *>(right+slot+(t/8)*64+(t%8))=float4(codes)*scale;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // Empty quadrants still help stage the panel and join both barriers.
-        if (r<desc.z) {
+        if (r<valid) {
             #pragma clang loop unroll(full)
             for (uint t=0;t<32;t+=8) {
                 simdgroup_float8x8 a[4], b[4];
@@ -267,6 +250,30 @@ inline void project(device const float *x, device const char *w, device float *y
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+template<bool glu>
+inline void project(device const float *x, device const char *w, device float *y,
+                    device const uint *order, device const uint4 *tiles, device const char *up,
+                    constant uint *p, uint g, uint tid, uint sg,
+                    threadgroup float *left, threadgroup float *right) {
+    constexpr uint cols=glu ? 32 : 64;
+    uint k=p[0], n=p[1], blocks=(n+cols-1)/cols, tile=g/blocks, col=g%blocks*cols;
+    // A 32-column tail duplicates the valid weight panel and skips its store.
+    uint width=min(cols,n-col);
+    if (tile>=tiles[0].w) return;
+    uint4 desc=tiles[tile];
+
+    uint row=tid/2;
+    // Keep intermediate GLU rows in expert order. Down reads them
+    // sequentially and scatters to the original token/route exactly once.
+    uint route=0;
+    if (row<desc.z) route=glu ? order[desc.y+row] : desc.y+row;
+    uint src=(glu ? route/p[4] : route)*k;
+    uint base=(desc.x*n+col+(row%width))*k;
+    uint r=sg/2*32;
+    simdgroup_float8x8 acc[4][4];
+    multiply_tile<glu>(x,glu && row>=32 ? up : w,k,p[2],src,base,desc.z,tid,sg,left,right,acc);
     // Apple 8x8 fragment layout, also used by flash_prefill below.
     uint lane=tid%32;
     uint localRow=((lane>>1)&3) | ((lane>>2)&4);
@@ -275,7 +282,7 @@ inline void project(device const float *x, device const char *w, device float *y
     for (uint a=0;a<4;++a) {
         uint m=r+8*a+localRow;
         if (m>=desc.z) continue;
-        uint dst=glu || p[3]==0 ? desc.y+m : order[desc.y+m];
+        uint dst=glu ? desc.y+m : order[desc.y+m];
         #pragma clang loop unroll(full)
         for (uint b=0;b<cols/16;++b) {
             uint column=(sg%2)*(cols/2)+8*b+pair;
@@ -309,12 +316,72 @@ kernel void expert_glu(device const float *x, device const char *w, device float
     project<true>(x,w,y,order,tiles,up,p,g,tid,sg,left,right);
 }
 
+// Dense blocks each project one head for up to 64 rows. The final layer
+// can start at the last row for Q and output while K/V cover the prefix.
+template<bool qkv>
+inline void dense_tile(device const float *x, device const char *w, device float2 *y,
+                       device const uint *meta, constant uint *p, uint first, uint head,
+                       uint kind, uint tid, uint sg, threadgroup float *left, threadgroup float *right) {
+    uint k=p[0], rows=p[1], kv_heads=p[2];
+    uint valid=min(64u,rows-first), r=sg/2*32, c=sg%2*32;
+    uint row=tid/2, size=(kind==0 ? k : kv_heads*64)*k;
+    uint base=(head*64+row)*k;
+    uint src=(first+min(valid-1,row))*k;
+    simdgroup_float8x8 acc[4][4];
+    multiply_tile<false>(x,w,k,size,src,base,valid,tid,sg,left,right,acc);
+    uint lane=tid%32, rr=((lane>>1)&3) | ((lane>>2)&4);
+    uint pair=c/2+(lane&1)+((lane&8)>>2);
+    #pragma clang loop unroll(full)
+    for (uint i=0;i<4;++i) {
+        uint m=first+r+i*8+rr;
+        if (m>=rows) continue;
+        uint dst=(m*k+head*64)/2;
+        if (qkv && kind!=0) {
+            uint key=key_row(meta,m,meta[3*m+1],head,kv_heads,p[3]);
+            dst=(key+(kind-1)*16)*32;
+        }
+        #pragma clang loop unroll(full)
+        for (uint l=0;l<4;++l) {
+            float2 v=float2(acc[i][l].thread_elements()[0],acc[i][l].thread_elements()[1]);
+            uint j=pair+4*l;
+            if (qkv) {
+                if (kind!=2) v=rope_pair(v,meta[3*m+1],j,as_type<float>(p[4]));
+                y[dst+j]=v;
+            } else {
+                y[dst+j]+=v*as_type<float>(p[4]);
+            }
+        }
+    }
+}
+
+kernel void dense_qkv(device const float *x, device const char *wq, device const char *wk,
+                      device const char *wv, device float2 *q, device float2 *kv,
+                      device const uint *meta, PARAM, uint g [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float left[64*32], right[64*32];
+    uint heads=p[0]/64, query_tiles=((p[1]-p[5]+63)/64)*heads;
+    bool query=g<query_tiles;
+    uint part=query ? g : g-query_tiles;
+    uint first=query ? p[5]+part/heads*64 : part/(2*p[2])*64;
+    uint kind=query ? 0 : 1+(part/p[2])%2;
+    dense_tile<true>(x,query ? wq : (kind==1 ? wk : wv),query ? q : kv,meta,p,first,
+                     part%(query ? heads : p[2]),kind,tid,sg,left,right);
+}
+
+kernel void dense_residual(device const float *x, device const char *w, device float2 *y,
+                           PARAM, uint g [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float left[64*32], right[64*32];
+    uint heads=p[0]/64;
+    dense_tile<false>(x,w,y,nullptr,p,p[5]+g/heads*64,g%heads,0,tid,sg,left,right);
+}
+
 // One SIMD group evaluates eight consecutive queries of one head. On Apple
 // GPUs an 8x8 fragment gives each lane a horizontal pair. Lane bits 0 and 3
 // select the column pair and the other three bits select the row.
 kernel void flash_prefill(device const float2 *q, device const float *kv,
                           device const uint *meta, device float2 *y, PARAM, SIMD) {
-    uint head=g%p[0], first=(g/p[0])*8;
+    uint head=g%p[0], first=p[5]+(g/p[0])*8;
     uint r=((lane>>1)&3) | ((lane>>2)&4);
     uint c=((lane&1)<<1) | ((lane&8)>>1);
     uint row=min(first+r,p[4]-1), pos=meta[3*row+1];
@@ -336,7 +403,7 @@ kernel void flash_prefill(device const float2 *q, device const float *kv,
     // Each key tile is exactly one physical KV page. Carry the online
     // softmax state across arbitrary page order without materializing scores.
     for (uint t=0;t<=last;t+=16) {
-        uint base=key_row(meta,first,t,h,p)*64;
+        uint base=key_row(meta,first,t,h,p[1],p[2])*64;
         simdgroup_float8x8 scores[2];
         float next=peak;
         #pragma clang loop unroll(full)

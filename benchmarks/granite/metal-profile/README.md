@@ -1,6 +1,6 @@
 # Granite Metal operation profiles on M4 Pro
 
-See [fused expert projections](#fused-expert-projections-on-metal) for the latest timings and memory measurements.
+See [dense attention projections](#dense-attention-projections-on-metal) for the latest timings and memory measurements.
 
 These profiles explain the [#189 comparison](../metal-189.md). In the
 4,096-token traces, **expert matrix products** account for 6.53 s of the
@@ -431,5 +431,125 @@ python3 "$tools/grouped_run.py" target/profile/model target/expert-sweep --trial
 python3 "$tools/record.py" target/profile "$MODEL" target/profile/expert --te-only
 python3 "$tools/analyze.py" target/profile/expert --te-only > expert.csv
 python3 "$tools/grouped_run.py" target/profile/model target/expert-rest --trials 3 --rested-long > expert-rested.csv
+python3 "$tools/test_analysis.py"
+```
+
+## Dense attention projections on Metal
+
+### ARM64 correctness
+
+The default CPU build and the optional Metal path are tested independently.
+The M4 Pro ran the workspace release tests natively on
+`aarch64-apple-darwin`. The M4 Pro reported Neon for floating-point products and Portable and NeonDot for byte products. The CPU tests check the portable and available SIMD
+implementations against exact arithmetic and check that packed weights and
+different row counts preserve results. The Linux ARM64 job also passed on
+the [#195 baseline](https://github.com/knoguchi/tensor-engine/pull/195).
+
+The new Metal test computes all Q, K, V and residual elements independently
+on the CPU using exactly representable input values and two Q8 scales.
+It checks the rotation and the placement in reversed physical pages,
+including untouched storage before a prefix and in another layer. Cases
+include 2, 7, 8, 63, 64 and 65 rows, plus a last-query-only projection.
+The absolute error limit is 0.0001. The model tests cover mixed requests,
+cancellation and page reuse.
+
+```sh
+cargo test --release --workspace --locked
+cargo test --release --locked -p tensor-engine-cpu --lib --tests -- --nocapture
+cargo test --release --locked -p tensor-engine-llm --features metal
+GRANITE_Q8=target/profile/model cargo test --release --locked -p tensor-engine-llm --features metal --test metal_granite -- --include-ignored
+```
+
+### What changed
+
+Each prefill layer now launches Q, K and V in one grid. Each block
+projects a single head for up to 64 rows. The epilogue rotates Q and K
+and writes K and V directly into the paged cache. The output projection
+adds the scaled residual in place. This removes four dispatches per layer,
+reducing a single prompt from 341 to 245 passes. Decode retains the
+single-row path and needs just one row of K and V scratch.
+
+The final layer of a single request computes Q, attention and the output
+projection only for the last row. Every row still contributes K and V.
+Mixed requests keep all query rows so that requests with different
+prefixes and page tables remain independent. Q8 weights stay packed and
+both inputs and accumulators use Float32.
+
+### M4 Pro results
+
+[New measurements](dense-times.csv) and [#195](expert-times.csv) use
+the medians of three sweeps with a fresh process per prompt. Both
+llama.cpp columns reuse the [single runs from #189](../metal-189.csv).
+Each cell gives prefill / decode tokens per second. The change column
+compares prefill with #195. Each new sweep matched 102/102 saved CPU
+predictions across six prompts and 16 teacher-forced decode steps per
+prompt.
+
+| Prompt | TE #195 | TE dense | llama.cpp FA off | llama.cpp FA on | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 781.9 / 188.9 | 813.0 / 197.8 | 238.0 / 126.6 | 205.2 / 121.9 | +4.0% |
+| 128 | 1919.4 / 189.3 | 2161.6 / 194.9 | 2792.8 / 208.7 | 2407.6 / 176.6 | +12.6% |
+| 512 | 4289.8 / 188.5 | 4335.6 / 187.0 | 4909.0 / 109.1 | 5004.2 / 112.4 | +1.1% |
+| 1024 | 5434.8 / 176.4 | 5464.0 / 175.9 | 4813.0 / 146.5 | 4615.6 / 63.7 | +0.5% |
+| 2048 | 5180.2 / 135.0 | 5397.9 / 152.1 | 3089.6 / 83.2 | 4568.3 / 33.2 | +4.2% |
+| 4096 | 3081.2 / 117.1 | 3100.2 / 121.1 | 2055.3 / 65.5 | 3274.0 / 26.3 | +0.6% |
+
+At 4,096 tokens prefill ranged from 2,995 to 3,274 tok/s. The median
+remained 5.3% below llama.cpp FA on. The best trial was effectively tied.
+The median gain over #195 is small relative to the run-to-run variation.
+
+Peak process footprint / allocated Metal buffers in MiB, followed by total
+time in ms for prefill and 16 decode steps. As above, compute totals from
+the paired rates in each trial before taking the median.
+
+| Prompt | #195 MiB | Dense MiB | #195 ms | Dense ms | FA off ms | FA on ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 1460 / 1362 | 1461 / 1362 | 128 | 131 | 261 | 287 |
+| 128 | 1477 / 1378 | 1477 / 1378 | 148 | 142 | 123 | 144 |
+| 512 | 1543 / 1445 | 1541 / 1443 | 205 | 202 | 251 | 245 |
+| 1024 | 1631 / 1533 | 1628 / 1529 | 279 | 278 | 322 | 473 |
+| 2048 | 1808 / 1709 | 1800 / 1701 | 514 | 485 | 855 | 931 |
+| 4096 | 2160 / 2061 | 2144 / 2045 | 1466 | 1454 | 2237 | 1859 |
+
+### GPU timestamps
+
+Milliseconds per prompt from [#195](expert.csv), [the fused version](dense.csv)
+and [llama.cpp](summary.csv). In the new profile, Dense includes rotation,
+KV stores and the attention residual. The remaining residual pass applies
+expert outputs. Compare the sum of these categories across versions.
+The sum includes the expert residual for every engine. Each row comes
+from one instrumented run. The baseline field in the CSV refers to #189.
+
+| Tokens | Engine | Dense | RoPE and store | Residual | Sum | Attention | GPU total | Passes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | TE #195 | 73.98 | 4.3 | 15.42 | 93.71 | 64.32 | 458.03 | 341.0 |
+| 2048 | TE dense | 60.33 | 0.0 | 8.51 | 68.84 | 50.11 | 367.13 | 245.0 |
+| 2048 | llama.cpp FA on | 81.35 | 10.73 | 14.76 | 106.84 | 81.02 | 582.81 | 582.0 |
+| 4096 | TE #195 | 181.13 | 11.72 | 38.46 | 231.3 | 304.2 | 1256.15 | 341.0 |
+| 4096 | TE dense | 183.57 | 0.0 | 26.09 | 209.65 | 303.6 | 1263.85 | 245.0 |
+| 4096 | llama.cpp FA on | 147.41 | 19.47 | 40.18 | 207.06 | 303.01 | 1266.96 | 582.0 |
+
+The combined time fell 26.5% at 2,048 and 9.4% at 4,096. The full GPU
+sample at 4,096 rose 0.6% from #195, so the lower projection cost did
+not yield a clear end-to-end win at that length.
+
+### Spaced runs and reproduction
+
+The [15-second spacing check](dense-rested.csv) also matched the CPU
+predictions. At 2,048 tokens the median prefill / decode rates were
+4,082 / 91.8 tok/s versus [4,070 / 91.4 in #195](expert-rested.csv).
+At 4,096 they were 2,990 / 120.0 versus 2,997 / 116.4. The two
+schedules give different results. Neither establishes a sustained
+4,096-token prefill advantage over the saved llama.cpp FA-on run.
+
+Use the packed model and profiling build above. Use fresh output
+directories and run ordinary timings from the uninstrumented checkout.
+
+```sh
+tools=benchmarks/granite/metal-profile
+python3 "$tools/grouped_run.py" target/profile/model target/dense-sweep --trials 3 > dense-times.csv
+python3 "$tools/record.py" target/profile "$MODEL" target/profile/dense --te-only
+python3 "$tools/analyze.py" target/profile/dense --te-only > dense.csv
+python3 "$tools/grouped_run.py" target/profile/model target/dense-rest --trials 3 --rested-long > dense-rested.csv
 python3 "$tools/test_analysis.py"
 ```
