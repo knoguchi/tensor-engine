@@ -7,6 +7,9 @@ tokenization, model loading, weight conversion, graph construction and output
 printing. Tensor Engine resolves shapes and constructs its execution plan on
 each step, as in the example.
 
+See the [M4 Pro comparison](metal-189.md) for TE CPU, TE Metal and llama.cpp
+Metal with Flash Attention enabled and disabled.
+
 ## Pull request numbers
 
 The tables and `granite-prN` paths use [GitHub pull request numbers](https://github.com/knoguchi/tensor-engine/pulls?q=is%3Apr).
