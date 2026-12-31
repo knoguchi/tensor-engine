@@ -418,3 +418,67 @@ fn prefetch_respects_host_capacity_and_reuses_slots_after_fanout() {
         assert_eq!(session.resources().prefetched_bytes, count * 68);
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn softmax_weighted_sum_streams_through_odd_weight_strips() {
+    let graph: tensor_engine_ir::Graph =
+        "(graph (per_row x Float32) (shared w Float32) (output (matmul (softmax x) w)))"
+            .parse()
+            .unwrap();
+    let k = 4099;
+    let n = 7;
+    let x = (0..2 * k)
+        .map(|i| ((i * 17) % 19) as f32 - 10.)
+        .collect::<Vec<_>>();
+    let w = (0..n * k)
+        .map(|i| (i % 31) as f32 / 32.)
+        .collect::<Vec<_>>();
+    let args = [
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float32, [k]),
+            rows: 2,
+            data: BufferView::from_slice(&x),
+            is_constant: false,
+        },
+        TensorBatch {
+            descriptor: TensorDescriptor::new(DType::Float32, [k, n]),
+            rows: 2,
+            data: BufferView::from_slice(&w),
+            is_constant: true,
+        },
+    ];
+    let graph = graph
+        .resolve(&args.each_ref().map(|a| a.descriptor.clone()))
+        .unwrap();
+    let mut device = tensor_engine_cuda::Device::new().unwrap();
+    let mut session = tensor_engine_runtime::DeviceSession::new(&mut device);
+    let mut out = vec![f32::NAN; 2 * n];
+    let stats = session
+        .execute_streaming(
+            &graph,
+            &args,
+            &[None, Some([3; 16])],
+            &mut [TensorBatchOutput {
+                descriptor: graph.output_descriptors()[0].clone(),
+                rows: 2,
+                data: MutableBufferView::from_slice(&mut out),
+            }],
+            8192,
+        )
+        .unwrap();
+    assert_eq!(stats.summary_passes, 6);
+    assert!(stats.peak_bytes <= 8192 && stats.uploaded_bytes >= 2 * w.len() * 4);
+    for (input, result) in x.chunks_exact(k).zip(out.chunks_exact(n)) {
+        let z = input.iter().map(|&v| (v as f64).exp()).sum::<f64>();
+        for (j, &y) in result.iter().enumerate() {
+            let expected = input
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v as f64).exp() * w[i * n + j] as f64)
+                .sum::<f64>()
+                / z;
+            assert!((y as f64 - expected).abs() < 1e-5);
+        }
+    }
+}

@@ -749,8 +749,9 @@ the leading tensor axis. Interior varying values must preserve that axis. Matrix
 operand. Elementwise operations must preserve alignment. A reshape must
 preserve the leading extent. Concatenation and slices must stay inside each tile. Fixed input shapes are checked before
 specialization. Tail tiles are resolved separately. The planner declines
-unproven cases such as a transpose moving the leading axis, a gather or
-an interior operation requiring a cross-tile result. Ordinary per-row execution and CPU fallback
+unproven cases such as a transpose moving the leading axis, a gather that
+indexes another tile or an unsupported global dependency. Ordinary
+per-row execution and CPU fallback
 remain available and may require a large host allocation.
 
 `StreamStats` reports tile count, maximum rows, optional leading extent,
@@ -777,6 +778,32 @@ infinities contribute zero when another tile has finite values.
 
 For direct last-axis operations on a single varying input, the runtime
 can reinterpret higher ranks as batches of contiguous vectors. A final
-reduction can coexist with ordinary outputs. When an operation inside
-the graph needs the complete reduction or normalization, the planner
-declines that split. No local partial is passed to that consumer.
+reduction can coexist with ordinary outputs.
+
+### Consumers of global results
+
+If independent tiling cannot fit a row, `execute_streaming` can cut the
+graph at an interior leading-axis reduction. It merges all partials before
+the next pass. The completed result becomes a read-only input shared by
+tiles of this logical row. A new row starts with fresh summaries. Original
+input positions and weight keys are preserved. The runtime never gives
+a generated summary a persistent content key.
+
+For an interior vector softmax, one pass computes the global maximum
+and a second sums the shifted exponentials. The consumer pass recomputes
+the shifted exponentials and scales them by the reciprocal of that sum.
+This trades extra input reads and computation for bounded intermediate
+storage. A single-input chain of last-axis operations and elementwise
+consumers can also run one contiguous line at a time.
+
+When a softmax vector multiplies a same-type, two-dimensional shared
+matrix input used only by that product, the planner pairs each probability
+tile with the matching matrix rows and reduces the weighted rows. Other
+matrix layouts can still require ordinary execution. As with terminal
+reductions, the accumulation order can change rounding.
+
+`StreamStats::summary_passes` counts completed interior summaries across
+rows. The tile count includes all passes and the final graph. Memory
+must accommodate the summaries on the host and each pass can recompute
+its upstream graph. Unsupported layouts still use existing placement
+and may materialize intermediates.

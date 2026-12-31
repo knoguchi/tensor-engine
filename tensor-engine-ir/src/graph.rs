@@ -18,14 +18,14 @@ impl ValueId {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Value {
     node: Node,
     ty: TensorType,
     cardinality: Cardinality,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GraphBuilder {
     values: Vec<Value>,
     inputs: Vec<ValueId>,
