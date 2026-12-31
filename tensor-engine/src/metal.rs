@@ -186,3 +186,18 @@ impl MatmulAccelerator for Gpu {
 // Escaping tensors hold immutable, retained Metal buffers. Their recycled
 // storage is protected by the pool mutex and the last Arc owns its release.
 unsafe impl Send for Gpu {}
+
+impl Gpu {
+    pub fn with_backend<R>(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        rows: usize,
+        run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
+    ) -> Result<R, TensorError> {
+        let available = LIMIT.saturating_sub(self.constant_bytes());
+        let expressions = Expressions::new(graph, rows);
+        let mut session = DeviceSession::new(&mut self.device);
+        session.set_fusion(&expressions);
+        run(&mut session, available)
+    }
+}

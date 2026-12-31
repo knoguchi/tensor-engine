@@ -370,3 +370,33 @@ For fresh timings, use the same fixtures and measurement command as
 on stderr. Save the wind process output as `wind182.trace` and one
 weather trajectory as `weather182.trace`. The analyzer accepts plain
 text or gzip. Model release flushes the trace on the calling thread.
+
+## Backend preflight
+
+The [same C program](../tensor-engine/tests/c/preflight.c) ran against
+the selected M4 Pro Metal device and the RTX 4070 Ti SUPER on black.
+It inspected descriptors with null data pointers before supplying real
+inputs. Each row below gives the execution order and upload / download
+bytes including final exports for one 2 × 2 tensor.
+
+| Graph | [Metal](../benchmarks/performance/cross-platform/preflight-metal.csv) | [CUDA](../benchmarks/performance/cross-platform/preflight-cuda.csv) |
+| --- | --- | --- |
+| Float64 transpose | GPU, 32 / 32 | GPU, 32 / 32 |
+| Float64 transpose, add, transpose | GPU → CPU → GPU, 64 / 64 | GPU → GPU → GPU, 32 / 32 |
+| Float32 → Float64 → Float32 | CPU → CPU, 0 / 0 | GPU → GPU, 16 / 16 |
+| Float32 cube, fused | GPU, 16 / 16 | GPU, 16 / 16 |
+| Float32 square, 32-byte budget | GPU, 16 / 16 | GPU, 16 / 16 |
+| Float32 square, 31-byte budget | CPU, 0 / 0 | CPU, 0 / 0 |
+
+The transpose preserved a NaN payload, negative zero, a subnormal and
+negative infinity bit for bit. Every result and device peak matched the
+fixture. CPU steps on Metal were required for arithmetic and conversions
+involving Float64. The one-byte shortfall triggered a budget fallback on
+both GPUs. Strict calls rejected all fallback cases with untouched outputs.
+
+The [Rust hardware tests](../tensor-engine/tests/gpu_graph.rs) compared
+the three-step plan with actual per-operation placement and transfers.
+A separate branch with a late budget failure submitted zero kernels,
+uploads and downloads in strict mode. Permissive execution matched
+the predicted spill and reload counts. See [backend planning](backends.md#check-placement-before-execution)
+for the supported execution mode.

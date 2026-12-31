@@ -1,5 +1,7 @@
 //! Synchronous execution with a single optional device and CPU fallback.
 mod admission;
+mod preflight;
+pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod replay;
 pub use replay::PlanCache;
 pub(crate) mod inputs;
@@ -514,6 +516,7 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
                 None,
                 self.rows,
                 self.budget,
+                false,
                 None,
             )
         })
@@ -1209,7 +1212,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         self.choice = choice;
         let result = self.run_plan(
-            &plan, inputs, cache_keys, outputs, resident, rows, budget, None,
+            &plan, inputs, cache_keys, outputs, resident, rows, budget, false, None,
         );
         if cacheable
             && result.is_ok()
@@ -1274,13 +1277,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         resident: Option<Resident<'_, D::Buffer>>,
         rows: usize,
         budget: usize,
+        strict: bool,
         mut transfer: Option<&mut stream::Handoff<'_>>,
     ) -> Result<(), TensorError> {
         let graph = plan.graph;
         let ir = graph.graph();
         let cpu = self.choice == Some(FusionChoice::Cpu);
         let on_device = resident.as_ref().map_or(&[][..], |r| r.inputs);
-        let device_only = resident.as_ref().is_some_and(|r| r.device_only);
+        let device_only = strict || resident.as_ref().is_some_and(|r| r.device_only);
         let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         let mut host = State::new(graph, inputs, &[], None, None, rows);
         host.is_on_device = on_device.iter().map(Option::is_some).collect();
@@ -1378,18 +1382,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 if plan.fused.get(id.index()).is_some_and(Option::is_some) {
                     return Ok(Some(0));
                 }
-                let (selection, converted) = selection_of(plan, node).unzip();
-                let values = selection
-                    .into_iter()
-                    .flatten()
-                    .chain(node.operands().filter(|_| selection.is_none()));
-                let operands = operands_of(graph, plan, inputs, values, converted.flatten());
-                let op = operation(graph, id, &operands, rows)?;
-                Ok(if selection.is_some() {
-                    self.device.selected_workspace(&op)
-                } else {
-                    self.device.workspace(&op)
-                })
+                kernel_workspace(self.device, plan, inputs, id, node, rows)
             };
         let mut prefetch = Vec::new();
         let schedule = if self.branch_overlap
@@ -1956,6 +1949,29 @@ pub fn rows_per_batch<D: Device>(
     Ok(Some(part))
 }
 
+fn kernel_workspace<D: Device>(
+    device: &D,
+    plan: &Plan<'_>,
+    inputs: &[TensorBatch<'_>],
+    id: ValueId,
+    node: &Node,
+    rows: usize,
+) -> Result<Option<usize>, TensorError> {
+    let graph = plan.graph;
+    let (selection, converted) = selection_of(plan, node).unzip();
+    let values = selection
+        .into_iter()
+        .flatten()
+        .chain(node.operands().filter(|_| selection.is_none()));
+    let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+    let op = operation(graph, id, &operands, rows)?;
+    Ok(if selection.is_some() {
+        device.selected_workspace(&op)
+    } else {
+        device.workspace(&op)
+    })
+}
+
 fn supports<D: Device>(
     device: &D,
     graph: &ResolvedGraph<'_>,
@@ -1968,15 +1984,7 @@ fn supports<D: Device>(
         if !ir.is_required(id) || plan.skip[id.index()] {
             continue;
         }
-        let (selection, converted) = selection_of(&plan, node).unzip();
-        let values = (selection.into_iter().flatten())
-            .chain(node.operands().filter(|_| selection.is_none()));
-        let operands = operands_of(graph, &plan, inputs, values, converted.flatten());
-        let op = operation(graph, id, &operands, rows)?;
-        let workspace = match selection {
-            Some(_) => device.selected_workspace(&op),
-            None => device.workspace(&op),
-        };
+        let workspace = kernel_workspace(device, &plan, inputs, id, node, rows)?;
         if workspace.is_none() {
             return Ok(false);
         }

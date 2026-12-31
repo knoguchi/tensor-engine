@@ -121,7 +121,8 @@ fn write_parameters(
     }
 }
 
-fn name(node: &Node) -> &'static str {
+/// Operator spelling used in the graph language.
+pub fn name(node: &Node) -> &'static str {
     match node {
         Node::Input { .. } => "input",
         Node::Scalar { .. } => "scalar",

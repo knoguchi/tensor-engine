@@ -433,6 +433,41 @@ int32_t te_model_execute(const te_model *model,
                          uint64_t output_count,
                          te_error *error);
 
+/* Explicit cold, host-to-host graph execution on the selected GPU.
+ * Supports models without shared inputs. No loops or weight caching.
+ * The budget in bytes is capped by the available device allowance.
+ * UINT64_MAX uses all available space. Zero forces CPU computation.
+ */
+enum { TE_STEP_GPU = 0, TE_CPU_UNSUPPORTED = 1, TE_CPU_BUDGET = 2 };
+typedef struct {
+    uint64_t steps, cpu_steps, upload_bytes, download_bytes, peak_bytes;
+} te_backend_report;
+
+typedef struct {
+    uint64_t node, upload_bytes, download_bytes;
+    uint32_t input_dtype, dtype, fallback, fused;
+    char op[32];
+} te_backend_step;
+
+/* Reads only descriptors, rows and is_constant. Pass NULL steps for
+ * totals, then optionally supply room for summary->steps records.
+ * Transfers per step exclude final exports. Totals include them.
+ * node is zero-based. input_dtype is the first operand type or 0.
+ */
+int32_t te_model_preflight(const te_model *model, const te_batch *inputs,
+                           uint64_t input_count, uint64_t rows, uint64_t budget,
+                           te_backend_report *summary, te_backend_step *steps,
+                           uint64_t capacity, te_error *error);
+
+/* Rechecks placement under the device lock. If require_device is nonzero,
+ * reject any CPU operation before submitting work or writing outputs.
+ * Views and host I/O are allowed. Other errors can leave partial outputs.
+ */
+int32_t te_model_execute_checked(const te_model *model, const te_batch *inputs,
+                                 uint64_t input_count, const te_batch_output *outputs,
+                                 uint64_t output_count, uint64_t budget,
+                                 uint8_t require_device, te_error *error);
+
 /*
  * Like te_model_execute, but `data` of the outputs, and of the inputs that are
  * not constant, is an address in the memory of the selected device, and these
