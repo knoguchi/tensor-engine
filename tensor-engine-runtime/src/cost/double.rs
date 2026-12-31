@@ -22,8 +22,8 @@ pub(super) struct DoubleCosts {
 
 impl CostModel {
     /// Median CPU and resident device nanoseconds, excluding copies.
-    /// Use [output elements,1,1] for maps, [M,K,N] for a product,
-    /// and [outer,length,inner] for reductions. Include logical rows.
+    /// Use `[output elements,1,1]` for maps, `[M,K,N]` for a product,
+    /// and `[outer,length,inner]` for reductions. Include logical rows.
     pub fn float64_operation(
         &mut self,
         kind: Float64Op,
