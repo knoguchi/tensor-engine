@@ -2,7 +2,7 @@ use crate::{BufferView, MutableBufferView, TensorDescriptor, TensorError};
 
 /// Input rows that share one dtype and shape.
 ///
-/// The buffer is dense and row-major, except that matrices of `Q8_0` are
+/// The buffer is dense and row-major, except that matrices in `Encoding::Q8_0` are
 /// column-major. It holds one tensor if `is_constant`
 /// is true, and `rows` tensors otherwise.
 #[derive(Clone, Debug)]
@@ -32,7 +32,7 @@ impl TensorBatch<'_> {
     pub fn check(&self, name: &str) -> Result<(), TensorError> {
         let stored = if self.is_constant { 1 } else { self.rows };
         let size = self.descriptor.byte_size(stored)?;
-        self.data.check(name, size, self.descriptor.dtype.align())
+        self.data.check(name, size, self.descriptor.align())
     }
 }
 
@@ -40,6 +40,6 @@ impl TensorBatchOutput<'_> {
     /// Checks that the buffer has the exact size and alignment.
     pub fn check(&self, name: &str) -> Result<(), TensorError> {
         let size = self.descriptor.byte_size(self.rows)?;
-        self.data.check(name, size, self.descriptor.dtype.align())
+        self.data.check(name, size, self.descriptor.align())
     }
 }

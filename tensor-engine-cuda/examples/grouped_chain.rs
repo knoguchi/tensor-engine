@@ -9,7 +9,7 @@ fn main() {
 fn main() -> Result<(), tensor_engine_core::TensorError> {
     use cudarc::driver::DeviceSlice;
     use std::time::Instant;
-    use tensor_engine_core::{BufferView, DType, Q8Block, TensorBatch, TensorDescriptor};
+    use tensor_engine_core::{BufferView, DType, Encoding, Q8Block, TensorBatch, TensorDescriptor};
     use tensor_engine_cuda::Device;
     use tensor_engine_runtime::Device as Runtime;
 
@@ -37,7 +37,7 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             })
             .collect();
         device.upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [groups, k, n]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [groups, k, n]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,

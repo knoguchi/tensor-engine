@@ -12,6 +12,20 @@ import sys
 
 binary, directory = sys.argv[1:]
 INTEGERS = [f"{sign}Int{bits}" for sign in ("U", "") for bits in (8, 16, 32, 64)]
+# The other types of T64, with values on both sides of zero where they have them.
+OTHERS = {
+    "Date": "toDate(number * 37 % 60000)",
+    "DateTime": "toDateTime(number * 7654321 % 4000000000, 'UTC')",
+    "DateTime64(3)": "toDateTime64(toInt64(number * 37 % 1001) - 500, 3, 'UTC')",
+    "Enum8('a' = -2, 'b' = 3)": "['a', 'b'][number % 2 + 1]",
+    "Enum16('a' = -300, 'b' = 300)": "['a', 'b'][number % 2 + 1]",
+    "Decimal32(2)": "toDecimal32((toInt64(number * 37 % 1001) - 500) / 4, 2)",
+    "Decimal64(2)": "toDecimal64((toInt64(number * 37 % 1001) - 500) * 12345678, 2)",
+    "IPv4": "toIPv4(toUInt32(number * 16777259 % 4294967296))",
+    "Date32": "toDate32('1970-01-01') + toInt64(number * 37 % 1001) - 500",
+    "Time": "toTime(toInt64(number * 37 % 1001) - 500)",
+    "Time64(3)": "toTime64(toInt64(number * 37 % 1001) - 500, 3)",
+}
 VARIANTS = ("byte", "bit", "byte_mask", "bit_mask")
 
 
@@ -47,6 +61,9 @@ for name in INTEGERS:
         for kind, value in values.items():
             cases.append((f"t64_{variant}_{name}_{kind}", name, f"T64('{variant}')", value, 203))
         cases.append((f"t64_{variant}_{name}_long", name, f"T64('{variant}')", "number * 7 % 3", 9001 if bits == 8 else 1601))
+for name, value in OTHERS.items():
+    for variant in VARIANTS:
+        cases.append((f"t64_{variant}_{name.split('(')[0]}_other", name, f"T64('{variant}')", value, 203))
 for name in ("Float32", "Float64"):
     for codec, kind, value, rows in (
         ("ALP(STD)", "decimal", "(number * 37 % 1000) / 100", 2100),

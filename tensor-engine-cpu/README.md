@@ -80,7 +80,7 @@ dimensions. [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir) desc
 ## Encoded columns
 
 `codec::decode` decodes a block of the ClickHouse codecs `ALP`, for floats, and
-`T64`, for integers, in all their variants.
+`T64`, for integers, in all their variants. See [column codecs](https://knoguchi.github.io/tensor-engine/tensor-engine-core/docs/tensor-semantics.html#column-codecs).
 
 ## License
 

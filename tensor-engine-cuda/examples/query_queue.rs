@@ -30,10 +30,7 @@ mod bench {
 
     fn graph(depth: usize) -> Graph {
         let mut b = GraphBuilder::new();
-        let ty = || TensorType {
-            dtype: DType::Float32,
-            shape: ShapeConstraint::Unknown,
-        };
+        let ty = || TensorType::new(DType::Float32, ShapeConstraint::Unknown);
         let mut x = b.input(ty(), Cardinality::PerRow);
         let w = b.input(ty(), Cardinality::Shared);
         for _ in 0..depth {

@@ -69,7 +69,7 @@ impl Device {
     /// and binary16 scales. Use [Device::upload] for the CPU rounding rules.
     /// Packing briefly requires a second allocation of the same size.
     pub fn upload_q81(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
-        if matrix.descriptor.dtype != DType::Q8_0 {
+        if matrix.descriptor.encoding != Encoding::Q8_0 {
             return Err(error(ErrorCode::UnsupportedDType, "expected Q8_0 weights"));
         }
         let mut result = self.upload(matrix)?;

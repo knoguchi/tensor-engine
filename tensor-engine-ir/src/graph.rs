@@ -1,4 +1,4 @@
-use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::infer::infer_type;
 use crate::{
@@ -193,9 +193,7 @@ impl GraphBuilder {
                         format!("input rank {} exceeds {}", shape.len(), MAX_RANK),
                     ));
                 }
-                if ty.dtype == DType::Q8_0 {
-                    TensorDescriptor::new(ty.dtype, shape.clone()).check_blocks()?;
-                }
+                TensorDescriptor::encoded(ty.dtype, ty.encoding, shape.clone()).check_encoding()?;
             }
         }
         let mut required = vec![false; self.values.len()];
@@ -279,6 +277,12 @@ impl GraphBuilder {
 
     pub(crate) fn dtype(&self, id: ValueId) -> Result<DType, TensorError> {
         self.get(id).map(|value| value.ty.dtype)
+    }
+
+    /// The type of the elements of a value, and how they are stored.
+    pub(crate) fn element(&self, id: ValueId) -> Result<(DType, Encoding), TensorError> {
+        self.get(id)
+            .map(|value| (value.ty.dtype, value.ty.encoding))
     }
 
     pub(crate) fn is_input(&self, id: ValueId) -> bool {

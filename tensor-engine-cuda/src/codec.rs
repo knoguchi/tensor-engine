@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, LaunchConfig, PushKernelArg, result,
+    CudaContext, CudaFunction, DeviceRepr, LaunchConfig, PushKernelArg, result,
     sys::{CUdeviceptr, CUstream},
 };
 use cudarc::nvrtc::Ptx;
-use tensor_engine_core::{ErrorCode, TensorError};
+use tensor_engine_core::codec::T64_LAYOUTS;
+use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 use super::{driver_error, error, open_context, overflow, to_u32};
 
@@ -28,6 +29,8 @@ pub struct EncodedBlock {
     /// Room for the values. The header has their size too.
     pub output: CUdeviceptr,
     pub output_bytes: usize,
+    /// What the values are read as, see `tensor_engine_cpu::codec::decode`.
+    pub dtype: DType,
 }
 
 /// `Block` in kernels/codec.cu.
@@ -38,7 +41,17 @@ struct Block {
     to: u64,
     output_bytes: u64,
     first_part: u64,
+    width: u32,
+    is_float: u32,
 }
+
+/// `Layouts` in kernels/codec.cu.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Layouts([u8; 64]);
+
+// SAFETY: plain bytes, with the layout of the struct in the kernel.
+unsafe impl DeviceRepr for Layouts {}
 
 /// Decodes blocks on any stream of a device. It has no stream and no memory of
 /// its own, so that several threads can use it at once.
@@ -145,8 +158,14 @@ impl Decoder {
             block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
+        let layouts = Layouts(T64_LAYOUTS);
         let mut split = stream.launch_builder(&self.split);
-        split.arg(&scratch).arg(&count).arg(&parts).arg(&failures);
+        split
+            .arg(&scratch)
+            .arg(&count)
+            .arg(&parts)
+            .arg(&failures)
+            .arg(&layouts);
         // SAFETY: the arguments match the parameters of the kernel, and
         // `parts` has room for the parts of all blocks.
         unsafe { split.launch(threads(count.div_ceil(SPLIT_THREADS), SPLIT_THREADS)) }
@@ -173,6 +192,8 @@ fn blocks_of(blocks: &[EncodedBlock]) -> Vec<Block> {
                 to: block.output,
                 output_bytes: block.output_bytes as u64,
                 first_part,
+                width: block.dtype.width() as u32,
+                is_float: block.dtype.is_float().into(),
             };
             first_part += block.output_bytes.div_ceil(PART_OUTPUT_BYTES) as u64;
             result

@@ -54,8 +54,8 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError, infer_matmul,
+    DType, Element, Encoding, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch,
+    TensorBatchOutput, TensorDescriptor, TensorError, infer_matmul,
 };
 
 /// Compiled CUDA kernels. The quantizer rounds groups of up to 32 values.
@@ -479,13 +479,13 @@ impl Device {
     }
 
     /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, `Float64`, `Int8` or `Q8_0`. The row count of
+    /// type is `Float32`, also encoded as `Q8_0`, `Float64` or `Int8`. The row count of
     /// `matrix` is not kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
         if !matches!(
             descriptor.dtype,
-            DType::Float32 | DType::Float64 | DType::Int8 | DType::Q8_0
+            DType::Float32 | DType::Float64 | DType::Int8
         ) {
             return Err(error(
                 ErrorCode::UnsupportedDType,
@@ -506,10 +506,12 @@ impl Device {
         }
         matrix.check("matrix")?;
         let buffer = match descriptor.dtype {
+            _ if descriptor.encoding == Encoding::Q8_0 => {
+                Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?)
+            }
             DType::Float32 => Buffer::F32(self.upload_values(matrix.data.as_slice::<f32>()?)?),
             DType::Float64 => Buffer::F64(self.upload_values(matrix.data.as_slice::<f64>()?)?),
-            DType::Int8 => Buffer::I8(self.upload_values(matrix.data.as_slice::<i8>()?)?),
-            _ => Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?),
+            _ => Buffer::I8(self.upload_values(matrix.data.as_slice::<i8>()?)?),
         };
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),

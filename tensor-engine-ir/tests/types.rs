@@ -2,7 +2,9 @@
 
 use tensor_engine_ir::Graph;
 
+/// The columns of the table. The other integers are like `UInt8`.
 const TYPES: [&str; 6] = ["Float32", "Float64", "UInt32", "Int8", "UInt8", "Q8_0"];
+const LIKE_UINT8: [&str; 5] = ["Int16", "Int32", "Int64", "UInt16", "UInt64"];
 
 /// Expressions of `x`, which has the type of the column.
 const OPERATORS: &[(&str, &[&str])] = &[
@@ -24,6 +26,11 @@ const OPERATORS: &[(&str, &[&str])] = &[
             "(convert x UInt32)",
             "(convert x Int8)",
             "(convert x UInt8)",
+            "(convert x Int16)",
+            "(convert x Int32)",
+            "(convert x Int64)",
+            "(convert x UInt16)",
+            "(convert x UInt64)",
             "(to_uint32 x)",
         ],
     ),
@@ -88,6 +95,17 @@ fn the_documented_types_are_accepted() {
                     accepted,
                     "{expression} of {dtype}"
                 );
+            }
+            if dtype == "UInt8" {
+                for expression in *expressions {
+                    for other in LIKE_UINT8 {
+                        assert_eq!(
+                            accepts(expression, other),
+                            accepted,
+                            "{expression} of {other}"
+                        );
+                    }
+                }
             }
             if accepted { "yes" } else { "" }
         });

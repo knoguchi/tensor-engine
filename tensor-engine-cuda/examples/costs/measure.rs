@@ -23,10 +23,7 @@ fn case(
     samples: usize,
 ) -> Result<(), TensorError> {
     let mut b = GraphBuilder::new();
-    let ty = || TensorType {
-        dtype: DType::Float32,
-        shape: ShapeConstraint::Unknown,
-    };
+    let ty = || TensorType::new(DType::Float32, ShapeConstraint::Unknown);
     let x = b.input(ty(), Cardinality::PerRow);
     let mut descriptors = vec![TensorDescriptor::new(DType::Float32, [k])];
     let mut data_in = vec![data(rows * k, 1)];

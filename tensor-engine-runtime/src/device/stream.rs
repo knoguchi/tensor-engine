@@ -68,7 +68,7 @@ fn fits<D: Device>(
             && kept(id)
             && plan.byte_len[i] >= budget
             && graph.descriptor(id).is_some_and(|d| {
-                d.dtype == tensor_engine_core::DType::Float32 && d.shape.len() == 2
+                d.plain() == Some(tensor_engine_core::DType::Float32) && d.shape.len() == 2
             })
             && ir
                 .nodes()
@@ -419,10 +419,7 @@ fn vector_graph(graph: &ResolvedGraph<'_>) -> Option<(Graph, usize, usize)> {
     let lines = outer.iter().try_fold(1usize, |x, &n| x.checked_mul(n))?;
     let mut b = GraphBuilder::new();
     let x = b.input(
-        TensorType {
-            dtype: graph.descriptor(input)?.dtype,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(graph.descriptor(input)?.dtype, ShapeConstraint::Unknown),
         Cardinality::PerRow,
     );
     let mut ids = vec![None; ir.nodes().count()];

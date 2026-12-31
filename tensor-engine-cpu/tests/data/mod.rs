@@ -1,4 +1,5 @@
 //! Blocks that ClickHouse wrote, see generate.py.
+use tensor_engine_core::DType;
 
 pub struct Encoded {
     pub name: String,
@@ -27,6 +28,43 @@ pub fn blocks() -> Vec<Encoded> {
         });
     }
     blocks
+}
+
+impl Encoded {
+    /// How a tensor has the values of the ClickHouse type in the name.
+    pub fn dtype(&self) -> DType {
+        let types = self.name.split('_').find_map(|word| {
+            Some(match word {
+                "Float32" => DType::Float32,
+                "Float64" => DType::Float64,
+                "Int8" | "Enum8" => DType::Int8,
+                "Int16" | "Enum16" => DType::Int16,
+                "Int32" | "Decimal32" | "Date32" | "Time" => DType::Int32,
+                "Int64" | "Decimal64" | "DateTime64" | "Time64" => DType::Int64,
+                "UInt8" => DType::UInt8,
+                "UInt16" | "Date" => DType::UInt16,
+                "UInt32" | "DateTime" | "IPv4" => DType::UInt32,
+                "UInt64" => DType::UInt64,
+                _ => return None,
+            })
+        });
+        types.unwrap_or_else(|| panic!("no type in {}", self.name))
+    }
+}
+
+/// `T64` blocks of every width and variant, with every type number, known or not.
+#[allow(dead_code)]
+pub fn with_every_type() -> Vec<(Vec<u8>, usize)> {
+    let blocks = blocks();
+    let small = blocks.iter().filter(|b| b.name.ends_with("_flag"));
+    let changed = small.flat_map(|encoded| {
+        (0..64).map(|id| {
+            let mut block = encoded.block.clone();
+            block[9] = block[9] & 0xc0 | id;
+            (block, encoded.decoded_bytes)
+        })
+    });
+    changed.collect()
 }
 
 /// FNV-1a.

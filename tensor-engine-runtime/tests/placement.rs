@@ -2,8 +2,8 @@
 //! transfers, as well as the numbers produced by each mixed execution.
 use std::{cell::Cell, rc::Rc};
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError,
+    BufferView, DType, Encoding, ErrorCode, MutableBufferView, Q8Block, TensorBatch,
+    TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{
     BinaryOp::Add, Cardinality, Dim, Graph, GraphBuilder, Node, ShapeConstraint, TensorType,
@@ -66,7 +66,8 @@ impl Device for Mock {
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         if self.matmul && matches!(op.node, Node::MatMul { .. }) {
-            return Some(self.workspace);
+            let plain = op.operands.iter().all(|v| v.descriptor.plain().is_some());
+            return plain.then_some(self.workspace);
         }
         if matches!(op.node, Node::Binary { op: Add, .. })
             && op.output.dtype == DType::Float32
@@ -160,10 +161,7 @@ impl Device for Mock {
 
 fn input(g: &mut GraphBuilder, cardinality: Cardinality) -> ValueId {
     g.input(
-        TensorType {
-            dtype: DType::Float32,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(DType::Float32, ShapeConstraint::Unknown),
         cardinality,
     )
 }
@@ -498,10 +496,7 @@ fn implicit_matrix_selection_reads_the_real_storage_on_the_host() {
     let x = input(&mut g, Cardinality::PerRow);
     let matrices = input(&mut g, Cardinality::Shared);
     let indices = g.input(
-        TensorType {
-            dtype: DType::UInt32,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(DType::UInt32, ShapeConstraint::Unknown),
         Cardinality::Shared,
     );
     let doubled = g.binary(Add, matrices, matrices).unwrap();
@@ -2300,10 +2295,7 @@ fn streaming_keeps_shared_inputs_and_reassembles_odd_multiple_outputs() {
 fn leading_tiles_rewrite_fixed_reshape_preserve_rows_and_allow_cpu_consumers() {
     let mut g = GraphBuilder::new();
     let x = g.input(
-        TensorType {
-            dtype: DType::Float32,
-            shape: ShapeConstraint::Fixed(vec![5, 2]),
-        },
+        TensorType::new(DType::Float32, ShapeConstraint::Fixed(vec![5, 2])),
         Cardinality::PerRow,
     );
     let y = g.binary(Add, x, x).unwrap();
@@ -2714,6 +2706,79 @@ fn contraction_streams_batched_rows_and_merges_host_partials() {
                 assert!(s.downloaded_bytes >= rows * m * n * k * 4);
             }
             assert_eq!(session.device().live.get(), 0);
+        }
+    }
+}
+
+/// The blocks of an encoded matrix are not `Float32` elements in memory, so it
+/// cannot be split like a plain one.
+#[test]
+fn encoded_weights_are_not_split() {
+    use tensor_engine_runtime::DeviceSession;
+    let (rows, k, n) = (2, 32, 16);
+    let x: Vec<_> = (0..rows * k).map(|v| (v % 9) as f32 - 4.).collect();
+    let w: Vec<_> = (0..n)
+        .map(|column| Q8Block {
+            scale: 0x3c00u16.to_le_bytes(),
+            values: std::array::from_fn(|row| ((row * 7 + column) % 11) as i8 - 5),
+        })
+        .collect();
+    let args = [
+        batch(&x, rows, false),
+        TensorBatch {
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [k, n]),
+            data: BufferView::from_slice(&w),
+            rows,
+            is_constant: true,
+        },
+    ];
+    let g: Graph = "(graph (per_row x Float32) (shared w Q8_0) (output (matmul x w)))"
+        .parse()
+        .unwrap();
+    let g = g
+        .resolve(&args.each_ref().map(|v| v.descriptor.clone()))
+        .unwrap();
+    let desc = g.output_descriptors()[0].clone();
+    fn output<'a>(
+        descriptor: &TensorDescriptor,
+        rows: usize,
+        data: &'a mut [f32],
+    ) -> TensorBatchOutput<'a> {
+        TensorBatchOutput {
+            descriptor: descriptor.clone(),
+            rows,
+            data: MutableBufferView::from_slice(data),
+        }
+    }
+    let mut expected = vec![0f32; rows * n];
+    execute(&g, &args, &mut [output(&desc, rows, &mut expected)]).unwrap();
+    // Up to one that holds the operands and the result of both rows.
+    for budget in [15, 55, 135, 341, 500, 2000] {
+        for streams in [false, true] {
+            let mut mock = Mock {
+                matmul: true,
+                workspace: 3,
+                ..Default::default()
+            };
+            let mut session = DeviceSession::new(&mut mock);
+            session.set_k_tiling(true);
+            session.set_k_pipeline(true);
+            session.set_matmul_tiling(true);
+            let mut result = vec![f32::NAN; expected.len()];
+            let mut outputs = [output(&desc, rows, &mut result)];
+            if streams {
+                let stats = session
+                    .execute_streaming(&g, &args, &[], &mut outputs, budget)
+                    .unwrap();
+                // The whole matrix has to fit for more than one row at once.
+                let fits = budget > size_of_val(&w[..]);
+                assert_eq!(stats.tile_rows, if fits { rows } else { 1 }, "{budget}");
+            } else {
+                session
+                    .execute(&g, &args, &[], &mut outputs, budget)
+                    .unwrap();
+            }
+            assert_eq!(result, expected, "{budget} {streams}");
         }
     }
 }

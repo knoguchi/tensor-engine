@@ -8,10 +8,8 @@
 //! `CompressionCodecALP.cpp` and `CompressionCodecT64.cpp`.
 //!
 //! The kernels in `tensor-engine-cuda/kernels/codec.cu` decode the same blocks.
-use tensor_engine_core::{ErrorCode, TensorError};
-
-const ALP: u8 = 0x9c;
-const T64: u8 = 0x93;
+use tensor_engine_core::codec::{ALP, T64, T64Layout, check_dtype};
+use tensor_engine_core::{DType, ErrorCode, TensorError};
 
 /// The values of an `ALP` block that are encoded together.
 const VECTOR: usize = 1024;
@@ -21,17 +19,20 @@ const MATRIX: usize = 64;
 
 /// Decodes a block into `output`, which must have the size of its values.
 ///
+/// `dtype` is what the values are read as. It has to have the width that the
+/// block tells, and to be a float for `ALP` and an integer for `T64`.
+///
 /// On error discard the output. An error tells that the block is corrupted,
-/// or of another codec.
-pub fn decode(block: &[u8], output: &mut [u8]) -> Result<(), TensorError> {
+/// of another type or of another codec.
+pub fn decode(block: &[u8], dtype: DType, output: &mut [u8]) -> Result<(), TensorError> {
     let mut reader = Reader(block);
     let method = reader.u8()?;
     if reader.u32()? as usize != block.len() || reader.u32()? as usize != output.len() {
         return Err(corrupted("the header has other sizes than the block"));
     }
     match method {
-        ALP => decode_alp(reader, output),
-        T64 => decode_t64(reader, output),
+        ALP => decode_alp(reader, dtype, output),
+        T64 => decode_t64(reader, dtype, output),
         _ => Err(TensorError::new(
             ErrorCode::InvalidBuffer,
             format!("no decoder for blocks of the method {method:#x}"),
@@ -139,7 +140,7 @@ impl<'a> Packed<'a> {
     }
 }
 
-fn decode_alp(mut reader: Reader<'_>, output: &mut [u8]) -> Result<(), TensorError> {
+fn decode_alp(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result<(), TensorError> {
     let meta = reader.u8()?;
     let width = reader.u8()? as usize;
     if meta & !0x10 != 1
@@ -149,6 +150,7 @@ fn decode_alp(mut reader: Reader<'_>, output: &mut [u8]) -> Result<(), TensorErr
     {
         return Err(corrupted("the header of ALP"));
     }
+    check_dtype(ALP, width, dtype)?;
     if meta & 0x10 != 0 {
         return decode_alp_split(reader, output, width);
     }
@@ -293,26 +295,12 @@ fn deposit(mut value: u64, mut mask: u64) -> u64 {
     result
 }
 
-/// The bytes of a value of a type of `T64`, and whether it has a sign.
-fn t64_type(id: u8) -> Option<(usize, bool)> {
-    Some(match id {
-        1 | 17 => (1, false),
-        2 | 13 | 18 => (2, false),
-        3 | 14 | 21 => (4, false),
-        4 => (8, false),
-        6 => (1, true),
-        7 => (2, true),
-        8 | 19 | 22 | 23 => (4, true),
-        9 | 15 | 20 | 24 => (8, true),
-        _ => return None,
-    })
-}
-
-fn decode_t64(mut reader: Reader<'_>, output: &mut [u8]) -> Result<(), TensorError> {
+fn decode_t64(mut reader: Reader<'_>, dtype: DType, output: &mut [u8]) -> Result<(), TensorError> {
     let cookie = reader.u8()?;
     let by_bits = cookie & 0x80 != 0;
-    let (width, signed) =
-        t64_type(cookie & 0x3f).ok_or_else(|| corrupted("the type of the values"))?;
+    let layout = T64Layout::of(cookie & 0x3f).ok_or_else(|| corrupted("the type of the values"))?;
+    let (width, signed) = (layout.width, layout.is_signed);
+    check_dtype(T64, width, dtype)?;
 
     // Bytes before the first value, if the block has a part of one.
     let (prefix, output) = output.split_at_mut(output.len() % width);

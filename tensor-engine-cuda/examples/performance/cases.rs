@@ -1,6 +1,6 @@
 use std::{thread, time::Instant};
 use tensor_engine_core::{
-    BufferView, DType, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
+    BufferView, DType, Encoding, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
     TensorDescriptor, TensorError,
 };
 use tensor_engine_cuda::Device as Cuda;
@@ -53,7 +53,7 @@ impl Work<'_> {
         match gpu {
             None => tensor_engine_cpu::matmul(&args[1], &args[0], &mut out),
             Some(device) => {
-                let w = if args[0].descriptor.dtype == DType::Q8_0 {
+                let w = if args[0].descriptor.encoding == Encoding::Q8_0 {
                     device.gpu.upload_q81(&args[0])?
                 } else {
                     device.gpu.upload(&args[0])?
@@ -176,11 +176,11 @@ pub fn run() -> Result<(), TensorError> {
                     values: std::array::from_fn(&mut weight),
                 })
                 .collect::<Vec<_>>();
-            vec![shared(
-                DType::Q8_0,
-                &[k, width],
-                BufferView::from_slice(&wq),
-            )]
+            {
+                let mut weights = shared(DType::Float32, &[k, width], BufferView::from_slice(&wq));
+                weights.descriptor.encoding = Encoding::Q8_0;
+                vec![weights]
+            }
         } else if matches!(kind, "int8" | "int8-pipeline") {
             wi = (0..k * width).map(&mut weight).collect::<Vec<_>>();
             vec![shared(

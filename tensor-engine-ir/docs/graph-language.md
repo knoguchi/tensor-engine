@@ -66,7 +66,8 @@ step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value
 ## Operator reference
 
 Axes are zero-based. Floating types are `Float32` and `Float64`. Plain types
-also include `UInt32`, `Int8` and `UInt8`. Unless specified, an operation preserves
+also include the integers `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`,
+`UInt32` and `UInt64`. Unless specified, an operation preserves
 the input dtype. Parameters such as axes and lengths are integer literals.
 
 | Expression | Result and constraints |
@@ -107,6 +108,9 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `matmul`, `Float64` on the left |  | yes |  |  |  |  |
 | `contains`, and the indices of `gather` |  |  | yes |  |  |  |
 
+The integers without a column are like `UInt8`. `Q8_0` in the place of a type
+declares `Float32` elements with that [encoding](../../tensor-engine-core/docs/tensor-semantics.md#encodings).
+
 Operators that move elements accept every plain type. Operators that calculate
 accept floating types, and `convert` makes them available for the others:
 
@@ -121,7 +125,7 @@ This also holds between integer types. `convert` to a floating type rounds to
 the nearest number, and `Float64` numbers beyond the range of `Float32` become
 infinite.
 
-`Q8_0` stores blocks instead of single elements. Use `dequantize` for it.
+`Q8_0` stores blocks instead of single elements. Use `dequantize` to get them.
 
 ## Shape rules
 

@@ -2,7 +2,7 @@
 //! Compares CUDA products with the CPU backend.
 
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
+    BufferView, DType, Encoding, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,
     TensorDescriptor, infer_matmul,
 };
 use tensor_engine_cpu::matmul as cpu_matmul;
@@ -431,10 +431,10 @@ enum Weights {
 }
 
 impl Weights {
-    fn dtype(&self) -> DType {
+    fn descriptor(&self, shape: [usize; 2]) -> TensorDescriptor {
         match self {
-            Weights::Int8(_) => DType::Int8,
-            Weights::Q8(_) => DType::Q8_0,
+            Weights::Int8(_) => TensorDescriptor::new(DType::Int8, shape),
+            Weights::Q8(_) => TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, shape),
         }
     }
 
@@ -522,7 +522,7 @@ fn check_8bit_against_cpu(
     m: usize,
 ) {
     let lhs_desc = TensorDescriptor::new(DType::Float32, lhs_shape.to_vec());
-    let rhs_desc = TensorDescriptor::new(weights.dtype(), [n, m]);
+    let rhs_desc = weights.descriptor([n, m]);
     let out_desc = infer_matmul(&lhs_desc, &rhs_desc).unwrap();
     let k = if lhs_shape.len() == 1 {
         1
@@ -596,7 +596,7 @@ fn check_8bit_against_cpu(
                 diff <= bound,
                 "{:?} shape {lhs_shape:?} constant={lhs_constant} rows={rows} n={n} m={m}: \
                  element {index} gpu {} cpu {} diff {diff} > bound {bound}",
-                weights.dtype(),
+                weights.descriptor([n, m]),
                 gpu[index],
                 cpu[index]
             );
@@ -703,7 +703,7 @@ fn q81_dense_tiles_tails_and_reuse() {
         let blocks = q8_weights(k, n, 55);
         let matrix = device
             .upload_q81(&TensorBatch {
-                descriptor: TensorDescriptor::new(DType::Q8_0, [k, n]),
+                descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [k, n]),
                 data: BufferView::from_slice(&blocks),
                 rows: 1,
                 is_constant: true,
@@ -784,7 +784,7 @@ fn grouped_q81_preserves_order_and_rejects_invalid_routes() {
     let (groups, k, n) = (4, 64, 192);
     let blocks = q8_weights(k, groups * n, 31);
     let weights = TensorBatch {
-        descriptor: TensorDescriptor::new(DType::Q8_0, [groups, k, n]),
+        descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [groups, k, n]),
         data: BufferView::from_slice(&blocks),
         rows: 1,
         is_constant: true,
@@ -836,7 +836,7 @@ fn grouped_q81_device_feeds_graph_reduction() {
     let blocks = q8_weights(64, 2 * 64, 13);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -898,7 +898,7 @@ fn grouped_q81_graph_inputs_and_deferred_errors() {
     let blocks = q8_weights(64, 3 * 64, 29);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [3, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [3, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -956,7 +956,7 @@ fn grouped_q81_chain_checks_widths_and_preserves_routes() {
     let bank = |k, n| {
         let blocks = q8_weights(k, 2 * n, 17);
         gpu.upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, k, n]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, k, n]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -966,7 +966,7 @@ fn grouped_q81_chain_checks_widths_and_preserves_routes() {
     let up = bank(64, 128);
     let smaller = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [1, 128, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [1, 128, 64]),
             data: BufferView::from_slice(&q8_weights(128, 64, 13)),
             rows: 1,
             is_constant: true,
@@ -1016,7 +1016,7 @@ fn grouped_q81_chain_sum_reduces_all_descendants() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1078,7 +1078,7 @@ fn grouped_workspace_reuses_storage_without_reusing_values() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1148,7 +1148,7 @@ fn grouped_graph_replays_updated_input_and_routes() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1225,7 +1225,7 @@ fn grouped_graph_cache_keys_refresh_and_eviction() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1313,7 +1313,7 @@ fn grouped_cache_shares_scratch_across_growth_and_recovers_from_failure() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1371,7 +1371,7 @@ fn grouped_cache_reserves_each_scratch_maximum_before_capture() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1437,7 +1437,7 @@ fn grouped_cache_budget_boundary_eviction_and_rejection() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1520,7 +1520,7 @@ fn grouped_shared_io_prefixes_and_refresh() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,
@@ -1586,7 +1586,7 @@ fn grouped_pipeline_overlaps_fresh_batches_and_drains_errors() {
     let blocks = q8_weights(64, 2 * 64, 11);
     let bank = gpu
         .upload_grouped_q81(&TensorBatch {
-            descriptor: TensorDescriptor::new(DType::Q8_0, [2, 64, 64]),
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [2, 64, 64]),
             data: BufferView::from_slice(&blocks),
             rows: 1,
             is_constant: true,

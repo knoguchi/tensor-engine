@@ -22,8 +22,8 @@ int main(void) {
     if (te_abi_version() != TE_ABI_VERSION) return 1;
     const uint64_t xs[] = {3}, ws[] = {3, 2};
     const float x[] = {1, 2, 3}, w[] = {1, 0, 0, 1, 1, 1};
-    const te_batch a = {{TE_FLOAT32, 1, xs}, x, sizeof x, 1, 0, NULL};
-    const te_batch b = {{TE_FLOAT32, 2, ws}, w, sizeof w, 1, 1, NULL};
+    const te_batch a = {{TE_FLOAT32, TE_PLAIN, 1, xs}, x, sizeof x, 1, 0, NULL};
+    const te_batch b = {{TE_FLOAT32, TE_PLAIN, 2, ws}, w, sizeof w, 1, 1, NULL};
     te_matmul_result type;
     te_error error;
     if (te_matmul_resolve(&a.descriptor, &b.descriptor, 1, &type, &error) != TE_OK) {
@@ -32,7 +32,7 @@ int main(void) {
     }
     float y[2];
     if (type.dtype != TE_FLOAT32 || type.byte_len != sizeof y) return 1;
-    te_batch_output out = {{type.dtype, type.rank, type.shape}, y, sizeof y, 1};
+    te_batch_output out = {{type.dtype, TE_PLAIN, type.rank, type.shape}, y, sizeof y, 1};
     if (te_matmul(&a, &b, &out, &error) != TE_OK) {
         fprintf(stderr, "%s\n", error.message);
         return 1;
@@ -54,7 +54,7 @@ cc -std=c99 -Iinclude product.c target/release/libtensor_engine.a -lpthread -ldl
 Expected output is `4 5`. For each row, the left shape is `[n]` or `[k, n]`
 and the right shape is `[n, m]`. The output is `[m]` or `[k, m]`. Use
 matching floating types or a `TE_FLOAT32` left operand with `TE_INT8` or
-`TE_Q8_0` weights. The latter paths round the input in groups of up to 32
+weights in the encoding `TE_Q8_0`. The latter paths round the input in groups of up to 32
 values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 
 ## Run a model
@@ -173,14 +173,23 @@ calling threads at the same time. A new selection waits for the running one.
 for integers, as they are in the files of a table. A block compressed further,
 such as `CODEC(ALP, LZ4)`, has to be decompressed first.
 
-Decoding restores bytes. The caller must use the column schema to choose
-a tensor type, reassemble any partial values across block boundaries and
-check the shape, byte length and alignment before passing the data to a
-model. ALP stores Float32 or Float64. T64 can also restore integer types
-with no matching tensor type, including UInt64. Equal widths do not imply
-compatible types. Convert unsupported columns explicitly and check the
-range if exact values matter. Float64 cannot represent every integer above
-2^53.
+Set `dtype` to the type that the column has as a tensor. A block does not tell
+it: `T64` stores `Enum8` without a sign, for example. Decoding fails with
+`TE_DTYPE_MISMATCH` if the block has values of another width, if `ALP` is read
+as an integer, or if `T64` is read as a float.
+
+| ClickHouse | `dtype` |
+| --- | --- |
+| `Date` | `TE_UINT16` |
+| `DateTime`, `IPv4` | `TE_UINT32` |
+| `Date32`, `Time`, `Decimal32` | `TE_INT32` |
+| `DateTime64`, `Time64`, `Decimal64` | `TE_INT64` |
+| `Enum8`, `Enum16` | `TE_INT8`, `TE_INT16` |
+
+A block can start or end within a value. The caller puts the blocks of a column
+one after another, and checks the shape and alignment before passing the data to
+a model. A graph can calculate with the integers after `convert`. `Float64` cannot
+represent every integer above 2^53.
 
 `te_decode_on_device` does the same with blocks in device memory, so that only
 the encoded bytes are sent there. The caller gives the scratch memory, of
@@ -189,7 +198,8 @@ the encoded bytes are sent there. The caller gives the scratch memory, of
 1. Queue the upload of the blocks, or their decompression, on a stream.
 2. Call `te_decode_on_device` with the same stream.
 3. Queue the work that reads the values.
-4. Once the stream is done, check that all numbers in `failures` are 0.
+4. Once the stream is done, check that all numbers in `failures` are 0. They do not tell
+   a corrupted block from one of another type.
 
 ## Measure memory
 

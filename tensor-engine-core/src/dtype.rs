@@ -1,44 +1,49 @@
-use crate::{ErrorCode, TensorError};
+use crate::{Encoding, ErrorCode, TensorError};
 
-/// Element type of a tensor. The discriminants are stable ABI codes.
+/// What an element of a tensor is. How the elements are stored is a separate
+/// property, [`Encoding`]. The discriminants are stable ABI codes.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DType {
     Float32 = 1,
     Float64 = 2,
-    /// Positions along an axis. Not accepted by arithmetic.
+    /// Positions along an axis. Not accepted by arithmetic, like all integers.
     UInt32 = 3,
-    /// 8-bit weights in blocks with a common scale, see [`Q8Block`]. Only
-    /// for the right operand of `matmul`, `gather`, and `dequantize`.
-    Q8_0 = 4,
-    /// 8-bit weights. For the right operand of `matmul`, `dequantize`, and
-    /// the operators that only move elements. `matmul` rounds the left
-    /// operand to 8 bits too.
+    // 4 was a type before encodings were separate.
+    /// Also 8-bit weights: for the right operand of `matmul`, which rounds the
+    /// left operand to 8 bits too, and for `dequantize`.
     Int8 = 5,
-    /// For example, the channels of images. For `convert` and the operators
-    /// that only move elements.
+    /// For example, the channels of images.
     UInt8 = 6,
+    Int16 = 7,
+    Int32 = 8,
+    Int64 = 9,
+    UInt16 = 10,
+    UInt64 = 11,
 }
 
 impl DType {
-    /// Required alignment of a buffer in bytes.
-    pub const fn align(self) -> usize {
-        match self {
-            DType::Float32 | DType::UInt32 => 4,
-            DType::Float64 => 8,
-            DType::Q8_0 | DType::Int8 | DType::UInt8 => 1,
-        }
-    }
+    pub const ALL: [DType; 10] = [
+        DType::Float32,
+        DType::Float64,
+        DType::Int8,
+        DType::Int16,
+        DType::Int32,
+        DType::Int64,
+        DType::UInt8,
+        DType::UInt16,
+        DType::UInt32,
+        DType::UInt64,
+    ];
 
-    /// The number of elements that are stored together, and their size in
-    /// bytes.
-    pub const fn block(self) -> (usize, usize) {
+    /// The bytes of an element that is not encoded, and its alignment.
+    pub const fn width(self) -> usize {
         match self {
-            DType::Float32 | DType::UInt32 => (1, 4),
-            DType::Float64 => (1, 8),
-            DType::Int8 | DType::UInt8 => (1, 1),
-            DType::Q8_0 => (Q8Block::LEN, size_of::<Q8Block>()),
+            DType::Int8 | DType::UInt8 => 1,
+            DType::Int16 | DType::UInt16 => 2,
+            DType::Float32 | DType::Int32 | DType::UInt32 => 4,
+            DType::Float64 | DType::Int64 | DType::UInt64 => 8,
         }
     }
 
@@ -51,18 +56,13 @@ impl TryFrom<u32> for DType {
     type Error = TensorError;
 
     fn try_from(code: u32) -> Result<Self, TensorError> {
-        match code {
-            1 => Ok(DType::Float32),
-            2 => Ok(DType::Float64),
-            3 => Ok(DType::UInt32),
-            4 => Ok(DType::Q8_0),
-            5 => Ok(DType::Int8),
-            6 => Ok(DType::UInt8),
-            _ => Err(TensorError::new(
+        let dtype = DType::ALL.into_iter().find(|&dtype| dtype as u32 == code);
+        dtype.ok_or_else(|| {
+            TensorError::new(
                 ErrorCode::UnsupportedDType,
                 format!("unknown dtype code {code}"),
-            )),
-        }
+            )
+        })
     }
 }
 
@@ -73,10 +73,15 @@ mod sealed {
     impl Sealed for u32 {}
     impl Sealed for i8 {}
     impl Sealed for u8 {}
+    impl Sealed for i16 {}
+    impl Sealed for i32 {}
+    impl Sealed for i64 {}
+    impl Sealed for u16 {}
+    impl Sealed for u64 {}
     impl Sealed for super::Q8Block {}
 }
 
-/// 32 consecutive elements of a column of a `Q8_0` matrix: element `i` is
+/// 32 consecutive elements of a column of a matrix in [`Encoding::Q8_0`]: element `i` is
 /// `scale * values[i]`. This is the layout of `Q8_0` in GGUF files.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,32 +97,35 @@ pub struct Q8Block {
 /// type having no padding.
 pub trait Element: sealed::Sealed + Copy + 'static {
     const DTYPE: DType;
+    const ENCODING: Encoding = Encoding::Plain;
     /// The number of elements in one value of this type.
     const LEN: usize = 1;
 }
 
-impl Element for f32 {
-    const DTYPE: DType = DType::Float32;
+macro_rules! impl_element {
+    ($($element:ty => $dtype:ident,)*) => {$(
+        impl Element for $element {
+            const DTYPE: DType = DType::$dtype;
+        }
+    )*};
 }
 
-impl Element for f64 {
-    const DTYPE: DType = DType::Float64;
-}
-
-impl Element for u32 {
-    const DTYPE: DType = DType::UInt32;
-}
-
-impl Element for i8 {
-    const DTYPE: DType = DType::Int8;
-}
-
-impl Element for u8 {
-    const DTYPE: DType = DType::UInt8;
+impl_element! {
+    f32 => Float32,
+    f64 => Float64,
+    i8 => Int8,
+    i16 => Int16,
+    i32 => Int32,
+    i64 => Int64,
+    u8 => UInt8,
+    u16 => UInt16,
+    u32 => UInt32,
+    u64 => UInt64,
 }
 
 impl Element for Q8Block {
-    const DTYPE: DType = DType::Q8_0;
+    const DTYPE: DType = DType::Float32;
+    const ENCODING: Encoding = Encoding::Q8_0;
     const LEN: usize = 32;
 }
 
@@ -142,17 +150,11 @@ mod tests {
 
     #[test]
     fn codes_round_trip_and_unknown_codes_fail() {
-        for dtype in [
-            DType::Float32,
-            DType::Float64,
-            DType::UInt32,
-            DType::Q8_0,
-            DType::Int8,
-            DType::UInt8,
-        ] {
+        for dtype in DType::ALL {
             assert_eq!(DType::try_from(dtype as u32), Ok(dtype));
         }
-        for code in [0, 7, u32::MAX] {
+        // 4 was the code of `Q8_0`.
+        for code in [0, 4, 12, u32::MAX] {
             let error = DType::try_from(code).unwrap_err();
             assert_eq!(error.code(), ErrorCode::UnsupportedDType);
         }

@@ -1,4 +1,4 @@
-use tensor_engine_core::{BufferView, DType, Q8Block, TensorBatch, TensorDescriptor};
+use tensor_engine_core::{BufferView, DType, Encoding, Q8Block, TensorBatch, TensorDescriptor};
 
 pub const SHAPE: (usize, usize, usize, usize) = (32, 512, 1024, 8);
 pub const ROWS: [usize; 5] = [128, 512, 1024, 2048, 4096];
@@ -16,7 +16,7 @@ pub fn blocks() -> Vec<Q8Block> {
 pub fn weights(blocks: &[Q8Block]) -> TensorBatch<'_> {
     let (groups, k, n, _) = SHAPE;
     TensorBatch {
-        descriptor: TensorDescriptor::new(DType::Q8_0, [groups, k, n]),
+        descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [groups, k, n]),
         data: BufferView::from_slice(blocks),
         rows: 1,
         is_constant: true,

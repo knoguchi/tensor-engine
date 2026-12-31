@@ -840,12 +840,8 @@ impl Selected {
             || op.rows != 1
             || !bank.is_constant
             || op.operands.iter().any(|v| v.offset != 0)
-            || (
-                x.descriptor.dtype,
-                bank.descriptor.dtype,
-                ids.descriptor.dtype,
-                op.output.dtype,
-            ) != (Float32, Float32, UInt32, Float32)
+            || [x, bank, ids].map(|v| v.descriptor.plain()) != [Float32, Float32, UInt32].map(Some)
+            || op.output.dtype != Float32
         {
             return None;
         }

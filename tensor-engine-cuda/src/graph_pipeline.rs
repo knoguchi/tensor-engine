@@ -193,7 +193,7 @@ impl<'a, T: DeviceRepr + Element + Default + cudarc::driver::ValidAsZeroBits> Gr
             let Some(desc) = graph.descriptor(id) else {
                 continue;
             };
-            if desc.dtype != T::DTYPE || desc.byte_size(1)? == 0 {
+            if desc.plain() != Some(T::DTYPE) || desc.byte_size(1)? == 0 {
                 return Err(invalid(
                     "expected nonempty graph values matching the pipeline type",
                 ));

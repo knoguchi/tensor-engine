@@ -25,7 +25,7 @@ impl Contraction {
             || b.is_converted
             || [a.descriptor, b.descriptor, op.output]
                 .iter()
-                .any(|d| d.dtype != DType::Float32)
+                .any(|d| d.plain() != Some(DType::Float32))
             || op.output.shape.split_last() != Some((&n, prefix))
             || k != *inner
             || [m, k, n].contains(&0)

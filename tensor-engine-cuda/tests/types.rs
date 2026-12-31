@@ -10,13 +10,7 @@ use tensor_engine_ir::Graph;
 use tensor_engine_runtime::{DeviceSession, execute};
 
 const BUDGET: usize = 1 << 28;
-const TYPES: [DType; 5] = [
-    DType::Float64,
-    DType::Float32,
-    DType::UInt32,
-    DType::Int8,
-    DType::UInt8,
-];
+const TYPES: [DType; 10] = DType::ALL;
 
 /// Pack into 64-bit words so even Float64 buffers have natural alignment.
 fn words(count: usize, dtype: DType) -> Vec<u64> {
@@ -70,8 +64,27 @@ fn words(count: usize, dtype: DType) -> Vec<u64> {
         DType::UInt32 => (0..count as u32)
             .map(|i| [i, 126 + i, 254 + i, 16_777_217 + i, u32::MAX - 127 - i][i as usize % 5])
             .collect(),
-        _ => (0..count.div_ceil(4) as u32)
+        // Of any size, close to 0 and close to the limits.
+        DType::Int64 | DType::UInt64 => (0..count as u64)
+            .flat_map(|i| {
+                let any = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let word = match i % 5 {
+                    0 => any,
+                    1 => any >> 33,
+                    2 => (any as i64 >> 40) as u64,
+                    3 => (1 << 63) + i,
+                    _ => (1 << 63) - i,
+                };
+                [word as u32, (word >> 32) as u32]
+            })
+            .collect(),
+        _ => (0..(count * dtype.width()).div_ceil(4) as u32)
             .map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x80ff_7f01)
+            .map(|word| match dtype {
+                // Every other one is small.
+                DType::Int32 if word % 2 == 0 => (word as i32 >> 20) as u32,
+                _ => word,
+            })
             .collect(),
     };
     words
@@ -145,7 +158,7 @@ fn check(device: &mut Device, dtype: DType, body: &str) -> usize {
     let mut fused = 0;
     for rows in [1, 3] {
         let x = words(45 * rows, dtype);
-        let size = 45 * rows * dtype.block().1;
+        let size = 45 * rows * dtype.width();
         let indices: Vec<_> = (0..4 * rows as u32).map(|i| i * 3 % 5).collect();
         let inputs = [
             TensorBatch {
@@ -236,7 +249,8 @@ fn every_type_moves_and_converts_like_on_the_cpu() {
             dtype,
             "(keep (max (mul (convert (slice x 2 1 2) Float32) 0.5) 3.0) (less (convert (slice x 2 0 2) Float32) 90.0))",
         );
-        if dtype != DType::Float64 {
+        // Of the types, one kernel reads these.
+        if let DType::Float32 | DType::UInt32 | DType::Int8 | DType::UInt8 = dtype {
             assert_eq!(steps, 1, "one kernel for {dtype:?}");
         }
     }

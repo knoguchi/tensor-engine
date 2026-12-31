@@ -92,13 +92,10 @@ impl CachedDevice {
         rhs: &TensorBatch<'_>,
         stream: CUstream,
     ) -> Result<(), TensorError> {
-        if !matches!(rhs.descriptor.dtype, DType::Float32 | DType::Float64) {
+        if !rhs.descriptor.plain().is_some_and(DType::is_float) {
             return Err(error(
                 ErrorCode::UnsupportedDType,
-                format!(
-                    "no product in device memory with {:?}",
-                    rhs.descriptor.dtype
-                ),
+                format!("no product in device memory with {:?}", rhs.descriptor),
             ));
         }
         let (rows, n, m) = product.check(&rhs.descriptor)?;

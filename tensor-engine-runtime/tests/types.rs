@@ -7,16 +7,10 @@ use tensor_engine_core::{
 use tensor_engine_ir::Graph;
 use tensor_engine_runtime::execute;
 
-const TYPES: [DType; 5] = [
-    DType::Float32,
-    DType::Float64,
-    DType::UInt32,
-    DType::Int8,
-    DType::UInt8,
-];
+const TYPES: [DType; 10] = DType::ALL;
 
 /// Numbers that every type has, or that are at or beyond the limits of some.
-const NUMBERS: [f64; 24] = [
+const NUMBERS: [f64; 32] = [
     0.0,
     -0.0,
     0.5,
@@ -37,6 +31,14 @@ const NUMBERS: [f64; 24] = [
     16_777_217.0,
     4_294_967_295.0,
     4_294_967_296.0,
+    -32_769.0,
+    65_535.0,
+    2_147_483_648.0,
+    -2_147_483_649.0,
+    9_223_372_036_854_775_808.0,
+    -9_223_372_036_854_775_808.0,
+    18_446_744_073_709_551_616.0,
+    1_152_921_504_606_846_976.0,
     1e300,
     f64::INFINITY,
     f64::NEG_INFINITY,
@@ -56,7 +58,13 @@ fn converted(x: f64, to: DType) -> f64 {
         DType::Float32 => f64::from(x as f32),
         DType::UInt32 => integer(0.0, 4_294_967_295.0),
         DType::Int8 => integer(-128.0, 127.0),
+        DType::Int16 => integer(-32_768.0, 32_767.0),
+        DType::Int32 => integer(-2_147_483_648.0, 2_147_483_647.0),
+        // The greatest numbers of 64 bits, as `Float64`.
+        DType::Int64 => integer(-9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0),
         DType::UInt8 => integer(0.0, 255.0),
+        DType::UInt16 => integer(0.0, 65_535.0),
+        DType::UInt64 => integer(0.0, 18_446_744_073_709_551_616.0),
         _ => x,
     }
 }
@@ -67,49 +75,30 @@ fn encode(numbers: &[f64], dtype: DType) -> Vec<u8> {
         DType::Float32 => (x as f32).to_ne_bytes().to_vec(),
         DType::Float64 => x.to_ne_bytes().to_vec(),
         DType::UInt32 => (x as u32).to_ne_bytes().to_vec(),
+        DType::UInt64 => (x as u64).to_ne_bytes().to_vec(),
+        DType::UInt16 => (x as u16).to_ne_bytes().to_vec(),
+        DType::Int64 => (x as i64).to_ne_bytes().to_vec(),
+        DType::Int32 => (x as i32).to_ne_bytes().to_vec(),
+        DType::Int16 => (x as i16).to_ne_bytes().to_vec(),
         DType::Int8 => (x as i8).to_ne_bytes().to_vec(),
         _ => vec![x as u8],
     };
     numbers.iter().flat_map(|&x| bytes(x)).collect()
 }
 
-fn aligned<T: Element + Default>(bytes: &[u8]) -> Vec<T> {
-    let mut data = vec![T::default(); bytes.len() / size_of::<T>()];
-    MutableBufferView::from_slice(&mut data)
-        .zeroed_bytes()
-        .unwrap()
-        .copy_from_slice(bytes);
-    data
-}
-
 /// The outputs of a graph of `x`, all of which are `Float64`.
 fn run(graph: &str, x: &[f64], dtype: DType, shape: &[usize], rows: usize) -> Vec<Vec<f64>> {
     let graph: Graph = graph.parse().unwrap();
-    // Aligned for every type.
     let bytes = encode(x, dtype);
-    let (f32s, f64s, u32s, i8s, u8s);
-    let data = match dtype {
-        DType::Float32 => {
-            f32s = aligned::<f32>(&bytes);
-            BufferView::from_slice(&f32s)
-        }
-        DType::Float64 => {
-            f64s = aligned::<f64>(&bytes);
-            BufferView::from_slice(&f64s)
-        }
-        DType::UInt32 => {
-            u32s = aligned::<u32>(&bytes);
-            BufferView::from_slice(&u32s)
-        }
-        DType::Int8 => {
-            i8s = aligned::<i8>(&bytes);
-            BufferView::from_slice(&i8s)
-        }
-        _ => {
-            u8s = aligned::<u8>(&bytes);
-            BufferView::from_slice(&u8s)
-        }
-    };
+    // Aligned for every type.
+    let mut words = vec![0u64; bytes.len().div_ceil(8)];
+    for (word, bytes) in words.iter_mut().zip(bytes.chunks(8)) {
+        let mut all = [0; 8];
+        all[..bytes.len()].copy_from_slice(bytes);
+        *word = u64::from_ne_bytes(all);
+    }
+    // SAFETY: the words have at least as many bytes, and outlive the view.
+    let data = unsafe { BufferView::from_raw_parts(words.as_ptr().cast(), bytes.len()) };
     let input = TensorBatch {
         descriptor: TensorDescriptor::new(dtype, shape),
         data,
@@ -160,7 +149,7 @@ fn every_pair_of_types_converts() {
                 "(graph (per_row x {from:?}) (output (convert (convert x {to:?}) Float64)))"
             );
             let expected = x.map(|x| converted(x, to));
-            for (shape, rows) in [(&[24][..], 1), (&[2, 4], 3)] {
+            for (shape, rows) in [(&[32][..], 1), (&[2, 8], 2)] {
                 let results = run(&graph, &x, from, shape, rows);
                 assert_same(&results[0], &expected, &format!("{from:?} to {to:?}"));
             }
@@ -210,4 +199,50 @@ fn every_type_can_be_used_in_calculations() {
         let expected: Vec<_> = x.chunks(4).map(|x| x.iter().sum::<f64>() / 2.0).collect();
         assert_same(&results[0], &expected, &format!("{dtype:?}"));
     }
+}
+
+/// Integers that `Float64` does not have.
+#[test]
+fn wide_integers_convert_exactly() {
+    fn convert<S: Element, T: Element + Default>(x: &[S]) -> Vec<T> {
+        let graph = format!(
+            "(graph (per_row x {:?}) (output (convert x {:?})))",
+            S::DTYPE,
+            T::DTYPE
+        );
+        let input = TensorBatch {
+            descriptor: TensorDescriptor::new(S::DTYPE, [x.len()]),
+            data: BufferView::from_slice(x),
+            rows: 1,
+            is_constant: false,
+        };
+        let graph: Graph = graph.parse().unwrap();
+        let resolved = graph
+            .resolve(std::slice::from_ref(&input.descriptor))
+            .unwrap();
+        let mut result = vec![T::default(); x.len()];
+        let mut outputs = [TensorBatchOutput {
+            descriptor: resolved.output_descriptors()[0].clone(),
+            data: MutableBufferView::from_slice(&mut result),
+            rows: 1,
+        }];
+        execute(&resolved, &[input], &mut outputs).unwrap();
+        result
+    }
+    let x = [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX];
+    assert_eq!(
+        convert::<_, u64>(&x),
+        [0, 0, 0, 0, i64::MAX as u64 - 1, i64::MAX as u64]
+    );
+    assert_eq!(
+        convert::<_, i32>(&x),
+        [i32::MIN, i32::MIN, -1, 0, i32::MAX, i32::MAX]
+    );
+    let x = [0, i64::MAX as u64 - 1, i64::MAX as u64 + 1, u64::MAX];
+    assert_eq!(convert::<_, i64>(&x), [0, i64::MAX - 1, i64::MAX, i64::MAX]);
+    // Rounded once: over `Float64`, it would be the even neighbor.
+    assert_eq!(
+        convert::<_, f32>(&[(1u64 << 60) + (1 << 36) + 1]),
+        [(1u64 << 60) as f32 * (1.0 + f32::EPSILON)]
+    );
 }

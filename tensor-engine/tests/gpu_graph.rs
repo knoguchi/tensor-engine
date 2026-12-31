@@ -57,10 +57,7 @@ impl Device for Trace {
 
 fn input(g: &mut GraphBuilder, cardinality: Cardinality) -> ValueId {
     g.input(
-        TensorType {
-            dtype: DType::Float32,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(DType::Float32, ShapeConstraint::Unknown),
         cardinality,
     )
 }

@@ -49,10 +49,7 @@ fn measure(meter: &mut Meter, rows: usize, residency: bool) -> Result<(), Tensor
             .collect();
         values.push(data);
         ids.push(g.input(
-            TensorType {
-                dtype: DType::Float32,
-                shape: ShapeConstraint::Unknown,
-            },
+            TensorType::new(DType::Float32, ShapeConstraint::Unknown),
             if shared {
                 Cardinality::Shared
             } else {

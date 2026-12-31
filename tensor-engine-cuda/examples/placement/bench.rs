@@ -67,10 +67,7 @@ fn case(
     n: usize,
 ) -> Result<(), TensorError> {
     let mut b = GraphBuilder::new();
-    let ty = || TensorType {
-        dtype: DType::Float32,
-        shape: ShapeConstraint::Unknown,
-    };
+    let ty = || TensorType::new(DType::Float32, ShapeConstraint::Unknown);
     let x = b.input(ty(), Cardinality::PerRow);
     let d = TensorDescriptor::new(DType::Float32, [k]);
     let mut descriptors = vec![d.clone()];

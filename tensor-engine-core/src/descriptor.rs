@@ -1,28 +1,58 @@
-use crate::{DType, ErrorCode, TensorError};
+use crate::{DType, Encoding, ErrorCode, TensorError};
 
-/// Logical tensor type: dtype and shape, with no physical properties.
+/// Type of a tensor: what its elements are, how they are stored, and its shape.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TensorDescriptor {
     pub dtype: DType,
+    pub encoding: Encoding,
     pub shape: Vec<usize>,
 }
 
 impl TensorDescriptor {
+    /// A tensor with [`Encoding::Plain`].
     pub fn new(dtype: DType, shape: impl Into<Vec<usize>>) -> Self {
+        Self::encoded(dtype, Encoding::Plain, shape)
+    }
+
+    pub fn encoded(dtype: DType, encoding: Encoding, shape: impl Into<Vec<usize>>) -> Self {
         Self {
             dtype,
+            encoding,
             shape: shape.into(),
         }
+    }
+
+    /// The element type if the elements are stored as they are. Code that reads
+    /// them as numbers has to use this and not `dtype`.
+    pub fn plain(&self) -> Option<DType> {
+        (self.encoding == Encoding::Plain).then_some(self.dtype)
+    }
+
+    /// Required alignment of a buffer in bytes.
+    pub fn align(&self) -> usize {
+        self.encoding.align(self.dtype)
+    }
+
+    /// The number of elements that are stored together, and their size in
+    /// bytes.
+    pub fn block(&self) -> (usize, usize) {
+        self.encoding.block(self.dtype)
     }
 
     pub fn rank(&self) -> usize {
         self.shape.len()
     }
 
-    /// Checks that the columns of the matrices consist of whole blocks, if
-    /// the dtype has blocks.
-    pub fn check_blocks(&self) -> Result<(), TensorError> {
-        let (len, _) = self.dtype.block();
+    /// Checks that the type can have the encoding, and that the columns of the
+    /// matrices consist of whole blocks, if the encoding has blocks.
+    pub fn check_encoding(&self) -> Result<(), TensorError> {
+        if !self.encoding.supports(self.dtype) {
+            return Err(TensorError::new(
+                ErrorCode::UnsupportedDType,
+                format!("{:?} of {:?}", self.encoding, self.dtype),
+            ));
+        }
+        let (len, _) = self.block();
         if len == 1 {
             return Ok(());
         }
@@ -32,25 +62,25 @@ impl TensorDescriptor {
                 ErrorCode::ShapeMismatch,
                 format!(
                     "{rows} rows of {:?} are not a multiple of {len}",
-                    self.dtype
+                    self.encoding
                 ),
             )),
             shape => Err(TensorError::new(
                 ErrorCode::UnsupportedRank,
-                format!("{:?} of rank {}", self.dtype, shape.len()),
+                format!("{:?} of rank {}", self.encoding, shape.len()),
             )),
         }
     }
 
     /// Size in bytes of `count` dense tensors of this type.
     pub fn byte_size(&self, count: usize) -> Result<usize, TensorError> {
-        self.check_blocks()?;
+        self.check_encoding()?;
         // Tested first so that the result does not depend on where the zero
         // appears among very large dimensions.
         if self.shape.contains(&0) {
             return Ok(0);
         }
-        let (len, bytes) = self.dtype.block();
+        let (len, bytes) = self.block();
         self.shape
             .iter()
             .try_fold(1usize, |size, &dim| size.checked_mul(dim))
@@ -87,7 +117,7 @@ mod tests {
     #[test]
     fn blocks_cover_whole_columns() {
         let size = |shape: &[usize]| {
-            TensorDescriptor::new(DType::Q8_0, shape)
+            TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, shape)
                 .byte_size(2)
                 .map_err(|e| e.code())
         };
@@ -96,5 +126,9 @@ mod tests {
         assert_eq!(size(&[0, 3]), Ok(0));
         assert_eq!(size(&[3, 32]), Err(ErrorCode::ShapeMismatch));
         assert_eq!(size(&[32]), Err(ErrorCode::UnsupportedRank));
+
+        let integers = TensorDescriptor::encoded(DType::Int8, Encoding::Q8_0, [32, 1]);
+        let error = integers.byte_size(1).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::UnsupportedDType);
     }
 }

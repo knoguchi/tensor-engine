@@ -4,20 +4,21 @@
 mod data;
 
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
-use data::{blocks, corrupt, hash, with_prefix};
+use data::{blocks, corrupt, hash, with_every_type, with_prefix};
+use tensor_engine_core::DType;
 use tensor_engine_cuda::{Decoder, EncodedBlock};
 
 /// Decodes the blocks, each of so many bytes of values, with one call. The
 /// blocks and the outputs follow one another without alignment. Returns the
 /// output of each block, or `None` if it is corrupted.
-fn decode(blocks: &[(Vec<u8>, usize)]) -> Vec<Option<Vec<u8>>> {
+fn decode(blocks: &[(Vec<u8>, DType, usize)]) -> Vec<Option<Vec<u8>>> {
     // Bytes between the outputs, to notice writes outside of them.
     const GUARD: usize = 3;
     let decoder = Decoder::new(0).unwrap();
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let data = blocks.iter().flat_map(|(block, _)| block).copied();
+    let data = blocks.iter().flat_map(|(block, _, _)| block).copied();
     let data = stream.clone_htod(&data.collect::<Vec<_>>()).unwrap();
-    let total: usize = blocks.iter().map(|(_, bytes)| bytes + GUARD).sum();
+    let total: usize = blocks.iter().map(|(_, _, bytes)| bytes + GUARD).sum();
     let mut output = stream.clone_htod(&vec![0xaau8; total]).unwrap();
     let mut failures = stream.clone_htod(&vec![7u32; blocks.len()]).unwrap();
     {
@@ -25,12 +26,13 @@ fn decode(blocks: &[(Vec<u8>, usize)]) -> Vec<Option<Vec<u8>>> {
         let (mut to, _output) = output.device_ptr_mut(&stream);
         let arguments: Vec<_> = blocks
             .iter()
-            .map(|(block, output_bytes)| {
+            .map(|(block, dtype, output_bytes)| {
                 let argument = EncodedBlock {
                     data: from,
                     bytes: block.len(),
                     output: to,
                     output_bytes: *output_bytes,
+                    dtype: *dtype,
                 };
                 from += block.len() as u64;
                 to += (output_bytes + GUARD) as u64;
@@ -52,7 +54,7 @@ fn decode(blocks: &[(Vec<u8>, usize)]) -> Vec<Option<Vec<u8>>> {
     blocks
         .iter()
         .zip(failures)
-        .map(|((_, bytes), failure)| {
+        .map(|((_, _, bytes), failure)| {
             let (values, next) = rest.split_at(*bytes);
             assert_eq!(next[..GUARD], [0xaa; GUARD], "a write after the output");
             rest = &next[GUARD..];
@@ -67,14 +69,16 @@ fn blocks_of_clickhouse_decode_to_their_values() {
     let mut expected = Vec::new();
     let mut input = Vec::new();
     for encoded in blocks() {
+        let dtype = encoded.dtype();
         if encoded.name.contains("Int64") {
             input.push((
                 with_prefix(&encoded.block, encoded.decoded_bytes, &[1, 2, 3]),
+                dtype,
                 encoded.decoded_bytes + 3,
             ));
             expected.push((encoded.name.clone(), 3, encoded.hash));
         }
-        input.push((encoded.block, encoded.decoded_bytes));
+        input.push((encoded.block, dtype, encoded.decoded_bytes));
         expected.push((encoded.name, 0, encoded.hash));
     }
     for (output, (name, prefix, expected)) in decode(&input).iter().zip(expected) {
@@ -92,15 +96,28 @@ fn blocks_of_clickhouse_decode_to_their_values() {
 fn corrupted_blocks_fail_as_on_the_cpu() {
     let mut input = Vec::new();
     for encoded in blocks() {
+        let dtype = encoded.dtype();
         for block in corrupt(&encoded.block) {
-            input.push((block, encoded.decoded_bytes));
+            input.push((block, dtype, encoded.decoded_bytes));
         }
-        input.push((encoded.block, encoded.decoded_bytes + 1));
+        for dtype in DType::ALL {
+            input.push((encoded.block.clone(), dtype, encoded.decoded_bytes));
+        }
+        input.push((encoded.block, dtype, encoded.decoded_bytes + 1));
+    }
+    // With every type number, read with every width.
+    for (block, bytes) in with_every_type() {
+        for dtype in [DType::UInt8, DType::Int16, DType::UInt32, DType::Int64] {
+            input.push((block.clone(), dtype, bytes));
+        }
     }
     let mut failures = 0;
-    for ((block, bytes), gpu) in input.iter().zip(decode(&input)) {
+    for ((block, dtype, bytes), gpu) in input.iter().zip(decode(&input)) {
         let mut cpu = vec![0; *bytes];
-        match (tensor_engine_cpu::codec::decode(block, &mut cpu), gpu) {
+        match (
+            tensor_engine_cpu::codec::decode(block, *dtype, &mut cpu),
+            gpu,
+        ) {
             (Ok(()), Some(gpu)) => assert!(same(block, &cpu, &gpu), "{:x?}", &block[..32]),
             (Err(_), None) => failures += 1,
             (cpu, gpu) => panic!("{cpu:?}, {}, {:x?}", gpu.is_some(), &block[..32]),

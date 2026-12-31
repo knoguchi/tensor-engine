@@ -35,6 +35,7 @@ pub(super) struct Functions {
     gemv_8: CudaFunction,
     tiled_matmul_8: CudaFunction,
     gather_32: CudaFunction,
+    gather_16: CudaFunction,
     gather_8: CudaFunction,
     reduce_sum: CudaFunction,
     warp_reduce_sum: CudaFunction,
@@ -76,6 +77,7 @@ impl Functions {
             gemv_8: function("strided_gemv_8")?,
             tiled_matmul_8: function("tiled_matmul_8")?,
             gather_32: function("gather_32")?,
+            gather_16: function("gather_16")?,
             gather_8: function("gather_8")?,
             reduce_sum: function("reduce_sum")?,
             warp_reduce_sum: function("warp_reduce_sum")?,
@@ -537,14 +539,13 @@ impl Device {
                 selected,
                 input_step,
                 index_step,
-                bytes,
+                width,
             } => {
-                let function = if double {
-                    &functions.gather_64
-                } else if bytes {
-                    &functions.gather_8
-                } else {
-                    &functions.gather_32
+                let function = match width {
+                    1 => &functions.gather_8,
+                    2 => &functions.gather_16,
+                    4 => &functions.gather_32,
+                    _ => &functions.gather_64,
                 };
                 self.check_status = true;
                 let mut launch = stream.launch_builder(function);
