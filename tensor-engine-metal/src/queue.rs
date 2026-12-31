@@ -115,14 +115,43 @@ struct Free {
 #[derive(Default)]
 struct Memory {
     free: Vec<Free>,
+    uploaded: u64,
+    downloaded: u64,
+    live: usize,
+    peak: usize,
     /// How many times the queue has become empty.
     finished: u64,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Pool(Arc<Mutex<Memory>>);
+pub(super) struct Pool(Arc<Mutex<Memory>>, bool);
 
 impl Pool {
+    pub fn enable_trace(&mut self) {
+        self.1 = true;
+    }
+    pub fn allocate(&self, len: usize) {
+        if self.1 {
+            let mut m = self.memory();
+            m.live += len;
+            m.peak = m.peak.max(m.live);
+        }
+    }
+    pub fn upload(&self, len: usize) {
+        if self.1 {
+            self.memory().uploaded += len as u64;
+        }
+    }
+    pub fn download(&self, len: usize) {
+        if self.1 {
+            self.memory().downloaded += len as u64;
+        }
+    }
+    pub fn stats(&self) -> (u64, u64, usize) {
+        let m = self.memory();
+        (m.uploaded, m.downloaded, m.peak)
+    }
+
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -169,6 +198,9 @@ pub struct GraphBuffer {
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
         let mut memory = self.pool.memory();
+        if self.pool.1 {
+            memory.live -= self.len;
+        }
         let released = memory.finished;
         memory.free.push(Free {
             buffer: self.buffer.clone(),

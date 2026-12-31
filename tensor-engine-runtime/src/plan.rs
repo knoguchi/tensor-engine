@@ -47,9 +47,10 @@ enum Execution<'a> {
 }
 
 /// How the operators of a graph map to calls of the backend.
-pub(super) struct Plan<'g> {
+pub(super) type Plan<'g> = PlanWith<&'g ResolvedGraph<'g>>;
+pub(super) struct PlanWith<G> {
     pub(super) joint: Option<(Vec<bool>, crate::JointStats)>,
-    pub(super) graph: &'g ResolvedGraph<'g>,
+    pub(super) graph: G,
     pub(super) fused: Vec<Option<super::Replacement>>,
     /// The value that holds the elements. A reshaped value and a slice that
     /// is contiguous in its operand have none themselves.
@@ -440,5 +441,25 @@ impl<'g> Plan<'g> {
             }
         }
         reads
+    }
+}
+
+// Move the owned tables between calls without keeping a reference to the
+// previous resolution, its input buffers or its output destinations.
+impl<G> PlanWith<G> {
+    pub(super) fn bind<T>(self, graph: T) -> PlanWith<T> {
+        PlanWith {
+            graph,
+            joint: self.joint,
+            fused: self.fused,
+            storage: self.storage,
+            byte_len: self.byte_len,
+            start: self.start,
+            skip: self.skip,
+            converts: self.converts,
+            chosen: self.chosen,
+            direct_output: self.direct_output,
+            last_use: self.last_use,
+        }
     }
 }

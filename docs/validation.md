@@ -231,3 +231,70 @@ scripts=benchmarks/performance/cross-platform
 TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/metal-trace.log
 python3 "$scripts/metal_fusion.py" target/baseline179 target/simulations target/metal-trace.log
 ```
+
+## Metal plan reuse and resident weather fields
+
+On the same M4 Pro, #181 reused the #180 fixtures, saved outputs and
+[timings](../benchmarks/performance/cross-platform/metal-fused-times.csv).
+All 32 wind checkpoints and the ten weather fields at steps 600 and 1,200
+matched bit for bit. The 312 pairwise checks including the saved CPU
+and CUDA trajectories also passed.
+
+| Trajectory | #180 median | #181 median | Time saved | Dispatches in either version |
+| --- | ---: | ---: | ---: | ---: |
+| Wind, 256 steps | 58.20 ms | 55.27 ms | 5.04% | 5,888 |
+| Weather, 1,200 steps | 2,711.56 ms | 2,172.18 ms | 19.89% | 501,600 |
+
+The ten warm wind timings ranged from 56.60–67.08 ms in #180 and
+54.24–61.58 ms in #181. Their overlap makes the small median gain
+less conclusive. The three fresh weather runs took 2.172, 2.235 and
+2.025 seconds. Weather measures plan reuse and residency together.
+The saved Mac CPU median of 1.640 seconds remains faster on this 16³ grid.
+
+| Trajectory | Upload bytes | Readback bytes | Peak live Metal graph bytes | Peak TE call host / device bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Wind, both | 884,736 | 28,311,552 | 5,406,756 | 56,623,104 / 4,521,984 |
+| Weather #180 | 1,474,887,680 | 648,806,400 | 851,968 | 49,152 / 524,288 |
+| Weather #181 | 1,196,032 | 21,757,952 | 1,409,024 | 0 / 524,288 |
+
+Metal uses unified memory. Transfers count explicit graph payload copies
+at upload and readback, excluding shader arguments and internal GPU traffic.
+Wind already kept loop state resident. Its warm runs exclude the first
+884,772 bytes of shared inputs. Weather copied 98.92% fewer bytes.
+Live graph storage grew by 544 KiB because all four models keep shared
+inputs and intermediate results can survive a call. The live peak counts
+logical bytes of active Metal buffers, including weights and returned
+tensors. The call peak comes from `te_last_call_memory` and excludes
+caller-owned tensors. Neither includes unused pool capacity, compiled
+pipelines, driver allocations or Python arrays. Zero host scratch does
+not imply zero host memory use.
+
+The Metal C adapter caches one plan per model. The runtime rebinds
+fusion, storage and last-use tables to the current resolved graph and
+validates new inputs. It checks graph identity, descriptors, row count,
+constant flags, output residency, conversion support and budget. Device
+buffers and weight validity are checked on each call. Changing the
+available budget as other models load weights accounts for the early
+rebuilds. Wind reused 2,815 of 2,816 plans including warm-up. Weather
+reused 4,793 of 4,800 per trajectory. Calls still wait for completion.
+
+### Reproduce the residency comparison
+
+The [#180 memory trace](../benchmarks/performance/cross-platform/metal-180-memory.txt)
+adds the missing copy and live-byte counters to revision `99631fe`.
+It uses the same Metal pool instrumentation as #181 and verifies the
+trajectory against the saved outputs. The [#181 trace](../benchmarks/performance/cross-platform/metal-resident-trace.txt)
+reports per-model dispatches and plan hits. The device counters are
+cumulative across models, so take one snapshot per trajectory.
+See the [raw times](../benchmarks/performance/cross-platform/metal-resident-times.csv)
+and [comparison](../benchmarks/performance/cross-platform/metal-residency.csv).
+
+Preserve the #180 `mac-metal.bin` and `mac-metal.npz` in
+`target/baseline180` before measuring with the same fixtures.
+
+```sh
+cargo build --release --locked -p tensor-engine --features metal
+scripts=benchmarks/performance/cross-platform
+TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/trace181.log
+python3 "$scripts/metal_residency.py" target/baseline180 target/simulations target/trace181.log
+```

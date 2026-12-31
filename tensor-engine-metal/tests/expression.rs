@@ -181,3 +181,71 @@ fn byte_product_broadcast_and_shape_changes() {
         assert_eq!(result, if constant { [257.; 3] } else { [257., 8., 9.] });
     }
 }
+
+#[test]
+fn reuse_tables_only_for_compatible_calls() {
+    use tensor_engine_runtime::{Device as _, PlanCache};
+    let graph: Graph = "(graph (per_row x Float32) (output (mul x x)))"
+        .parse()
+        .unwrap();
+    let other: Graph = "(graph (per_row x Float32) (output (add x x)))"
+        .parse()
+        .unwrap();
+    let mut gpu = Device::new().unwrap();
+    gpu.trace_graph_memory();
+    let mut cache = PlanCache::default();
+    for (step, (len, budget, resident, hits)) in [
+        (8, 4096, false, 0),
+        (8, 4096, false, 1),
+        (8, 8192, false, 1),
+        (16, 8192, false, 1),
+        (16, 8192, true, 1),
+        (16, 8192, true, 2),
+        (16, 8192, true, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = step as f32 + 1.;
+        let values = vec![x; len];
+        let ty = TensorDescriptor::new(DType::Float32, [len]);
+        let g = if step == 6 { &other } else { &graph }
+            .resolve(std::slice::from_ref(&ty))
+            .unwrap();
+        let input = TensorBatch {
+            descriptor: ty.clone(),
+            rows: 1,
+            is_constant: false,
+            data: BufferView::from_slice(&values),
+        };
+        let mut data = vec![0f32; len];
+        let mut session = DeviceSession::new(&mut gpu);
+        session.set_plan_cache(&mut cache);
+        if resident {
+            let outputs = session
+                .execute_resident(&g, &[input], &[None], &[], budget)
+                .unwrap();
+            drop(session);
+            let mut bytes = vec![0u8; len * 4];
+            gpu.download(&outputs[0], &mut bytes).unwrap();
+            for (v, b) in data.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *v = f32::from_ne_bytes(*b);
+            }
+        } else {
+            let output = TensorBatchOutput {
+                descriptor: ty,
+                rows: 1,
+                data: MutableBufferView::from_slice(&mut data),
+            };
+            session
+                .execute(&g, &[input], &[], &mut [output], budget)
+                .unwrap();
+            drop(session);
+        }
+        assert_eq!(data, vec![if step == 6 { x + x } else { x * x }; len]);
+        assert_eq!(cache.hits(), hits);
+    }
+    let (up, down, peak) = gpu.graph_memory();
+    assert_eq!((up, down), (352, 352));
+    assert!(peak >= 128);
+}
