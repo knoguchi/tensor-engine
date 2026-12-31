@@ -432,3 +432,45 @@ for Float64 top-k, including index outputs.
 cargo test --release --locked -p tensor-engine-metal --test types large_top_k -- --nocapture
 cargo test --release --locked -p tensor-engine-cuda --test types large_top_k -- --ignored --nocapture
 ```
+
+## Metal column codecs
+
+The [M4 Pro results](../benchmarks/performance/cross-platform/metal-codecs.csv)
+compare each decoded byte with CPU output. The four summary fields match
+both CPU reduction of the compressed block and reduction of the plain bytes.
+The 334 original ClickHouse blocks also matched their saved hashes.
+
+| Input | Blocks | Exact decode | Exact summary |
+| --- | ---: | ---: | ---: |
+| ClickHouse T64, byte and bit layouts | 316 | 316 | 316 |
+| ClickHouse ALP and ALP-RD, including raw vectors | 18 | 18 | 18 |
+| T64 with three leading bytes of an incomplete value | 88 | 88 | 88 |
+| ALP with 1,023 values and varying decimal scales | 29 | 29 | 29 |
+| ALP exceptions, including repeated positions and all-NaN vectors | 6 | 6 | 6 |
+
+**Placement.** The CPU parses headers and validates lengths and exception
+positions. Metal reconstructs the values, applies exceptions and computes
+extrema and counts. For every nonempty block the test checked the change
+in `Device::dispatch_count` and waited for command completion. Decoding
+used one dispatch. Direct reduction used two, including the final merge,
+without materializing a decoded column. Neither API falls back to CPU.
+An empty block needs no dispatch. The tests also reject truncated payloads,
+out-of-range exception positions and invalid dictionary indices.
+
+**Precision.** Metal has no native double arithmetic. For decimal ALP,
+every nonzero intermediate fits the normal range of binary64 and the
+final magnitude fits the normal range of binary32. Metal rounds the
+signed integer to 53 significant bits, multiplies 53-bit significands
+using 32-bit limbs, and rounds the 106-bit product to nearest with ties
+to even after each of the two scale operations. Float32 output gets a
+final rounding to 24 bits. This implements the bounded ALP calculation.
+General Float64 graph arithmetic still runs on CPU.
+
+Raw values, dictionary entries and exceptions retain their original bits,
+including subnormals and NaN payloads. The reduction skips NaNs, orders
+negative zero before positive zero and counts neither as nonzero.
+T64 comparison uses the requested integer signedness without a float cast.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test codec -- --nocapture --test-threads=1
+```

@@ -8,7 +8,8 @@
 //! back. The same `DeviceMatrix` can serve any number of calls.
 //!
 //! The supported operands are same-type integers or `Float32` times `Float32`, `Int8` or `Q8_0`.
-//! Apple GPUs have no double precision, so `Float64` is not supported. For Float32 times
+//! Metal has no native `double`. Column codecs use integer operations to
+//! reconstruct and compare Float64 bits. For Float32 times
 //! 8-bit weights the left rows are rounded to 8 bits in groups of 32 values,
 //! as the CPU does, and products are summed in integers. The GPU may fuse
 //! floating-point operations differently from the CPU, so results agree with
@@ -17,6 +18,7 @@
 #![cfg(target_os = "macos")]
 
 mod bytes;
+mod codec;
 mod expression;
 mod graph;
 pub use expression::Expressions;
@@ -58,6 +60,8 @@ pub struct Device {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     product_elements: Pipeline,
+    column: Pipeline,
+    merge_column: Pipeline,
     operators: Operators,
     /// Not 0 if `gather` has found an index out of range.
     invalid_index: SharedBuffer,
@@ -144,6 +148,8 @@ impl Device {
             tensor_engine_core::WIDE_KERNEL,
             "\n",
             elementwise,
+            "\n",
+            include_str!("../kernels/codec.metal"),
         ]
         .concat();
         let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
@@ -157,6 +163,8 @@ impl Device {
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
             elementwise,
+            column: pipeline(&exact, "column")?,
+            merge_column: pipeline(&exact, "merge_column")?,
             product_elements: pipeline(&library, "product_elements")?,
             byte_products,
             operators,
