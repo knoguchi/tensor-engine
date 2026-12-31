@@ -77,6 +77,34 @@ static void test_model(void) {
     free(w);
 }
 
+/* 1, 2 and 3 as UInt8 in the codec T64: two bits a value. */
+static void test_decode(void) {
+    static const unsigned char data[] = {
+        0x93, 42, 0, 0, 0, 3, 0, 0, 0, /* method, sizes */
+        1,                             /* UInt8 */
+        1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, /* min, max */
+        5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0  /* bits 0, bits 1 */
+    };
+    unsigned char *values = (unsigned char *)malloc(3);
+    te_encoded_block block;
+    te_error error;
+
+    CHECK(values != NULL);
+    block.data = data;
+    block.byte_len = sizeof data;
+    block.output = values;
+    block.output_len = 3;
+    CHECK(te_decode(&block, 1, &error) == TE_OK);
+    CHECK(values[0] == 1 && values[1] == 2 && values[2] == 3);
+    CHECK(te_decode(NULL, 0, NULL) == TE_OK);
+    CHECK(te_decode(NULL, 1, &error) == TE_INVALID_BUFFER);
+    block.byte_len = sizeof data - 1;
+    CHECK(te_decode(&block, 1, &error) == TE_INVALID_BUFFER);
+    CHECK(strlen(error.message) > 0);
+    CHECK(te_decode_on_device(-1, &block, 1, NULL, 0, NULL, NULL, &error) != TE_OK);
+    free(values);
+}
+
 static int32_t stop_at_second_step(void *context) {
     return ++*(int *)context == 2;
 }
@@ -184,5 +212,6 @@ int main(void) {
     free(out);
     test_model();
     test_loop();
+    test_decode();
     return 0;
 }

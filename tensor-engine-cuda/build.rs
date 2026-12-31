@@ -1,4 +1,4 @@
-//! Compile the common SM75 module and the SM80 grouped product with nvcc.
+//! Compile the common SM75 modules and the SM80 grouped product with nvcc.
 //!
 //! The PTX is embedded in the crate and loaded by the CUDA driver at run time, so the
 //! NVIDIA runtime compiler is never loaded. The build needs nvcc: set `NVCC` to its path
@@ -26,6 +26,7 @@ fn main() {
         "q81_pack.cuh",
         "grouped_mmq.cuh",
         "grouped.cu",
+        "codec.cu",
     ] {
         println!("cargo:rerun-if-changed=kernels/{file}");
     }
@@ -33,7 +34,11 @@ fn main() {
 
     let nvcc = find_nvcc();
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    for (name, arch) in [("matmul", "compute_75"), ("grouped", "compute_80")] {
+    for (name, arch) in [
+        ("matmul", "compute_75"),
+        ("codec", "compute_75"),
+        ("grouped", "compute_80"),
+    ] {
         let ptx = out_dir.join(format!("{name}.ptx"));
         let source = PathBuf::from(format!("kernels/{name}.cu"));
 

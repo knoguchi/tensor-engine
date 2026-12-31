@@ -167,6 +167,21 @@ caller owns. Its stream must outlive the device selection.
 Models and products on the device run one at a time. Work on the CPU runs on the
 calling threads at the same time. A new selection waits for the running one.
 
+## Decode columns
+
+`te_decode` reads blocks of the ClickHouse codecs `ALP`, for floats, and `T64`,
+for integers, as they are in the files of a table. A block compressed further,
+such as `CODEC(ALP, LZ4)`, has to be decompressed first.
+
+`te_decode_on_device` does the same with blocks in device memory, so that only
+the encoded bytes are sent there. The caller gives the scratch memory, of
+`te_decode_scratch_bytes` bytes, and one `uint32_t` for each block:
+
+1. Queue the upload of the blocks, or their decompression, on a stream.
+2. Call `te_decode_on_device` with the same stream.
+3. Queue the work that reads the values.
+4. Once the stream is done, check that all numbers in `failures` are 0.
+
 ## Measure memory
 
 `te_last_call_memory` returns the working memory of the last call on this

@@ -246,6 +246,60 @@ int32_t te_matmul_on_device(const te_batch *lhs,
                             te_error *error);
 
 /*
+ * A block of the codec ALP or T64 as ClickHouse stores it, from the method byte
+ * in its header on, and where its values go. `output_len` is the size of the
+ * values, as in the header.
+ */
+typedef struct {
+    const void *data;
+    uint64_t byte_len;
+    void *output;
+    uint64_t output_len;
+} te_encoded_block;
+
+/*
+ * Decodes blocks in host memory, one after another, on the calling thread.
+ *
+ * Returns TE_OK, or another code if a block is corrupted or of another codec.
+ * All outputs must then be discarded.
+ */
+int32_t te_decode(const te_encoded_block *blocks,
+                  uint64_t count,
+                  te_error *error);
+
+/*
+ * The bytes of device memory that te_decode_on_device needs as `scratch`. Reads
+ * only the sizes of the blocks. 0 on failure, and without CUDA support.
+ */
+uint64_t te_decode_scratch_bytes(const te_encoded_block *blocks,
+                                 uint64_t count);
+
+/*
+ * Like te_decode, but in the memory of the CUDA device with the ordinal `index`.
+ * `blocks` is an array in host memory, with addresses in device memory of any
+ * alignment. `scratch` is device memory aligned to 8 bytes.
+ *
+ * The work is queued on `cu_stream`, a CUstream of the primary context of the
+ * device, and the call does not wait for it: the device memory must stay valid
+ * until the stream is done with it. Work queued there before may still write the
+ * blocks. `blocks` is read only during the call.
+ *
+ * `failures` is device memory with a number for each block. Once the stream is
+ * done it is 0 for a block that is decoded, and not 0 for one that is corrupted
+ * or of another codec. Such a block changes nothing outside of its output.
+ *
+ * It needs no selected device, and does not wait for other calls.
+ */
+int32_t te_decode_on_device(int32_t index,
+                            const te_encoded_block *blocks,
+                            uint64_t count,
+                            void *scratch,
+                            uint64_t scratch_len,
+                            uint32_t *failures,
+                            void *cu_stream,
+                            te_error *error);
+
+/*
  * Prepares a graph for execution.
  *
  * `graph` is a UTF-8 S-expression of `graph_len` bytes, without a terminator.
