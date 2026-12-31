@@ -1,0 +1,7 @@
+*.mod
+*.so
+__pycache__/
+kessler.f90
+*.bin
+*.sql
+*.npz

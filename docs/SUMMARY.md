@@ -33,6 +33,7 @@
 # Applications
 
 - [Rainfall nowcast in ClickHouse](../examples/mrms/README.md)
+- [A warm bubble in Tensor Engine](../examples/weather/README.md)
 
 # Performance
 
