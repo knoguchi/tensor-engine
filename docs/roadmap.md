@@ -89,7 +89,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | General execution infrastructure in Granite | A | Partial | #22, #57–58 use device sessions and common products. Evaluate general replay with model-specific kernels |
 | Paged KV cache | A | Implemented | #146 [Granite CUDA Q8 page allocation, cancellation and reuse](../benchmarks/granite/README.md#paged-kv-cache) |
 | Continuous batching | A | Implemented | #147 [Packed prefill and decode with per-request KV pages](../benchmarks/granite/README.md#continuous-batching) |
-| Multi-GPU and expert parallelism | B | Partial | #148 [CUDA expert sharding and dispatch](../benchmarks/granite/README.md#expert-parallelism). Verified on one GPU with separate streams. Validate inter-device transfers and scaling on physical GPUs |
+| Multi-GPU and expert parallelism | B | Partial | #148 [CUDA expert sharding](../benchmarks/granite/README.md#expert-parallelism) ran on separate streams of one GPU. #149 [Metal and CUDA over SSH](../benchmarks/granite/history/hybrid/README.md) split experts across two physical GPUs. CUDA peer transfers and scaling remain unverified |
 
 ## Element types
 
@@ -158,8 +158,12 @@ Graphs with `Float64` run on the CPU today even with a GPU, see
    weights. At 2048 rows with a 2048×1024 matrix and 4 MiB budget,
    calibrated traversal cut uploads from 88 to 54 MiB. Pipelining overlapped
    61.11% of DMA time with computation for the same case.
-4. **Multiple devices.** Define allocation ownership and scheduling across
-   a device pool. For distributed attention compare partitioned and complete
+4. **Multiple devices.** In #149 the M4 Pro and RTX 4070 Ti SUPER
+   shared 21,760 expert routes. CUDA replay of the 10,982 Metal routes
+   measured a relative L2 error of 1.14e-6. The split run matched 19 of
+   20 greedy predictions. Investigate the differing prediction and test
+   #148 on separate CUDA devices to measure peer traffic and scaling.
+   Define allocation ownership and scheduling across a device pool. For distributed attention compare partitioned and complete
    KV caches at the same precision. Test uneven and fully masked partitions,
    cancellation and retries. Record communication per token, peak bytes
    per device and latency as context grows.

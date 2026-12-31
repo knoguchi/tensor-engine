@@ -1,9 +1,10 @@
 # Metal and CUDA expert split
 
-This experiment builds on #148. It checks dispatch across two machines
+PR #149 builds on #148. It checks dispatch across two machines
 using an Apple M4 Pro and black's RTX 4070 Ti SUPER. The Metal example
 expects the dimensions of the Granite 3.1 1B A400M Instruct Q8 export.
-Use matching source trees on both hosts. On Linux put the Q8 export in
+Use matching source trees on both hosts. On Linux, follow the
+[Q8 export instructions](../../README.md#paged-kv-cache) to populate
 `model/` and build the coordinator from the workspace root.
 
 ```sh
@@ -26,10 +27,11 @@ Metal multiplies Gate, Up and Down. The Mac CPU handles unpacking,
 SwiGLU and intermediate quantization. Each job sends packed Q8_1 inputs
 and local IDs, then returns Float32 Down outputs in route order.
 
-The [recorded run](m4-black.txt) used three overlapping requests and
-288 exchanges across 24 layers. The split run computed 10,778 routes on
+The [recorded run](m4-black.txt) used three staggered requests with
+two slots and 288 exchanges across 24 layers. The split run computed 10,778 routes on
 CUDA and 10,982 on Metal. All request IDs and finish flags matched.
-One of 20 greedy predictions differed. Matching CUDA's half-scale
+One of 20 greedy predictions differed.
+For request ID 1, CUDA returned token 42665 and the split returned 438. Matching CUDA's half-scale
 rounding before Down did not remove that difference.
 
 After the split batch was dropped, the coordinator replayed every Metal
