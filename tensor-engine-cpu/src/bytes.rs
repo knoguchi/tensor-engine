@@ -464,6 +464,14 @@ mod rounding {
     }
 }
 
+/// A local variable of this type aligns the stack frame of a function, with the
+/// vectors that do not fit in the registers. Otherwise the caller decides where
+/// they are, and a product takes three times as long if they cross a page.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[repr(align(64))]
+#[expect(dead_code, reason = "only its alignment matters")]
+struct AlignedFrame(std::mem::MaybeUninit<[u8; 64]>);
+
 /// Products of a panel, with `$vectors` for the vectors and `$products` for
 /// the instruction that multiplies.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -475,13 +483,14 @@ macro_rules! panel_kernels {
                 Bytes, Floats, Ints, LANES, add_scaled, load, load_ps, splat, splat_group,
                 store_ps, zero,
             };
-            use super::{Block, Full, GROUP, Panel, Sums, TILE, WIDTH};
+            use super::{AlignedFrame, Block, Full, GROUP, Panel, Sums, TILE, WIDTH};
 
             /// Vectors that the sums of a row take.
             const VECTORS: usize = WIDTH / LANES;
 
             #[target_feature(enable = $features)]
             pub(super) fn panel(full: Full, panel: &[Panel], rows: &[Block], sums: &mut Sums) {
+                std::hint::black_box(&mut AlignedFrame(std::mem::MaybeUninit::uninit()));
                 match full {
                     Full::Panel => tile::<false>(panel, rows, sums),
                     Full::Blocks => tile::<true>(panel, rows, sums),
