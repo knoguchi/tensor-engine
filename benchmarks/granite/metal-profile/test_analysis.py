@@ -13,6 +13,12 @@ class Profiles(unittest.TestCase):
             analyze(HERE / 'm4-pro')
         self.assertEqual(output.getvalue().encode(), (HERE / 'summary.csv').read_bytes())
 
+    def test_grouped_replay(self):
+        output = StringIO(newline="")
+        with redirect_stdout(output):
+            analyze(HERE / 'grouped', te_only=True)
+        self.assertEqual(output.getvalue().encode(), (HERE / 'grouped.csv').read_bytes())
+
     def test_overlap(self):
         def sample(op, a, b):
             return dict(op=op, node=op, start_tick=a, end_tick=b, ns_per_tick=1, step_ns=10000000)

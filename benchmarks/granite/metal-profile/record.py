@@ -9,6 +9,9 @@ import subprocess
 import sys
 
 here = Path(__file__).resolve().parent
+te_only = "--te-only" in sys.argv
+if te_only:
+    sys.argv.remove("--te-only")
 work, model, archive = map(Path, sys.argv[1:])
 with model.open('rb') as f:
     if hashlib.file_digest(f, 'sha256').hexdigest() != '087517eafc83e81a7b5ae440be1145fe96ffcd954c93b85d703c80f4f3399de8':
@@ -18,7 +21,7 @@ with (here.parent / 'metal-189.csv').open() as f:
     controls = list(csv.DictReader(f))
 for row in controls:
     mode, n = row['backend'], int(row['prompt'])
-    if mode == 'cpu':
+    if mode == 'cpu' or (te_only and mode != 'metal'):
         continue
     name = f'{mode}-{n}'
     dest = archive / (name + '.csv.gz')

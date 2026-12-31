@@ -52,6 +52,8 @@ pub struct MetalGranite {
     v: Buffer,
     mixed: Buffer,
     ids: Buffer,
+    order: Buffer,
+    tiles: Buffer,
     prob: Buffer,
     gate: Buffer,
     up: Buffer,
@@ -65,6 +67,19 @@ fn count(dims: &[usize]) -> Result<usize> {
         .try_fold(1usize, |a, b| a.checked_mul(*b))
         .filter(|&n| n > 0 && n <= u32::MAX as usize)
         .ok_or_else(|| Error::other("invalid Metal dimensions"))
+}
+
+// Rounding up the 32 separate route counts can cost at most 31 extra tiles.
+// The GPU checks the actual count, avoiding a host readback.
+fn tile_bound(routes: usize) -> usize {
+    routes.div_ceil(32) + 31
+}
+
+fn threads(name: &str) -> usize {
+    match name {
+        "expert_tiles" | "expert_mm" => 128,
+        _ => 32,
+    }
 }
 
 impl MetalGranite {
@@ -118,6 +133,8 @@ impl MetalGranite {
         let mut kernels = HashMap::new();
         for name in [
             "embed",
+            "expert_tiles",
+            "expert_mm",
             "rms",
             "product",
             "rotate_store",
@@ -135,6 +152,9 @@ impl MetalGranite {
                 .map_err(|e| Error::other(e.to_string()))?;
             if pipeline.threadExecutionWidth() != 32 {
                 return Err(Error::other("requires 32-lane SIMD"));
+            }
+            if pipeline.maxTotalThreadsPerThreadgroup() < threads(name) {
+                return Err(Error::other("insufficient Metal threadgroup capacity"));
             }
             kernels.insert(name, pipeline);
         }
@@ -177,6 +197,8 @@ impl MetalGranite {
             v: floats(capacity * kv_width)?,
             mixed: floats(tokens)?,
             ids: floats(routes)?,
+            order: floats(routes)?,
+            tiles: floats(4 * tile_bound(routes))?,
             prob: floats(routes)?,
             gate: floats(activations)?,
             up: floats(activations)?,
@@ -302,7 +324,7 @@ impl MetalGranite {
                 height: 1,
                 depth: 1,
             };
-            enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(32));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads(name)));
             launches += 1;
         };
         let m = &self.model;
@@ -378,21 +400,36 @@ impl MetalGranite {
                 &[&self.norm, w("ffn_gate_inp"), &self.ids, &self.prob],
                 &[e, used],
             );
-            for (key, y) in [("ffn_gate_exps", &self.gate), ("ffn_up_exps", &self.up)] {
+            let routes = rows * used;
+            let grouped = rows > 1;
+            if grouped {
                 dispatch(
-                    "product",
-                    rows * used * h,
-                    &[&self.norm, w(key), y, &self.ids],
-                    &[e, h, 32 * e * h, 1, used],
+                    "expert_tiles",
+                    1,
+                    &[&self.ids, &self.order, &self.tiles],
+                    &[routes],
                 );
             }
-            dispatch("glu", rows * used * h / 32, &[&self.gate, &self.up], &[]);
-            dispatch(
-                "product",
-                rows * used * e,
-                &[&self.gate, w("ffn_down_exps"), &self.down, &self.ids],
-                &[h, e, 32 * e * h, 2, used],
-            );
+            for (key, x, y, k, n, mode) in [
+                ("ffn_gate_exps", &self.norm, &self.gate, e, h, 1),
+                ("ffn_up_exps", &self.norm, &self.up, e, h, 1),
+                ("ffn_down_exps", &self.gate, &self.down, h, e, 2),
+            ] {
+                if mode == 2 {
+                    dispatch("glu", routes * h / 32, &[&self.gate, &self.up], &[]);
+                }
+                let params = [k, n, 32 * e * h, mode, used];
+                if grouped {
+                    dispatch(
+                        "expert_mm",
+                        tile_bound(routes) * (n / 32),
+                        &[x, w(key), y, &self.order, &self.tiles],
+                        &params,
+                    );
+                } else {
+                    dispatch("product", routes * n, &[x, w(key), y, &self.ids], &params);
+                }
+            }
             dispatch(
                 "residual",
                 rows * e / 32,
@@ -427,3 +464,6 @@ impl MetalGranite {
         Ok(launches)
     }
 }
+
+#[cfg(test)]
+mod tests;
