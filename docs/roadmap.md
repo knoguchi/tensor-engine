@@ -6,27 +6,20 @@ session can move live values, schedule independent branches and optionally
 [tile Float32 and Float64 products](../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](backends.md) lists supported operations and types.
 
-## Proposed next work
+## Single-GPU runtime milestones
 
 The original review has no actionable Open items. Physical CUDA expert
 routing is on hold until two CUDA GPUs are available on the same host.
-The following proposals are for review. Each can be tested on one GPU
-and a CPU.
+The first milestone is implemented. The remaining two are proposals.
 
 1. **Choose placement and fusion together across graph regions.**
-   [Region trials](../tensor-engine-runtime/docs/memory-management.md#per-region-fusion)
-   decide one replacement at a time. A locally faster kernel can force
-   a shared intermediate across the device boundary twice. Start with
-   small fork/join graphs and compare legal CPU, separate GPU and fused
-   GPU choices jointly. Track which storage owners remain live on each
-   device, their next consumers, workspace and the cost of eviction and
-   reloading. Reuse the existing plan for aliases and exports. Check the
-   planner against exhaustive enumeration on small graphs before bounding
-   the search for larger graphs. Keep the current path for missing costs.
-   Compare with today's planner at fixed graph shapes across budgets
-   below and above the shared working set. Report planning time separately
-   from repeated execution, transfers, evictions and peak bytes. Include
-   an exported intermediate and a CPU-only consumer.
+   #165 adds an opt-in [joint planner](../tensor-engine-runtime/docs/memory-management.md#joint-placement-and-fusion)
+   for serial host calls with unkeyed inputs. Its minimum estimated cost
+   matched exhaustive search in [81 cases on black](../benchmarks/performance/README.md#joint-placement-and-fusion).
+   Median paired execution time fell 16.68%, with higher preparation cost.
+   The comparison includes exported intermediates. A runtime test checks
+   a CPU-only consumer. Keyed caches and concurrent scheduling remain
+   outside the joint search.
 2. **Stream inputs and outputs under a host memory budget.**
    [Graph streaming](../tensor-engine-runtime/docs/memory-management.md#streaming-a-graph)
    currently requires complete host buffers. Add a tile source and sink
@@ -205,8 +198,8 @@ uses the CPU for `Float64` operations.
    overlap DMA and CPU copies for 512 KiB through 1 MiB.
    [Comparison with #111](../benchmarks/performance/README.md#comparison-with-111)
    covers the original placement suite and later fork/join graphs.
-   Track one-row CPU overhead at matched weight offsets. Next, investigate joint
-   placement across region boundaries under memory pressure.
+   Track one-row CPU overhead at matched weight offsets. Joint placement now prices
+   spills and reloads across region boundaries for prepared host calls.
 2. **CPU and GPU cooperation.** The opt-in [branch scheduler](../tensor-engine-runtime/docs/memory-management.md#independent-branches)
    submits ready device work before independent CPU work and delays
    CPU reads of device results. Under pressure it compares live buffers,

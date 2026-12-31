@@ -6030,3 +6030,68 @@ activation group reaches 127 and all Q8_0 scales equal one. This permits
 an exact integer reference for all output elements across seven periodic
 columns. The hardware tests also use fractional inputs, varying scales,
 odd column counts and incomplete Int8 groups.
+
+## Joint placement and fusion
+
+On black (Core i7-14700KF, RTX 4070 Ti SUPER, driver 595.112.07),
+the [joint planner](../../tensor-engine-runtime/docs/memory-management.md#joint-placement-and-fusion)
+matched the exhaustive minimum **estimated** cost in all 81 cases.
+Every bounded search finished without truncation. The oracle enumerated
+placements and simulated each with the same costs and eviction policy.
+It executed the winning plan. This establishes optimality for the priced
+choices in graph order. Wall time can differ from the model.
+
+Run the [example](../../tensor-engine-cuda/examples/joint.rs) on Linux.
+
+```sh
+cargo build --release --locked -p tensor-engine-cuda --example joint
+target/release/examples/joint >black.csv 2>prices.csv
+```
+
+- [Results](history/joint/black.csv) include one row per shape, budget
+  and mode. Transfer columns and peak are logical device bytes per call.
+  Evictions include clean discards. CPU and GPU columns count operations
+  after pruning. Fused operations are included in GPU. Empty fields
+  indicate unavailable search statistics for the previous planner.
+- [Prices](history/joint/prices.csv) use the byte count as index for
+  copies and the graph value ID for compute and region decisions.
+  Budget zero denotes calibration shared across budgets. Region flags
+  record the earlier planner's preference before capacity checks.
+
+The two Float32 projections share a shifted input and each apply bias
+and square. Fork exports both projections. Join adds their softmaxes.
+Export also returns the first projection and the shared input after
+shifting. Each graph runs 8, 64 and 512 rows at K×N of 64×64, 128×512
+and 512×128. One panel occupies 4 × (rows × K + K × N + N + rows × N)
+bytes. All calls use unkeyed host inputs. Each output was compared
+with CPU. Maximum absolute error was 7.46e-9 or less.
+
+The previous planner uses 12 alternating pairs per region with earlier
+choices fixed. Joint and exhaustive planning use medians from 15 samples
+of synchronous compute and copies. Calibration and candidate discovery
+are outside the timings. Planning is the median of seven preparations.
+Execution uses the last prepared plan for three warmups and 21 timed
+host-to-host calls. Each mode runs in a separate block in oracle, joint,
+then previous order. Small differences may reflect timing noise.
+
+| Budget | Median plan µs | Median execution µs | Paired change | Transfer MiB | Evictions | Mean peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Half panel | 1.72 → 15.61 | 161.10 → 131.41 | −15.39% | 5.93 → 1.50 | 4 → 1 | 162.70 → 56.89 |
+| One panel | 1.52 → 34.44 | 127.11 → 116.86 | −30.12% | 25.91 → 19.99 | 35 → 10 | 533.45 → 454.37 |
+| 128 MiB | 1.48 → 33.35 | 101.39 → 94.71 | −13.41% | 23.47 → 18.00 | 0 → 0 | 854.27 → 738.16 |
+| All | 1.53 → 22.87 | 119.49 → 110.78 | −16.68% | 55.31 → 39.49 | 39 → 11 | 516.81 → 416.47 |
+
+Arrows run from previous to joint. Paired change is the median percentage
+across matched cases. Transfers and evictions sum one call per case.
+The highest peak stayed at 4.25 MiB. Five individual peaks increased.
+The joint planner selected CPU alone in 51 cases, mixed execution in 25
+and GPU alone in five. Fourteen plans used fusion. Exhaustive preparation
+took 82.92 µs at the median.
+
+Prepared execution improved in 70 cases. The largest regression was
+6.02% on the 64-row 512×128 join with 128 MiB. Moving eight operations
+to CPU doubled downloads from 32 to 64 KiB. The remaining two operations
+ran on GPU. Synchronous prices omit the benefit of asynchronous submission.
+Adding the measured preparation cost once to N times each median execution
+time gives 48 wins at N=1, 64 at N=10 and 70 at N=100. Joint preparation
+remains opt-in.

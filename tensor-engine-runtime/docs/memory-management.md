@@ -646,8 +646,45 @@ profile to inspect actual replacements. Unpriced nodes keep backend
 selection except that a downstream replacement cannot absorb a calibrated
 root. Normal liveness, kernel eligibility and memory checks still apply.
 The preference applies to the candidate at that root. Its producers can
-still be fused independently. CPU placement within each region remains
-future work.
+still be fused independently. To change placement alongside fusion, use
+the joint planner below.
+
+#### Joint placement and fusion
+
+For repeated host calls, install a fusion backend and a `CostModel` with
+upload and download prices for each storage size. Build `JointCosts`
+for the resolved graph and row count. Record CPU time for each ordinary
+operation and device time for each eligible kernel. Use `None` to pin an
+ordinary operation to CPU. For a fusion candidate, also record its name
+and device time. Use `OpProfile::compute_elapsed` from synchronous
+profiling to exclude transfers. Keep measurements specific to the backend.
+
+Call `prepare_joint` with `JointSearch::Bounded`. Execute the returned
+plan with unkeyed inputs. Reuse it while the session, shape and budget
+stay fixed. If preparation returns `None`, use ordinary execution.
+Missing operation prices, incompatible kernel names and missing required
+copy prices can cause this fallback. Branch overlap, input prefetch,
+tiling, selected or implicitly converted products and shared model pools
+are outside this path. Use ordinary execution for persistent weight keys.
+
+For each subset of priced replacements, the storage plan removes absorbed
+operations and recalculates last readers. A minimum cut charges each
+storage owner once per transfer direction. Fused kernels stay on the GPU.
+Ordinary operations may run on either side when workspace and inputs fit.
+The runtime replays the placement using the execution eviction policy,
+including live spills, reloads and host exports. If this raises the estimate
+above the cut bound, the search fixes a prefix of the decisions and flips
+the next decision. Each new cut can move the rest together. A bound no
+better than the incumbent eliminates that entire set of placements.
+
+The bounded mode tests up to 64 fusion layouts and solves up to 64 cuts
+per layout. With more than six roots it includes the two extreme layouts
+and single changes from those extremes. Check `JointStats::complete`
+on the returned statistics before claiming model optimality.
+`JointSearch::Exhaustive` enumerates every feasible placement of each
+legal layout in graph order for up to 16 operation and fusion decisions.
+Both modes use the same ledger and price table. See the
+[CUDA validation](../../benchmarks/performance/README.md#joint-placement-and-fusion).
 
 #### Discover and reuse fusion candidates
 

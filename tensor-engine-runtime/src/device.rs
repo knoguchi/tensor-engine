@@ -306,6 +306,8 @@ pub fn execute_on<D: Device>(
 /// this node, excluding final export and backend-private workspace.
 #[derive(Debug, Clone)]
 pub struct OpProfile {
+    /// Synchronous compute without transfers. None for tiled operations.
+    pub compute_elapsed: Option<Duration>,
     pub id: ValueId,
     pub selected: bool,
     /// Backend implementation, when reported by the device.
@@ -394,6 +396,10 @@ pub struct PreparedRegions<'s, 'g, 'd, D: Device> {
 }
 
 impl<D: Device> PreparedRegions<'_, '_, '_, D> {
+    /// Joint search diagnostics, absent for independently priced regions.
+    pub fn joint_stats(&self) -> Option<crate::JointStats> {
+        self.plan.joint.as_ref().map(|(_, stats)| *stats)
+    }
     pub fn resources(&self) -> super::DeviceResources {
         self.session.resources()
     }
@@ -407,6 +413,12 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
         cache_keys: &[Option<[u8; 16]>],
         outputs: &mut [TensorBatchOutput<'_>],
     ) -> Result<(), TensorError> {
+        if self.plan.joint.is_some() && cache_keys.iter().any(Option::is_some) {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                "joint plans require unkeyed inputs",
+            ));
+        }
         let graph = self.plan.graph;
         self.session.begin_host(self.budget);
         self.session.finish(self.budget, |s| {
@@ -697,6 +709,49 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 })
             })
             .collect())
+    }
+
+    /// Joint placement and fusion for serial, unkeyed host calls. Supply
+    /// transfer prices through set_cost_model. None requests ordinary
+    /// execution when the graph, costs or session policy are unsupported.
+    pub fn prepare_joint<'s, 'g>(
+        &'s mut self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+        costs: &crate::JointCosts,
+        mode: crate::JointSearch,
+    ) -> Result<Option<PreparedRegions<'s, 'g, 'd, D>>, TensorError> {
+        check_inputs::<()>(graph, inputs, &[], rows)?;
+        let budget = budget.min(self.budget_limit);
+        let (Some(model), Some(fusion)) = (&self.costs, &self.fusion) else {
+            return Ok(None);
+        };
+        if budget == 0
+            || rows == 0
+            || !self.host_inputs.is_empty()
+            || self.branch_overlap
+            || self.matmul_tiling
+            || self.k_tiling
+            || self.shared_aliases.is_some()
+            || self.input_prefetch_limit > 0
+            || !declared_inputs(graph, inputs)
+            || !costs.matches(graph, rows)
+        {
+            return Ok(None);
+        }
+        let base = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
+        let Some(plan) = costs.search(base, inputs, self.device, &**fusion, model, budget, mode)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedRegions {
+            session: self,
+            plan,
+            rows,
+            budget,
+        }))
     }
 
     /// Resolve calibrated region choices and liveness once. None means
@@ -1106,7 +1161,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             .costs
             .as_ref()
             .filter(|_| {
-                self.choice.is_none()
+                plan.joint.is_none()
+                    && self.choice.is_none()
                     && budget > 0
                     && resident.is_none()
                     && self.host_inputs.is_empty()
@@ -1118,6 +1174,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             });
         let host_step = |id: ValueId, reads: &[ValueId]| {
             cpu || budget == 0
+                || plan.joint.as_ref().is_some_and(|(gpu, _)| !gpu[id.index()])
                 || decisions.as_ref().is_some_and(|d| !d[id.index()])
                 || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
         };
@@ -1241,6 +1298,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     })
                     .map(|victims| (victims, workspace))
             });
+            let mut compute_elapsed = None;
             let mut on_device = victims.is_some();
             let mut shared_cpu_rows = 0;
             if let Some(tile) = transfer.as_ref().filter(|t| t.consumer[id.index()]) {
@@ -1287,6 +1345,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     })
                     .collect();
                 let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
+                let kernel_start = start.map(|_| Instant::now());
                 let mut result = if fused.is_some() {
                     let fusion = self.fusion.as_ref().unwrap();
                     if self.profile.is_some() {
@@ -1299,6 +1358,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 } else {
                     device.enqueue(&op, &buffers)?
                 };
+                compute_elapsed = kernel_start.map(|t| t.elapsed());
                 drop(held);
                 if prefetch.get(id.index()) == Some(&true)
                     && plan.byte_len[id.index()] <= self.prefetch_limit
@@ -1483,7 +1543,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     downloaded += tiles.shape().0 * tiles.shape().2 * 4;
                     on_device = true;
                 } else {
+                    let kernel_start = start.map(|_| Instant::now());
                     host.compute_host(id, plan, &mut pool, outputs)?;
+                    compute_elapsed = kernel_start.map(|t| t.elapsed());
                 }
             }
             if let Some(query) = &self.query
@@ -1509,6 +1571,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             }
             if let (Some(start), Some(profile)) = (start, &mut self.profile) {
                 profile.push(OpProfile {
+                    compute_elapsed,
                     id,
                     selected: selection.is_some(),
                     kernel: if on_device && fused.is_none() {
@@ -1607,7 +1670,7 @@ fn selection_of<'a>(
     }
 }
 
-fn operands_of<'a>(
+pub(super) fn operands_of<'a>(
     graph: &'a ResolvedGraph<'_>,
     plan: &Plan<'_>,
     inputs: &[TensorBatch<'_>],
@@ -1639,7 +1702,7 @@ fn operands_of<'a>(
     operands
 }
 
-fn operation<'a>(
+pub(super) fn operation<'a>(
     graph: &'a ResolvedGraph<'_>,
     id: ValueId,
     operands: &'a [Operand<'a>],
