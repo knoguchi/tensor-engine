@@ -2,13 +2,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) use crate::accelerator::GraphBuffer;
+use crate::accelerator::{
+    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions,
+};
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
-};
-pub(crate) use tensor_engine_cuda::GraphBuffer;
-use tensor_engine_cuda::{
-    CachedDevice, Cones, DEFAULT_CACHE_BYTES, Device, DeviceProduct, Expressions,
 };
 use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, rows_per_batch};

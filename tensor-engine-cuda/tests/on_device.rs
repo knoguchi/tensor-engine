@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 //! Products between buffers in device memory, compared with the CPU.
 
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};

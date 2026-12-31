@@ -52,7 +52,7 @@ fn inspect(
     })?;
     #[cfg(any(
         all(feature = "metal", target_os = "macos"),
-        all(feature = "cuda", target_os = "linux")
+        all(any(feature = "cuda", feature = "rocm"), target_os = "linux")
     ))]
     {
         gpu.with_backend(&graph, rows, |session, available| {
@@ -69,7 +69,7 @@ fn inspect(
     }
     #[cfg(not(any(
         all(feature = "metal", target_os = "macos"),
-        all(feature = "cuda", target_os = "linux")
+        all(any(feature = "cuda", feature = "rocm"), target_os = "linux")
     )))]
     {
         let _ = (graph, bound, run, budget);

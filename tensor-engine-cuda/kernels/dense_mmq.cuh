@@ -1,3 +1,4 @@
+#ifndef __HIP_PLATFORM_AMD__
 // Warp tiles contain I x J fragments of 8 x 8 outputs. Stage 128 codes
 // and four half scales per row, padding the stride to rotate bank indices.
 template<unsigned M, unsigned N, unsigned I, unsigned J>
@@ -117,6 +118,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void q81_dense_64x128(
     dense_mmq<64,128,4,4>(x,w,out,m,k,n);
 }
 
+#endif
+
 // Split column-major GGUF blocks once on upload. Each lane copies one
 // aligned pair of bytes. The output has exactly the original byte count.
 extern "C" __global__ void split_q80(const unsigned short *blocks,
@@ -128,6 +131,7 @@ extern "C" __global__ void split_q80(const unsigned short *blocks,
     if (i%16 == 0) packed[(size_t)count*16 + b] = blocks[(size_t)b*17];
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 // One warp per 8 x 8 tile for short K groups or a partial column tile.
 // Inactive lanes still supply valid fragments to both MMA instructions.
 extern "C" __global__ void q81_matrix(const signed char *x, const signed char *w,
@@ -162,3 +166,4 @@ extern "C" __global__ void q81_matrix(const signed char *x, const signed char *w
         for (unsigned u=0; u<2; ++u)
             if (col+pair+u < n) out[(size_t)row*n+col+pair+u] = sum[u];
 }
+#endif

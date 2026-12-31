@@ -900,9 +900,12 @@ impl tensor_engine_runtime::Device for Device {
         let mut dst = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
             .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
         *pending = true;
-        self.stream
-            .memcpy_htod(staged, &mut dst)
-            .map_err(|e| driver_error("queue graph input", &e))?;
+        #[cfg(te_rocm)]
+        // SAFETY: pending fences this slot before reuse and in Device::drop.
+        let sent = unsafe { self.stream.enqueue_staged(staged, &mut dst) };
+        #[cfg(not(te_rocm))]
+        let sent = self.stream.memcpy_htod(staged, &mut dst);
+        sent.map_err(|e| driver_error("queue graph input", &e))?;
         Ok(buffer)
     }
 

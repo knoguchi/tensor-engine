@@ -1,12 +1,15 @@
 //! Calls the model functions of the C ABI from Rust, so that Miri can check
 //! them.
 
+#[cfg(all(target_os = "linux", feature = "rocm"))]
+extern crate tensor_engine_rocm as cudarc;
+
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{null, null_mut};
 
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 use tensor_engine::te_device_constant_bytes;
@@ -19,12 +22,12 @@ use tensor_engine::{
     te_model_resolve, te_model_result, te_model_run, te_shared, te_tensor, te_tensor_create,
     te_tensor_read, te_tensor_release, te_tensor_type,
 };
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 use tensor_engine::{te_model_check_on_device, te_model_execute_on_device};
 
 // GPU selection is process-wide, including calls that switch back to CPU.
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 static GPU_SELECTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -344,7 +347,7 @@ fn use_errors_have_the_specified_codes() {
 
 /// Executes the valid model on one row and returns its two outputs.
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 fn execute_values(model: &Model) -> ([f32; 3], [u32; 1]) {
@@ -396,7 +399,7 @@ fn gpu_stream_rejects_a_missing_stream_or_index() {
 
 /// The CUDA device gives the CPU's results, also when the shared inputs are reused.
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 #[test]
@@ -436,7 +439,7 @@ fn forget_constant_rejects_a_null_identity() {
 
 /// Without a GPU the request fails, and the models still run on the CPU.
 #[cfg(not(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 )))]
 #[test]
@@ -745,7 +748,7 @@ fn a_loop_can_be_cancelled() {
 
 /// Tensors stay valid when the device is replaced, or when there is none.
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 #[test]
@@ -829,7 +832,7 @@ fn memory_of_a_loop_includes_its_states() {
 }
 
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 #[test]
@@ -974,7 +977,7 @@ fn shapes_of_shared_inputs_come_from_the_graph() {
 
 /// Runs `graph` for `rows` rows with the values of the inputs in device memory,
 /// and compares with the CPU.
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 fn compare_in_device_memory(
     graph: &str,
     shared: &[te_shared],
@@ -1085,7 +1088,7 @@ fn compare_in_device_memory(
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 #[test]
 #[ignore = "needs a CUDA GPU; run with cargo test --features cuda -- --ignored"]
 fn graphs_in_device_memory_give_the_cpu_results() {
@@ -1111,7 +1114,7 @@ fn graphs_in_device_memory_give_the_cpu_results() {
     compare_in_device_memory(vector, &[], &[&[3], &[3, 5]], &[5], 777);
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn device_graph_rejects_mismatched_rows() {
@@ -1185,7 +1188,7 @@ fn device_graph_rejects_mismatched_rows() {
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 #[path = "model/device_io.rs"]
 mod device_io;
 

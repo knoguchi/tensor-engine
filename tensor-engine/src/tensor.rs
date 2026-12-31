@@ -18,7 +18,7 @@ use crate::{
     te_model_result,
 };
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 use crate::{gpu::Gpu, lock_device};
@@ -32,7 +32,7 @@ pub struct te_tensor {
 enum Storage {
     Host(Memory),
     #[cfg(any(
-        all(feature = "cuda", target_os = "linux"),
+        all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
         all(feature = "metal", target_os = "macos")
     ))]
     Device(std::sync::Arc<crate::gpu::GraphBuffer>),
@@ -88,7 +88,7 @@ impl te_tensor {
                 Ok(())
             }
             #[cfg(any(
-                all(feature = "cuda", target_os = "linux"),
+                all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
                 all(feature = "metal", target_os = "macos")
             ))]
             Storage::Device(buffer) => crate::gpu::read(buffer, data),
@@ -100,7 +100,7 @@ impl te_tensor {
         match &self.storage {
             Storage::Host(_) => Ok(None),
             #[cfg(any(
-                all(feature = "cuda", target_os = "linux"),
+                all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
                 all(feature = "metal", target_os = "macos")
             ))]
             Storage::Device(buffer) => {
@@ -116,7 +116,7 @@ impl te_tensor {
             (_, Some(memory)) | (Storage::Host(memory), None) => memory.view(),
             // The device has the elements.
             #[cfg(any(
-                all(feature = "cuda", target_os = "linux"),
+                all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
                 all(feature = "metal", target_os = "macos")
             ))]
             (Storage::Device(_), None) => BufferView::from_slice::<u32>(&[]),
@@ -397,7 +397,7 @@ impl Kept {
         let space = match tensor.storage {
             Storage::Host(_) => Space::Host,
             #[cfg(any(
-                all(feature = "cuda", target_os = "linux"),
+                all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
                 all(feature = "metal", target_os = "macos")
             ))]
             Storage::Device(_) => Space::Device,
@@ -600,7 +600,7 @@ fn place_on_device<'a>(
     values: Vec<Value<'a>>,
 ) -> Result<Vec<Value<'a>>, TensorError> {
     #[cfg(any(
-        all(feature = "cuda", target_os = "linux"),
+        all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
         all(feature = "metal", target_os = "macos")
     ))]
     if model.runs_on_device() {
@@ -642,7 +642,7 @@ fn run(
     )?;
 
     #[cfg(any(
-        all(feature = "cuda", target_os = "linux"),
+        all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
         all(feature = "metal", target_os = "macos")
     ))]
     if model.runs_on_device() {
@@ -703,7 +703,7 @@ fn run(
 }
 
 #[cfg(any(
-    all(feature = "cuda", target_os = "linux"),
+    all(any(feature = "cuda", feature = "rocm"), target_os = "linux"),
     all(feature = "metal", target_os = "macos")
 ))]
 fn run_on_device(

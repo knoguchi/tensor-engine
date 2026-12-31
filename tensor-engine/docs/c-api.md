@@ -114,7 +114,7 @@ destination allocated and untouched until `te_readback_wait(fence)`
 returns. Call it once even when the next model fails or is cancelled.
 It completes the copy itself if no further work runs. Metal can defer
 the copy until the next batch of GPU commands is scheduled. Host and
-CUDA results complete immediately and return a null fence, which is
+CUDA and ROCm results complete immediately and return a null fence, which is
 safe to wait on. Existing synchronous readers keep the ABI 3 interface.
 See the [weather bridge](../../examples/weather/bridge.c) for cleanup.
 
@@ -135,7 +135,7 @@ Pass a function as `is_cancelled` to end a long loop early. The call then return
 
 ## Select a GPU
 
-Build one backend for the host. Both use the existing ABI 3 header.
+Build one backend for the host. All use the existing ABI 3 header.
 
 ```sh
 # macOS
@@ -145,10 +145,11 @@ cc -Itensor-engine/include caller.c target/release/libtensor_engine.a -lobjc \
 
 # Linux
 cargo build --release --locked -p tensor-engine --features cuda
+cargo build --release --locked -p tensor-engine --features rocm
 ```
 
 Call `te_gpu_set_device(0, &error)` once before running models. On macOS,
-0 opens the default Metal GPU. On Linux, the index is the CUDA ordinal.
+0 opens the default Metal GPU. On Linux, the index is the CUDA or HIP ordinal.
 A negative index selects CPU on every build. Check the return code. A failed
 selection leaves the previous device and cache intact. A successful change
 waits for the current graph and drops the previous cache. Device selection
@@ -174,7 +175,7 @@ up to 4 GiB. Metal retains the most recent keyed right operand.
 
 ### Inspect and require GPU execution
 
-Select Metal or CUDA with `te_gpu_set_device(0, &error)`. The following
+Select Metal, ROCm or CUDA with `te_gpu_set_device(0, &error)`. The following
 pair of calls opts into whole-graph execution with host buffers, including
 models with no shared weights. It supports non-loop graphs. Each call
 uses a fresh session without cached weights, input lookahead or tiling.
@@ -203,17 +204,19 @@ lock so changes between calls cannot silently bypass a strict request.
 The original CUDA pointer API and ABI 3 layouts are unchanged.
 See the [C test](../tests/c/preflight.c) for a complete caller.
 
-### CUDA streams and device pointers
+### CUDA and ROCm streams and device pointers
 
-These entry points require CUDA. On Metal use host batches or opaque
-`te_tensor` handles. `te_gpu_set_stream` selects a caller-owned CUDA
+These entry points require CUDA or [ROCm](../../tensor-engine-rocm/README.md).
+When both features are enabled, ROCm takes precedence. Pass HIP pointers
+and a `hipStream_t` for `cu_stream` in ROCm builds. On Metal use host batches or opaque
+`te_tensor` handles. `te_gpu_set_stream` selects a caller-owned GPU
 stream that must outlive device selection.
 
 `te_matmul_on_device` multiplies tensors that are already in the memory of the
 device, and leaves the result there. It queues the product on a stream of the
 caller and does not wait. The right operand is a constant with a cache key.
 
-`te_model_execute_on_device` runs a graph with caller-owned CUDA buffers.
+`te_model_execute_on_device` runs a graph with caller-owned GPU buffers.
 It waits for prior work on the caller stream and synchronizes the graph
 stream before returning direct results. Keep all buffers valid until the
 caller stream finishes. Outputs must be disjoint from inputs and each other.
@@ -271,7 +274,7 @@ what stays for the next call.
 
 `te_device_constant_bytes` returns what stays on the device: the shared inputs
 of all models, and the constants with a cache key. Add both for the memory that
-the device needs. The CUDA context itself and unused memory in the pool of the
+the device needs. The CUDA or HIP context itself and unused memory in the pool of the
 driver come on top, so tools like `nvidia-smi` show more.
 
 ## Memory and errors

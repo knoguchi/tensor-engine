@@ -20,6 +20,7 @@ fn find_nvcc() -> PathBuf {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(te_rocm)");
     for file in [
         "matmul.cu",
         "dense_mmq.cuh",

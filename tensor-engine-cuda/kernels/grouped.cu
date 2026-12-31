@@ -1,4 +1,6 @@
+#ifndef __HIP_PLATFORM_AMD__
 #include <cuda_fp16.h>
+#endif
 #include "grouped_mmq.cuh"
 
 // Copy into the route workspace without modifying the producer's buffer.
@@ -53,6 +55,9 @@ extern "C" __global__ void q81_routes(unsigned *ids, unsigned pairs) {
     }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "q81.h"
+#else
 struct MatrixOutput {
     static constexpr bool paired = false;
     __device__ static __forceinline__ void store(const Q81Tile &tile, unsigned r,
@@ -113,3 +118,4 @@ extern "C" __global__ void q81_grouped_weighted_sum(const signed char *x, const 
     unsigned selections, const float *weights) {
     grouped_mmq<SumOutput>(x,w,nullptr,ids,SumOutput{out,selections,weights},pairs,divisor,k,n);
 }
+#endif

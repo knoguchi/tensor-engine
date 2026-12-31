@@ -194,6 +194,7 @@ dependencies = [
  "tensor-engine-cuda",
  "tensor-engine-ir",
  "tensor-engine-metal",
+ "tensor-engine-rocm",
  "tensor-engine-runtime",
 ]
 
@@ -238,6 +239,7 @@ dependencies = [
  "tensor-engine-cuda",
  "tensor-engine-ir",
  "tensor-engine-metal",
+ "tensor-engine-rocm",
  "tensor-engine-runtime",
 ]
 
@@ -249,6 +251,17 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "objc2-metal-performance-shaders",
+ "tensor-engine-core",
+ "tensor-engine-cpu",
+ "tensor-engine-ir",
+ "tensor-engine-runtime",
+]
+
+[[package]]
+name = "tensor-engine-rocm"
+version = "0.4.0"
+dependencies = [
+ "libloading",
  "tensor-engine-core",
  "tensor-engine-cpu",
  "tensor-engine-ir",

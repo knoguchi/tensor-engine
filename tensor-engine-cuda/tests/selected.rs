@@ -1,5 +1,5 @@
 //! Compare implicit Gather + MatMul with the checked CPU path on real hardware.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 
 use tensor_engine_core::{
     BufferView, DType, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput,

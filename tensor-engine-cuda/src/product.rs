@@ -1,16 +1,23 @@
 //! Dense row-major F32 products shared by direct and graph execution.
 use super::{BLOCK, Device, driver_error, error};
 use cudarc::{
-    cublas::{
-        CudaBlas, Gemm, GemmConfig,
-        sys::{self, cublasOperation_t::CUBLAS_OP_N},
-    },
+    cublas::{CudaBlas, Gemm, GemmConfig, sys::cublasOperation_t::CUBLAS_OP_N},
     driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
 };
 use std::sync::Arc;
 use tensor_engine_core::{ErrorCode, TensorError};
 
+#[cfg(te_rocm)]
 pub(super) fn open_blas(stream: &Arc<CudaStream>) -> Option<CudaBlas> {
+    if std::env::var_os("TENSOR_ENGINE_ROCM_DISABLE_BLAS").is_some() {
+        return None;
+    }
+    CudaBlas::new(stream.clone()).ok()
+}
+
+#[cfg(not(te_rocm))]
+pub(super) fn open_blas(stream: &Arc<CudaStream>) -> Option<CudaBlas> {
+    use cudarc::cublas::sys;
     // SAFETY: only probe for the dynamically loaded library.
     if !unsafe { sys::is_culib_present() } {
         return None;
@@ -109,7 +116,11 @@ impl Device {
             // The output is a separate allocation on the handle's stream.
             unsafe { blas.gemm(cfg, w, x, out) }
                 .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS SGEMM: {e:?}")))?;
-            Ok("cuBLAS_SGEMM")
+            Ok(if cfg!(te_rocm) {
+                "rocblas_sgemm"
+            } else {
+                "cuBLAS_SGEMM"
+            })
         } else {
             let cfg = LaunchConfig {
                 grid_dim: (n.div_ceil(BLOCK), rows.div_ceil(BLOCK), 1),

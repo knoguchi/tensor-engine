@@ -15,8 +15,10 @@ crate-type = ["staticlib", "rlib"]
 metal = ["dep:tensor-engine-metal"]
 # Lets `te_gpu_set_device` use CUDA devices. Needs no CUDA SDK to build.
 cuda = ["dep:tensor-engine-cuda"]
+rocm = ["dep:tensor-engine-rocm"]
 
 [dependencies]
+tensor-engine-rocm = { workspace = true, optional = true }
 tensor-engine-cpu.workspace = true
 tensor-engine-core.workspace = true
 tensor-engine-ir.workspace = true

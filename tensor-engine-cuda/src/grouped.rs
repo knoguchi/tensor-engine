@@ -14,6 +14,7 @@ fn sum_boundary() {
     assert!(fuse_sum(1024));
 }
 
+#[cfg(not(te_rocm))]
 const ASYNC_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/grouped.ptx"));
 
 /// Shared route table and launch geometry for one or more products.
@@ -96,6 +97,12 @@ impl GroupedQ81 {
         context: &Arc<CudaContext>,
         module: &Arc<cudarc::driver::CudaModule>,
     ) -> Result<Self, DriverError> {
+        #[cfg(te_rocm)]
+        let pipelined = {
+            let _ = context;
+            None
+        };
+        #[cfg(not(te_rocm))]
         let pipelined = if context.compute_capability()?.0 >= 8 {
             Some(Products::load(
                 &context.load_module(Ptx::from_src(ASYNC_PTX))?,

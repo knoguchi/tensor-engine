@@ -116,10 +116,23 @@ fn cuda_reuses_granite_weights_after_reset() {
 #[test]
 #[ignore = "requires a CUDA GPU"]
 fn selected_experts_follow_the_decode_budget() {
+    check_selected_experts(&mut tensor_engine_cuda::Device::new().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an AMD GPU or HIP simulator"]
+fn rocm_granite_sequences_and_expert_budgets() {
+    let mut gpu = tensor_engine_rocm::Device::new().unwrap();
+    check_device(&mut gpu, true);
+    check_selected_experts(&mut gpu);
+}
+
+#[cfg(target_os = "linux")]
+fn check_selected_experts(gpu: &mut impl tensor_engine_runtime::Device) {
     let model = Granite::read(MODEL, weights().as_slice()).unwrap();
     let mut cpu = model.session();
-    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
-    let mut session = model.device_session(&mut gpu);
+    let mut session = model.device_session(gpu);
     session.set_profiling(true);
     // 656 bytes of dense weights plus two 576-byte expert groups.
     for (tokens, budget, expected) in [

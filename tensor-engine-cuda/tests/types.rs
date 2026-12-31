@@ -1,6 +1,6 @@
 //! Conversions and operators that move elements, for every type that the GPU
 //! has, against the CPU.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,

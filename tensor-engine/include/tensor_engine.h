@@ -156,10 +156,10 @@ uint32_t te_abi_version(void);
 
 /*
  * Selects a device for models with shared inputs and keyed products.
- * Linux with cuda accepts a CUDA ordinal. macOS with metal accepts 0 for
+ * Linux with cuda or rocm accepts a CUDA or HIP ordinal. macOS with metal accepts 0 for
  * the default Metal device. A negative index selects CPU on any build.
- * A failed selection leaves the previous device in place. CUDA stream and
- * raw device pointer functions remain CUDA-only.
+ * A failed selection leaves the previous device in place. Stream and
+ * raw device pointer functions require CUDA or ROCm. Pass hipStream_t in place of CUstream for ROCm.
  * Returns 0 on success.
  *
  * Waits for a graph that is running on the previous device.
@@ -289,13 +289,13 @@ int32_t te_decode(const te_encoded_block *blocks,
 
 /*
  * The bytes of device memory that te_decode_on_device needs as `scratch`. Reads
- * none of that memory. 0 on failure, and without CUDA support.
+ * none of that memory. 0 on failure, and without CUDA or ROCm support.
  */
 uint64_t te_decode_scratch_bytes(const te_encoded_block *blocks,
                                  uint64_t count);
 
 /*
- * Like te_decode, but in the memory of the CUDA device with the ordinal `index`.
+ * Like te_decode, but in the memory of the selected device with the ordinal `index`.
  * `blocks` is an array in host memory, with addresses in device memory of any
  * alignment. `scratch` is device memory aligned to 8 bytes.
  *
@@ -527,7 +527,7 @@ int32_t te_tensor_read(const te_tensor *tensor,
 /*
  * Schedule a read of an immutable result alongside the next GPU work.
  * A NULL fence argument requests a synchronous read. On success a non-NULL
- * argument receives a fence, possibly NULL for an immediate copy (CPU/CUDA).
+ * argument receives a fence, possibly NULL for an immediate copy (CPU/CUDA/ROCm).
  * The source may be released. Keep data allocated and untouched until
  * te_readback_wait returns, including on cancellation of subsequent work.
  * Waiting completes the copy even if no other commands were submitted.
