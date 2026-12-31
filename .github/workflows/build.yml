@@ -43,6 +43,41 @@ jobs:
           CC: clang
           CXX: clang++
 
+  cpu-report:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Record CPU outputs
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          TE_CPU_REPORT="$PWD/${{ matrix.arch }}.tsv" cargo test --release --locked -p tensor-engine-runtime --test cross_arch
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cpu-report-${{ matrix.arch }}
+          path: ${{ matrix.arch }}.tsv
+          if-no-files-found: error
+
+  cross-arch:
+    needs: cpu-report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: cpu-report-*
+          path: reports
+          merge-multiple: true
+      - run: python3 -B ci/test_cross_arch.py reports/aarch64.tsv
+      - run: python3 ci/cross_arch.py reports/aarch64.tsv reports/x86_64.tsv
+
   arm64-kernels:
     runs-on: ubuntu-24.04-arm
     steps:
@@ -121,7 +156,7 @@ jobs:
           grep -F "kernels: $KERNELS" "$RUNNER_TEMP/log"
 
   build:
-    needs: [test, x86-kernels, arm64-kernels]
+    needs: [test, x86-kernels, arm64-kernels, cross-arch]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

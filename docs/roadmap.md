@@ -16,6 +16,7 @@ separately. Use [v0.4.0](validation.md) as the cross-platform baseline.
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
 | S | [Implemented in #199](validation.md#arm64-matrix-kernels) | Verify ARM64 matrix kernel dispatch | Compare Float32, Float64, Int8 and Q8_0 with exact references. Exercise NEON, NeonDot and Portable separately, including a CPU without DotProd. |
+| S | [Implemented in #200](validation.md#cpu-operator-comparison) | Compare ARM64 and x86-64 operator results | Replay the same inputs on both architectures. Check output types, shapes, integer saturation, non-finite values and numerical error bounds. |
 | S | [Implemented in #179](validation.md#c-simulation-results) | Select Metal through the C interface | Preserve existing CUDA callers. Run the wind tunnel loop with sampled collection and weather graphs from Python on both GPUs. Compare intermediate states and final outputs with CPU. |
 | S | [Implemented in #183](validation.md#backend-preflight) | Report backend limits before execution | Identify Float64 arithmetic and conversions on Metal, show the CPU steps and transfers, and allow callers to reject fallback. Preserve Float64 bits in structural operations. |
 | A | [Implemented in #184](validation.md#large-top-k) | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
@@ -31,7 +32,6 @@ separately. Use [v0.4.0](validation.md) as the cross-platform baseline.
 
 | Status | Coverage still needed | Acceptance check |
 | --- | --- | --- |
-| Open | Compare ARM64 and x86-64 operator results | Replay the same inputs on both architectures. Check output types, shapes, integer saturation, non-finite values and numerical error bounds. |
 | Open | Check graph transformations against CPU references | Vary row counts, tile boundaries, packing, fusion and placement. Verify output order, numerical errors and actual device execution. |
 | Open | Repeat the four-backend checks for each release candidate | Archive the source revision, placement, timings and pairwise errors. Include long wind tunnel and weather trajectories on both GPUs. |
 | On hold | Physical CUDA peer transfers | Verify expert routing on two GPUs in one host when hardware is available. |

@@ -1,5 +1,35 @@
 # Cross-platform validation
 
+## CPU operator comparison
+
+The [CPU test](../tensor-engine-runtime/tests/cross_arch.rs) runs every
+generic graph operator in isolation, including the internal wide partial sum
+from the reduction planner. It shares fixtures with the accelerator tests.
+Each report records two logical rows, the expression, input descriptors,
+constant flags, input bytes, output descriptor and output bytes. The reports
+use little-endian data. Compare builds of the same revision.
+
+Linux CI publishes `cpu-report-aarch64` and `cpu-report-x86_64`. To compare
+Apple silicon with both, download those artifacts into the workspace root
+and run the following commands.
+
+```sh
+TE_CPU_REPORT="$PWD/mac.tsv" cargo test --release --locked -p tensor-engine-runtime --test cross_arch
+python3 ci/cross_arch.py mac.tsv aarch64.tsv
+python3 ci/cross_arch.py mac.tsv x86_64.tsv
+python3 -B ci/test_cross_arch.py mac.tsv
+```
+
+The comparator requires identical inputs, shapes, types, encodings, integers,
+Q8_0 blocks and zero signs. When +0 and -0 tie, CPU minimum returns -0
+and maximum returns +0, including reductions and cumulative operations. NaNs must occur at the same positions. Infinity
+signs must agree. For finite outputs, the absolute difference must be at most
+`tolerance * (1 + max(abs(a), abs(b)))` with 1e-5 for Float32 and 1e-12 for
+Float64. The report includes the maximum absolute and relative differences.
+Python integers independently verify saturation after addition, multiplication,
+matrix products and sums, and both halves of wide partial sums for all eight
+integer types. The final command injects faults to test the comparator.
+
 ## ARM64 matrix kernels
 
 For v0.5.0, run the CPU test on Apple silicon or Linux ARM64 from the

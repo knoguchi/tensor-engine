@@ -162,10 +162,21 @@ macro_rules! impl_float {
                 self.abs()
             }
             fn larger(self, other: Self) -> Self {
-                self.max(other)
+                // Rust permits either zero on a tie. Equal non-NaNs differ
+                // only in the zero sign. Keep it for max iff both are -0.
+                if self == other {
+                    Self::from_bits(self.to_bits() & other.to_bits())
+                } else {
+                    self.max(other)
+                }
             }
             fn smaller(self, other: Self) -> Self {
-                self.min(other)
+                // For min, either negative zero wins.
+                if self == other {
+                    Self::from_bits(self.to_bits() | other.to_bits())
+                } else {
+                    self.min(other)
+                }
             }
             fn is_nan(self) -> bool {
                 self.is_nan()
@@ -324,6 +335,30 @@ fn portable_kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extrema_preserve_zero_signs() {
+        fn check<T: Float>() {
+            for x in [-0.0_f64, 0.0] {
+                for y in [-0.0_f64, 0.0] {
+                    let a = T::from_f64(x);
+                    let b = T::from_f64(y);
+                    // The reciprocal makes the sign observable via equality.
+                    let negative = T::from_f64(f64::NEG_INFINITY);
+                    assert_eq!(
+                        a.larger(b).recip() == negative,
+                        x.is_sign_negative() && y.is_sign_negative()
+                    );
+                    assert_eq!(
+                        a.smaller(b).recip() == negative,
+                        x.is_sign_negative() || y.is_sign_negative()
+                    );
+                }
+            }
+        }
+        check::<f32>();
+        check::<f64>();
+    }
 
     /// The portable kernel, and those with vector instructions.
     fn kernels() -> impl Iterator<Item = Option<Simd>> {
