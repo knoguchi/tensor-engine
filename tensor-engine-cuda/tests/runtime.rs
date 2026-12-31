@@ -583,3 +583,83 @@ fn contraction_keeps_partial_results_on_device() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU with cuBLAS"]
+fn double_panels_accumulate_on_device() {
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    assert!(gpu.has_cublas());
+    let graph: tensor_engine_ir::Graph =
+        "(graph (per_row x Float64) (shared w Float64) (output (matmul x w)))"
+            .parse()
+            .unwrap();
+    let low = 2f64.powi(-40);
+    for (rows, m, k, n, budget, split_k) in [
+        (1, 1, 3, 1, 24, true),
+        (3, 2, 131, 5, 768, true),
+        (3, 2, 131, 5, 3000, false),
+    ] {
+        let types = [vec![m, k], vec![k, n]].map(|s| TensorDescriptor::new(DType::Float64, s));
+        let g = graph.resolve(&types).unwrap();
+        let values = if k == 3 {
+            [vec![1.; 3], vec![1., low, -1.]]
+        } else {
+            [
+                (0..rows * m * k).map(|i| (i % 7) as f64 + low).collect(),
+                (0..k * n).map(|i| (i % 9) as f64 - 4.).collect(),
+            ]
+        };
+        let inputs = std::array::from_fn::<_, 2, _>(|i| TensorBatch {
+            descriptor: types[i].clone(),
+            rows,
+            is_constant: i == 1,
+            data: BufferView::from_slice(&values[i]),
+        });
+        let mut expected = vec![0.; rows * m * n];
+        execute(
+            &g,
+            &inputs,
+            &mut [TensorBatchOutput {
+                descriptor: g.output_descriptors()[0].clone(),
+                rows,
+                data: MutableBufferView::from_slice(&mut expected),
+            }],
+        )
+        .unwrap();
+        if k != 3 {
+            assert!(expected.iter().any(|&v| v != f64::from(v as f32)));
+        }
+        let mut session = tensor_engine_runtime::DeviceSession::new(&mut gpu);
+        session.set_matmul_tiling(true);
+        session.set_k_tiling(split_k);
+        session.set_k_pipeline(true);
+        let mut result = vec![f64::NAN; rows * m * n];
+        let mut outputs = [TensorBatchOutput {
+            descriptor: g.output_descriptors()[0].clone(),
+            rows,
+            data: MutableBufferView::from_slice(&mut result),
+        }];
+        if split_k {
+            let s = session
+                .execute_streaming(&g, &inputs, &[], &mut outputs, budget)
+                .unwrap();
+            assert!(s.peak_bytes <= budget);
+            assert!(s.uploaded_bytes >= 8 * (rows * m * k + k * n));
+            assert_eq!(s.downloaded_bytes, 8 * rows * m * n);
+            if k == 3 {
+                assert_eq!(s.peak_bytes, 24);
+                assert_eq!(s.uploaded_bytes, 48);
+                assert_eq!(expected, [low]);
+            }
+        } else {
+            session
+                .execute(&g, &inputs, &[], &mut outputs, budget)
+                .unwrap();
+            let s = session.resources();
+            assert!(s.peak_bytes <= budget);
+            assert_eq!(s.downloaded_bytes, 8 * rows * m * n);
+        }
+        assert_eq!(session.resources().k_pipelines, 0);
+        assert_eq!(result, expected);
+    }
+}

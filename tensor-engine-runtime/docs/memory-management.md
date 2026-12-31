@@ -204,23 +204,27 @@ released on return.
 Enable `session.set_matmul_tiling(true)` to try smaller device calls before
 falling back to CPU. The ordinary whole-operation path still runs first.
 This option supports a Float32 vector of length K per row and a shared
-Float32 matrix of shape K×N. It applies to host-output graphs, including
-intermediates. Explicit host inputs, whole-graph CPU selection, resident
-execution and reordered branch schedules take precedence.
+Float32 matrix of shape K×N. Float64 inputs with a shared Float64 matrix use
+the panel planner below with K kept intact. It applies to host-output
+graphs, including intermediates. Explicit host inputs, whole-graph CPU
+selection, resident execution and reordered branch schedules take
+precedence.
 
-A tile of R rows and C columns needs 4(RK + KC + RC) device bytes plus
-backend workspace. The planner uses the remaining budget after live buffers
-and checks every distinct edge shape before uploading anything. This mode
-keeps K intact. Unsupported plans keep CPU execution.
+A tile of R rows and C columns needs (RK + KC + RC) elements plus backend
+workspace. Each element costs 4 bytes for Float32 and 8 for Float64. The
+planner uses the remaining budget after live buffers and checks every
+distinct edge shape before uploading anything. This mode keeps K intact.
+Unsupported plans keep CPU execution.
 
-Without calibration the planner prefers fewer device calls, then fewer
-repeated uploads, then fewer column panels. Attach a `CostModel` containing
-MatMul and both transfer directions to compare row and column traversal.
-The search starts from both axes and includes balanced edge tiles. It prices
-every tile shape and each copy, including smaller final strips. Execution
-reverses the inner traversal on alternate passes to reuse the last resident
-strip at each turn. Full-width tiles avoid packing weights and scattering
-outputs. They take precedence when they need no more submissions.
+For Float32, without calibration the planner prefers fewer device calls,
+then fewer repeated uploads, then fewer column panels. Attach a `CostModel`
+containing MatMul and both transfer directions to compare row and column
+traversal. The search starts from both axes and includes balanced edge
+tiles. It prices every tile shape and each copy, including smaller final
+strips. Execution reverses the inner traversal on alternate passes to reuse
+the last resident strip at each turn. Full-width tiles avoid packing weights
+and scattering outputs. They take precedence when they need no more
+submissions.
 
 Exact tile measurements take priority. Missing copy sizes use linear
 interpolation between samples, the smallest measured latency below the
@@ -242,19 +246,21 @@ budgets can still be expensive. Tiling is disabled by default.
 
 Enable `session.set_k_tiling(true)` for host-backed Float32 rows of shape
 [..., K] and a shared [K, N] matrix stored as plain Float32, Int8 or Q8_0.
+Float64 rows require a plain Float64 matrix of the same dimensions.
 This opt-in path precedes M/N tiling when ordinary device placement
 fails. It works with `execute` and `execute_streaming`. The latter
 can group logical rows even when the shared matrix exceeds the budget.
 The entire matrix must still fit in host memory.
 
-Leading dimensions become independent rows. For R rows, C columns and
-depth D, the runtime reserves 4(RC + RD) bytes for the output and left
-panel, plus the weight panel rounded up to whole words and the backend
-workspace. Every tail must fit too.
+Leading dimensions become independent rows. For R rows, C columns and depth
+D, the runtime reserves (RC + RD) elements for the output and left panel at
+the input precision, plus the weight panel rounded up to whole words and the
+backend workspace. Every tail must fit too.
 
 | Weight storage | Panel bytes | Contiguous direction |
 | --- | ---: | --- |
 | Plain Float32 | 4DC | All columns of each row |
+| Plain Float64 | 8DC | All columns of each row |
 | Plain Int8 | DC | All columns of each row |
 | Float32 with Q8_0 encoding | 34(D/32)C | All K blocks of each column |
 
@@ -265,22 +271,28 @@ scales. An explicit dequantization has different rounding semantics and
 does not qualify for this direct 8-bit path.
 
 The planner minimizes transferred bytes plus Q8_0 staging bytes, then
-product count and column strips. At full depth, 8-bit products keep the
-activation on the device across column strips. Equal-sized CUDA panels
-reuse allocations. Smaller strips can require packing on the host.
+product count and column strips. At full depth, Float64 and 8-bit products
+keep the activation on the device across column strips. Equal-sized CUDA
+panels reuse allocations. Smaller strips can require packing on the host.
 Multiple row tiles can repeat weight transfers.
 
-CUDA accumulates dense partials with cuBLAS beta = 1. For 8-bit weights
-the kernel starts from the previous Float32 result and applies the next
-scales in K order. Only the final tile returns to the host. Backends
-declining `Device::accumulate_matmul` or `Device::accumulate_quantized`
-download each partial for host accumulation. The addition order can
-change Float32 rounding. When no supported panel fits, ordinary CPU
-fallback remains available.
+CUDA accumulates dense partials with cuBLAS beta = 1. Float64 uses DGEMM
+and keeps the accumulator in double precision. At the minimum 24-byte
+panel budget, the CUDA test splits the dot product of [1, 1, 1] and
+[1, 2⁻⁴⁰, −1] into three calls. It uploads 48 bytes and downloads just
+the 8-byte result, 2⁻⁴⁰.
 
-8-bit panels use synchronous transfers even with `set_k_pipeline(true)`.
-There is no calibrated CPU row split for K tiling. See the
-[comparison with CPU fallback](../../benchmarks/performance/README.md#streaming-quantized-weights).
+For 8-bit weights the kernel starts from the previous Float32 result and
+applies the next scales in K order. Only the final tile returns to the host.
+Backends declining device accumulation download each partial for host
+accumulation in the output precision. Different addition orders can change
+rounding. When no supported panel fits, ordinary CPU fallback remains
+available.
+
+Float64 and 8-bit panels use synchronous transfers even with
+`set_k_pipeline(true)`. There is no calibrated CPU row split for K tiling.
+See the [comparison with CPU
+fallback](../../benchmarks/performance/README.md#streaming-quantized-weights).
 
 ### Double buffering K panels
 

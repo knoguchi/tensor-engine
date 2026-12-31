@@ -135,6 +135,18 @@ pub trait Device {
         Ok(false)
     }
 
+    /// Add a dense Float64 product to an initialized Float64 result with
+    /// no extra workspace. Decline without writing to merge on the host.
+    fn accumulate_matmul_f64(
+        &mut self,
+        _shape: (usize, usize, usize),
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<bool, TensorError> {
+        Ok(false)
+    }
+
     /// Add a direct Int8 or Q8_0 panel product to a Float32 output using
     /// at most the workspace of the same standalone operation. Decline
     /// without modifying the accumulator to merge partials on the host.
@@ -520,7 +532,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.prefetch_limit = host_bytes;
     }
 
-    /// Try budget-sized tiles for oversized Float32 vector × shared matrix
+    /// Try row and column tiles for oversized Float32 or Float64 × shared matrix
     /// products on host-output calls. Disabled by default. Tiles use only
     /// free capacity and never evict other live buffers.
     pub fn set_matmul_tiling(&mut self, enabled: bool) {
@@ -528,7 +540,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     }
 
     /// Stream Float32 rows with shared Float32, Int8 or Q8_0 weights along K,
-    /// optionally also splitting rows and columns. Takes precedence over
+    /// or Float64 rows with plain Float64 weights, optionally splitting
+    /// rows and columns too. Takes precedence over
     /// M/N tiling. Off by default. Requires host-backed execution.
     pub fn set_k_tiling(&mut self, enabled: bool) {
         self.k_tiling = enabled;
@@ -1216,10 +1229,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         placement.room(&reads, plan.byte_len[id.index()], w).is_none()
                     }));
                 if tiled
-                    && self.k_tiling
+                    && (self.k_tiling
+                        || op.output.plain() == Some(tensor_engine_core::DType::Float64))
                     && let Node::MatMul { lhs, rhs } = *node
-                    && let Some(p) =
-                        super::tiles::Contraction::plan(device, &op, placement.remaining())
+                    && let Some(p) = super::tiles::Contraction::plan(
+                        device,
+                        &op,
+                        placement.remaining(),
+                        self.k_tiling,
+                    )
                 {
                     let x = host.operand(lhs, plan, rows)?;
                     let w = host.operand(rhs, plan, rows)?;
@@ -1233,14 +1251,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     });
                     let mut actual_peak = p.peak;
                     let run = |out: &mut [u8]| {
-                        let (up, down, peak, used) = p.run(
-                            device,
-                            &op,
-                            x.data.as_slice::<f32>()?,
-                            w.data,
-                            out,
-                            pipeline,
-                        )?;
+                        let (up, down, peak, used) =
+                            p.run(device, &op, x.data, w.data, out, pipeline)?;
                         placement.stats.k_pipelines += usize::from(used);
                         actual_peak = peak;
                         uploaded += up;

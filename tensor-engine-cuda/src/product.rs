@@ -45,7 +45,7 @@ impl Shape {
         self.dense_config(0.)
     }
 
-    pub(super) fn dense_config(self, beta: f32) -> Option<GemmConfig<f32>> {
+    pub(super) fn dense_config<T: From<u8>>(self, beta: T) -> Option<GemmConfig<T>> {
         // Row-major X W = Y is column-major Wᵀ Xᵀ = Yᵀ in the same bytes.
         let m = self.n.try_into().ok()?;
         let k = self.k.try_into().ok()?;
@@ -55,7 +55,7 @@ impl Shape {
             m,
             n: self.rows.try_into().ok()?,
             k,
-            alpha: 1.,
+            alpha: T::from(1),
             lda: m,
             ldb: k,
             beta,

@@ -1,4 +1,4 @@
-//! Host-backed Float32 matrix products.
+//! Host-backed matrix products.
 mod contraction;
 use crate::{CostModel, Device, DeviceOp, Operand, cost::TileCosts};
 pub(crate) use contraction::Contraction;
@@ -29,10 +29,10 @@ fn product<T>(
     cols: usize,
     apply: impl FnOnce(&DeviceOp<'_>) -> T,
 ) -> T {
-    let input = TensorDescriptor::new(DType::Float32, [k]);
+    let input = TensorDescriptor::new(op.operands[0].descriptor.dtype, [k]);
     let rhs = op.operands[1].descriptor;
     let weight = TensorDescriptor::encoded(rhs.dtype, rhs.encoding, [k, cols]);
-    let output = TensorDescriptor::new(DType::Float32, [cols]);
+    let output = TensorDescriptor::new(op.output.dtype, [cols]);
     let operands = [
         Operand {
             descriptor: &input,

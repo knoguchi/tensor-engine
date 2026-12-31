@@ -76,8 +76,9 @@ fn fits<D: Device>(
                 // actual tiled product, even if the whole weight exceeds
                 // the backend's index range.
                 let operands = operands_of(graph, &plan, inputs, node.operands(), None);
-                operation(graph, user, &operands, rows)
-                    .is_ok_and(|op| crate::tiles::Contraction::plan(device, &op, budget).is_some())
+                operation(graph, user, &operands, rows).is_ok_and(|op| {
+                    crate::tiles::Contraction::plan(device, &op, budget, true).is_some()
+                })
             })
         {
             continue;

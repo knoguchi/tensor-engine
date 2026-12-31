@@ -1,4 +1,5 @@
 use super::{BLOCK, Device, driver_error, error};
+use cudarc::cublas::Gemm;
 use cudarc::driver::PinnedHostSlice;
 use cudarc::driver::{
     CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg, sys,
@@ -531,6 +532,68 @@ pub(super) fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
 }
 
 impl Device {
+    fn accumulate_dense<T: super::Scalar + From<u8>>(
+        &mut self,
+        (m, k, n): (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError>
+    where
+        cudarc::cublas::CudaBlas: cudarc::cublas::Gemm<T>,
+    {
+        let Some(blas) = &self.blas else {
+            return Ok(false);
+        };
+        if self.recording.is_some()
+            || out.pending.is_some()
+            || [m, k, n].iter().any(|&v| v == 0 || v > i32::MAX as usize)
+        {
+            return Ok(false);
+        }
+        for (buf, r, c) in [(x, m, k), (w, k, n), (&*out, m, n)] {
+            if !buf.is_on(self)
+                || !buf
+                    .values()
+                    .device_ptr(&self.stream)
+                    .0
+                    .is_multiple_of(align_of::<T>() as u64)
+                || r.checked_mul(c).and_then(|v| v.checked_mul(size_of::<T>()))
+                    != Some(buf.byte_len())
+            {
+                return Err(error(
+                    ErrorCode::InvalidBuffer,
+                    "invalid CUDA accumulation buffer",
+                ));
+            }
+        }
+        let shape = super::product::Shape {
+            rows: m as u32,
+            k: k as u32,
+            n: n as u32,
+            period: 0,
+        };
+        let Some(cfg) = shape.dense_config(T::from(1)) else {
+            return Ok(false);
+        };
+        {
+            // SAFETY: checked stream, alignment and exact byte counts above.
+            // The previous panel initialized all of the exclusive output.
+            let (a, b, mut y) = unsafe {
+                (
+                    x.values().transmute::<T>(m * k).unwrap(),
+                    w.values().transmute::<T>(k * n).unwrap(),
+                    out.values_mut().transmute_mut::<T>(m * n).unwrap(),
+                )
+            };
+            // SAFETY: column-major Wᵀ Xᵀ with beta = 1, in the same precision.
+            unsafe { blas.gemm(cfg, &b, &a, &mut y) }
+                .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS accumulation: {e:?}")))?;
+        }
+        self.finish_graph_step()?;
+        Ok(true)
+    }
+
     fn finish_graph_step(&mut self) -> Result<(), TensorError> {
         self.stream
             .synchronize()
@@ -630,41 +693,17 @@ impl tensor_engine_runtime::Device for Device {
         w: &GraphBuffer,
         out: &mut GraphBuffer,
     ) -> Result<bool, TensorError> {
-        use cudarc::cublas::Gemm;
-        let Some(blas) = &self.blas else {
-            return Ok(false);
-        };
-        if self.recording.is_some()
-            || out.pending.is_some()
-            || [m, k, n].iter().any(|&v| v == 0 || v > i32::MAX as usize)
-        {
-            return Ok(false);
-        }
-        for (buf, r, c) in [(x, m, k), (w, k, n), (&*out, m, n)] {
-            if !buf.is_on(self)
-                || r.checked_mul(c).and_then(|v| v.checked_mul(4)) != Some(buf.byte_len())
-            {
-                return Err(error(
-                    ErrorCode::InvalidBuffer,
-                    "invalid CUDA accumulation buffer",
-                ));
-            }
-        }
-        let shape = super::product::Shape {
-            rows: m as u32,
-            k: k as u32,
-            n: n as u32,
-            period: 0,
-        };
-        let Some(cfg) = shape.dense_config(1.) else {
-            return Ok(false);
-        };
-        // SAFETY: dense sizes, stream and integer ranges checked above.
-        // The previous partial initialized the unique output allocation.
-        unsafe { blas.gemm(cfg, w.values(), x.values(), out.values_mut()) }
-            .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS accumulation: {e:?}")))?;
-        self.finish_graph_step()?;
-        Ok(true)
+        self.accumulate_dense::<f32>((m, k, n), x, w, out)
+    }
+
+    fn accumulate_matmul_f64(
+        &mut self,
+        (m, k, n): (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        self.accumulate_dense::<f64>((m, k, n), x, w, out)
     }
 
     fn k_pinned_capacity(&self) -> [usize; 5] {
