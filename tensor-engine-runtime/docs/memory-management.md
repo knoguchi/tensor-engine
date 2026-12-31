@@ -1140,13 +1140,25 @@ Matrix products can split the left operand with a shared 2-D right operand.
 Elementwise operations must preserve alignment. A reshape must
 preserve the leading extent. Concatenation and slices must stay inside each
 tile. Fixed input shapes are checked before specialization.
-Tail tiles are resolved separately. The planner declines
-unproven cases such as a transpose moving the leading axis, a gather that
-indexes another tile or an unsupported global dependency. Ordinary
-per-row execution and CPU fallback
-remain available and may require a large host allocation.
+Tail tiles are resolved separately.
 
-`StreamStats` reports tile count, maximum rows, optional leading extent,
+When the leading layout cannot fit, `ResolvedGraph::axis_tiles` enumerates
+one dimension at a time in input order. Transpose maps each output axis
+back to its source. Binary operations align trailing axes and leave
+broadcast dimensions of size one intact. A fork uses one range for all
+consumers. The runtime tries the first legal dimension that fits, then
+chooses its largest fitting width. It gathers disjoint input strips and
+scatters output strips at the original strides. A tile crossing a sum
+moves its reduction dimension to the front before exporting wide partials.
+This path uses transient buffers without persistent weight keys.
+
+Every output must either carry the range or merge its partials. The
+planner rejects coupled axes such as a square matrix added to its own
+transpose. It also avoids splitting through arbitrary gathers, encoded
+inputs and matrix contraction axes. Ordinary per-row execution and CPU
+fallback remain available and may require a large host allocation.
+
+`StreamStats` reports tile count, maximum rows, optional split extent,
 total logical transfer bytes including exports and maximum device bytes.
 Session profiling and `resources()` describe the last tile. On any error
 discard every output, including completed prefixes.
@@ -1164,7 +1176,9 @@ generates input on demand and verifies every output without retaining it.
   storage encoding. A shared input has one copy across rows. Reads of
   the same range must return the same data.
 - `write(output, offset, src)` consumes a contiguous range. Offsets
-  increase in order within each output slot. Different slots can be
+  increase in order within each output slot by default. Return true from
+  `random_writes()` to accept disjoint strips in any order when tiling
+  inner output axes. Different slots can be
   interleaved. The slice is valid for the callback only.
 - `cancelled()` supports cooperative cancellation between tiles and
   callbacks. A callback error stops execution. The caller must discard
@@ -1179,7 +1193,7 @@ reports reserved tensor bytes, source and sink traffic, and aggregate
 device statistics. Read bytes include repeated passes.
 
 When a single logical row exceeds the host budget, the runtime tries
-supported leading-axis tiles. A reduction can produce a summary for a
+compatible single-axis tiles. A reduction can produce a summary for a
 later pass. Vector softmax reads the source for maximum, shifted sum
 and normalized output. Shared weights must fit with a minimum tile
 unless the IR can turn them into matching row strips. An unsupported
@@ -1189,7 +1203,7 @@ never has to allocate the full input as a fallback. See the
 
 ### Reductions across tile boundaries
 
-Both streaming entry points can split a leading-axis `reduce_sum`
+Both streaming entry points can split a `reduce_sum` across the partition
 for all ten plain types. They use the same merge for terminal outputs
 and interior summaries. Each logical row and output lane has its own
 accumulator. The original output type is restored before any consumer
@@ -1227,7 +1241,7 @@ reduction can coexist with ordinary outputs.
 ### Consumers of global results
 
 If independent tiling cannot fit a row, `execute_streaming` can cut the
-graph at an interior leading-axis reduction. It merges all partials before
+graph at an interior reduction. It merges all partials before
 the next pass. The completed result becomes a read-only input shared by
 tiles of this logical row. A new row starts with fresh summaries. Original
 input positions and weight keys are preserved. The runtime never gives

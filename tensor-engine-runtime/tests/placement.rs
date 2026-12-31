@@ -3721,3 +3721,10 @@ fn cpu_integer_panels_keep_tail_columns_and_rows() {
         assert_eq!(run(depth), expected);
     }
 }
+
+#[path = "common/axis_tiles.rs"]
+mod axis_tiles;
+#[test]
+fn axis_tiles() {
+    axis_tiles::check(&mut Mock::default(), false);
+}

@@ -3,11 +3,15 @@ use super::*;
 use tensor_engine_core::MutableBufferView;
 
 /// Read a complete requested range, or return an error. Repeated reads
-/// must reproduce the same bytes. Writes are contiguous per output slot.
+/// must reproduce the same bytes. Writes default to contiguous order per output slot.
 /// On error discard any prefix already delivered to the sink.
 pub trait TileIo {
     fn read(&mut self, input: usize, offset: usize, dst: &mut [u8]) -> Result<(), TensorError>;
     fn write(&mut self, output: usize, offset: usize, src: &[u8]) -> Result<(), TensorError>;
+    /// Opt in to disjoint writes arriving out of order within a slot.
+    fn random_writes(&self) -> bool {
+        false
+    }
     fn cancelled(&self) -> bool {
         false
     }
@@ -138,11 +142,12 @@ impl Run<'_> {
         s: &mut DeviceSession<'_, D>,
         full: &ResolvedGraph<'_>,
         tail: Option<&ResolvedGraph<'_>>,
-        range: RangePlan,
+        range: RangePlan<'_>,
         merges: &[TileMerge],
         summary: bool,
     ) -> Result<(), TensorError> {
         let RangePlan {
+            axes,
             row,
             extent,
             width,
@@ -203,7 +208,38 @@ impl Run<'_> {
                 let shared = ir.cardinality(id) == Cardinality::Shared;
                 let d = g.descriptor(id).unwrap();
                 let size = d.byte_size(if shared { 1 } else { rows })?;
-                if ir.is_required(id) && (!shared || start == 0) {
+                if let Some(plan) = axes {
+                    let axis = plan.inputs[i];
+                    if ir.is_required(id) && (axis.is_some() || start == 0) {
+                        let chunk = axis.map_or(size, |a| {
+                            d.shape[a..].iter().product::<usize>() * d.dtype.width()
+                        });
+                        if chunk > 0 {
+                            for (j, dst) in
+                                b.dst(size).overwrite_bytes()?.chunks_mut(chunk).enumerate()
+                            {
+                                let offset = if axis.is_some() {
+                                    (j * extent + start) * (chunk / len)
+                                } else {
+                                    0
+                                };
+                                if let Some(&(stride, constant)) = self.original.get(i) {
+                                    let base = if constant { 0 } else { row * stride };
+                                    self.stats.read_bytes = add(self.stats.read_bytes, chunk)?;
+                                    self.io.read(i, base + offset, dst)?;
+                                    self.check()?;
+                                } else {
+                                    let src = &self.summaries[i - self.original.len()];
+                                    dst.copy_from_slice(
+                                        src.view(src.1.bytes())
+                                            .subview(offset, chunk)
+                                            .as_slice()?,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else if ir.is_required(id) && (!shared || start == 0) {
                     if let Some(&(stride, constant)) = self.original.get(i) {
                         let base = if constant { 0 } else { row * stride };
                         let offset = if shared {
@@ -258,6 +294,18 @@ impl Run<'_> {
             {
                 if merges[i] == TileMerge::Append {
                     let n = d.byte_size(rows)?;
+                    if let Some(plan) = axes {
+                        let a = plan.outputs[i].unwrap();
+                        let chunk = d.shape[a..].iter().product::<usize>() * d.dtype.width();
+                        if chunk > 0 {
+                            for (j, src) in b.view(n).as_slice::<u8>()?.chunks(chunk).enumerate() {
+                                let offset =
+                                    ((row * (n / chunk) + j) * extent + start) * (chunk / len);
+                                self.emit(i, offset, src)?;
+                            }
+                        }
+                        continue;
+                    }
                     let offset = if split {
                         (row * extent + start) * (n / len)
                     } else {
@@ -294,7 +342,8 @@ impl Run<'_> {
     }
 }
 
-struct RangePlan {
+struct RangePlan<'a> {
+    axes: Option<&'a tensor_engine_ir::AxisTiles>,
     row: usize,
     extent: usize,
     width: usize,
@@ -327,6 +376,7 @@ impl Run<'_> {
                 g,
                 None,
                 RangePlan {
+                    axes: None,
                     row,
                     width: 1,
                     extent: 1,
@@ -336,47 +386,126 @@ impl Run<'_> {
                 summary,
             );
         }
-        let (extent, ir, merges) = g
+        if let Some((extent, ir, merges)) = g
             .leading_tiles()
             .map(|(n, t)| (n, t, append))
             .or_else(|| g.reduction_tiles())
-            .ok_or_else(capacity)?;
-        if merges.contains(&TileMerge::Softmax) {
-            return Err(capacity());
-        }
-        let resolve = |n| {
-            let mut types = Vec::new();
-            for &id in ir.inputs() {
-                let mut d = g.descriptor(id).unwrap().clone();
-                if ir.is_required(id) && ir.cardinality(id) == Cardinality::PerRow {
-                    d.shape[0] = n
-                }
-                types.push(d);
+        {
+            if merges.contains(&TileMerge::Softmax) {
+                return Err(capacity());
             }
-            ir.resolve(&types)
-        };
-        let width = largest(extent, |n| self.fits(&resolve(n)?, 1, &merges))?;
-        if width == 0 {
-            return Err(capacity());
+            let resolve = |n| {
+                let mut types = Vec::new();
+                for &id in ir.inputs() {
+                    let mut d = g.descriptor(id).unwrap().clone();
+                    if ir.is_required(id) && ir.cardinality(id) == Cardinality::PerRow {
+                        d.shape[0] = n
+                    }
+                    types.push(d);
+                }
+                ir.resolve(&types)
+            };
+            let width = largest(extent, |n| self.fits(&resolve(n)?, 1, &merges))?;
+            if width > 0 && !(summary && merges.contains(&TileMerge::Append)) {
+                let full = resolve(width)?;
+                let tail = (!extent.is_multiple_of(width))
+                    .then(|| resolve(extent % width))
+                    .transpose()?;
+                self.stats.device.tile_extent = self.stats.device.tile_extent.max(Some(width));
+                return self.tiles(
+                    s,
+                    &full,
+                    tail.as_ref(),
+                    RangePlan {
+                        axes: None,
+                        row,
+                        extent,
+                        width,
+                        split: true,
+                    },
+                    &merges,
+                    summary,
+                );
+            }
         }
-        let full = resolve(width)?;
-        let tail = (!extent.is_multiple_of(width))
-            .then(|| resolve(extent % width))
-            .transpose()?;
-        self.stats.device.tile_extent = self.stats.device.tile_extent.max(Some(width));
-        self.tiles(
-            s,
-            &full,
-            tail.as_ref(),
-            RangePlan {
-                row,
-                extent,
-                width,
-                split: true,
-            },
-            &merges,
-            summary,
-        )
+        if self.axis(s, g, row, 1, summary)? {
+            Ok(())
+        } else {
+            Err(capacity())
+        }
+    }
+
+    fn axis<D: Device>(
+        &mut self,
+        s: &mut DeviceSession<'_, D>,
+        g: &ResolvedGraph<'_>,
+        first: usize,
+        rows: usize,
+        summary: bool,
+    ) -> Result<bool, TensorError> {
+        for plan in g.axis_tiles() {
+            if plan
+                .outputs
+                .iter()
+                .zip(g.output_descriptors())
+                .any(|(a, d)| {
+                    a.is_some_and(|a| {
+                        summary
+                            || (!self.io.random_writes() && d.shape[..a].iter().any(|&n| n != 1))
+                    })
+                })
+            {
+                continue;
+            }
+            let extent = plan.extent;
+            let width = largest(extent - 1, |n| {
+                let tile = plan.resolve(n)?;
+                if !self.fits(&tile, 1, &plan.merges)? {
+                    return Ok(false);
+                }
+                if self.gpu == 0 {
+                    return Ok(true);
+                }
+                let args = plan
+                    .graph
+                    .inputs()
+                    .iter()
+                    .map(|&id| TensorBatch {
+                        descriptor: tile.descriptor(id).unwrap().clone(),
+                        rows: 1,
+                        is_constant: plan.graph.cardinality(id) == Cardinality::Shared,
+                        data: BufferView::from_bytes(&[]),
+                    })
+                    .collect::<Vec<_>>();
+                fits(s.device, &tile, &args, 1, self.gpu, s.k_tiling)
+            })?;
+            if width == 0 {
+                continue;
+            }
+            let full = plan.resolve(width)?;
+            let tail = (!extent.is_multiple_of(width))
+                .then(|| plan.resolve(extent % width))
+                .transpose()?;
+            self.stats.device.tile_extent = self.stats.device.tile_extent.max(Some(width));
+            for row in first..first + rows {
+                self.tiles(
+                    s,
+                    &full,
+                    tail.as_ref(),
+                    RangePlan {
+                        axes: Some(&plan),
+                        row,
+                        extent,
+                        width,
+                        split: true,
+                    },
+                    &plan.merges,
+                    summary,
+                )?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -434,6 +563,9 @@ impl<D: Device> DeviceSession<'_, D> {
                 })?;
                 if device_width > 0 {
                     width = device_width
+                } else if run.axis(self, graph, 0, rows, false)? {
+                    run.stats.device.tile_rows = 1;
+                    return Ok(run.stats);
                 }
             }
             run.stats.device.tile_rows = width;
@@ -442,6 +574,7 @@ impl<D: Device> DeviceSession<'_, D> {
                 graph,
                 None,
                 RangePlan {
+                    axes: None,
                     row: 0,
                     width,
                     extent: rows,
@@ -453,6 +586,11 @@ impl<D: Device> DeviceSession<'_, D> {
         } else {
             run.stats.device.tile_rows = 1;
             if let Some((passes, last)) = graph.replay_stages() {
+                // A reduction on another dimension can finish within
+                // each tile. Avoid storing a full-row summary in that case.
+                if run.axis(self, graph, 0, rows, false)? {
+                    return Ok(run.stats);
+                }
                 let mut types = ir
                     .inputs()
                     .iter()
@@ -480,5 +618,56 @@ impl<D: Device> DeviceSession<'_, D> {
             }
         }
         Ok(run.stats)
+    }
+}
+
+// Caller-owned arrays permit out-of-order writes. Use the same gather,
+// scatter and partial-merge implementation as bounded host sources.
+struct Arrays<'a, 'b, 'c> {
+    inputs: &'a [TensorBatch<'b>],
+    outputs: &'a mut [TensorBatchOutput<'c>],
+}
+impl TileIo for Arrays<'_, '_, '_> {
+    fn random_writes(&self) -> bool {
+        true
+    }
+    fn read(&mut self, i: usize, offset: usize, dst: &mut [u8]) -> Result<(), TensorError> {
+        dst.copy_from_slice(self.inputs[i].data.subview(offset, dst.len()).as_slice()?);
+        Ok(())
+    }
+    fn write(&mut self, i: usize, offset: usize, src: &[u8]) -> Result<(), TensorError> {
+        self.outputs[i]
+            .data
+            .subview(offset, src.len())
+            .overwrite_bytes()?
+            .copy_from_slice(src);
+        Ok(())
+    }
+}
+impl<D: Device> DeviceSession<'_, D> {
+    pub(super) fn axis_stream(
+        &mut self,
+        g: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        rows: usize,
+        budget: usize,
+    ) -> Result<Option<StreamStats>, TensorError> {
+        let mut original = Vec::new();
+        for x in inputs {
+            original.push((x.descriptor.byte_size(1)?, x.is_constant));
+        }
+        let mut run = Run {
+            io: &mut Arrays { inputs, outputs },
+            stats: HostStreamStats::default(),
+            original,
+            gpu: budget,
+            host: usize::MAX,
+            summaries: vec![],
+        };
+        run.stats.device.tile_rows = 1;
+        Ok(run
+            .axis(self, g, 0, rows, false)?
+            .then_some(run.stats.device))
     }
 }

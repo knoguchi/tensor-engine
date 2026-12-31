@@ -235,3 +235,10 @@ mod integer_panels;
 fn integer_k_panels() {
     integer_panels::all(&mut Device::new().unwrap(), true);
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/axis_tiles.rs"]
+mod axis_tiles;
+#[test]
+fn axis_tiles() {
+    axis_tiles::check(&mut Device::new().unwrap(), true);
+}
