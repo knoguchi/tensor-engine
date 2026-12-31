@@ -7,7 +7,7 @@
 //! device, runs the kernels, waits for the stream and copies the result back.
 //! The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The supported operands are the same as for `tensor_engine_cpu::matmul`:
+//! The direct API supports these operands. Use graphs for integer results.
 //! `Float32` times `Float32`, `Int8` or `Q8_0`, and `Float64` times `Float64`.
 //! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
@@ -106,7 +106,7 @@ pub struct Device {
     /// Whether a kernel that writes `status` was queued since the last check.
     check_status: bool,
     /// Sums of the parts of long sums, for the next launch on the stream.
-    partial_sums: CudaSlice<f32>,
+    partial_sums: CudaSlice<f64>,
     /// The same for the parts of long lines of `top_k`.
     partial_keys: CudaSlice<u64>,
 }
@@ -442,7 +442,7 @@ impl Device {
             .alloc_zeros::<u32>(1)
             .map_err(|e| driver_error("allocate index status", &e))?;
         let partial_sums = stream
-            .alloc_zeros::<f32>(strided::MAX_PARTS as usize)
+            .alloc_zeros::<f64>(strided::MAX_PARTS as usize)
             .map_err(|e| driver_error("allocate partial sums", &e))?;
         let partial_keys = stream
             .alloc_zeros::<u64>(strided::PARTIAL_KEYS)
@@ -532,6 +532,12 @@ impl Device {
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
+        if !result.dtype.is_float() {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "integer MatMul requires graph execution",
+            ));
+        }
         if output.descriptor != result {
             return Err(error(
                 ErrorCode::OutputMismatch,

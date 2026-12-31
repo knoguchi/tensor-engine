@@ -189,7 +189,31 @@ inline float group_max(float value, threadgroup float *shared, uint simd, uint s
     return value;
 }
 
-/// Adds along one axis in order, in one thread for each result.
+// Keep a compensated pair and a power-of-two scale. Scaling only near
+// overflow lets a later opposite term bring a large sum back into range.
+inline float3 sum_pair(float3 a, float3 b) {
+    float scale = max(a.z,b.z);
+    float2 x = a.xy * (a.z/scale), y = b.xy * (b.z/scale);
+    float s = x.x + y.x;
+    if (isinf(s) && isfinite(x.x) && isfinite(y.x)) {
+        x *= 0.5f;
+        y *= 0.5f;
+        scale *= 2;
+        s = x.x + y.x;
+    }
+    if (!isfinite(s)) return float3(s,0,scale);
+    float v = s - x.x;
+    float error = ((x.x - (s-v)) + (y.x-v)) + (x.y+y.y);
+    float hi = s+error;
+    return float3(hi,error-(hi-s),scale);
+}
+
+inline float3 sum_lanes(float3 x, uint lanes) {
+    for (uint d=lanes/2; d; d/=2)
+        x = sum_pair(x, simd_shuffle_xor(x,ushort(d)));
+    return x;
+}
+
 kernel void sum_threads(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
@@ -197,12 +221,11 @@ kernel void sum_threads(
     uint i [[thread_position_in_grid]])
 {
     x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
-    float sum = 0.0f;
-    for (uint j = 0; j < p.len; j++) sum += x[ulong(j) * p.inner];
-    out[i] = sum;
+    float3 sum(0,0,1);
+    for (uint j = 0; j < p.len; j++) sum = sum_pair(sum,float3(x[ulong(j)*p.inner],0,1));
+    out[i] = sum.x*sum.z;
 }
 
-/// With a SIMD group for each result.
 kernel void sum_simds(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
@@ -211,28 +234,39 @@ kernel void sum_simds(
 {
     const uint i = group * simds + simd;
     if (i >= p.count) return;
-    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
-    float sum = 0.0f;
-    for (uint j = lane; j < p.len; j += lanes) sum += x[ulong(j) * p.inner];
-    sum = simd_sum(sum);
-    if (lane == 0) out[i] = sum;
+    x += p.parts > 1 ? ulong(i)*p.len*4 : ulong(i / p.inner)*p.len*p.inner + i%p.inner;
+    float3 sum(0,0,1);
+    for (uint j = lane; j < p.len; j += lanes) {
+        float3 next = p.parts > 1 ? ((device const float3 *)x)[j]
+                                  : float3(x[ulong(j)*p.inner],0,1);
+        sum = sum_pair(sum,next);
+    }
+    sum = sum_lanes(sum,lanes);
+    if (lane == 0) out[i] = sum.x*sum.z;
 }
 
-/// With `parts` threadgroups for each result. Each writes its own sum.
 kernel void sum_groups(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
     constant Lines &p [[buffer(2)]],
     THREAD)
 {
-    threadgroup float shared[SIMDS];
+    threadgroup float3 shared[SIMDS];
     const uint i = group / p.parts;
     const uint2 range = part_of(p.len, p.parts, group % p.parts);
     x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
-    float sum = 0.0f;
-    for (uint j = range.x + thread_index; j < range.y; j += threads) sum += x[ulong(j) * p.inner];
-    sum = group_sum(sum, shared, simd, simds, lane);
-    if (thread_index == 0) out[group] = sum;
+    float3 sum(0,0,1);
+    for (uint j = range.x + thread_index; j < range.y; j += threads)
+        sum = sum_pair(sum,float3(x[ulong(j)*p.inner],0,1));
+    sum = sum_lanes(sum,lanes);
+    if (lane==0) shared[simd]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index==0) {
+        sum=shared[0];
+        for(uint j=1;j<simds;j++) sum=sum_pair(sum,shared[j]);
+        if(p.parts>1) ((device float3 *)out)[group]=sum;
+        else out[group] = sum.x*sum.z;
+    }
 }
 
 /// The codes of `Call::Reduce` and `Call::Cumulative`, which are in `k`.

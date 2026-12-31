@@ -12,6 +12,7 @@ mod q8;
     allow(unused)
 )]
 mod vector;
+mod widen;
 
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
@@ -36,6 +37,9 @@ pub fn matmul(
     // Of the encodings, `validate_matmul` accepts this one.
     if rhs.descriptor.encoding == Encoding::Q8_0 {
         return run::<f32, Q8Block>(lhs, rhs, output, dims);
+    }
+    if !lhs.descriptor.dtype.is_float() {
+        return widen::matmul(lhs, rhs, output, dims);
     }
     match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
         (DType::Float32, DType::Float32) => run::<f32, f32>(lhs, rhs, output, dims),
@@ -236,7 +240,7 @@ fn run<T: Float, M: Matrix<T>>(
 
 /// Splits a batch into products and computes each with `multiply`, which is
 /// used like `Matrix::multiply`.
-fn run_with<T: Float, M: Matrix<T>>(
+fn run_with<T: Element, M: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,

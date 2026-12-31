@@ -20,7 +20,7 @@ a single matrix product than for a graph.
 | `Float32` | `Int8` | `Float32` | yes | yes | yes |
 | `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes |
 | `Float64` | `Float64` | `Float64` | yes | yes | no |
-| `Int8` | `Int8` | | no | no | no |
+| Any integer | Same integer | Same integer | yes | no | no |
 
 | Backend | Operating systems | Hardware | Tested on |
 |---|---|---|---|
@@ -29,6 +29,11 @@ a single matrix product than for a graph.
 | Metal | macOS | GPU with Metal support | Apple M4 Pro |
 
 ## Graph execution
+
+CPU, CUDA and Metal graphs support same-type integer `add`, `mul`,
+`reduce_sum` and dense `matmul` with [widened intermediates](../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision).
+Use graph execution for integer products on the GPU. Metal sessions
+run Float64 operators on the CPU.
 
 Start with the [Rust classifier](../tensor-engine-runtime/README.md#example).
 Pass a mutable CUDA or Metal device and a byte budget to `execute_on`.

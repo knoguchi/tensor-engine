@@ -24,7 +24,7 @@ macro_rules! dispatch_float {
     };
 }
 
-macro_rules! dispatch {
+macro_rules! dispatch_integer {
     ($dtype:expr, $function:ident($($argument:expr),*)) => {
         match $dtype {
             DType::Int8 => $function::<i8>($($argument),*),
@@ -35,12 +35,22 @@ macro_rules! dispatch {
             DType::UInt16 => $function::<u16>($($argument),*),
             DType::UInt32 => $function::<u32>($($argument),*),
             DType::UInt64 => $function::<u64>($($argument),*),
-            other => dispatch_float!(other, $function($($argument),*)),
+            other => Err($crate::ops::unsupported(other)),
+        }
+    };
+}
+pub(super) use dispatch_integer;
+
+macro_rules! dispatch {
+    ($dtype:expr, $function:ident($($argument:expr),*)) => {
+        match $dtype {
+            dtype if dtype.is_float() => dispatch_float!(dtype, $function($($argument),*)),
+            other => dispatch_integer!(other, $function($($argument),*)),
         }
     };
 }
 
-fn unsupported(dtype: DType) -> TensorError {
+pub(super) fn unsupported(dtype: DType) -> TensorError {
     TensorError::new(
         ErrorCode::UnsupportedDType,
         format!("operator does not support {dtype:?}"),
@@ -48,14 +58,14 @@ fn unsupported(dtype: DType) -> TensorError {
 }
 
 /// The elements of an operand, row by row.
-struct Rows<'a, T> {
+pub(super) struct Rows<'a, T> {
     elements: &'a [T],
     len: usize,
     is_constant: bool,
 }
 
 impl<'a, T: Element> Rows<'a, T> {
-    fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
+    pub(super) fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
         batch.check("operand")?;
         Ok(Self {
             elements: batch.data.as_slice()?,
@@ -64,14 +74,14 @@ impl<'a, T: Element> Rows<'a, T> {
         })
     }
 
-    fn row(&self, row: usize) -> &'a [T] {
+    pub(super) fn row(&self, row: usize) -> &'a [T] {
         let row = if self.is_constant { 0 } else { row };
         &self.elements[row * self.len..][..self.len]
     }
 }
 
 /// Calls `write` with each row of the output. It must initialize all of it.
-fn for_each_row<T: Element>(
+pub(super) fn for_each_row<T: Element>(
     output: &mut TensorBatchOutput<'_>,
     mut write: impl FnMut(usize, &mut [MaybeUninit<T>]) -> Result<(), TensorError>,
 ) -> Result<(), TensorError> {
@@ -106,7 +116,7 @@ fn count(shape: &[usize]) -> usize {
 }
 
 /// Sizes before, of, and after an axis.
-fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
+pub(super) fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
     (
         count(&shape[..axis]),
         shape[axis],
@@ -257,9 +267,36 @@ fn truth<T: Float>(condition: bool) -> T {
     T::from_f64(f64::from(u8::from(condition)))
 }
 
+pub fn add(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    dispatch!(out.descriptor.dtype, add_values(a, b, out))
+}
+pub fn mul(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    dispatch!(out.descriptor.dtype, mul_values(a, b, out))
+}
+fn add_values<T: crate::widen::Arithmetic>(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    elementwise(a, b, out, T::plus)
+}
+fn mul_values<T: crate::widen::Arithmetic>(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    elementwise(a, b, out, T::times)
+}
+
 binary! {
-    add => |x, y| x + y;
-    mul => |x, y| x * y;
     /// The larger element. If one is NaN, the other one.
     max => |x: T, y| x.larger(y);
     /// The smaller element. If one is NaN, the other one.
@@ -273,7 +310,7 @@ binary! {
     keep => |x, y| if y == T::default() { T::from_f64(-0.0) } else { x };
 }
 
-fn elementwise<T: Float>(
+fn elementwise<T: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
@@ -385,7 +422,11 @@ pub fn reduce_sum(
             Ok(())
         })
     }
-    dispatch_float!(output.descriptor.dtype, run(input, axis, output))
+    if output.descriptor.dtype == DType::Float64 {
+        run::<f64>(input, axis, output)
+    } else {
+        crate::widen::sum(input, axis, output)
+    }
 }
 
 /// Combines the elements along `axis`. `identity` changes nothing.
@@ -1051,7 +1092,7 @@ fn top_k<T: Float, R: Element>(
 type Multiply<T, M> =
     fn(&[T], &[M], &mut [MaybeUninit<T>], usize, usize) -> Result<(), TensorError>;
 
-fn products<T: Float, M: Matrix<T>>(
+pub(super) fn products<T: Element, M: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     selection: Option<&TensorBatch<'_>>,
@@ -1108,6 +1149,9 @@ pub fn matmul_nd(
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
+    if !lhs.descriptor.dtype.is_float() {
+        return crate::widen::nd(lhs, rhs, selection, output);
+    }
     if rhs.descriptor.encoding == Encoding::Q8_0 {
         let multiply = <Q8Block as Matrix<f32>>::multiply;
         return products(lhs, rhs, selection, output, multiply);

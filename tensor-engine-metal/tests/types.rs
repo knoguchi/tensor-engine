@@ -213,3 +213,11 @@ fn every_type_moves_and_converts_like_on_the_cpu() {
         assert!(steps > 1);
     }
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/wide.rs"]
+mod wide;
+#[test]
+
+fn widened_arithmetic() {
+    wide::check(&mut Device::new().unwrap(), false);
+}

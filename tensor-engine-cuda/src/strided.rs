@@ -29,6 +29,7 @@ pub(super) struct Functions {
     softmax_f64: CudaFunction,
     cumulative_f64: CudaFunction,
     top_k_f64: CudaFunction,
+    wide: CudaFunction,
     map: CudaFunction,
     matmul: CudaFunction,
     matmul_8: CudaFunction,
@@ -37,8 +38,10 @@ pub(super) struct Functions {
     gather_32: CudaFunction,
     gather_16: CudaFunction,
     gather_8: CudaFunction,
+    ordered_group_sum: CudaFunction,
     reduce_sum: CudaFunction,
     warp_reduce_sum: CudaFunction,
+    join_reduce_sum: CudaFunction,
     block_reduce_sum: CudaFunction,
     reduce_in_threads: CudaFunction,
     reduce_in_blocks: CudaFunction,
@@ -72,6 +75,7 @@ impl Functions {
             softmax_f64: function("softmax_f64")?,
             cumulative_f64: function("cumulative_f64")?,
             top_k_f64: function("top_k_f64")?,
+            wide: function("wide_arithmetic")?,
             map: function("strided_map")?,
             matmul: function("strided_matmul")?,
             matmul_8: function("strided_matmul_8")?,
@@ -80,8 +84,10 @@ impl Functions {
             gather_32: function("gather_32")?,
             gather_16: function("gather_16")?,
             gather_8: function("gather_8")?,
+            ordered_group_sum: function("ordered_group_sum")?,
             reduce_sum: function("reduce_sum")?,
             warp_reduce_sum: function("warp_reduce_sum")?,
+            join_reduce_sum: function("join_reduce_sum")?,
             block_reduce_sum: function("block_reduce_sum")?,
             reduce_in_threads: function("reduce_in_threads")?,
             reduce_in_blocks: function("reduce_in_blocks")?,
@@ -105,6 +111,10 @@ impl Functions {
 /// An argument of a kernel.
 #[repr(transparent)]
 struct Space(Strided);
+#[repr(transparent)]
+struct Wide(tensor_engine_runtime::strided::Wide);
+// SAFETY: repr(C) integer parameters matching the device declaration.
+unsafe impl DeviceRepr for Wide {}
 
 // SAFETY: plain integers, with the layout of the C struct.
 unsafe impl DeviceRepr for Space {}
@@ -295,7 +305,7 @@ impl Device {
         count: u32,
         len: u32,
         inner: u32,
-        adders: Adders,
+        adders: Option<Adders>,
     ) -> Result<(), TensorError> {
         if inner == 0
             || !count.is_multiple_of(inner)
@@ -309,10 +319,14 @@ impl Device {
         let stream = self.kernel_stream().clone();
         let failed = |e| driver_error("reduce sum", &e);
         let parts = match adders {
-            Adders::Blocks(parts) => parts,
+            Some(Adders::Blocks(parts)) => parts,
             adders => {
                 let (kernel, config) = match adders {
-                    Adders::Warp => (&self.strided.warp_reduce_sum, blocks(count.div_ceil(8))),
+                    // Grouped Q8_1 promises ordered Float32 addition.
+                    None => (&self.strided.ordered_group_sum, threads(count)),
+                    Some(Adders::Warp) => {
+                        (&self.strided.warp_reduce_sum, blocks(count.div_ceil(8)))
+                    }
                     _ => (&self.strided.reduce_sum, threads(count)),
                 };
                 let mut launch = stream.launch_builder(kernel);
@@ -342,13 +356,11 @@ impl Device {
         // `count * parts` sums, at most `MAX_PARTS` if there are several parts.
         unsafe { launch.launch(blocks(count * parts)) }.map_err(failed)?;
         if parts > 1 {
-            let mut launch = stream.launch_builder(kernel);
+            let mut launch = stream.launch_builder(&self.strided.join_reduce_sum);
             launch
                 .arg(&self.partial_sums)
                 .arg(out.values_mut())
-                .arg(&parts)
-                .arg(&1u32)
-                .arg(&1u32);
+                .arg(&parts);
             // SAFETY: the launch above wrote the parts, on the same stream.
             unsafe { launch.launch(blocks(count)) }.map_err(failed)?;
         }
@@ -446,6 +458,18 @@ impl Device {
         };
         let double = op.operands[0].descriptor.dtype == DType::Float64;
         match call {
+            Call::Wide(params) => {
+                let params = Wide(params);
+                let mut launch = stream.launch_builder(&functions.wide);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[inputs.len() - 1].values())
+                    .arg(out.values_mut())
+                    .arg(&params)
+                    .arg(&count);
+                // SAFETY: checked strided geometry and matching integer buffers.
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
             Call::Map(first, second) => {
                 let last = inputs[inputs.len() - 1];
                 for (index, space) in [Some(first), second].into_iter().enumerate() {
@@ -621,7 +645,7 @@ impl Device {
                 } else {
                     Adders::select(count, len)
                 };
-                self.launch_reduce_sum(inputs[0], out, count, len, inner, adders)?;
+                self.launch_reduce_sum(inputs[0], out, count, len, inner, Some(adders))?;
             }
             Call::Reduce { op, len, inner } => {
                 let (x, out) = (inputs[0].values(), out.values_mut());

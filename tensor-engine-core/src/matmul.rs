@@ -34,11 +34,7 @@ pub fn infer_matmul_dtype(
             ErrorCode::DTypeMismatch,
             format!("matmul of {lhs:?} and {rhs:?}"),
         )),
-        (DType::Float64, _) => Ok(DType::Float64),
-        _ => Err(TensorError::new(
-            ErrorCode::UnsupportedDType,
-            format!("matmul of {lhs:?}"),
-        )),
+        _ => Ok(lhs),
     }
 }
 

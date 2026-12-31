@@ -10,6 +10,7 @@ use tensor_engine_runtime::strided::{Call, elements};
 const THREADS: usize = 256;
 
 pub(super) struct Operators {
+    wide: Pipeline,
     map: Pipeline,
     gather_32: Pipeline,
     gather_64: Pipeline,
@@ -39,6 +40,7 @@ impl Operators {
         pipeline: impl Fn(&str) -> Result<Pipeline, TensorError>,
     ) -> Result<Self, TensorError> {
         Ok(Self {
+            wide: pipeline("wide_arithmetic")?,
             map: pipeline("strided_map")?,
             gather_32: pipeline("gather_32")?,
             gather_64: pipeline("gather_64")?,
@@ -72,7 +74,7 @@ impl Operators {
                 .all(|pipeline| pipeline.maxTotalThreadsPerThreadgroup() >= THREADS)
         };
         match call {
-            Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
+            Call::Wide(_) | Call::Map(..) | Call::Gather { .. } | Call::Bytes(_) => true,
             Call::ReduceSum { .. } => fits(&[&self.sum_simds, &self.sum_groups]),
             Call::Reduce { .. } => fits(&[&self.reduce_groups]),
             Call::Cumulative { .. } => fits(&[&self.cumulative_groups]),
@@ -136,6 +138,16 @@ impl Device {
             (lines as usize).div_ceil(THREADS / pipeline.threadExecutionWidth())
         };
         match *call {
+            Call::Wide(params) => {
+                let y = inputs.get(1).unwrap_or(&inputs[0]);
+                self.step(
+                    encoder,
+                    &kernels.wide,
+                    &[inputs[0], y, out],
+                    &params,
+                    [count, 1, 1],
+                );
+            }
             Call::Map(first, second) => {
                 let y = inputs.get(1).unwrap_or(&inputs[0]);
                 let second = second.map(|space| (space, *y));
@@ -405,7 +417,7 @@ impl Device {
                 self.groups(encoder, &kernels.sum_groups, &[x, out], &params, groups);
                 return Ok(());
             }
-            let partial = self.graph_buffer(groups * 4)?;
+            let partial = self.graph_buffer(groups * 16)?;
             self.groups(
                 encoder,
                 &kernels.sum_groups,

@@ -14,8 +14,9 @@ repository.workspace = true
 cudarc = { version = "0.19", default-features = false, features = ["cublas", "driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
 tensor-engine-runtime.workspace = true
 tensor-engine-ir.workspace = true
+tensor-engine-core.workspace = true
 
-[dependencies]
+[build-dependencies]
 tensor-engine-core.workspace = true
 
 [dev-dependencies]

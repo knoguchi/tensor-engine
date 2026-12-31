@@ -34,6 +34,7 @@ fn main() {
 
     let nvcc = find_nvcc();
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    std::fs::write(out_dir.join("wide.h"), tensor_engine_core::WIDE_KERNEL).unwrap();
     for (name, arch) in [
         ("matmul", "compute_75"),
         ("codec", "compute_75"),
@@ -54,6 +55,8 @@ fn main() {
         }
 
         let status = Command::new(&nvcc)
+            .arg("-I")
+            .arg(&out_dir)
             .args(["-ptx", "-O3", "-arch", arch, "-o"])
             .arg(&ptx)
             .arg(&source)

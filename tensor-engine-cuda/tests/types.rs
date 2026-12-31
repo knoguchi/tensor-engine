@@ -319,3 +319,11 @@ fn double_computation_and_stable_topk_stay_on_device() {
         }
     }
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/wide.rs"]
+mod wide;
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn widened_arithmetic() {
+    wide::check(&mut Device::new().unwrap(), true);
+}

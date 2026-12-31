@@ -10,7 +10,7 @@ The [backend guide](backends.md) lists supported operations and types.
 
 The original review has no actionable Open items. Physical CUDA expert
 routing is on hold until two CUDA GPUs are available on the same host.
-The first two milestones are implemented. The third is a proposal.
+The first three milestones are implemented. The fourth is a proposal.
 
 1. **Choose placement and fusion together across graph regions.**
    #165 adds an opt-in [joint planner](../tensor-engine-runtime/docs/memory-management.md#joint-placement-and-fusion)
@@ -27,7 +27,11 @@ The first two milestones are implemented. The third is a proposal.
    exceeded physical RAM. Both independent rows and a reduction with a
    downstream consumer completed with a 96 MiB host tensor budget.
    Runtime tests cover ordered output, cancellation, retry and softmax.
-3. **Avoid materializing converted inputs to matrix products.**
+3. **Preserve input types while widening intermediate arithmetic.**
+   #167 implements [same-type arithmetic](../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision)
+   for all ten plain types. [Device checks](../benchmarks/performance/README.md#widened-arithmetic)
+   cover saturation, cancellation, floating overflow and Metal fallback.
+4. **Avoid materializing converted inputs to matrix products.**
    Extend the CUDA conversion fusion below to eligible dense products.
    Begin with a UInt8 left operand and Float32 accumulation. Compare against
    explicit conversion, including tail tiles and a second consumer of
@@ -153,10 +157,9 @@ Three rules hold for every operator:
 2. **One operator `convert` goes between all types.** It
    takes the target type, and defines rounding, overflow and NaN once for
    all backends. `to_uint32` and `dequantize` of `Int8` are the same operator.
-3. **Operators that calculate accept `Float32` and `Float64`.** Other types
-   go through `convert`, which a frontend such as ClickHouse inserts, so a
-   query on `UInt8` works with the same functions as one on `Float32`.
-   The 8-bit weights of `matmul` remain an optimization.
+3. **Same-type arithmetic preserves the element type.** Addition,
+   multiplication, summation and matrix products widen internally as needed.
+   Use `convert` for float-only operators or to change the result type.
 
 | Step | Status |
 | --- | --- |
@@ -164,6 +167,7 @@ Three rules hold for every operator:
 | Add the other integers of ClickHouse, from `Int16` to `UInt64` | Implemented |
 | Add `UInt8` to `DType`, the C header, the graph language and the operators that move elements | Implemented |
 | Add `convert` on the CPU, CUDA and Metal | Implemented |
+| Widen arithmetic for `add`, `mul`, `reduce_sum` and same-type `matmul` | [Implemented and verified in #167](../benchmarks/performance/README.md#widened-arithmetic) |
 | Fuse `convert` into the operator that reads it, so that a `UInt8` input needs no `Float32` copy | Implemented for elementwise operators and `reduce_sum` on CUDA |
 | Add `Float64` kernels for graphs on CUDA | [Implemented and measured](../benchmarks/performance/README.md#float64-graphs-on-cuda) |
 | Decode the ClickHouse codecs `ALP` and `T64` | Implemented on the CPU and CUDA |

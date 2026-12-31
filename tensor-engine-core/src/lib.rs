@@ -24,3 +24,7 @@ pub use matmul::{MatmulDims, infer_matmul, infer_matmul_dtype, validate_matmul};
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+/// Shared CUDA and Metal implementation of the integer graph operators.
+#[doc(hidden)]
+pub const WIDE_KERNEL: &str = include_str!("wide.h");

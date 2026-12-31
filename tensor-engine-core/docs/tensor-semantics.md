@@ -28,8 +28,28 @@ Three separate things describe the bytes of a value:
 | `Int8`, `Int16`, `Int32`, `Int64` | `i8` to `i64` | 1, 2, 4, 8 | Signed integers with no embedded scale |
 | `UInt8`, `UInt16`, `UInt32`, `UInt64` | `u8` to `u64` | 1, 2, 4, 8 | Unsigned integers. `UInt32` also for zero-based indices |
 
-Calculations take floats. The integers are for data, such as columns and the
-channels of images, which `convert` turns into floats.
+### Arithmetic precision
+
+For plain matching types, `add`, `mul`, `reduce_sum` and `matmul` preserve the
+input type at every operator boundary. The graph needs no casts or widened
+copies of input tensors.
+
+* Integer addition and multiplication use at least twice the input width.
+  For example, `UInt8` multiplication computes 200 × 2 as 400 internally
+  and stores 255. Signed results clamp at either end of the output range.
+* Integer sums and dot products clamp the final result of each output
+  element. Opposite terms can cancel even after the partial sum exceeds
+  the output range. For example, the Int8 dot product of [100, 100] and
+  [2, −2] gives 0. A separate `mul` followed by `reduce_sum` gives −1,
+  because the intermediate tensor holds [127, −128].
+* For Float32 `reduce_sum`, the CPU and CUDA accumulate in Float64.
+  Metal uses compensated Float32 addition with power-of-two scaling.
+  Float32 products, elementwise operations and Float64 arithmetic retain
+  their existing precision. Floating overflow can yield infinity.
+  Reduction order and rounding can differ between devices.
+
+These rules describe individual graph operators. Specialized quantized
+products and their grouped reductions retain their own precision policies.
 
 ## Encodings
 
@@ -89,8 +109,9 @@ through the graph API. The direct API batches with `TensorBatch::rows`.
 | --- | --- | --- |
 | `Float32` | `Float32`, also encoded as `Q8_0`, or `Int8` | `Float32` |
 | `Float64` | `Float64` | `Float64` |
+| Any integer | Same integer | Same integer |
 
-Products with 8-bit weights round the left operand in blocks. In a graph,
+Float32 products with 8-bit weights round the left operand in blocks. In a graph,
 `(matmul x (dequantize w))` does not round it. For plain
 `Int8` weights the caller supplies any weight scales separately. Multiplying
 by a matrix with a zero inner dimension gives a zero-filled result.

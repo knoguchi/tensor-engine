@@ -36,10 +36,12 @@ const OPERATORS: &[(&str, &[&str])] = &[
     ),
     ("`dequantize`", &["(dequantize x)"]),
     (
-        "Arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k`",
+        "`add`, `mul`, `reduce_sum`, same-type `matmul`",
+        &["(add x x)", "(mul x x)", "(reduce_sum x 0)", "(matmul x x)"],
+    ),
+    (
+        "Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k`",
         &[
-            "(add x x)",
-            "(mul x x)",
             "(max x x)",
             "(min x x)",
             "(less x x)",
@@ -49,7 +51,6 @@ const OPERATORS: &[(&str, &[&str])] = &[
             "(sqrt x)",
             "(reciprocal x)",
             "(abs x)",
-            "(reduce_sum x 0)",
             "(reduce_max x 0)",
             "(reduce_min x 0)",
             "(reduce_prod x 0)",

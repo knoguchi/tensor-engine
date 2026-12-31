@@ -671,6 +671,11 @@ impl<'a> Expressions<'a> {
         rows: usize,
         mode: EpilogueMode,
     ) -> Option<Replacement> {
+        if matches!(graph.node(id), Node::ReduceSum { .. })
+            && graph.descriptor(id)?.dtype != DType::Float32
+        {
+            return None;
+        }
         // The kernels write 32 bits for each element.
         if !matches!(
             graph.descriptor(id)?.plain()?,
