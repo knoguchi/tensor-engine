@@ -14,6 +14,13 @@
 - [Rust classifier](../tensor-engine-runtime/README.md)
 - [C and C++ classifier](../tensor-engine/README.md)
 - [ClickHouse integration](clickhouse-integration.md)
+  - [Follow a query](clickhouse/architecture.md)
+  - [Store tensors in columns](clickhouse/storage.md)
+  - [Compute scores with array functions](clickhouse/sql.md)
+  - [Run explicit graphs](clickhouse/graphs.md)
+  - [Run on a GPU](clickhouse/gpu.md)
+  - [Apply a graph to real data](clickhouse/applications.md)
+  - [Performance and limits](clickhouse/performance.md)
 
 # Reference
 
