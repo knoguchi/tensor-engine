@@ -6,6 +6,7 @@ mod buffer;
 mod cost;
 pub mod dense;
 mod device;
+pub mod expression;
 mod model_cache;
 mod packed;
 mod placement;

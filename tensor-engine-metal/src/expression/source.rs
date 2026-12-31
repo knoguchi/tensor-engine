@@ -1,0 +1,112 @@
+//! Emit Metal source from a bounded numeric program. No graph text enters MSL.
+use std::fmt::Write;
+use tensor_engine_runtime::expression::Expression;
+
+const PREFIX: &str = "#include <metal_stdlib>\nusing namespace metal;\n#pragma STDC FP_CONTRACT OFF\nkernel void fused(";
+
+// One output region per dispatch. Strides for the outer logical row come
+// from the current call, since per-row inputs can be bound as constants.
+pub(super) fn map(e: &Expression, sum: bool) -> String {
+    let mut s = String::from(PREFIX);
+    let n = e.leaves as usize;
+    for (i, leaf) in e.leaf[..n].iter().enumerate() {
+        let ty = match leaf.kind {
+            1 => "char",
+            2 => "uchar",
+            _ => "float",
+        };
+        write!(s, "device const {ty} *in{i} [[buffer({i})]],").unwrap();
+    }
+    let stride_slot = n + 1;
+    writeln!(s, "device float *out [[buffer({n})]], constant uint *stride [[buffer({stride_slot})]], uint tid [[thread_position_in_grid]]) {{").unwrap();
+    writeln!(s, "uint row=tid/{}u, pos=tid%{}u;", e.count, e.count).unwrap();
+    for i in (0..e.axes as usize).rev() {
+        writeln!(s, "uint d{i}=pos%{}u; pos/={}u;", e.dims[i], e.dims[i]).unwrap();
+    }
+    let address = |start: i64, steps: &[u32], slot: usize| {
+        let mut index = format!("{}ul + ulong(row)*stride[{slot}]", start);
+        for (axis, &step) in steps.iter().take(e.axes as usize).enumerate() {
+            if step != 0 {
+                write!(index, " + d{axis}*{step}u").unwrap();
+            }
+        }
+        index
+    };
+    if sum {
+        writeln!(
+            s,
+            "float total=0.0f; for(uint j=0;j<{}u;++j) {{",
+            e.reduce_len
+        )
+        .unwrap();
+    }
+    for (i, step) in e.step[..e.steps as usize].iter().enumerate() {
+        let a = format!("r{}", step.a);
+        let b = format!("r{}", step.b);
+        let expr = match step.op {
+            0 => format!("{a}+{b}"),
+            1 => format!("{a}*{b}"),
+            2 => format!("exp({a})"),
+            3 => format!("sqrt({a})"),
+            4 => format!("1.0f/{a}"),
+            5 => {
+                let k = step.a as usize;
+                let leaf = &e.leaf[k];
+                let mut offset = address(leaf.start, &leaf.steps, k);
+                if sum {
+                    write!(offset, " + j*{}u", leaf.reduce_step).unwrap();
+                }
+                format!("float(in{k}[{offset}])")
+            }
+            6 => format!("as_type<float>({}u)", step.constant.to_bits()),
+            7 => format!("fmax({a},{b})"),
+            8 => format!("fmin({a},{b})"),
+            9 => format!("{a}<{b}?1.0f:0.0f"),
+            10 => format!("{a}=={b}?1.0f:0.0f"),
+            11 => format!("{b}==0.0f?-0.0f:{a}"),
+            12 => format!("fabs({a})"),
+            14 => format!("float(as_type<uint>({a}))"),
+            _ => unreachable!("unknown expression instruction"),
+        };
+        writeln!(s, "float r{i}={expr};").unwrap();
+    }
+    let mut value = format!("r{}", e.steps - 1);
+    if sum {
+        writeln!(s, "total+={value}; }}").unwrap();
+        value = "total".into();
+    }
+    let index = address(e.out_start, &e.out_steps, n);
+    writeln!(s, "out[{index}]={value}; }}").unwrap();
+    s
+}
+
+// One thread per output of a small dense projection. Larger products
+// keep the ordinary Metal matrix path and can fuse subsequent operations.
+pub(super) fn product(activation: Option<u32>) -> String {
+    let (ty, bias, slot, value) = match activation {
+        None => ("uchar", "", 2, "acc"),
+        Some(code) => (
+            "float",
+            "device const float *bias [[buffer(2)]],",
+            3,
+            match code {
+                0 => "1.0f/(1.0f+exp(-z))",
+                1 => "z*(1.0f/(1.0f+exp(-z)))",
+                _ => "z*z",
+            },
+        ),
+    };
+    let z = if activation.is_some() {
+        "float z=acc+bias[col];"
+    } else {
+        ""
+    };
+    format!("{PREFIX}device const {ty} *x [[buffer(0)]], device const float *w [[buffer(1)]], {bias}
+    device float *out [[buffer({slot})]],constant uint *p [[buffer({})]], uint tid [[thread_position_in_grid]]) {{
+        uint n=p[0], k=p[1], row=(tid/n)%p[2], col=tid%n;
+        float acc=0.0f;
+        for(uint i=0;i<k;++i) acc+=float(x[ulong(row)*k+i])*w[ulong(i)*n+col];
+        {z}
+        out[tid]={value};
+    }}",slot+1)
+}

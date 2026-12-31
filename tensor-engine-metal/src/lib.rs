@@ -17,7 +17,9 @@
 #![cfg(target_os = "macos")]
 
 mod bytes;
+mod expression;
 mod graph;
+pub use expression::Expressions;
 mod operators;
 mod product;
 mod queue;
@@ -61,6 +63,7 @@ pub struct Device {
     /// Operations of graphs.
     pending: RefCell<Queue>,
     pool: Pool,
+    dispatches: std::cell::Cell<u64>,
     /// When unused memory of the pool was released.
     trimmed: u64,
 }
@@ -91,6 +94,12 @@ impl DeviceMatrix {
 }
 
 impl Device {
+    /// Number of compute dispatches encoded through the graph kernel helpers.
+    /// Excludes internal commands of Metal Performance Shaders.
+    pub fn dispatch_count(&self) -> u64 {
+        self.dispatches.get()
+    }
+
     /// Opens the default Metal device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
         // On some Macs with two GPUs the default device is missing for a
@@ -153,6 +162,7 @@ impl Device {
             queue,
             scratch: Scratch::default(),
             pool: Pool::default(),
+            dispatches: std::cell::Cell::new(0),
             trimmed: 0,
         })
     }
@@ -332,6 +342,7 @@ impl Device {
         let most = pipeline.maxTotalThreadsPerThreadgroup();
         let threads_wide = most.min(width.min(256)).max(1);
         let threads_high = (most / threads_wide).min(height).max(1);
+        self.dispatches.set(self.dispatches.get() + 1);
         encoder.dispatchThreads_threadsPerThreadgroup(
             size(threads),
             size([threads_wide, threads_high, 1]),
@@ -353,6 +364,7 @@ impl Device {
             height: 1,
             depth: 1,
         };
+        self.dispatches.set(self.dispatches.get() + 1);
         encoder.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(256));
     }
 

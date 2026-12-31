@@ -1,0 +1,13 @@
+metal,model=0,calls=2816,dispatches=64768
+metal,model=0,calls=1200,dispatches=152400
+metal,model=1,calls=1200,dispatches=152400
+metal,model=2,calls=1200,dispatches=152400
+metal,model=3,calls=1200,dispatches=44400
+metal,model=4,calls=1200,dispatches=152400
+metal,model=5,calls=1200,dispatches=152400
+metal,model=6,calls=1200,dispatches=152400
+metal,model=7,calls=1200,dispatches=44400
+metal,model=8,calls=1200,dispatches=152400
+metal,model=9,calls=1200,dispatches=152400
+metal,model=10,calls=1200,dispatches=152400
+metal,model=11,calls=1200,dispatches=44400
