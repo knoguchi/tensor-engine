@@ -666,3 +666,68 @@ kernel void set_contains(
     }
     out[i] = 0;
 }
+
+inline bool earlier(device const float *x, uint i, uint j)
+{
+    if (i == ~0u) return false;
+    if (j == ~0u) return true;
+    return top_key(x[i], i) > top_key(x[j], j);
+}
+
+kernel void large_top_k(
+    device const float *input [[buffer(0)]],
+    device const uint *src [[buffer(1)]],
+    device uint *dst [[buffer(2)]],
+    constant uint *p [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup uint tile[256];
+    const uint len = p[0], k = p[1], indices = p[2], stride = p[3];
+    const uint width = p[4], runs = p[5], groups = p[6], cap = p[7];
+    device const float *x = input + group / groups / runs * len;
+    const uint run = group / groups, line = run / runs, pair = run % runs;
+    const uint offset = pair * width * 2, remaining = len - offset;
+    const uint rank = group % groups * 256 + t;
+    const uint start = line * stride;
+    uint winner;
+    if (width == 128) {
+        // Bitonic sort of one tile, padding the tail with invalid indices.
+        tile[t] = t < remaining ? offset + t : ~0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint size = 2; size <= 256; size *= 2) {
+            for (uint step = size / 2; step; step /= 2) {
+                if (t < 128) {
+                    const uint i = 2 * t - t % step;
+                    const uint a = tile[i], b = tile[i + step];
+                    if (earlier(x, b, a) == ((i & size) == 0)) {
+                        tile[i] = b;
+                        tile[i + step] = a;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        winner = tile[t];
+    } else {
+        if (rank >= min(cap, remaining)) return;
+        const uint pitch = min(width, k), base = start + pair * 2 * pitch;
+        const uint na = min(pitch, remaining);
+        const uint nb = remaining > width ? min(pitch, remaining - width) : 0;
+        // Partition the first rank elements between the two sorted runs.
+        // Every lane finds its own partition, including an unpaired tail.
+        uint lo = rank > nb ? rank - nb : 0, hi = min(rank, na);
+        while (lo < hi) {
+            const uint i = lo + (hi - lo) / 2, j = rank - i;
+            if (earlier(x, src[base + i], src[base + pitch + j - 1])) lo = i + 1;
+            else hi = i;
+        }
+        const uint j = rank - lo;
+        const uint a = lo < na ? src[base + lo] : ~0u;
+        const uint b = j < nb ? src[base + pitch + j] : ~0u;
+        winner = earlier(x, a, b) ? a : b;
+    }
+    if (rank >= min(cap, remaining)) return;
+    if (runs > 1) dst[start + pair * cap + rank] = winner;
+    else dst[line * k + rank] = indices ? winner : as_type<uint>(x[winner]);
+}

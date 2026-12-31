@@ -16,7 +16,7 @@ can exercise both backends and report any fallback.
 | --- | --- | --- | --- |
 | S | [Implemented in #179](validation.md#c-simulation-results) | Select Metal through the C interface | Preserve existing CUDA callers. Run the wind tunnel loop with sampled collection and weather graphs from Python on both GPUs. Compare intermediate states and final outputs with CPU. |
 | S | [Implemented in #183](validation.md#backend-preflight) | Report backend limits before execution | Identify Float64 arithmetic and conversions on Metal, show the CPU steps and transfers, and allow callers to reject fallback. Preserve Float64 bits in structural operations. |
-| A | Open | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
+| A | [Implemented in #184](validation.md#large-top-k) | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
 | A | [Implemented in #180](validation.md#metal-fusion-on-the-m4-pro) | Metal expression fusion and matrix epilogues | Compare fused and separate operations across logical rows. Check placement, dispatch count and temporary bytes for bias and activation. |
 | A | Open | Metal ALP and T64 operations | Compare decoding and direct reductions with CPU on partial blocks and exceptional values. Report any precision restrictions. |
 | A | [Implemented in #181](validation.md#metal-plan-reuse-and-resident-weather-fields) | Reuse Metal execution plans and keep Runge–Kutta state resident | Replay new inputs, rebuild on shape, budget or output mode changes and compare trajectories, copies and live bytes with #180. |

@@ -1077,8 +1077,10 @@ extern "C" __global__ void softmax_join(
 /// Never 0.
 __device__ __forceinline__ unsigned long long top_key(float x, unsigned int i)
 {
-    const unsigned int bits = __float_as_uint(x + 0.0f); // -0 equals 0
-    const unsigned int order = isnan(x) ? 0 : bits >> 31 ? ~bits : bits | 0x80000000u;
+    const unsigned bits = __float_as_uint(x), size = bits & 0x7fffffffu;
+    const unsigned order = size > 0x7f800000u ? 0
+        : size == 0 ? 0x80000000u // -0 equals 0
+        : bits >> 31 ? ~bits : bits | 0x80000000u;
     return (unsigned long long)order << 32 | ~i;
 }
 
@@ -1633,4 +1635,69 @@ extern "C" __global__ void dequantize_q8(
     const auto *block = weights + (size_t)(index / 32) * 34;
     const float scale = half_to_float(block[0] | (unsigned(block[1]) << 8));
     out[i] = scale * static_cast<signed char>(block[2 + index % 32]);
+}
+
+__device__ __forceinline__ bool earlier(const void *x, unsigned i, unsigned j, unsigned fp64)
+{
+    if (fp64) return before_f64((const double *)x, i, j);
+    if (i == ~0u) return false;
+    if (j == ~0u) return true;
+    const float *v = (const float *)x;
+    return top_key(v[i], i) > top_key(v[j], j);
+}
+
+extern "C" __global__ void large_top_k(
+    const void *input, const unsigned *src, unsigned *dst,
+    unsigned len, unsigned k, unsigned indices, unsigned stride,
+    unsigned width, unsigned runs, unsigned groups, unsigned cap, unsigned fp64)
+{
+    __shared__ unsigned tile[256];
+    const unsigned group = blockIdx.x, t = threadIdx.x;
+    const void *x = (const unsigned *)input + (size_t)(group / groups / runs) * len * (1 + fp64);
+    const unsigned run = group / groups, line = run / runs, pair = run % runs;
+    const unsigned offset = pair * width * 2, remaining = len - offset;
+    const unsigned rank = group % groups * 256 + t;
+    const unsigned start = line * stride;
+    unsigned winner;
+    if (width == 128) {
+        // Bitonic sort of one tile, padding the tail with invalid indices.
+        tile[t] = t < remaining ? offset + t : ~0u;
+        __syncthreads();
+        for (unsigned size = 2; size <= 256; size *= 2) {
+            for (unsigned step = size / 2; step; step /= 2) {
+                if (t < 128) {
+                    const unsigned i = 2 * t - t % step;
+                    const unsigned a = tile[i], b = tile[i + step];
+                    if (earlier(x, b, a, fp64) == ((i & size) == 0)) {
+                        tile[i] = b;
+                        tile[i + step] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        winner = tile[t];
+    } else {
+        if (rank >= min(cap, remaining)) return;
+        const unsigned pitch = min(width, k), base = start + pair * 2 * pitch;
+        const unsigned na = min(pitch, remaining);
+        const unsigned nb = remaining > width ? min(pitch, remaining - width) : 0;
+        // Partition the first rank elements between the two sorted runs.
+        // Every lane finds its own partition, including an unpaired tail.
+        unsigned lo = rank > nb ? rank - nb : 0, hi = min(rank, na);
+        while (lo < hi) {
+            const unsigned i = lo + (hi - lo) / 2, j = rank - i;
+            if (earlier(x, src[base + i], src[base + pitch + j - 1], fp64)) lo = i + 1;
+            else hi = i;
+        }
+        const unsigned j = rank - lo;
+        const unsigned a = lo < na ? src[base + lo] : ~0u;
+        const unsigned b = j < nb ? src[base + pitch + j] : ~0u;
+        winner = earlier(x, a, b, fp64) ? a : b;
+    }
+    if (rank >= min(cap, remaining)) return;
+    if (runs > 1) dst[start + pair * cap + rank] = winner;
+    else if (indices) dst[line * k + rank] = winner;
+    else if (fp64) ((double *)dst)[line * k + rank] = ((const double *)x)[winner];
+    else dst[line * k + rank] = ((const unsigned *)x)[winner];
 }

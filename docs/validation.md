@@ -66,8 +66,8 @@ the metadata check. The complete run passed after selecting the packed model.
 - **Operator placement.** Each GPU reproduced the [238 saved cases](../benchmarks/performance/history/operator-coverage/placement.csv).
   Metal recorded 184 GPU steps, 44 CPU steps and 10 views. CUDA recorded
   224 GPU steps, 4 CPU steps and 10 views. Metal falls back for Float64
-  arithmetic and conversions changing to or from Float64. Both backends
-  fall back for large top-k when both limits are exceeded.
+  arithmetic and conversions changing to or from Float64. In v0.4.0 both backends
+  fell back for large top-k. See [the new placement results](#large-top-k).
 - **Streaming.** All [192 tiled sums](../benchmarks/performance/cross-platform/tiles.csv)
   matched exactly across 32,771 elements, four budgets from 4 to 512 KiB,
   three positions and four types. The 12 Metal Float64 requests ran on
@@ -400,3 +400,35 @@ A separate branch with a late budget failure submitted zero kernels,
 uploads and downloads in strict mode. Permissive execution matched
 the predicted spill and reload counts. See [backend planning](backends.md#check-placement-before-execution)
 for the supported execution mode.
+
+## Large top-k
+
+The [boundary results](../benchmarks/performance/cross-platform/top-k.csv)
+cover 12 combinations of last-axis length and k. Each graph requests one
+output, either values or UInt32 indices. We ran two logical rows with two
+lines each under a 16 MiB budget. The CPU reference and device session
+produced identical bytes in every case. Each profile contained one
+operation, with zero rows assigned to CPU co-execution.
+
+| Host | Input | GPU steps | CPU steps |
+| --- | --- | ---: | ---: |
+| M4 Pro, Metal | Float32 | 24 | 0 |
+| M4 Pro, Metal | Float64 | 0 | 24 |
+| black, RTX 4070 Ti SUPER, CUDA | Float32 | 24 | 0 |
+| black, RTX 4070 Ti SUPER, CUDA | Float64 | 24 | 0 |
+
+At length 2,049 and k = 65, both outputs ran on Metal for Float32
+and on CUDA for both precisions. The test also exercises k = 64,
+length 2,048, a one-element tail containing the maximum, a full sort,
+and a length of 8,193. One line has identical values throughout.
+Others contain ties across tiles, signed zeros, infinities, subnormals,
+NaNs and two Float64 numbers that round to the same Float32.
+
+The [238-case rerun](../benchmarks/performance/cross-platform/placement-184.csv)
+moved four CPU steps to CUDA and two to Metal. Metal still uses the CPU
+for Float64 top-k, including index outputs.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test types large_top_k -- --nocapture
+cargo test --release --locked -p tensor-engine-cuda --test types large_top_k -- --ignored --nocapture
+```
