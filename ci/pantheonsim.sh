@@ -46,8 +46,9 @@ else
     suite 1 tensor-engine-cuda operators chains_of_operations_are_fused
     suite 1 tensor-engine-cuda types widened_arithmetic
     suite 1 tensor-engine-cuda codec blocks_of_clickhouse_decode_to_their_values
-    suite 5 tensor-engine-cuda graph_pipeline
+    # The v0.2.3 driver returns CUDA_ERROR_NOT_SUPPORTED for stream capture.
+    # Exercise ordinary graphs below and keep capture/replay on HIP.
     suite 1 tensor-engine-cuda matmul grouped_q81_device_feeds_graph_reduction
 fi
-suite 6 tensor-engine gpu_graph
+suite 8 tensor-engine gpu_graph
 suite 3 tensor-engine model gpu_gives_the_cpu_results double_shared_input_on_device duplicate_and_reshaped_outputs

@@ -362,7 +362,9 @@ bash ci/pantheonsim.sh /path/to/unpacked/simulator mi300x
 ```
 
 The tests compare numerical results and check graph placement, transfers
-and replay. The simulator runs PTX or HIP code objects on the CPU.
+and HIP graph replay. CUDA stream capture returns `CUDA_ERROR_NOT_SUPPORTED`
+in this release, so CUDA runs ordinary graphs without capture. The simulator
+runs PTX or HIP code objects on the CPU.
 The AMD jobs disable rocBLAS to exercise our kernels. The RX 7900 XTX
 profile is excluded because this release cannot execute
 `v_cvt_u32_u16_e32`. Use physical hardware for performance, library
