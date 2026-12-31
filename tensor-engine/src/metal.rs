@@ -51,6 +51,7 @@ impl Gpu {
         self.weights.bytes() + self.matrix.as_ref().map_or(0, |entry| entry.2)
     }
     pub fn release(&mut self, model: u64) {
+        tensor_engine_metal::flush_timeline();
         self.weights.release(model);
         let entry = self.expressions.remove(&model);
         if let Some((calls, dispatches)) = self.trace.as_mut().and_then(|t| t.remove(&model)) {
@@ -70,6 +71,9 @@ impl Gpu {
         outputs: &mut [TensorBatchOutput<'_>],
     ) -> Result<(), TensorError> {
         self.with_session(model, graph, inputs, keys, |session, budget| {
+            // Input lookahead uses the existing placement budget. Metal
+            // fills the final shared allocation without staging a second copy.
+            session.set_input_prefetch_limit(budget);
             session.execute(graph, inputs, keys, outputs, budget)
         })
     }

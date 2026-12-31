@@ -52,6 +52,12 @@ Python reads the Courant field every step, checks the state every 100 steps
 and reads fields requested by observers or the final result. Observers
 should treat the fields as read-only and copy values they want to keep.
 
+On Metal the first Runge–Kutta stage of the next step can run while the
+CPU copies the current Courant field. The bridge waits on the readback
+fence even if the graph fails. The runner checks the current step before it
+publishes any new state. Pass `overlap=False` to `simulate` for serial
+checks with resident fields. See [transfer measurements](../../docs/validation.md#metal-transfer-overlap).
+
 Pass `resident=False` to `simulate` for the host-buffer path. After rebuilding
 the bridge, run `TE_TEST_METAL=1 python -m unittest test_dynamics` to compare
 both paths. See [Metal measurements](../../docs/validation.md#metal-plan-reuse-and-resident-weather-fields)

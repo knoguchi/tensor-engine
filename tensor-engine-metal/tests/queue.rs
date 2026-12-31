@@ -78,3 +78,88 @@ fn queued_operations_match_the_cpu() {
         }
     }
 }
+
+#[test]
+#[allow(
+    clippy::arc_with_non_send_sync,
+    reason = "DeviceSession shares Metal graph buffers through Arc even in a single-threaded session"
+)]
+fn independent_readbacks_survive_source_release_and_early_exit() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::Device as _;
+    let mut device = Device::new().unwrap();
+    device.trace_graph_memory();
+    let original = [7u8; 128];
+    let source = Arc::new(
+        tensor_engine_runtime::Device::upload(&mut device, BufferView::from_slice(&original))
+            .unwrap(),
+    );
+    let mut first = [0u8; 128];
+    let mut second = [0u8; 128];
+    let mut short = [0u8; 127];
+    // SAFETY: the upload is complete and unchanged. Each destination
+    // outlives its fence, including on unwinding.
+    let (a, b) = unsafe {
+        assert!(source.read_async(&mut short).is_err());
+        (
+            source.read_async(&mut first).unwrap(),
+            source.read_async(&mut second).unwrap(),
+        )
+    };
+    drop(source);
+    drop(a);
+    assert_eq!(first, original);
+    assert_eq!(device.graph_memory().1, 128);
+    // Recycle other buffers while the second copy remains outstanding.
+    let mut session = DeviceSession::new(&mut device);
+    check(&mut session, &["(mul x y)".to_string()], 16, 5);
+    drop(session);
+    let downloaded = device.graph_memory().1;
+    assert_eq!(downloaded, 256 + 16 * 16 * 4);
+    b.wait();
+    assert_eq!(second, original);
+    assert_eq!(device.graph_memory().1, downloaded);
+    assert!(
+        device
+            .prefetch_input(BufferView::from_slice(&original), 127)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn lookahead_respects_staging_limit_and_uses_new_inputs() {
+    let mut device = Device::new().unwrap();
+    let graph: Graph = "(graph (per_row x Float32) (per_row y Float32) (output (add (mul x x) y)))"
+        .parse()
+        .unwrap();
+    let ty = TensorDescriptor::new(DType::Float32, [32]);
+    let g = graph.resolve(&[ty.clone(), ty.clone()]).unwrap();
+    let mut session = DeviceSession::new(&mut device);
+    for (limit, budget, y, expected) in [
+        (127, 4096, 3., 0),
+        (128, 4096, 7., 128),
+        (128, 512, 8., 128),
+    ] {
+        session.set_input_prefetch_limit(limit);
+        let data = [[2f32; 32], [y; 32]];
+        let inputs = data.each_ref().map(|x| TensorBatch {
+            descriptor: ty.clone(),
+            data: BufferView::from_slice(x),
+            rows: 1,
+            is_constant: false,
+        });
+        let mut out = [0f32; 32];
+        let output = TensorBatchOutput {
+            descriptor: ty.clone(),
+            data: MutableBufferView::from_slice(&mut out),
+            rows: 1,
+        };
+        session
+            .execute(&g, &inputs, &[], &mut [output], budget)
+            .unwrap();
+        assert_eq!(out, [4. + y; 32]);
+        assert_eq!(session.resources().prefetched_input_bytes, expected);
+        assert!(session.resources().peak_bytes <= budget);
+    }
+}

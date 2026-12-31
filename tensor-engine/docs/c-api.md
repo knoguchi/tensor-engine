@@ -107,6 +107,17 @@ model and the state of a recurrent network are such values.
 5. Release every tensor once with `te_tensor_release`. An output can share
    memory with an input, which is freed with the last of them.
 
+For a result that can be read during independent GPU work, call
+`te_tensor_read_async(tensor, dst, bytes, &fence, &error)` with a
+`te_readback *fence`. On success you may release the tensor. Keep the
+destination allocated and untouched until `te_readback_wait(fence)`
+returns. Call it once even when the next model fails or is cancelled.
+It completes the copy itself if no further work runs. Metal can defer
+the copy until the next batch of GPU commands is scheduled. Host and
+CUDA results complete immediately and return a null fence, which is
+safe to wait on. Existing synchronous readers keep the ABI 3 interface.
+See the [weather bridge](../../examples/weather/bridge.c) for cleanup.
+
 Tensors are immutable and work without a device too. A tensor from a device
 that is no longer selected is copied when a later call uses it. The memory of
 tensors is not part of the limits below.
@@ -251,4 +262,5 @@ driver come on top, so tools like `nvidia-smi` show more.
   discard all output buffers. A non-null `te_error` receives a NUL-terminated
   diagnostic. Branch on the status code rather than parsing the message.
 - Concurrent calls may share an immutable model. Give each call distinct
-  output and error storage. A call completes synchronously.
+  output and error storage. Only the explicit asynchronous read can
+  leave a write to caller memory pending after return.

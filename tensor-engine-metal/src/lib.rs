@@ -23,6 +23,10 @@ pub use expression::Expressions;
 mod operators;
 mod product;
 mod queue;
+mod transfer;
+pub use transfer::Readback;
+mod timeline;
+pub use timeline::flush_timeline;
 
 pub use queue::GraphBuffer;
 

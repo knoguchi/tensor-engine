@@ -160,7 +160,14 @@ static void test_loop(void) {
     CHECK(type.byte_len == sizeof y);
     CHECK(te_tensor_read(output, y, sizeof y, &error) == TE_OK);
     CHECK(y[0] == 2 && y[1] == 4 && y[2] == 8);
+    te_readback *fence = NULL;
+    CHECK(te_tensor_read_async(output, y, sizeof y - 1, &fence, &error) == TE_INVALID_BUFFER);
+    memset(y, 0, sizeof y);
+    CHECK(te_tensor_read_async(output, y, sizeof y, &fence, &error) == TE_OK);
     te_tensor_release(output);
+    te_readback_wait(fence);
+    CHECK(y[0] == 2 && y[1] == 4 && y[2] == 8);
+    te_readback_wait(NULL);
     te_tensor_release(NULL);
 }
 

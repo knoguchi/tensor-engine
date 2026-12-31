@@ -298,3 +298,75 @@ scripts=benchmarks/performance/cross-platform
 TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/trace181.log
 python3 "$scripts/metal_residency.py" target/baseline180 target/simulations target/trace181.log
 ```
+
+## Metal transfer overlap
+
+On the M4 Pro, #182 matched #181 bit for bit at all 32 wind checkpoints
+and for all 20 weather arrays. The other backends' saved results passed
+the same 312 pairwise checks. The tables use the [saved #181 timings](../benchmarks/performance/cross-platform/metal-resident-times.csv)
+and [new #182 timings](../benchmarks/performance/cross-platform/metal-overlap-times.csv).
+
+| Trajectory | #181 median | #182 median | Time saved | #181 overlap | #182 overlap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wind, 256 steps | 55.266 ms | 51.274 ms | 7.22% | 0.00% | 22.81% |
+| Weather, 1,200 steps | 2,172.18 ms | 2,068.85 ms | 4.76% | 4.99% | 82.23% |
+
+Both revisions copied the same bytes per trajectory and reached the
+same peaks. As in [the previous measurement](#metal-plan-reuse-and-resident-weather-fields),
+live storage counts the logical sizes of active Metal graph buffers.
+Call peaks exclude the caller, pooled capacity and returned tensors.
+
+| Trajectory | Upload bytes | Readback bytes | Peak live graph bytes | Peak call host / device bytes | Dispatches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wind | 884,736 | 28,311,552 | 5,406,756 | 56,623,104 / 4,521,984 | 5,888 |
+| Weather | 1,196,032 | 21,757,952 | 1,409,024 | 0 / 524,288 | 501,600 |
+
+Wind queues a checkpoint copy every eight steps. The following step
+submits GPU work before the CPU copies the previous immutable result.
+A fence protects the destination before a resize, cancellation or export.
+The final checkpoint completes at export. Weather overlaps the Courant
+field read with the next independent first Runge–Kutta stage. Its result
+stays private until the preceding step passes validation. The last step
+has no successor. Both paths retain synchronous completion at the API
+boundary for existing callers.
+
+### Interpreting the trace
+
+Metal uses unified memory. Overlap is the intersection of host copy
+intervals with GPU command-buffer execution intervals divided by the
+union of host copy intervals. An upload includes obtaining or creating
+the shared buffer. A readback measures the payload copy. Shader arguments,
+host-only copies, queue wait time and command encoding are excluded.
+The GPU intervals use Metal GPUStartTime and GPUEndTime on the same
+uptime clock as the host. These intervals can include gaps within a
+command buffer. The percentage measures how much transfer time coincides
+with GPU work. It does not measure GPU utilization.
+
+The [interval summary](../benchmarks/performance/cross-platform/metal-overlap.csv)
+covers ten warm wind runs and one weather trajectory per revision. #181
+had no saved intervals, so a separate diagnostic build of bbc53b0 added
+only the timing probes. Its weather uploads already overlapped some GPU
+work. Wind readback overlap increased from zero to 23.66% and weather
+readback overlap from zero to 91.19%. Wind's initial upload precedes all
+computation. Weather upload overlap fell from 35.42% to 27.91%.
+
+Only 0.109 ms of copying per wind run and 2.872 ms per weather run
+coincided with GPU computation in #182. These amounts cannot explain
+the entire difference in median times. Both timing ranges overlap across
+revisions. Treat the time differences as observations across separate
+runs. The [device counters](../benchmarks/performance/cross-platform/metal-overlap-trace.txt)
+come from timing runs with interval tracing disabled.
+
+Recompute the percentages from the compressed traces with the
+[interval analyzer](../benchmarks/performance/cross-platform/metal_overlap.py).
+
+```sh
+scripts=benchmarks/performance/cross-platform
+python3 "$scripts/metal_overlap.py" "$scripts/metal-intervals" 181 182
+```
+
+For fresh timings, use the same fixtures and measurement command as
+#181. In a separate run, set `TE_METAL_TIMELINE=1` to collect intervals
+on stderr. Save the wind process output as `wind182.trace` and one
+weather trajectory as `weather182.trace`. The analyzer accepts plain
+text or gzip. Model release flushes the trace on the calling thread.

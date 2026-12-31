@@ -12,7 +12,7 @@ from run import simulate
 class Dynamics(unittest.TestCase):
     @unittest.skipUnless(os.getenv("TE_TEST_METAL"), "needs a Metal device")
     def test_resident(self):
-        def run(resident):
+        def run(resident, overlap=True):
             state = initial((8, 8, 16), 1000, 500)
             observed = []
 
@@ -20,13 +20,26 @@ class Dynamics(unittest.TestCase):
                 if tick == 2:
                     observed.append(view["theta"].copy())
 
-            simulate(state, 5, 0.5, 1000, 500, True, resident=resident, observe=observe)
+            simulate(
+                state,
+                5,
+                0.5,
+                1000,
+                500,
+                True,
+                resident=resident,
+                observe=observe,
+                overlap=overlap,
+            )
             return [
                 *observed,
                 *(state[k] for k in STATE + BASE + ["pi", "total", "courant"]),
             ]
 
-        for expected, actual in zip(run(False), run(True), strict=True):
+        for expected, serial, actual in zip(
+            run(False), run(True, False), run(True), strict=True
+        ):
+            np.testing.assert_array_equal(serial, expected)
             np.testing.assert_array_equal(actual, expected)
 
     def test_pressure(self):
