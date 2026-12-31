@@ -59,6 +59,8 @@ pub(super) struct Placement<'a, B> {
     is_real: bool,
     // Reader positions in reverse order. Outputs live through final export.
     readers: Vec<Vec<usize>>,
+    // Indexed by execution position, just like the reader lists.
+    consumers: Vec<bool>,
 }
 
 impl<'a, B> Placement<'a, B> {
@@ -84,6 +86,7 @@ impl<'a, B> Placement<'a, B> {
             resident: BTreeMap::new(),
             is_real: true,
             readers,
+            consumers: Vec::new(),
         }
     }
 
@@ -110,6 +113,7 @@ impl<'a, B> Placement<'a, B> {
                 .collect(),
             is_real: false,
             readers: self.readers.clone(),
+            consumers: self.consumers.clone(),
         }
     }
 
@@ -209,9 +213,11 @@ impl<'a, B> Placement<'a, B> {
         plan: &Plan<'_>,
         retained: impl Fn(ValueId) -> bool,
         prefetch: &mut [bool],
+        consumers: &[bool],
         classify: impl Fn(ValueId, &Node, &[ValueId]) -> Result<Option<usize>, TensorError>,
     ) -> Result<Option<Schedule>, TensorError> {
         let ir = plan.graph.graph();
+        self.consumers = consumers.to_vec();
         let ids: Vec<_> = ir.nodes().map(|(id, _)| id).collect();
         let mut dependencies = vec![Vec::new(); ids.len()];
         let mut workspace = vec![None; ids.len()];
@@ -345,6 +351,9 @@ impl<'a, B> Placement<'a, B> {
     fn reindex(&mut self, dependencies: &[Vec<ValueId>], order: &[ValueId]) {
         // Rebuild last-reader positions in the new order. A view and its
         // source share an entry even when their uses change relative order.
+        if !self.consumers.is_empty() {
+            self.consumers = order.iter().map(|id| self.consumers[id.index()]).collect();
+        }
         for uses in &mut self.readers {
             uses.clear();
         }
@@ -480,7 +489,12 @@ impl<'a, B> Placement<'a, B> {
                 .last()
                 .copied()
                 .unwrap_or(usize::MAX);
-            std::cmp::Reverse((has_host(id), next))
+            // A tile needed only by the host consumer must cross once
+            // anyway. Export it before discarding a reusable device copy.
+            let handoff = !self.consumers.is_empty()
+                && !self.readers[id.index()].is_empty()
+                && self.readers[id.index()].iter().all(|&p| self.consumers[p]);
+            std::cmp::Reverse((handoff, has_host(id), next))
         });
         let mut victims = Vec::new();
         for id in candidates {

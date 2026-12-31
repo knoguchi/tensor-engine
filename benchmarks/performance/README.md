@@ -4250,6 +4250,51 @@ done
 python3 benchmarks/performance/branch_pressure.py "$out"
 ```
 
+## Overlapping producer and consumer tiles
+
+On black (RTX 4070 Ti SUPER, driver 595.112.07, i7-14700KF), multiply
+16,385 rows of 512 Float32 elements by a keyed 512×512 matrix. The GPU
+squares the result and doubles it twice. A host-only input is added to
+both the original product and the final doubled value on the CPU.
+This keeps the product live across the second branch.
+
+Each pair compares the existing serial row loop with
+[`set_tile_overlap(true)`](../../tensor-engine-runtime/docs/memory-management.md#overlapping-row-tiles)
+in the same release binary. Both enable branch scheduling, start with an
+empty session cache and verify identical outputs. Alternate the order,
+discard two warmup pairs and report medians of eleven pairs. Timing covers
+the entire streaming call including planning, worker startup and drain.
+Peak counts logical device storage including workspace and cached weights.
+Concurrent time measures wall time shared by the two stages, including
+host work and transfers. It does not measure GPU utilization.
+
+| MiB | Tiles | Median ms | Time change | Concurrent ms | Evictions | Spill MiB | Peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 129 / 65 | 20.390 / 13.963 | -31.52% | 9.601 | 0 / 64 | 0 / 32 | 1.75 / 2 |
+| 4 | 43 / 22 | 18.340 / 17.119 | -6.66% | 9.954 | 0 / 21 | 0 / 31.5 | 3.25 / 4 |
+| 8 | 19 / 10 | 20.968 / 15.852 | -24.40% | 9.801 | 0 / 9 | 0 / 31.5 | 6.25 / 8 |
+| 16 | 9 / 5 | 18.679 / 20.250 | +8.41% | 10.743 | 0 / 4 | 0 / 30 | 12.25 / 16 |
+| 32 | 5 / 5 | 18.399 / 18.376 | -0.13% | 0.000 | 0 / 0 | 0 / 0 | 24.25 / 24.25 |
+| 64 | 3 / 3 | 19.983 / 19.978 | -0.02% | 0.000 | 0 / 0 | 0 / 0 | 48.25 / 48.25 |
+| 128 | 2 / 2 | 17.962 / 17.929 | -0.18% | 0.000 | 0 / 0 | 0 / 0 | 96.25 / 96.25 |
+
+Every call uploaded 34,605,056 bytes and downloaded 67,112,960 bytes.
+A spill advanced the readback of the first product. No evicted value
+needed a reload. The 2 MiB case saved 31.52% with twice as many rows per
+full tile. At 16 MiB, 10.743 ms of concurrent work still left an 8.41%
+regression. The timings combine wider tiles and concurrent execution, so
+they do not isolate the contribution of each change. At 32–128 MiB the
+candidate had fewer than three full tiles and used the serial path.
+Small differences there reflect planning and run-to-run variation.
+
+Verify [the saved trials](history/branch-tiles/black.csv) with
+`python3 benchmarks/performance/branch_tiles.py`. To measure another CUDA host:
+
+```sh
+cargo run --release --locked -p tensor-engine-cuda --example branch_tiles > tiles.csv
+python3 benchmarks/performance/branch_tiles.py tiles.csv
+```
+
 ## Tiled products under a device budget
 
 On black (RTX 4070 Ti SUPER), #122 compares the same session with

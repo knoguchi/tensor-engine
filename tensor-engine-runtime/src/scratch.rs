@@ -48,7 +48,23 @@ impl Pool {
     }
 }
 
+// Move only initialized storage across threads. Held is thread-local.
+pub(crate) struct Transit(Vec<u64>, usize);
+
 impl Scratch {
+    pub(crate) fn send(self) -> Transit {
+        Transit(self.memory, self.byte_len)
+    }
+
+    pub(crate) fn receive(Transit(memory, byte_len): Transit) -> Self {
+        let held = hold(Space::Host, memory.capacity() * size_of::<u64>());
+        Self {
+            memory,
+            byte_len,
+            held,
+        }
+    }
+
     /// Gets `byte_len` bytes, from `pool` if possible, and lets `write` fill
     /// them.
     ///

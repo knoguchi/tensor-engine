@@ -1,12 +1,22 @@
 //! Execute a complete DAG per tile, without materializing cross-tile intermediates.
 mod merge;
+mod overlap;
 use super::*;
 use merge::Merge;
+pub(super) use overlap::Handoff;
 use tensor_engine_ir::{Graph, TileMerge};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamStats {
     pub tiles: usize,
+    /// Tiles handed to the terminal CPU stage, including the drain.
+    pub consumer_tiles: usize,
+    /// Wall time shared by a producer call and the previous CPU consumer.
+    /// Includes host work and copies, not a device occupancy measurement.
+    pub concurrent_time: Duration,
+    pub evictions: usize,
+    pub spill_bytes: usize,
+    pub reload_bytes: usize,
     /// Completed interior reduction passes, across all logical rows.
     pub summary_passes: usize,
     /// Maximum number of logical rows per call.
@@ -21,8 +31,13 @@ pub struct StreamStats {
 impl StreamStats {
     fn combine(&mut self, s: Self) {
         self.tiles += s.tiles;
+        self.consumer_tiles += s.consumer_tiles;
+        self.concurrent_time += s.concurrent_time;
         self.summary_passes += s.summary_passes;
         self.tile_extent = self.tile_extent.max(s.tile_extent);
+        self.evictions += s.evictions;
+        self.spill_bytes += s.spill_bytes;
+        self.reload_bytes += s.reload_bytes;
         self.uploaded_bytes += s.uploaded_bytes;
         self.downloaded_bytes += s.downloaded_bytes;
         self.peak_bytes = self.peak_bytes.max(s.peak_bytes);
@@ -30,6 +45,9 @@ impl StreamStats {
 
     fn add(&mut self, s: &crate::DeviceResources) {
         self.tiles += 1;
+        self.evictions += s.evictions;
+        self.spill_bytes += s.spill_bytes;
+        self.reload_bytes += s.reload_bytes;
         self.uploaded_bytes += s.uploaded_bytes;
         self.downloaded_bytes += s.downloaded_bytes;
         self.peak_bytes = self.peak_bytes.max(s.peak_bytes);
@@ -181,6 +199,14 @@ impl<D: Device> DeviceSession<'_, D> {
                 fits(self.device, graph, inputs, n, budget, self.k_tiling)
             })?
         };
+        if count > 0
+            && count < rows
+            && self.tile_overlap
+            && self.branch_overlap
+            && let Some(stats) = self.overlap_rows(graph, inputs, keys, outputs, budget, rows)?
+        {
+            return Ok(stats);
+        }
         let mut stats = StreamStats {
             tile_rows: count.max(1),
             ..Default::default()
