@@ -10,7 +10,7 @@ The [backend guide](backends.md) lists supported operations and types.
 
 The original review has no actionable Open items. Physical CUDA expert
 routing is on hold until two CUDA GPUs are available on the same host.
-The first milestone is implemented. The remaining two are proposals.
+The first two milestones are implemented. The third is a proposal.
 
 1. **Choose placement and fusion together across graph regions.**
    #165 adds an opt-in [joint planner](../tensor-engine-runtime/docs/memory-management.md#joint-placement-and-fusion)
@@ -21,12 +21,12 @@ The first milestone is implemented. The remaining two are proposals.
    a CPU-only consumer. Keyed caches and concurrent scheduling remain
    outside the joint search.
 2. **Stream inputs and outputs under a host memory budget.**
-   [Graph streaming](../tensor-engine-runtime/docs/memory-management.md#streaming-a-graph)
-   currently requires complete host buffers. Add a tile source and sink
-   for independent rows first. Then support repeatable sources for
-   multipass reductions. Verify ordered output, cancellation, bounded
-   host and GPU memory, and correctness against an in-memory reference
-   on smaller inputs. Use generated data to test larger logical inputs.
+   #166 adds [range-based input and output](../tensor-engine-runtime/docs/memory-management.md#streaming-beyond-host-memory)
+   for independent rows, leading-axis tiles and repeatable summary passes.
+   On black, [33 GiB inputs](../benchmarks/performance/README.md#streaming-beyond-host-memory)
+   exceeded physical RAM. Both independent rows and a reduction with a
+   downstream consumer completed with a 96 MiB host tensor budget.
+   Runtime tests cover ordered output, cancellation, retry and softmax.
 3. **Avoid materializing converted inputs to matrix products.**
    Extend the CUDA conversion fusion below to eligible dense products.
    Begin with a UInt8 left operand and Float32 accumulation. Compare against

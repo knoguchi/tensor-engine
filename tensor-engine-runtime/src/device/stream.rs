@@ -1,4 +1,6 @@
 //! Execute a complete DAG per tile, without materializing cross-tile intermediates.
+mod host;
+pub use host::{HostStreamStats, TileIo};
 mod merge;
 mod overlap;
 use super::*;

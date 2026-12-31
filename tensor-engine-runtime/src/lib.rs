@@ -25,8 +25,9 @@ pub use cost::{
     MatmulWorkload, Operation,
 };
 pub use device::{
-    Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate, OpProfile, Operand,
-    PreparedRegions, Replacement, SharedModelCache, StreamStats, execute_on, rows_per_batch,
+    Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate, HostStreamStats,
+    OpProfile, Operand, PreparedRegions, Replacement, SharedModelCache, StreamStats, TileIo,
+    execute_on, rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;

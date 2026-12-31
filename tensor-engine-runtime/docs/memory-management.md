@@ -1131,6 +1131,42 @@ total logical transfer bytes including exports and maximum device bytes.
 Session profiling and `resources()` describe the last tile. On any error
 discard every output, including completed prefixes.
 
+### Streaming beyond host memory
+
+Use `DeviceSession::execute_host_stream` when the complete input or
+output cannot reside in host RAM. Supply a resolved graph, logical row
+count, host tensor budget, device budget and a `TileIo` implementation.
+The [CUDA example](../../tensor-engine-cuda/examples/host_stream.rs)
+generates input on demand and verifies every output without retaining it.
+
+- `read(input, offset, dst)` fills the whole byte range or returns an
+  error. Offsets start at zero in each input slot and use its declared
+  storage encoding. A shared input has one copy across rows. Reads of
+  the same range must return the same data.
+- `write(output, offset, src)` consumes a contiguous range. Offsets
+  increase in order within each output slot. Different slots can be
+  interleaved. The slice is valid for the callback only.
+- `cancelled()` supports cooperative cancellation between tiles and
+  callbacks. A callback error stops execution. The caller must discard
+  partial output and restart from offset zero on retry.
+
+The runtime reuses aligned input and output buffers. It bounds logical
+tensor storage conservatively by counting each graph value, output,
+reduction buffer and retained summary. The host budget excludes metadata,
+backend-private workspaces, driver allocations and storage owned by the
+callbacks. A zero device budget uses CPU execution. `HostStreamStats`
+reports reserved tensor bytes, source and sink traffic, and aggregate
+device statistics. Read bytes include repeated passes.
+
+When a single logical row exceeds the host budget, the runtime tries
+supported leading-axis tiles. A reduction can produce a summary for a
+later pass. Vector softmax reads the source for maximum, shifted sum
+and normalized output. Shared weights must fit with a minimum tile
+unless the IR can turn them into matching row strips. An unsupported
+split or insufficient budget returns `ResourceExhausted`. The caller
+never has to allocate the full input as a fallback. See the
+[measurements](../../benchmarks/performance/README.md#streaming-beyond-host-memory).
+
 ### Reductions across tile boundaries
 
 For Float32 and Float64 outputs, the planner can merge a final sum,

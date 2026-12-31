@@ -6095,3 +6095,70 @@ ran on GPU. Synchronous prices omit the benefit of asynchronous submission.
 Adding the measured preparation cost once to N times each median execution
 time gives 48 wins at N=1, 64 at N=10 and 70 at N=100. Joint preparation
 remains opt-in.
+
+## Streaming beyond host memory
+
+On black, Linux reported 32,092,368 KiB of RAM (30.61 GiB). The RTX 4070
+Ti SUPER had a 128 MiB logical device budget. The [host stream](../../tensor-engine-runtime/docs/memory-management.md#streaming-beyond-host-memory)
+processed 33 GiB of generated Float32 input and checked every output
+against an exact formula. The original `execute_streaming` API needs
+contiguous host buffers for both input and output. These cases would
+require over 66 GiB of host buffer space. We did not attempt the
+full-buffer run at that size. No baseline time is extrapolated.
+
+| 33 GiB input | Time | H2D | D2H | Host peak | GPU peak | Peak RSS | Tiles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Independent rows | 14.12 s | 33 GiB | 33 GiB | 64 MiB | 64 MiB | 393.10 MiB | 1,057 |
+| Sum then add | 19.90 s | 66 GiB | 33 GiB | 96 MiB | 96 MiB | 424.93 MiB | 1,410 |
+
+The independent graph adds each 4,096-element row to itself. The other
+graph adds the sum of a single vector to every element. The first pass
+merges partial sums. The second rereads the same source and applies the
+summary. Alternating positive and negative integers cancel in pairs,
+and the final unpaired value gives a sum of one.
+
+### Direct comparison on smaller inputs
+
+Each cell below gives a median over three fresh processes. Host and GPU
+peaks count tensor bytes including input, output and tracked scratch.
+Linux VmHWM includes the entire process, including CUDA initialization.
+GPU figures exclude allocator pools and driver overhead. H2D and D2H
+count logical transfers. All sizes below are MiB, rounded.
+
+| Graph | Input | Host budget | Time ms | H2D | D2H | Host peak | GPU peak | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rows | 32 | Original | 29.56 | 32 | 32 | 64 | 64 | 391 |
+| Rows | 32 | 12 | 16.44 | 32 | 32 | 8 | 8 | 374 |
+| Rows | 32 | 96 | 35.33 | 32 | 32 | 64 | 64 | 393 |
+| Rows | 256 | Original | 257.04 | 256 | 256 | 512 | 128 | 841 |
+| Rows | 256 | 12 | 114.06 | 256 | 256 | 8 | 8 | 374 |
+| Rows | 256 | 96 | 130.66 | 256 | 256 | 64 | 64 | 393 |
+| Sum then add | 32 | Original | 31.09 | 32 | 32 | 64 | 64 | 391 |
+| Sum then add | 32 | 12 | 24.82 | 64 | 32 | 12 | 12 | 374 |
+| Sum then add | 32 | 96 | 50.68 | 64 | 32 | 64 | 64 | 393 |
+| Sum then add | 256 | Original | 275.55 | 512 | 256 | 512 | 128 | 841 |
+| Sum then add | 256 | 12 | 150.13 | 512 | 256 | 12 | 12 | 374 |
+| Sum then add | 256 | 96 | 202.70 | 512 | 256 | 96 | 96 | 423 |
+
+At 32 MiB the original sum graph fits on GPU in one pass. The conservative
+host reservation for the stream includes possible CPU results. At 96 MiB
+the extra tail element pushes that reservation above budget, triggering
+two passes and a second upload. The 256 MiB sum requires two passes
+under both policies. Timings include allocation, generation, execution
+and verification. The generated source and validating sink exclude disk
+I/O. Changes in elapsed time also reflect buffer reuse and CPU cache effects.
+
+### Reproduction
+
+Run [host-stream.sh](host-stream.sh) from the workspace root. Omit
+`--large` to skip the two 33 GiB cases, which each ran once. The script
+rotates the smaller policies between trials. CUDA setup precedes the timer.
+
+```sh
+benchmarks/performance/host-stream.sh --large > host-stream.csv
+```
+
+The [raw samples](history/host-stream/black.csv) record nanoseconds and
+bytes. The input size column is nominal MiB. Rows adds one extra row
+and Sum adds one extra element to exercise the tail. Host budget zero
+identifies the original API. See the [generator and sink](../../tensor-engine-cuda/examples/host_stream.rs).
