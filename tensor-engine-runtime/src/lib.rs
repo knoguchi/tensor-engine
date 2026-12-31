@@ -1,18 +1,39 @@
 #![doc = include_str!("../docs/memory-management.md")]
 
+mod budgets;
+pub use budgets::{DeviceBudgets, DeviceLease, DeviceUsage};
+mod buffer;
+mod cost;
 pub mod dense;
 mod device;
+mod model_cache;
 mod packed;
 mod placement;
 mod plan;
+mod query;
+pub use query::{ModelRequest, Query, QueryQueue, QueryReport, QueueStats};
 mod scratch;
+pub mod strided;
+mod tiles;
+mod worker;
+pub use tiles::Tiles as MatmulTiles;
+pub use worker::WorkerStats;
 
-pub use device::{
-    Device, DeviceCache, DeviceOp, DeviceSession, Fusion, OpProfile, Operand, Replacement,
-    execute_on,
+pub use buffer::{Allocation, BufferPlan};
+pub use cost::{
+    CostModel, FusionChoice, FusionCosts, JointCosts, JointSearch, JointStats, MatmulSharing,
+    MatmulWorkload, Operation,
 };
+pub use device::{
+    Admission, Device, DeviceCache, DeviceOp, DeviceSession, Fusion, FusionCandidate,
+    HostStreamStats, OpProfile, Operand, PreparedRegions, Replacement, SharedDeviceBudget,
+    SharedModelCache, StreamStats, TileIo, execute_on, rows_per_batch,
+};
+pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;
+pub use placement::DeviceResources;
 use plan::Plan;
+pub use plan::StoragePlan;
 use scratch::{Pool, Scratch};
 use std::cell::RefCell;
 
@@ -21,7 +42,9 @@ use tensor_engine_core::{
     TensorError,
 };
 use tensor_engine_cpu::{matmul, matmul_packed, ops};
-use tensor_engine_ir::{BinaryOp, Cardinality, Extent, Node, ResolvedGraph, UnaryOp, ValueId};
+use tensor_engine_ir::{
+    BinaryOp, Cardinality, CumulativeOp, Extent, Node, ReduceOp, ResolvedGraph, UnaryOp, ValueId,
+};
 
 /// Computes the graph outputs for every row.
 ///
@@ -92,7 +115,7 @@ fn run(
     }
 
     let ir = graph.graph();
-    let plan = Plan::new(graph, rows, inputs)?;
+    let plan = Plan::new(graph, rows, inputs, true)?;
     let mut pool = Pool::default();
     let mut state = State::new(graph, inputs, cache_keys, accelerator, packed, rows);
     for (id, node) in ir.nodes() {
@@ -243,9 +266,17 @@ impl<'a, 'd> State<'a, 'd> {
         let get = |id| self.operand(id, plan, rows);
         match *self.graph.node(id) {
             Node::MatMul { lhs, rhs: rhs_id } => {
-                if let Some((matrices, indices)) = plan.selection(rhs_id) {
-                    let selection = get(indices)?;
-                    return ops::matmul_nd(&get(lhs)?, &get(matrices)?, Some(&selection), output);
+                if let Some(selection) = plan.selection(rhs_id) {
+                    let (lhs, matrices) = (get(lhs)?, get(selection.matrices)?);
+                    let mut indices = get(selection.indices)?;
+                    let Some(descriptor) = selection.converted else {
+                        return ops::matmul_nd(&lhs, &matrices, Some(&indices), output);
+                    };
+                    indices.descriptor = descriptor.clone();
+                    return ops::matmul_converted(&lhs, &matrices, Some(&indices), output);
+                }
+                if let Some(matrix) = plan.converted(rhs_id) {
+                    return ops::matmul_converted(&get(lhs)?, &get(matrix)?, None, output);
                 }
                 let (lhs, rhs) = (get(lhs)?, get(rhs_id)?);
                 if lhs.descriptor.rank() <= 2 && rhs.descriptor.rank() == 2 {
@@ -279,6 +310,7 @@ impl<'a, 'd> State<'a, 'd> {
                     UnaryOp::Exp => ops::exp(&input, output),
                     UnaryOp::Sqrt => ops::sqrt(&input, output),
                     UnaryOp::Reciprocal => ops::reciprocal(&input, output),
+                    UnaryOp::Abs => ops::abs(&input, output),
                     _ => Err(internal(id, "has an unknown operator")),
                 }
             }
@@ -287,10 +319,34 @@ impl<'a, 'd> State<'a, 'd> {
                 match op {
                     BinaryOp::Add => ops::add(&lhs, &rhs, output),
                     BinaryOp::Mul => ops::mul(&lhs, &rhs, output),
+                    BinaryOp::Max => ops::max(&lhs, &rhs, output),
+                    BinaryOp::Min => ops::min(&lhs, &rhs, output),
+                    BinaryOp::Less => ops::less(&lhs, &rhs, output),
+                    BinaryOp::Equal => ops::equal(&lhs, &rhs, output),
+                    BinaryOp::Keep => ops::keep(&lhs, &rhs, output),
                     _ => Err(internal(id, "has an unknown operator")),
                 }
             }
+            Node::SumPartial { input } => tensor_engine_cpu::sum_partial(&get(input)?, output),
             Node::ReduceSum { input, axis } => ops::reduce_sum(&get(input)?, axis, output),
+            Node::Reduce { op, input, axis } => {
+                let input = get(input)?;
+                match op {
+                    ReduceOp::Max => ops::reduce_max(&input, axis, output),
+                    ReduceOp::Min => ops::reduce_min(&input, axis, output),
+                    ReduceOp::Prod => ops::reduce_prod(&input, axis, output),
+                    _ => Err(internal(id, "has an unknown operator")),
+                }
+            }
+            Node::Cumulative { op, input } => {
+                let input = get(input)?;
+                match op {
+                    CumulativeOp::Sum => ops::cumulative_sum(&input, output),
+                    CumulativeOp::Max => ops::cumulative_max(&input, output),
+                    CumulativeOp::Min => ops::cumulative_min(&input, output),
+                    _ => Err(internal(id, "has an unknown operator")),
+                }
+            }
             Node::Softmax { input } => ops::softmax(&get(input)?, output),
             Node::Concat { lhs, rhs, axis } => ops::concat(&get(lhs)?, &get(rhs)?, axis, output),
             Node::Slice {
@@ -309,6 +365,7 @@ impl<'a, 'd> State<'a, 'd> {
                 axis,
             } => ops::gather(&get(input)?, &get(indices)?, axis, output),
             Node::Dequantize { input } => ops::dequantize(&get(input)?, output),
+            Node::Convert { input, .. } => ops::convert(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
             Node::Contains { set, input } => ops::contains(&get(set)?, &get(input)?, output),

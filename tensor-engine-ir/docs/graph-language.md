@@ -43,9 +43,11 @@ body        = output | "(" "let*" "(" binding* ")" output ")"
 binding     = "(" name value ")"
 output      = "(" "output" value+ ")"
 value       = name | operation
-loop        = "(" "loop" limit "(" ("(" name value ")")* ")" steps ")"
+loop        = "(" "loop" limit "(" ("(" name start ")")* ")" steps ")"
+start       = name | "(" "zeros" dtype shape ")"
 steps       = step | "(" "let*" "(" binding* ")" step ")"
-step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value+ ")"
+step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" sample? value+ ")"
+sample      = "(" "every" positive_u32 "last"? ")"
 ```
 
 - A semicolon starts a comment through the end of the line. Names begin with
@@ -65,26 +67,68 @@ step        = "(" "next" value* ")" ("(" "until" value ")")? "(" "collect" value
 ## Operator reference
 
 Axes are zero-based. Floating types are `Float32` and `Float64`. Plain types
-also include `UInt32` and `Int8`. Unless specified, an operation preserves
+also include the integers `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`,
+`UInt32` and `UInt64`. Unless specified, an operation preserves
 the input dtype. Parameters such as axes and lengths are integer literals.
 
 | Expression | Result and constraints |
 | --- | --- |
 | `(scalar dtype number)` | A floating-point scalar of the given type. |
-| `(add a b)`, `(mul a b)` | Elementwise sum or product with broadcasting. Floating operands must match. One operand may be a numeric literal. |
-| `(exp x)`, `(sqrt x)`, `(reciprocal x)` | Elementwise exponential, square root or reciprocal of a floating tensor. |
+| `(add a b)`, `(mul a b)` | Elementwise sum or product with broadcasting. Operand types must match. For floats one operand may be a numeric literal. |
+| `(max a b)`, `(min a b)` | Elementwise larger or smaller number, with the operands of `add`. If one is NaN, the other one. |
+| `(less a b)`, `(equal a b)` | Elementwise comparison, with the operands of `add`. One if it is true and zero otherwise, in the type of the operands. False for NaN. |
+| `(keep a b)` | `a` where `b` is not zero, and negative zero elsewhere, with the operands of `add`. Negative zero changes no sum, so `(add (keep a c) (keep b (equal c 0)))` selects `a` or `b` by the condition `c`, also if they are infinite or NaN. |
+| `(exp x)`, `(sqrt x)`, `(reciprocal x)`, `(abs x)` | Elementwise exponential, square root, reciprocal or absolute value of a floating tensor. |
 | `(matmul a b)` | Matrix product. See the shape rules below. |
-| `(reduce_sum x axis)` | Sum a floating tensor along an axis and keep that dimension at size one. |
+| `(reduce_sum x axis)` | Sum a tensor along an axis and keep that dimension at size one. |
+| `(reduce_max x axis)`, `(reduce_min x axis)`, `(reduce_prod x axis)` | Largest or smallest element, or product, along an axis of a floating tensor, which stays at size one. The first two ignore NaNs, unless there is no number. |
+| `(cumulative_sum x)`, `(cumulative_max x)`, `(cumulative_min x)` | For each element of a floating tensor, the sum, largest or smallest of those up to it along the last axis. NaNs are as in the reductions. |
 | `(softmax x)` | Normalize each slice along the last axis of a floating tensor. An all-negative-infinity slice yields NaNs. |
 | `(concat a b axis)` | Join two plain tensors of equal dtype. All other dimensions must match. |
 | `(slice x axis start length)` | Select the half-open range starting at `start` with the given length. The range must fit the axis. Both can be [sizes of inputs](#sizes-of-inputs). Plain types only. |
 | `(reshape x dim ...)` | Preserve element count and order. Each dimension is a size, `(size axis)` from the input, or one inferred `_`. Plain types only. |
 | `(transpose x axis ...)` | List every input axis once in output order. Plain types only. |
 | `(gather x indices axis)` | Replace the selected axis with the shape of the `UInt32` indices. Indices must be in range. |
-| `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. |
+| `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. With `k` equal to the length, a stable sort. |
 | `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
 | `(contains set x)` | For each `UInt32` element of `x`, one if `set` has it and zero otherwise, as `UInt32`. |
-| `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. |
+| `(convert x dtype)` | The elements of a plain tensor as numbers of another plain type. See [element types](#element-types). |
+| `(to_uint32 x)` | The same as `(convert x UInt32)`. |
+| `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
+
+## Element types
+
+| Operators | `Float32` | `Float64` | `UInt32` | `Int8` | `UInt8` | `Q8_0` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `slice`, `reshape`, `transpose`, `concat` | yes | yes | yes | yes | yes |  |
+| `gather` | yes | yes | yes | yes | yes | yes |
+| `convert`, from and to | yes | yes | yes | yes | yes |  |
+| `dequantize` |  |  |  | yes |  | yes |
+| `add`, `mul`, `reduce_sum`, same-type `matmul` | yes | yes | yes | yes | yes |  |
+| Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |
+| `matmul`, `Float32` on the left | yes |  |  | yes |  | yes |
+| `matmul`, `Float64` on the left |  | yes |  |  |  |  |
+| `contains`, and the indices of `gather` |  |  | yes |  |  |  |
+
+The integers without a column are like `UInt8`. `Q8_0` in the place of a type
+declares `Float32` elements with that [encoding](../../tensor-engine-core/docs/tensor-semantics.md#encodings).
+
+Operators that move elements and the four same-type arithmetic operators
+accept every plain type. Integer results [saturate at each operator boundary](../../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision).
+Use `convert` to request a different output type or to call a float-only operator.
+
+```lisp
+(graph (per_row image UInt8)
+    (output (mul (convert image Float32) 0.00392156862745098)))
+```
+
+`convert` to an integer type drops the fraction and then takes the closest number
+that the type has: 300 becomes 255 as `UInt8`, and -1 becomes 0. NaN becomes 0.
+This also holds between integer types. `convert` to a floating type rounds to
+the nearest number, and `Float64` numbers beyond the range of `Float32` become
+infinite.
+
+`Q8_0` stores blocks instead of single elements. Use `dequantize` to get them.
 
 ## Shape rules
 
@@ -98,9 +142,15 @@ dimensions or dimensions of one expand to match the other operand.
 - A vector on the left requires a rank-two right operand. Insert a size-one
   row axis to multiply against a batch of matrices.
 
-`matmul` accepts matching floating types. A `Float32` left operand can also
+`matmul` accepts matching plain types. A `Float32` left operand can also
 use `Int8` or `Q8_0` weights. The result has the left operand's type.
 For per-column scales use `(mul (matmul x weights) scales)` with plain `Int8`.
+
+A Float32 product with `Int8` or `Q8_0` weights also rounds the left operand to 8 bits,
+in groups of 32 elements. `(matmul x (dequantize weights))` does not round it.
+With plain `Int8` weights, the CPU and CUDA backends compute this product from
+the `Int8` elements, without memory for a `Float32` copy of the weights, unless
+something else reads the result of `dequantize`.
 
 A `Q8_0` tensor has at least two axes. Its penultimate dimension is a multiple
 of 32. Gather whole matrices along a leading axis or select columns along
@@ -117,15 +167,14 @@ and `(sub a b)` combine two sizes. A negative result is an error.
 
 A loop runs one graph many times, for example once per generated token. This
 one multiplies `x` by a matrix until the position of the largest element is in
-`stop`:
+`stop`, and keeps the results of all steps in `history`:
 
 ```text
 (graph
   (shared w Float32 (2 2))
   (per_row x Float32)
-  (per_row none Float32)            ; shape (0 2)
   (per_row stop UInt32)
-  (loop 100 ((state x) (history none))
+  (loop 100 ((state x) (history (zeros Float32 (0 2))))
     (let* ((new (matmul state w))
            (largest (reshape (top_k_indices new 1) _)))
       (next new (concat history new 0))
@@ -135,22 +184,41 @@ one multiplies `x` by a matrix until the position of the largest element is in
 
 - **Limit.** The highest number of steps, an integer or a `per_row` input of
   type `UInt32` with one element.
-- **States.** Each has a name and the `per_row` input that it starts with. In a
-  step, a state is an input, so `(size history 0)` is allowed. Its shape
-  can change from step to step.
+- **States.** Each has a name and what it starts with: a `per_row` input, or
+  `(zeros dtype shape)`, a plain tensor of zeros. A dimension of 0 makes it
+  empty, for a state that grows, such as the KV cache of a language model. In a
+  step, a state is an input, so `(size history 0)` is allowed. Its shape can
+  change from step to step, but not the number of dimensions.
 - **`next`.** The states of the next step, in order. The types must match. A
   `per_row` input or a state is allowed here too.
 - **`until`.** Optional. A `UInt32` value with one element. If it is not zero, the
   loop ends, and this step collects nothing.
 - **`collect`.** The outputs of the graph. Each joins the results of all steps
   along the first axis, so a result needs at least one axis. The other
-  dimensions must stay the same. Without any step, the first one is zero.
+  dimensions must stay the same. With no samples, the first one is zero.
+- **Sampling.** By default every step contributes. Put `(every 8)` first
+  inside `collect` to keep steps 8, 16, 24 and so on for all outputs.
+  The stride is a positive UInt32 literal. `(every 8 last)` also keeps
+  the limit step once, so a limit of 19 yields steps 8, 16 and 19.
+  A step that triggers `until` never contributes. Skipping a sample does
+  not skip computation, cancellation checks or state updates.
+
+For example, with a vector of zeros as x, the four rows contain 8, 16,
+24 and 32 respectively. Reshaping gives each sample a first axis of size 1.
+
+```text
+(graph (per_row x Float32)
+  (loop 32 ((state x))
+    (let* ((updated (add state 1.0)))
+      (next updated)
+      (collect (every 8) (reshape updated 1 _)))))
+```
 
 The loop is the last part of a graph, and there can be only one. Rust callers parse
 it as a `Program`, whose `Graph` is a single step. The
 [C API](../../tensor-engine/docs/c-api.md#keep-results-between-calls) runs it
 with `te_model_run`. On a CUDA device, inputs and states stay in its memory. After each
-step, the value of `until` and the collected ones are read.
+step, the engine reads `until` if present. It reads history values only on sampled steps.
 
 ## When checks happen
 

@@ -42,6 +42,10 @@ impl Shape {
         if self.rows <= 1 || self.k == 0 || (self.period != 0 && self.period < self.rows) {
             return None;
         }
+        self.dense_config(0.)
+    }
+
+    pub(super) fn dense_config<T: From<u8>>(self, beta: T) -> Option<GemmConfig<T>> {
         // Row-major X W = Y is column-major Wᵀ Xᵀ = Yᵀ in the same bytes.
         let m = self.n.try_into().ok()?;
         let k = self.k.try_into().ok()?;
@@ -51,10 +55,10 @@ impl Shape {
             m,
             n: self.rows.try_into().ok()?,
             k,
-            alpha: 1.,
+            alpha: T::from(1),
             lda: m,
             ldb: k,
-            beta: 0.,
+            beta,
             ldc: m,
         })
     }
@@ -93,7 +97,7 @@ impl Device {
                 block_dim: (32, 8, 1),
                 shared_mem_bytes: 0,
             };
-            let mut launch = self.stream.launch_builder(&self.gemv);
+            let mut launch = self.kernel_stream().launch_builder(&self.gemv);
             launch.arg(x).arg(w).arg(out).arg(&k).arg(&n);
             // SAFETY: checked dimensions, one block per 32 columns, eight warps.
             unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch GEMV", &e))?;
@@ -112,7 +116,7 @@ impl Device {
                 block_dim: (BLOCK, BLOCK, 1),
                 shared_mem_bytes: 0,
             };
-            let mut launch = self.stream.launch_builder(&self.kernel_f32);
+            let mut launch = self.kernel_stream().launch_builder(&self.kernel_f32);
             launch
                 .arg(x)
                 .arg(w)

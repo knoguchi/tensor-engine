@@ -8,6 +8,7 @@ pub enum UnaryOp {
     Exp,
     Sqrt,
     Reciprocal,
+    Abs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,37 @@ pub enum UnaryOp {
 pub enum BinaryOp {
     Add,
     Mul,
+    /// The larger operand. If one is NaN, the other one.
+    Max,
+    /// The smaller operand. If one is NaN, the other one.
+    Min,
+    /// 1 if the operand on the left is less, and 0 otherwise.
+    Less,
+    /// 1 if the operands are equal, and 0 otherwise.
+    Equal,
+    /// The operand on the left where the one on the right is not 0, and -0
+    /// elsewhere, which adds nothing to any number.
+    Keep,
+}
+
+/// How [`Node::Reduce`] combines the elements. NaN counts only for `Prod`,
+/// or if there is nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReduceOp {
+    Max,
+    Min,
+    Prod,
+}
+
+/// What [`Node::Cumulative`] keeps of the elements so far. NaN is as in
+/// [`ReduceOp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CumulativeOp {
+    Sum,
+    Max,
+    Min,
 }
 
 /// One dimension of a reshaped tensor.
@@ -101,10 +133,28 @@ pub enum Node {
         lhs: ValueId,
         rhs: ValueId,
     },
+    /// Internal leading-axis reduction. Two UInt64 planes carry a wide
+    /// partial per lane. Only the streaming planner creates this node.
+    #[doc(hidden)]
+    SumPartial {
+        input: ValueId,
+    },
     /// Keeps `axis` with size 1.
     ReduceSum {
         input: ValueId,
         axis: usize,
+    },
+    /// Keeps `axis` with size 1.
+    Reduce {
+        op: ReduceOp,
+        input: ValueId,
+        axis: usize,
+    },
+    /// For each element, the result for it and those before it along the last
+    /// axis.
+    Cumulative {
+        op: CumulativeOp,
+        input: ValueId,
     },
     /// Along the last axis.
     Softmax {
@@ -142,6 +192,13 @@ pub enum Node {
     Dequantize {
         input: ValueId,
     },
+    /// The elements as numbers of another type, any but `Q8_0`. An integer type
+    /// takes the closest number that it has to the one without the fraction,
+    /// and 0 for NaN. A floating type rounds to the nearest number.
+    Convert {
+        input: ValueId,
+        dtype: DType,
+    },
     /// The `k` largest elements along the last axis, largest first.
     TopKValues {
         input: ValueId,
@@ -170,12 +227,16 @@ impl Node {
             Node::Contains { set, input } => (Some(set), Some(input)),
             Node::Gather { input, indices, .. } => (Some(input), Some(indices)),
             Node::Unary { input, .. }
+            | Node::SumPartial { input }
             | Node::ReduceSum { input, .. }
+            | Node::Reduce { input, .. }
+            | Node::Cumulative { input, .. }
             | Node::Softmax { input }
             | Node::Slice { input, .. }
             | Node::Reshape { input, .. }
             | Node::Transpose { input, .. }
             | Node::Dequantize { input }
+            | Node::Convert { input, .. }
             | Node::TopKValues { input, .. }
             | Node::TopKIndices { input, .. } => (Some(input), None),
         };

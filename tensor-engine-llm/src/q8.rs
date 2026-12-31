@@ -3,6 +3,23 @@ use super::*;
 use crate::weights::Model;
 use std::io::Read;
 use tensor_engine_core::ErrorCode;
+use tensor_engine_cuda::{GroupLayout, GroupedQ81};
+
+#[path = "batch.rs"]
+mod batch;
+#[path = "prepared.rs"]
+mod prepared;
+pub use prepared::PreparedQ8;
+#[path = "parallel.rs"]
+mod parallel;
+pub use parallel::{ExpertRankStats, ExternalExperts};
+#[path = "pages.rs"]
+mod pages;
+pub use batch::{BatchToken, ContinuousBatch};
+pub(in crate::granite) use pages::PAGE_TOKENS;
+pub use pages::{KvPagePool, KvPageStats};
+
+const EXPERT_SM80: &str = include_str!(concat!(env!("OUT_DIR"), "/expert_sm80.ptx"));
 
 /// A packed host model. Floating-point routers and normalization weights
 /// retain their original precision.
@@ -13,25 +30,66 @@ pub struct GraniteQ8 {
     dims: Vec<(u32, u32)>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Down {
+    Auto,
+    Ordered,
+    Fused,
+}
+
+impl Down {
+    // Use the same decision for scratch allocation and launch. Single-row
+    // decode and the final layer always use selected matrix products.
+    pub(super) fn fuse(self, rows: usize) -> bool {
+        match self {
+            Self::Auto => rows >= 2048,
+            Self::Ordered => false,
+            Self::Fused => rows > 1,
+        }
+    }
+}
+
+#[test]
+fn down_boundary() {
+    assert!(!Down::Auto.fuse(1));
+    assert!(!Down::Auto.fuse(2047));
+    assert!(Down::Auto.fuse(2048));
+    assert!(!Down::Fused.fuse(1));
+    assert!(Down::Fused.fuse(2));
+    assert!(!Down::Ordered.fuse(4096));
+}
+
 pub(super) struct ActivationKernels {
+    pub down: Down,
     pub pack: CudaFunction,
     pub rms: CudaFunction,
-    pub swiglu: CudaFunction,
+    pub dense: tensor_engine_cuda::Q81Gemm,
+    pub grouped: GroupedQ81,
+    pub glu: CudaFunction,
+    pub pipelined_glu: Option<CudaFunction>,
     pub qkv: CudaFunction,
-    pub routes: CudaFunction,
 }
 
 pub(super) struct Q8Ops {
+    #[cfg(feature = "hybrid-trace")]
+    pub trace: Option<super::hybrid_trace::Trace>,
+    pub parallel: Option<std::cell::RefCell<parallel::Parallel>>,
+    pub paged: bool,
     pub quantize: Option<ActivationKernels>,
     pub vector: CudaFunction,
     pub matrix: CudaFunction,
     pub router: CudaFunction,
+    pub router_partial: CudaFunction,
+    pub router_select: CudaFunction,
     pub dims: Vec<(u32, u32)>,
 }
 
 /// A single CUDA sequence. The graph is destroyed before its weight bank.
 pub struct Q8Session<'a> {
+    peak: usize,
+    decode_work: usize,
     decoder: Decoder<'a, Device>,
+    pages: Option<pages::Pages>,
     bank: HashMap<&'a str, CudaSlice<u8>>,
     ops: Q8Ops,
     cache: Cache,
@@ -111,25 +169,49 @@ impl GraniteQ8 {
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, false)
+        self.session(device, budget, None, None)
     }
 
     /// Quantize matrix inputs to Q8_1 for integer Tensor Core and DP4A products.
+    /// Prefill with at least 2048 rows uses atomic Down sums. For a fixed
+    /// addition order use [Self::cuda_session_q81_ordered_down].
     pub fn cuda_session_q81(
         &self,
         device: &Device,
         budget: usize,
     ) -> Result<Q8Session<'_>, TensorError> {
-        self.session(device, budget, true)
+        self.session(device, budget, Some(Down::Auto), None)
+    }
+
+    /// Always reduce experts in selection order, independent of batch size.
+    pub fn cuda_session_q81_ordered_down(
+        &self,
+        device: &Device,
+        budget: usize,
+    ) -> Result<Q8Session<'_>, TensorError> {
+        self.session(device, budget, Some(Down::Ordered), None)
+    }
+
+    /// Q8_1 with atomic weighted prefill sums. Saves Down scratch, but
+    /// floating-point addition order and token predictions may vary.
+    pub fn cuda_session_q81_fused_down(
+        &self,
+        device: &Device,
+        budget: usize,
+    ) -> Result<Q8Session<'_>, TensorError> {
+        self.session(device, budget, Some(Down::Fused), None)
     }
 
     fn session(
         &self,
         device: &Device,
         budget: usize,
-        q81: bool,
+        down: Option<Down>,
+        parallel: Option<parallel::Parallel>,
     ) -> Result<Q8Session<'_>, TensorError> {
-        if budget < self.bytes {
+        let q81 = down.is_some();
+        let bytes = parallel.as_ref().map_or(self.bytes, |p| p.primary_bytes);
+        if budget < bytes {
             return Err(exhausted());
         }
         let kernels = Kernels::new(&self.granite, device)?;
@@ -148,24 +230,46 @@ impl GraniteQ8 {
         decoder.kernels.gate_up = product("gate_up")?;
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
-            quantize: if q81 {
+            #[cfg(feature = "hybrid-trace")]
+            trace: None,
+            parallel: parallel.map(std::cell::RefCell::new),
+            paged: false,
+            quantize: if let Some(down) = down {
+                let pipelined_glu = if stream.context().compute_capability().map_err(error)?.0 >= 8
+                {
+                    let experts = stream
+                        .context()
+                        .load_module(cudarc::nvrtc::Ptx::from_src(EXPERT_SM80))
+                        .map_err(error)?;
+                    Some(experts.load_function("q81_expert_glu").map_err(error)?)
+                } else {
+                    None
+                };
                 Some(ActivationKernels {
+                    down,
                     pack: kernel("quantize_q81")?,
                     rms: kernel("rms_q81")?,
-                    swiglu: kernel("swiglu_q81")?,
+                    dense: device.q81_gemm().clone(),
+                    grouped: device.grouped_q81().clone(),
+                    glu: kernel("q81_expert_glu")?,
+                    pipelined_glu,
                     qkv: kernel("q81_qkv")?,
-                    routes: kernel("q81_routes")?,
                 })
             } else {
                 None
             },
             vector: product("vector")?,
-            matrix: product("matrix")?,
+            matrix: kernel("q8_matrix")?,
             router: kernel("router_product")?,
+            router_partial: kernel("router_partial")?,
+            router_select: kernel("router_select")?,
             dims: self.dims.clone(),
         };
         let mut bank = HashMap::new();
         for (w, data) in self.granite.model.weights.iter().zip(&self.bank) {
+            if ops.parallel.is_some() && parallel::expert(&w.name) {
+                continue;
+            }
             bank.insert(
                 w.name.as_str(),
                 stream.clone_htod(data.as_slice()).map_err(error)?,
@@ -173,20 +277,17 @@ impl GraniteQ8 {
         }
         stream.synchronize().map_err(error)?;
         Ok(Q8Session {
+            pages: None,
+            peak: bytes,
+            decode_work: 0,
             decoder,
             ops,
             bank,
             cache: Cache::default(),
             budget,
-            bytes: self.bytes,
+            bytes,
         })
     }
-}
-
-// Append the tile map to the ID buffer. Each 1024-route chunk owns
-// 32 full tiles and at most one extra per expert, each with 34 words.
-fn route_words(pairs: usize, experts: usize) -> usize {
-    pairs + pairs.div_ceil(1024) * (32 + experts) * 34
 }
 
 impl Q8Session<'_> {
@@ -194,6 +295,10 @@ impl Q8Session<'_> {
     pub fn reset(&mut self) {
         self.decoder.invalidate();
         self.decoder.kernels.kv.reset();
+        if let Some(p) = &mut self.pages {
+            p.release();
+        }
+        self.peak = self.bytes;
         self.cache = Cache::default();
     }
     /// Resident model bytes, excluding KV and scratch.
@@ -205,20 +310,8 @@ impl Q8Session<'_> {
         self.decoder.counts
     }
 
-    /// Append a prompt or decode token and return the last row's prediction.
-    pub fn step(&mut self, tokens: &[u32]) -> Result<u32, TensorError> {
-        let d = &mut self.decoder;
-        let t = tokens.len();
-        if t == 0 || tokens.iter().any(|&id| id as usize >= d.model.vocab) {
-            return Err(TensorError::new(
-                ErrorCode::IndexOutOfRange,
-                "expected valid token IDs",
-            ));
-        }
-        if t == 1 && d.ready(self.budget, self.cache.tokens) {
-            return d.launch(tokens[0], &mut self.cache);
-        }
-        d.invalidate();
+    fn sizes(&self, t: usize, outputs: usize) -> Result<Vec<usize>, TensorError> {
+        let d = &self.decoder;
         let m = &d.model.model;
         let e = m.size("embedding");
         let kv = &d.kernels.kv;
@@ -228,17 +321,29 @@ impl Q8Session<'_> {
         if t.div_ceil(32) > 65535
             || (t * used).div_ceil(1024) > 65535
             || t * used * h.max(e) > i32::MAX as usize
-            || self.cache.tokens + t > i32::MAX as usize
+            || outputs * d.model.vocab > i32::MAX as usize
         {
             return Err(exhausted());
         }
         let id_words = if t > 1 && self.ops.quantize.is_some() {
-            route_words(
-                t * used,
-                self.ops.dims.iter().map(|d| d.0 as usize).max().unwrap(),
+            GroupLayout::new(
+                (t * used) as u32,
+                self.ops.dims.iter().map(|d| d.0).max().unwrap(),
             )
+            .ok_or_else(exhausted)?
+            .words()
         } else {
             t * used
+        };
+        // Fused prefill writes packed GLU directly. The last layer still
+        // needs one full F32 token's worth of selected expert outputs.
+        let hidden = if self.ops.parallel.is_some() {
+            // Collect per-rank Down outputs before restoring selection order.
+            t * used * e
+        } else if self.ops.quantize.is_some() {
+            (t * used * h / 32 * 9).max(used * h)
+        } else {
+            t * used * h
         };
         let mut sizes = vec![
             t * e,
@@ -252,21 +357,63 @@ impl Q8Session<'_> {
             t * 32,
             id_words,
             t * used,
-            t * used * h,
-            t * used * e,
-            d.model.vocab,
-            t * kv.width + 1,
+            hidden,
+            // Fused Down needs one accumulator per token. The last
+            // single-token layer still needs separate expert rows.
+            if self.ops.quantize.as_ref().is_some_and(|q| q.down.fuse(t)) {
+                t.max(used) * e
+            } else {
+                t * used * e
+            },
+            outputs * d.model.vocab,
+            t * kv.width + outputs,
         ];
-        if t > 1 {
-            // The fused path reuses hidden for gate, with only up separate.
-            sizes.push(t * used * h);
-            if self.ops.quantize.is_none() {
-                sizes.push(t * used * h);
-            }
+        if t > 1 && self.ops.quantize.is_none() {
+            // Only the FP16 path materializes separate up and GLU buffers.
+            sizes.extend([t * used * h; 2]);
         }
         if self.ops.quantize.is_some() {
             // One shared scratch bank, nine 32-bit words per block of 32 inputs.
-            sizes.push(t * e.max(used * h) / 32 * 9);
+            sizes.push((t * e).max(used * h) / 32 * 9);
+        }
+        Ok(sizes)
+    }
+
+    /// Append a prompt or decode token and return the last row's prediction.
+    pub fn step(&mut self, tokens: &[u32]) -> Result<u32, TensorError> {
+        let t = tokens.len();
+        if t == 0
+            || tokens
+                .iter()
+                .any(|&id| id as usize >= self.decoder.model.vocab)
+        {
+            return Err(TensorError::new(
+                ErrorCode::IndexOutOfRange,
+                "expected valid token IDs",
+            ));
+        }
+        let d = &mut self.decoder;
+        if t == 1 && d.ready(self.budget, self.cache.tokens) {
+            if let Some(p) = &mut self.pages {
+                p.ensure(
+                    self.cache.tokens + 1,
+                    self.budget - self.bytes - self.decode_work,
+                    &mut d.kernels.kv.state.borrow_mut(),
+                )?;
+                self.peak = self
+                    .peak
+                    .max(self.bytes + self.decode_work + p.bytes() + d.kernels.kv.bytes());
+            }
+            return d.launch(tokens[0], &mut self.cache);
+        }
+        d.invalidate();
+        let sizes = self.sizes(t, 1)?;
+        let d = &mut self.decoder;
+        let kv = &d.kernels.kv;
+        let stride = kv.width * kv.kv_heads;
+        let m = &d.model.model;
+        if self.cache.tokens + t > i32::MAX as usize {
+            return Err(exhausted());
         }
         let work = (sizes.iter().sum::<usize>() + t + 2) * 4;
         let available = self.budget - self.bytes;
@@ -274,7 +421,25 @@ impl Q8Session<'_> {
         {
             return Err(exhausted());
         }
-        kv.reserve(&mut self.cache, t, available, 0, work, || {})?;
+        if let Some(p) = &mut self.pages {
+            p.ensure(
+                self.cache.tokens + t,
+                available - work,
+                &mut kv.state.borrow_mut(),
+            )?;
+            self.peak = self.peak.max(self.bytes + work + kv.bytes() + p.bytes());
+        } else {
+            let old = kv.bytes();
+            kv.reserve(&mut self.cache, t, available, 0, work, || {})?;
+            let new = kv.bytes();
+            let overlap = if old != new && old <= available - new {
+                old
+            } else {
+                0
+            };
+            self.peak = self.peak.max(self.bytes + new + work.max(overlap));
+        }
+        self.decode_work = work;
         let bank = self.bank.iter().map(|(&name, v)| (name, v)).collect();
         if t == 1 {
             if !d.capture_bank(&bank, self.budget, &sizes, Some(&self.ops))? {
@@ -300,7 +465,11 @@ impl Q8Session<'_> {
         let run = d
             .record(
                 &bank,
-                state.data.as_mut().expect("reserved KV"),
+                &mut [Segment {
+                    data: state.data.as_mut().expect("reserved KV"),
+                    rows: t as u32,
+                    position: None,
+                }],
                 &input,
                 &mut output,
                 &mut scratch,
@@ -325,111 +494,211 @@ fn grouped_q8_matches_each_dot_across_route_chunks() {
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
 
-    let (pairs, k, n, experts) = (1026usize, 128usize, 64usize, 3usize);
-    let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
-    let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
-    // Poison tail slots to catch stale descriptors after a partial chunk.
-    words.resize(route_words(pairs, experts), u32::MAX);
-    let mut routes = stream.clone_htod(&words).unwrap();
-    let prepare = module.load_function("q81_routes").unwrap();
-    let len = pairs as u32;
-    let mut prepare_call = stream.launch_builder(&prepare);
-    prepare_call.arg(&mut routes).arg(&len);
-    // SAFETY: one block per expert per 1024-route chunk, including
-    // descriptor storage for inactive experts and a partial last chunk.
-    unsafe {
-        prepare_call.launch(LaunchConfig {
-            grid_dim: (1, experts as u32, 2),
-            block_dim: (32, 4, 1),
-            shared_mem_bytes: 0,
-        })
+    let mut products = vec![(false, module.clone()), (true, module.clone())];
+    if stream.context().compute_capability().unwrap().0 >= 8 {
+        products.push((
+            true,
+            stream
+                .context()
+                .load_module(cudarc::nvrtc::Ptx::from_src(EXPERT_SM80))
+                .unwrap(),
+        ));
     }
-    .unwrap();
-    let size = experts * n * k;
-    let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
-    for i in 0..size / 32 {
-        packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
-    }
-    let bank = stream.clone_htod(&packed).unwrap();
-    for integer in [false, true] {
-        let product = module
-            .load_function(if integer { "q81_matrix" } else { "q8_matrix" })
-            .unwrap();
-        for divisor in [1usize, 2] {
-            let data: Vec<_> = (0..pairs / divisor * k)
-                .map(|i| {
-                    if integer && i % 32 == 0 {
-                        127.
-                    } else {
-                        (i % 7) as f32 - 3.
+
+    for (pairs, k, n) in [
+        (1026usize, 128usize, 128usize),
+        (70, 64, 64),
+        (130, 192, 192),
+        (386, 320, 64),
+        (70, 512, 192),
+        (70, 1024, 128),
+        (8194, 64, 64),
+        // Three chunks, a partial final chunk and a full Down pipeline.
+        (16386, 192, 64),
+    ] {
+        let experts = 3usize;
+        let layout = GroupLayout::new(pairs as u32, experts as u32).unwrap();
+        let ids: Vec<_> = (0..pairs).map(|i| (i % 2 + i / 10) % experts).collect();
+        let mut words: Vec<_> = ids.iter().map(|&i| i as u32).collect();
+        // Poison tail slots to catch stale descriptors after a partial chunk.
+        words.resize(layout.words(), u32::MAX);
+        let mut routes = stream.clone_htod(&words).unwrap();
+        let prepare = device.grouped_q81().routes();
+        let len = pairs as u32;
+        let mut prepare_call = stream.launch_builder(prepare);
+        prepare_call.arg(&mut routes).arg(&len);
+        // SAFETY: one block per expert per 8192-route chunk, including
+        // descriptor storage for inactive experts and a partial last chunk.
+        unsafe { prepare_call.launch(layout.prepare()) }.unwrap();
+        let size = experts * n * k;
+        let mut packed: Vec<_> = (0..size).map(|i| (i * 37 + i / 13) as u8).collect();
+        for i in 0..size / 32 {
+            packed.extend(if i % 3 == 0 { 0xbc00u16 } else { 0x3800u16 }.to_le_bytes());
+        }
+        let bank = stream.clone_htod(&packed).unwrap();
+        for &(integer, ref experts_module) in &products {
+            let product = if integer {
+                device.grouped_q81().product(len).clone()
+            } else {
+                experts_module.load_function("q8_matrix").unwrap()
+            };
+            for divisor in [1usize, 2] {
+                let data: Vec<_> = (0..pairs / divisor * k)
+                    .map(|i| {
+                        if integer && i % 32 == 0 {
+                            127.
+                        } else {
+                            (i % 7) as f32 - 3.
+                        }
+                    })
+                    .collect();
+                let input = stream.clone_htod(&data).unwrap();
+                let x = if integer {
+                    let pack = module.load_function("quantize_q81").unwrap();
+                    let mut x = stream.alloc_zeros::<f32>(data.len() / 32 * 9).unwrap();
+                    let len = data.len() as u32;
+                    let width = k as u32;
+                    let mut call = stream.launch_builder(&pack);
+                    call.arg(&input).arg(&mut x).arg(&len).arg(&width);
+                    // SAFETY: full blocks with 36 bytes per 32 values. Each maximum
+                    // is 127 so scale one preserves every integer input exactly.
+                    unsafe {
+                        call.launch(LaunchConfig {
+                            grid_dim: (len.div_ceil(256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
                     }
-                })
-                .collect();
-            let input = stream.clone_htod(&data).unwrap();
-            let x = if integer {
-                let pack = module.load_function("quantize_q81").unwrap();
-                let mut x = stream.alloc_zeros::<f32>(data.len() / 32 * 9).unwrap();
-                let len = data.len() as u32;
-                let width = k as u32;
-                let mut call = stream.launch_builder(&pack);
-                call.arg(&input).arg(&mut x).arg(&len).arg(&width);
-                // SAFETY: full blocks with 36 bytes per 32 values. Each maximum
-                // is 127 so scale one preserves every integer input exactly.
+                    .unwrap();
+                    x
+                } else {
+                    input
+                };
+                let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+                let args = [pairs, divisor, k, n].map(|v| v as u32);
+                let mut call = stream.launch_builder(&product);
+                call.arg(&x)
+                    .arg(&bank)
+                    .arg(&routes)
+                    .arg(&mut out)
+                    .arg(&args[0])
+                    .arg(&args[1])
+                    .arg(&args[2])
+                    .arg(&args[3]);
+                // SAFETY: complete 64-column tiles, three experts, padded final chunk.
+                // Both divisors divide pairs and all IDs are within the packed bank.
                 unsafe {
-                    call.launch(LaunchConfig {
-                        grid_dim: (len.div_ceil(256), 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
+                    call.launch(if integer {
+                        layout.tiles(n as u32)
+                    } else {
+                        LaunchConfig {
+                            grid_dim: (
+                                n as u32 / 64 * 4,
+                                experts as u32,
+                                pairs.div_ceil(1024) as u32,
+                            ),
+                            block_dim: (32, 4, 1),
+                            shared_mem_bytes: 0,
+                        }
                     })
                 }
                 .unwrap();
-                x
-            } else {
-                input
-            };
-            let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
-            let args = [pairs, divisor, k, n].map(|v| v as u32);
-            let mut call = stream.launch_builder(&product);
-            call.arg(&x)
-                .arg(&bank)
-                .arg(&routes)
-                .arg(&mut out)
-                .arg(&args[0])
-                .arg(&args[1])
-                .arg(&args[2])
-                .arg(&args[3]);
-            // SAFETY: 64 columns, three experts, two chunks of at most 1024 routes.
-            // Both divisors divide pairs and all IDs are within the packed bank.
-            unsafe {
-                call.launch(LaunchConfig {
-                    grid_dim: if integer {
-                        (1, 32 + experts as u32, 2)
-                    } else {
-                        (4, experts as u32, 2)
-                    },
-                    block_dim: (32, 4, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .unwrap();
-            for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
-                let row = i / n;
-                let start = (ids[row] * n + i % n) * k;
-                let expected: f32 = (0..k)
-                    .map(|j| {
-                        let scale = if ((start + j) / 32).is_multiple_of(3) {
-                            -1.
-                        } else {
-                            0.5
-                        };
-                        data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
-                    })
-                    .sum();
-                assert_eq!(y, expected, "pair {row}, column {}", i % n);
+                if integer {
+                    // Exercise weighted accumulation across group and chunk
+                    // boundaries. Two terms and binary scales give an exact oracle.
+                    let shares: Vec<_> = (0..pairs)
+                        .map(|i| if i % 2 == 0 { 0.5f32 } else { -0.25 })
+                        .collect();
+                    let weights = stream.clone_htod(&shares).unwrap();
+                    let mut reduced = stream.alloc_zeros::<f32>(pairs / 2 * n).unwrap();
+                    let mut launch = stream.launch_builder(device.grouped_q81().weighted_sum(len));
+                    launch.arg(&x).arg(&bank).arg(&routes).arg(&mut reduced);
+                    for arg in &args {
+                        launch.arg(arg);
+                    }
+                    launch.arg(&2u32).arg(&weights);
+                    // SAFETY: all pair counts are even and output is zeroed
+                    // for exactly half as many rows as the plain product.
+                    unsafe { launch.launch(layout.tiles(n as u32)) }.unwrap();
+                    let plain = stream.clone_dtoh(&out).unwrap();
+                    for (i, value) in stream.clone_dtoh(&reduced).unwrap().into_iter().enumerate() {
+                        let j = i / n * 2 * n + i % n;
+                        assert_eq!(value, plain[j] * 0.5 - plain[j + n] * 0.25);
+                    }
+
+                    // Different banks catch swapped outputs and indexing errors.
+                    let mut negative = packed.clone();
+                    for sign in negative[size..].iter_mut().skip(1).step_by(2) {
+                        *sign ^= 0x80;
+                    }
+                    let up = stream.clone_htod(&negative).unwrap();
+                    let fused = experts_module.load_function("q81_expert_glu").unwrap();
+                    let mut actual = stream.alloc_zeros::<u8>(pairs * n / 32 * 36).unwrap();
+                    let mut call = stream.launch_builder(&fused);
+                    call.arg(&x)
+                        .arg(&bank)
+                        .arg(&up)
+                        .arg(&routes)
+                        .arg(&mut actual);
+                    for arg in &args {
+                        call.arg(arg);
+                    }
+                    // SAFETY: every tile packs 64 columns of complete Q8_1 blocks.
+                    unsafe { call.launch(layout.tiles(2 * n as u32)) }.unwrap();
+                    let opposite: Vec<_> = stream
+                        .clone_dtoh(&out)
+                        .unwrap()
+                        .iter()
+                        .map(|v| -v)
+                        .collect();
+                    let other = stream.clone_htod(&opposite).unwrap();
+                    let mut expected = stream.alloc_zeros::<u8>(actual.len()).unwrap();
+                    let reference = module.load_function("swiglu_q81").unwrap();
+                    let count = (pairs * n) as u32;
+                    // SAFETY: out and its negation are complete reference projections.
+                    unsafe {
+                        stream
+                            .launch_builder(&reference)
+                            .arg(&out)
+                            .arg(&other)
+                            .arg(&mut expected)
+                            .arg(&count)
+                            .arg(&args[3])
+                            .launch(LaunchConfig {
+                                grid_dim: (count.div_ceil(256), 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                    }
+                    .unwrap();
+                    let got = stream.clone_dtoh(&actual).unwrap();
+                    let want = stream.clone_dtoh(&expected).unwrap();
+                    assert_eq!(
+                        got.iter().zip(want).position(|(a, b)| *a != b),
+                        None,
+                        "first differing packed byte at K={k}, N={n}, pairs={pairs}"
+                    );
+                }
+                for (i, y) in stream.clone_dtoh(&out).unwrap().into_iter().enumerate() {
+                    let row = i / n;
+                    let start = (ids[row] * n + i % n) * k;
+                    let expected: f32 = (0..k)
+                        .map(|j| {
+                            let scale = if ((start + j) / 32).is_multiple_of(3) {
+                                -1.
+                            } else {
+                                0.5
+                            };
+                            data[row / divisor * k + j] * packed[start + j] as i8 as f32 * scale
+                        })
+                        .sum();
+                    assert_eq!(y, expected, "pair {row}, column {}", i % n);
+                }
             }
         }
     }
 }
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires a CUDA GPU"]
@@ -508,11 +777,18 @@ fn q81_codes_scales_sums_and_integer_products() {
         .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
         .unwrap();
     let pack = module.load_function("quantize_q81").unwrap();
-    let matrix = module.load_function("q81_matrix").unwrap();
     let vector = module.load_function("q81_vector").unwrap();
-    // Exercise the short-width fallback and the four-scale vector path.
-    for k in [64usize, 256] {
-        let (m, n) = (35usize, 64usize);
+    let dense = device.q81_gemm();
+    for (m, k, n) in [
+        (35usize, 64usize, 64usize),
+        (35, 256, 64),
+        (128, 1024, 128),
+        (129, 128, 192),
+        (512, 1024, 64),
+        (513, 256, 256),
+        (577, 128, 192),
+        (641, 1024, 128),
+    ] {
         let mut data = vec![0f32; m * k];
         let mut codes = vec![0i8; m * k];
         for (i, x) in data.iter_mut().enumerate() {
@@ -569,34 +845,30 @@ fn q81_codes_scales_sums_and_integer_products() {
         }
         let mut bank: Vec<_> = (0..k * n).map(|i| (i * 23 + i / 11) as u8).collect();
         for i in 0..k * n / 32 {
-            bank.extend(if i % 2 == 0 { 0x3800u16 } else { 0xbc00u16 }.to_le_bytes());
+            bank.extend(if i % 3 == 0 { 0x3800u16 } else { 0xbc00u16 }.to_le_bytes());
         }
         let weights = stream.clone_htod(&bank).unwrap();
         let mut out = stream.alloc_zeros::<f32>(m * n).unwrap();
         let (rows, cols) = (m as u32, n as u32);
-        let mut call = stream.launch_builder(&matrix);
+        let (kernel, cfg) = dense.select(rows, width, cols).unwrap();
+        let mut call = stream.launch_builder(kernel);
         call.arg(&packed)
             .arg(&weights)
-            .arg(&0u64)
             .arg(&mut out)
             .arg(&rows)
-            .arg(&1u32)
             .arg(&width)
             .arg(&cols);
-        // SAFETY: dense 32x32 tiles cover all rows with a partial final tile.
-        unsafe {
-            call.launch(LaunchConfig {
-                grid_dim: (2, 1, 2),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .unwrap();
+        // SAFETY: full activation and weight blocks, and M × N output.
+        unsafe { call.launch(cfg) }.unwrap();
         let result = stream.clone_dtoh(&out).unwrap();
         for (i, &v) in result.iter().enumerate() {
             let expected: f32 = (0..k)
                 .map(|j| {
-                    let sw = if j / 32 % 2 == 0 { 0.5 } else { -1. };
+                    let sw = if ((i % n * k + j) / 32).is_multiple_of(3) {
+                        0.5
+                    } else {
+                        -1.
+                    };
                     codes[i / n * k + j] as f32 * 0.5 * bank[i % n * k + j] as i8 as f32 * sw
                 })
                 .sum();
@@ -612,7 +884,7 @@ fn q81_codes_scales_sums_and_integer_products() {
         // SAFETY: one warp per column computes the first row only.
         unsafe {
             call.launch(LaunchConfig {
-                grid_dim: (16, 1, 1),
+                grid_dim: (cols / 4, 1, 1),
                 block_dim: (32, 4, 1),
                 shared_mem_bytes: 0,
             })
@@ -689,5 +961,116 @@ fn swiglu_q81_matches_separate_kernels_byte_for_byte() {
         let expected = stream.clone_dtoh(&expected).unwrap();
         let actual = stream.clone_dtoh(&actual).unwrap();
         assert!(actual == expected, "shape {rows} x {width}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CUDA GPU"]
+fn split_router_matches_original_ids_and_weights() {
+    let device = Device::new().unwrap();
+    let stream = device.graph_stream();
+    let module = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::super::PTX))
+        .unwrap();
+    let load = |name| module.load_function(name).unwrap();
+    let product = load("router_product");
+    let topk = load("route_topk");
+    let weights = load("route_weights");
+    let partial = load("router_partial");
+    let select = load("router_select");
+    let cfg = |blocks, warps| LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (32, warps, 1),
+        shared_mem_bytes: 0,
+    };
+    for (k, n, used) in [
+        (1024u32, 1u32, 1u32),
+        (1088, 7, 3),
+        (1536, 13, 5),
+        (2048, 13, 5),
+        (1024, 32, 8),
+        (1024, 32, 32),
+    ] {
+        let x: Vec<_> = (0..k).map(|i| (i as f32 * 0.31).sin()).collect();
+        let x = stream.clone_htod(&x).unwrap();
+        for case in 0..3 {
+            let w: Vec<_> = (0..k * n)
+                .map(|i| match case {
+                    0 => (i as f32 * 0.07).cos() * 0.13,
+                    1 => 0.0, // all experts tie
+                    _ if i % n == 0 => f32::NAN,
+                    _ => 1.0,
+                })
+                .collect();
+            let w = stream.clone_htod(&w).unwrap();
+            let run = |split| {
+                let mut scratch = stream.alloc_zeros::<f32>(1024).unwrap();
+                let mut ids = stream.alloc_zeros::<u32>(used as usize).unwrap();
+                let mut shares = stream.alloc_zeros::<f32>(used as usize).unwrap();
+                // SAFETY: k is tiled, used <= n <= 32. The split stage
+                // writes a 32 by 32 matrix and select uses n warps.
+                unsafe {
+                    if split {
+                        stream
+                            .launch_builder(&partial)
+                            .arg(&x)
+                            .arg(&w)
+                            .arg(&mut scratch)
+                            .arg(&k)
+                            .arg(&n)
+                            .launch(cfg(32, 8))
+                            .unwrap();
+                        stream
+                            .launch_builder(&select)
+                            .arg(&scratch)
+                            .arg(&mut ids)
+                            .arg(&mut shares)
+                            .arg(&n)
+                            .arg(&used)
+                            .launch(cfg(1, n))
+                            .unwrap();
+                    } else {
+                        stream
+                            .launch_builder(&product)
+                            .arg(&x)
+                            .arg(&w)
+                            .arg(&mut scratch)
+                            .arg(&k)
+                            .arg(&n)
+                            .launch(cfg(1, 8))
+                            .unwrap();
+                        stream
+                            .launch_builder(&topk)
+                            .arg(&scratch)
+                            .arg(&mut ids)
+                            .arg(&n)
+                            .arg(&used)
+                            .launch(cfg(1, 1))
+                            .unwrap();
+                        stream
+                            .launch_builder(&weights)
+                            .arg(&scratch)
+                            .arg(&ids)
+                            .arg(&mut shares)
+                            .arg(&n)
+                            .arg(&used)
+                            .launch(cfg(1, 1))
+                            .unwrap();
+                    }
+                }
+                (
+                    stream.clone_dtoh(&ids).unwrap(),
+                    stream.clone_dtoh(&shares).unwrap(),
+                )
+            };
+            let (ids, shares) = run(false);
+            let (actual, probs) = run(true);
+            assert_eq!(actual, ids);
+            for (a, b) in probs.into_iter().zip(shares) {
+                assert!((a - b).abs() <= 2e-6 || (a.is_nan() && b.is_nan()));
+            }
+        }
     }
 }

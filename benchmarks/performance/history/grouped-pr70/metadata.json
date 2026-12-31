@@ -1,0 +1,13 @@
+{
+  "revision": "7ffccb25c7e1726062613894be3075985b7a7b6e",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr70/reserve.tar.gz",
+  "sha256": "3d158a810974c2500ae7b3512f250cab0b7559b5ad4b983ac22a8f9f7818be2d",
+  "baseline": "grouped-pr69",
+  "setup": "reserve scratch for all five shapes, charge reservation to first prepare_ns at each depth, one ascending initial cycle then five measured cycles"
+}

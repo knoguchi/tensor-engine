@@ -1,4 +1,21 @@
+// A regular plane is the key-to-value distance in floats. With bit 63
+// set, the low bits select the layer within each 16-token physical page.
+// Each session's stable device table holds one page address per entry.
+template<class T>
+__device__ __forceinline__ T *kv_row(T *cache, size_t plane, size_t token,
+                                    size_t stride, bool value) {
+    constexpr size_t paged = 1ull << 63;
+    if (!(plane & paged)) return cache + token*stride + (value ? plane : 0);
+    const auto pages = reinterpret_cast<const unsigned long long *>(cache);
+    T *page = reinterpret_cast<T *>(pages[token / 16]);
+    return page + ((2*(plane ^ paged) + value)*16 + token%16)*stride;
+}
+
 #include "activations.cuh"
+#include "decode_attention.cuh"
+#include "partitioned_attention.cuh"
+#include "prefill_attention.cuh"
+#include "flash_attention.cuh"
 
 extern "C" __global__ void rms(const float *x, const float *weight, float *out,
                               unsigned width, float epsilon) {
@@ -57,6 +74,7 @@ __device__ __forceinline__ unsigned route_rows(const float *index_bits, unsigned
 
 #include "q8.cuh"
 #include "q81.cuh"
+#include "expert_mmq.cuh"
 
 // Within a 1024-route chunk every block must agree on the row order:
 // different blocks own different 32-row tiles of the same expert.
@@ -217,12 +235,15 @@ extern "C" __global__ void append_kv(
     if (i >= pairs) return;
     const unsigned j = (2*i / stride) * (width/2) + i % (width/2);
     const unsigned old = __float_as_uint(table[0]);
-    const size_t dst = (size_t)old * stride + 2*i;
+    const size_t token = (size_t)old + 2*i/stride;
+    const size_t dst = 2*i%stride;
+    float *keys = kv_row(cache,plane,token,stride,false);
+    float *values = kv_row(cache,plane,token,stride,true);
     const float a = k[2*i], b = k[2*i+1];
-    cache[dst] = a * table[1+2*j] - b * table[2+2*j];
-    cache[dst+1] = b * table[1+2*j] + a * table[2+2*j];
-    cache[plane + dst] = v[2*i];
-    cache[plane + dst+1] = v[2*i+1];
+    keys[dst] = a * table[1+2*j] - b * table[2+2*j];
+    keys[dst+1] = b * table[1+2*j] + a * table[2+2*j];
+    values[dst] = v[2*i];
+    values[dst+1] = v[2*i+1];
 }
 
 // Eight warps share one query. Each warp computes a score at a time.
@@ -252,11 +273,11 @@ extern "C" __global__ void causal_attention(
     float maximum = -INFINITY, denominator = 0.f, numerator = 0.f;
     for (size_t base = 0; base < visible; base += 256) {
         const unsigned count = min((size_t)256, visible - base);
-        const float *keys = cache + base * stride + head * width;
+        const unsigned column = head * width;
         for (unsigned j = t / 32; j < count; j += 8) {
             float dot = 0.f;
             for (unsigned i = lane; i < width; i += 32)
-                dot = fmaf(query[i], keys[(size_t)j * stride + i], dot);
+                dot = fmaf(query[i], kv_row(cache,plane,base+j,stride,false)[column+i], dot);
             #pragma unroll
             for (unsigned d = 16; d; d >>= 1)
                 dot += __shfl_down_sync(0xffffffff, dot, d);
@@ -284,7 +305,7 @@ extern "C" __global__ void causal_attention(
         numerator *= adjust;
         if (t < workers * width) {
             for (unsigned j = t / width; j < count; j += workers)
-                numerator = fmaf(scores[j], keys[plane + (size_t)j*stride + t%width], numerator);
+                numerator = fmaf(scores[j], kv_row(cache,plane,base+j,stride,true)[column+t%width], numerator);
         }
         __syncthreads();
     }
@@ -388,6 +409,8 @@ __device__ __forceinline__ void warp_best(float &best, unsigned &index)
 extern "C" __global__ void token_top1(const float *logits, float *out, unsigned vocab)
 {
     const unsigned t = threadIdx.x;
+    logits += (size_t)blockIdx.x * vocab;
+    out += blockIdx.x;
     float best = 0.f;
     unsigned index = ~0u;
     for (size_t i = t; i < vocab; i += blockDim.x) {
@@ -411,4 +434,51 @@ extern "C" __global__ void token_top1(const float *logits, float *out, unsigned 
         warp_best(best, index);
         if (t == 0) out[0] = __uint_as_float(index);
     }
+}
+
+// Finish the product, rank experts and normalize the selected scores in
+// one block. Keep the softmax sum in rank order.
+extern "C" __global__ void router_select(const float *partial, float *ids,
+                                         float *weights, unsigned experts, unsigned choices)
+{
+    const unsigned lane = threadIdx.x;
+    float value = 0.f;
+    if (lane < experts) {
+        value = partial[lane];
+        #pragma unroll
+        for (unsigned i = 1; i < 32; ++i) value += partial[i*32+lane];
+    }
+    // Each warp ranks one candidate using one vote across the experts.
+    const unsigned candidate = threadIdx.y;
+    const float score = __shfl_sync(0xffffffff, value, candidate);
+    const unsigned rank = __popc(__ballot_sync(0xffffffff,
+        lane < experts && precedes(value, lane, score, candidate)));
+    __shared__ float selected[32];
+    if (!lane && rank < choices) {
+        ids[rank] = __uint_as_float(candidate);
+        selected[rank] = score;
+    }
+    __syncthreads();
+    if (candidate) return;
+    const float e = lane < choices ? expf(selected[lane] - selected[0]) : 0.f;
+    float sum = 0.f;
+    for (unsigned j = 0; j < choices; ++j)
+        sum += __shfl_sync(0xffffffff, e, j);
+    if (lane < choices) weights[lane] = e / sum;
+}
+
+// Routes sorted by device. Each original pair occurs exactly once. Use
+// unsigned words so that copying Q8_1 codes preserves every bit.
+extern "C" __global__ void expert_gather(const unsigned *x, const unsigned *order,
+    unsigned *packed, unsigned count, unsigned width, unsigned used) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        packed[i] = x[(order[i / width] / used) * width + i % width];
+}
+
+extern "C" __global__ void expert_scatter(const float *packed, const unsigned *order,
+    float *out, unsigned count, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        out[order[i / width] * width + i % width] = packed[i];
 }

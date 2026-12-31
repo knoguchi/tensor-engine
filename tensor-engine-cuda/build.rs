@@ -1,10 +1,10 @@
-//! Compiles the kernels in `kernels/matmul.cu` to PTX with nvcc, when the crate is built.
+//! Compile the common SM75 modules and the SM80 grouped product with nvcc.
 //!
 //! The PTX is embedded in the crate and loaded by the CUDA driver at run time, so the
 //! NVIDIA runtime compiler is never loaded. The build needs nvcc: set `NVCC` to its path
 //! when it is not in `PATH` or in `/usr/local/cuda/bin`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn find_nvcc() -> PathBuf {
@@ -20,40 +20,57 @@ fn find_nvcc() -> PathBuf {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=kernels/matmul.cu");
+    for file in [
+        "matmul.cu",
+        "dense_mmq.cuh",
+        "q81_pack.cuh",
+        "grouped_mmq.cuh",
+        "grouped.cu",
+        "codec.cu",
+    ] {
+        println!("cargo:rerun-if-changed=kernels/{file}");
+    }
     println!("cargo:rerun-if-env-changed=NVCC");
 
     let nvcc = find_nvcc();
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let ptx = out_dir.join("matmul.ptx");
-    let source = Path::new("kernels/matmul.cu");
+    std::fs::write(out_dir.join("wide.h"), tensor_engine_core::WIDE_KERNEL).unwrap();
+    for (name, arch) in [
+        ("matmul", "compute_75"),
+        ("codec", "compute_75"),
+        ("grouped", "compute_80"),
+    ] {
+        let ptx = out_dir.join(format!("{name}.ptx"));
+        let source = PathBuf::from(format!("kernels/{name}.cu"));
 
-    // Without nvcc the crate still builds, for checks and tests that do not run a GPU. The device then refuses to open,
-    // with an error that names the cause, see `Device::open`.
-    if !nvcc.is_file() {
-        println!(
-            "cargo:warning=nvcc not found at {}: the CUDA kernels are not compiled, and the CUDA device cannot be opened",
-            nvcc.display()
-        );
-        std::fs::write(&ptx, "").expect("cannot write the empty PTX");
-        return;
-    }
-
-    // compute_75 PTX runs on every NVIDIA GPU from Turing on: the driver compiles it for the device.
-    let status = Command::new(&nvcc)
-        .args(["-ptx", "-O3", "-arch=compute_75", "-o"])
-        .arg(&ptx)
-        .arg(source)
-        .status()
-        .unwrap_or_else(|e| {
-            panic!(
-                "cannot run nvcc at {}: {e}; set NVCC to its path",
+        // Without nvcc the crate still builds, for checks and tests that do not run a GPU. The device then refuses to open,
+        // with an error that names the cause, see `Device::open`.
+        if !nvcc.is_file() {
+            println!(
+                "cargo:warning=nvcc not found at {}: the CUDA kernels are not compiled, and the CUDA device cannot be opened",
                 nvcc.display()
-            )
-        });
-    assert!(
-        status.success(),
-        "nvcc failed to compile {}",
-        source.display()
-    );
+            );
+            std::fs::write(&ptx, "").expect("cannot write the empty PTX");
+            continue;
+        }
+
+        let status = Command::new(&nvcc)
+            .arg("-I")
+            .arg(&out_dir)
+            .args(["-ptx", "-O3", "-arch", arch, "-o"])
+            .arg(&ptx)
+            .arg(&source)
+            .status()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "cannot run nvcc at {}: {e}; set NVCC to its path",
+                    nvcc.display()
+                )
+            });
+        assert!(
+            status.success(),
+            "nvcc failed to compile {}",
+            source.display()
+        );
+    }
 }

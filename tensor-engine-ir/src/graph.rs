@@ -1,8 +1,9 @@
-use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::infer::infer_type;
 use crate::{
-    BinaryOp, Cardinality, Dim, Extent, MAX_RANK, Node, ShapeConstraint, TensorType, UnaryOp,
+    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, MAX_RANK, Node, ReduceOp, ShapeConstraint,
+    TensorType, UnaryOp,
 };
 
 /// A value in a graph: the position of the node that defines it.
@@ -17,14 +18,14 @@ impl ValueId {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Value {
     node: Node,
     ty: TensorType,
     cardinality: Cardinality,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GraphBuilder {
     values: Vec<Value>,
     inputs: Vec<ValueId>,
@@ -69,6 +70,19 @@ impl GraphBuilder {
 
     pub fn reduce_sum(&mut self, input: ValueId, axis: usize) -> Result<ValueId, TensorError> {
         self.operator(Node::ReduceSum { input, axis })
+    }
+
+    pub fn reduce(
+        &mut self,
+        op: ReduceOp,
+        input: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Reduce { op, input, axis })
+    }
+
+    pub fn cumulative(&mut self, op: CumulativeOp, input: ValueId) -> Result<ValueId, TensorError> {
+        self.operator(Node::Cumulative { op, input })
     }
 
     pub fn softmax(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
@@ -149,6 +163,10 @@ impl GraphBuilder {
         self.operator(Node::Dequantize { input })
     }
 
+    pub fn convert(&mut self, input: ValueId, dtype: DType) -> Result<ValueId, TensorError> {
+        self.operator(Node::Convert { input, dtype })
+    }
+
     pub fn top_k_values(&mut self, input: ValueId, k: usize) -> Result<ValueId, TensorError> {
         self.operator(Node::TopKValues { input, k })
     }
@@ -175,9 +193,7 @@ impl GraphBuilder {
                         format!("input rank {} exceeds {}", shape.len(), MAX_RANK),
                     ));
                 }
-                if ty.dtype == DType::Q8_0 {
-                    TensorDescriptor::new(ty.dtype, shape.clone()).check_blocks()?;
-                }
+                TensorDescriptor::encoded(ty.dtype, ty.encoding, shape.clone()).check_encoding()?;
             }
         }
         let mut required = vec![false; self.values.len()];
@@ -209,6 +225,14 @@ impl GraphBuilder {
     }
 
     pub(crate) fn operator(&mut self, node: Node) -> Result<ValueId, TensorError> {
+        // One form of this conversion, which products recognize.
+        let node = match node {
+            Node::Convert {
+                input,
+                dtype: DType::Float32,
+            } if self.dtype(input)? == DType::Int8 => Node::Dequantize { input },
+            node => node,
+        };
         let operands = node
             .operands()
             .map(|id| self.get(id))
@@ -253,6 +277,12 @@ impl GraphBuilder {
 
     pub(crate) fn dtype(&self, id: ValueId) -> Result<DType, TensorError> {
         self.get(id).map(|value| value.ty.dtype)
+    }
+
+    /// The type of the elements of a value, and how they are stored.
+    pub(crate) fn element(&self, id: ValueId) -> Result<(DType, Encoding), TensorError> {
+        self.get(id)
+            .map(|value| (value.ty.dtype, value.ty.encoding))
     }
 
     pub(crate) fn is_input(&self, id: ValueId) -> bool {

@@ -1,0 +1,7 @@
+mode,iteration,elapsed_ns,init_ns,graphs,planned_bytes,pinned_bytes
+session,0,34231305,93,0,0,0
+session,1,4929348,93,0,0,0
+session,2,4903066,93,0,0,0
+session,3,4939068,93,0,0,0
+session,4,4892240,93,0,0,0
+session,5,4866021,93,0,0,0

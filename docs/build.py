@@ -41,6 +41,7 @@ def stage(src):
             target = os.path.relpath(dest, page.parent).replace("README.md", "index.md")
         return "](" + url._replace(path=target).geturl() + ")"
 
+    videos = {}
     for source in sorted(chapters | {SUMMARY}):
         page = Path("SUMMARY.md") if source == SUMMARY else source
         if page.name == "README.md":
@@ -56,6 +57,15 @@ def stage(src):
             parts[i] = LINK.sub(rewrite, prose)
         (src / page).parent.mkdir(parents=True, exist_ok=True)
         (src / page).write_text("".join(parts))
+        for video in re.findall(r'<video [^>]*src="([^"]+)"', text):
+            asset = source.parent / video
+            if asset.is_absolute() or ".." in asset.parts or asset.suffix != ".mp4":
+                raise SystemExit(f"Unexpected video path {video}")
+            (src / asset).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / asset, src / asset)
+            if videos.setdefault(video, asset) != asset:
+                raise SystemExit(f"Ambiguous video path in print edition: {video}")
+    return videos
 
 
 class Links(HTMLParser):
@@ -69,6 +79,8 @@ class Links(HTMLParser):
         attrs = dict(attrs)
         if "id" in attrs:
             self.ids.add(attrs["id"])
+        if tag == "video" and "src" in attrs:
+            self.links.append(attrs["src"])
         if tag == "a" and "href" in attrs:
             self.links.append(attrs["href"])
 
@@ -92,6 +104,13 @@ if __name__ == "__main__":
         book = Path(directory)
         for name in ("book.toml", "mermaid.min.js", "mermaid-init.js"):
             shutil.copy2(DOCS / name, book / name)
-        stage(book / "src")
+        videos = stage(book / "src")
         subprocess.run(["mdbook", "build", book, "--dest-dir", OUTPUT], check=True)
+    # mdBook rewrites links for the combined edition but leaves video URLs alone.
+    printed = OUTPUT / "print.html"
+    if printed.exists() and videos:
+        html = printed.read_text()
+        for video, asset in videos.items():
+            html = html.replace(f'src="{video}"', f'src="{asset.as_posix()}"')
+        printed.write_text(html)
     check()

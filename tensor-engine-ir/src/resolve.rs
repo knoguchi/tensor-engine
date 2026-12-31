@@ -44,7 +44,7 @@ impl Graph {
                     format!("input {index} is {actual:?}, declared as {declared:?}"),
                 ));
             }
-            actual.check_blocks()?;
+            actual.check_encoding()?;
         }
 
         let mut descriptors: Vec<Option<TensorDescriptor>> = Vec::new();

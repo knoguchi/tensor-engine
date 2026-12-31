@@ -1,0 +1,40 @@
+{
+  "revision": "79097babd1c0730f96555e6d9bfa6bb910d9f64f",
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsys": "2025.5.2",
+  "warmups": 1,
+  "repeats": 5,
+  "archive": "~/.local/share/tensor-engine/profiles/grouped-pr73/warmup.tar.gz",
+  "sha256": "e190d021d211d63c112ebccc4301ec85b52d6975f5929d4343e7ba69b5296a8f",
+  "baseline": [
+    "grouped-pr72"
+  ],
+  "setup": "capacity five, one ascending cold cycle including reservation, five timed cycles including miss preparation",
+  "budget_bytes": [
+    189792256,
+    199229440,
+    204497919,
+    204497920,
+    268435456
+  ],
+  "uniform": [
+    128,
+    512,
+    1024,
+    2048,
+    4096
+  ],
+  "skew": [
+    128,
+    512,
+    1024,
+    512,
+    2048,
+    512,
+    4096,
+    512
+  ],
+  "mode": "--reuse-cache"
+}

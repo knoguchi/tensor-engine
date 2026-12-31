@@ -1,31 +1,120 @@
 # Tensor semantics
 
-Use a `TensorDescriptor` to specify the element type and shape of one row. A `TensorBatch` adds the logical
-row count, a borrowed buffer, and a flag indicating whether all rows use
+Use a `TensorDescriptor` to specify the element type, the encoding and the shape
+of one row. A `TensorBatch` adds the logical row count, a borrowed buffer, and a flag indicating whether all rows use
 one stored value. Keeping the row count separate lets a planner infer a type
 before it knows how many rows a query will return.
 
 ## Shapes and storage
 
 Shapes list dimensions from outermost to innermost. An empty list `[]`
-describes one scalar. A zero dimension describes an empty tensor. Dense
-elements are contiguous in row-major order, except for `Q8_0` matrices.
-There are no strides, padding between rows, or per-element null flags.
+describes one scalar. A zero dimension describes an empty tensor. There are
+no strides, padding between rows, or per-element null flags.
 A host that supports nullable columns must decide how to handle missing rows.
 
-| Dtype | Rust storage | Alignment in bytes | Meaning |
-| --- | --- | ---: | --- |
-| `Float32` | `f32` | 4 | Floating-point values |
-| `Float64` | `f64` | 8 | Floating-point values |
-| `UInt32` | `u32` | 4 | Zero-based indices |
-| `Int8` | `i8` | 1 | Signed integers with no embedded scale |
-| `Q8_0` | `Q8Block` | 1 | 32 weights in 34 bytes |
+Three separate things describe the bytes of a value:
 
-Each Q8_0 matrix has shape `[n, m]` with `n` a multiple of 32. Store the
-blocks of column 0 first, then column 1, and so on. Each block contains
+| Question | Answer | Where |
+| --- | --- | --- |
+| What is an element? | `DType`, such as `Float32` | in the descriptor |
+| How are the elements of a tensor stored? | `Encoding`, such as `Plain` | in the descriptor |
+| How is a block of a column compressed? | a column codec, such as `ALP` | in the first byte of the block |
+
+## Element types
+
+| Dtype | Rust storage | Bytes and alignment | Meaning |
+| --- | --- | ---: | --- |
+| `Float32`, `Float64` | `f32`, `f64` | 4, 8 | Floating-point values |
+| `Int8`, `Int16`, `Int32`, `Int64` | `i8` to `i64` | 1, 2, 4, 8 | Signed integers with no embedded scale |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | `u8` to `u64` | 1, 2, 4, 8 | Unsigned integers. `UInt32` also for zero-based indices |
+
+### Arithmetic precision
+
+For plain matching types, `add`, `mul`, `reduce_sum` and `matmul` preserve the
+input type at every operator boundary. The graph needs no casts or widened
+copies of input tensors.
+
+* Integer addition and multiplication use at least twice the input width.
+  For example, `UInt8` multiplication computes 200 × 2 as 400 internally
+  and stores 255. Signed results clamp at either end of the output range.
+* Integer sums and dot products clamp the final result of each output
+  element. Opposite terms can cancel even after the partial sum exceeds
+  the output range. For example, the Int8 dot product of [100, 100] and
+  [2, −2] gives 0. A separate `mul` followed by `reduce_sum` gives −1,
+  because the intermediate tensor holds [127, −128].
+* For Float32 `reduce_sum`, the CPU and CUDA accumulate in Float64.
+  Metal uses compensated Float32 addition with power-of-two scaling.
+  Float32 products, elementwise operations and Float64 arithmetic retain
+  their existing precision. Floating overflow can yield infinity.
+  Reduction order and rounding can differ between devices.
+
+These rules describe individual graph operators. Specialized quantized
+products and their grouped reductions retain their own precision policies.
+
+## Encodings
+
+An encoding has a size that depends only on the shape. So an encoded tensor
+can be an operand, and an operator that supports the encoding reads it as it is.
+
+| Encoding | Element types | Values | Size | Read as it is by |
+| --- | --- | --- | --- | --- |
+| `Plain` | all | exact | the bytes of the type for each element | every operator that accepts the type |
+| `Q8_0` | `Float32` | rounded to 8 bits | 34 bytes for 32 elements | `matmul` on the right, `gather`, `dequantize` |
+
+`Plain` elements are contiguous in row-major order.
+
+The elements of a `Q8_0` tensor are `Float32` numbers, and `Q8Block` is how
+they are stored. Each matrix has shape `[n, m]` with `n` a multiple of 32. Store
+the blocks of column 0 first, then column 1, and so on. Each block contains
 two little-endian bytes encoding an IEEE binary16 scale followed by 32 signed
 bytes. Multiply each signed value by the block scale to recover its weight.
 For higher ranks, the leading axes enumerate these matrices in row-major order.
+GGUF files use the same blocks and the same name.
+
+`descriptor.dtype` does not tell how the bytes are stored. Code that reads
+elements from a buffer has to check `descriptor.plain()`, which is the element
+type of `Plain` tensors and `None` for encoded ones.
+
+## Column codecs
+
+The blocks of a ClickHouse column can be compressed with codecs. These are not
+encodings of a tensor: the size of a block depends on its values, and a block
+does not have to start at a row. So a block is decoded to a `Plain` tensor
+before an operator reads it.
+
+| Codec | Element types | Values | How |
+| --- | --- | --- | --- |
+| `ALP` | floats | exact | decimals as small integers with a common exponent, or a dictionary of the high bits |
+| `T64` | integers | exact | only the bits in which the values of the block differ |
+
+ClickHouse chooses these two for floats and integers with
+`enable_adaptive_codec_selection`. The CPU and CUDA backends decode all their
+variants. CUDA decodes them in device memory, so only the compressed bytes are
+sent there. See [decode columns](../../tensor-engine/docs/c-api.md#decode-columns).
+
+A `T64` block has a type number, which tells the width of the values and how to
+restore the sign. That is not a `DType`: `Enum8`, for example, is stored without
+a sign but its values are `Int8`. So the caller tells the `DType` from the schema
+of the table, and decoding fails if its width differs from that of the block.
+`codec::T64_LAYOUTS` in this crate is the only list of the type numbers. The CPU
+reads it, and the CUDA kernel gets it as an argument.
+
+### Reduce a compressed block
+
+The Rust column APIs return a `BlockSummary` per block. The minimum and
+maximum retain the exact low bits of the declared type. The two counts
+are the number of valid values and the number of nonzero values. NaNs are
+ignored. Both zeros count as zero and negative zero sorts first. With no
+valid values all fields are zero. An incomplete leading T64 value is skipped.
+
+On CPU, `tensor_engine_cpu::codec::summarize` consumes one ALP vector or
+T64 matrix at a time. On CUDA, pass zero as `EncodedBlock.output` to
+`Decoder::summarize` and keep the original `output_bytes`. Allocate scratch
+with `Decoder::summary_scratch_bytes` and check each failure flag after
+stream completion. ALP applies exceptions in shared memory before reduction.
+T64 feeds reconstructed integers directly to the reduction. A nonzero
+output pointer also requests a decoded column for subsequent use.
+These are column operations outside the tensor graph.
 
 ## Plan a direct product
 
@@ -35,19 +124,21 @@ through the graph API. The direct API batches with `TensorBatch::rows`.
 
 | Left | Right | Output |
 | --- | --- | --- |
-| `Float32` | `Float32`, `Int8` or `Q8_0` | `Float32` |
+| `Float32` | `Float32`, also encoded as `Q8_0`, or `Int8` | `Float32` |
 | `Float64` | `Float64` | `Float64` |
+| Any integer | Same integer | Same integer |
 
-The CPU rounds the left operand in blocks for 8-bit products. For plain
+Float32 products with 8-bit weights round the left operand in blocks. In a graph,
+`(matmul x (dequantize w))` does not round it. For plain
 `Int8` weights the caller supplies any weight scales separately. Multiplying
 by a matrix with a zero inner dimension gives a zero-filled result.
 
 ```rust
-use tensor_engine_core::{infer_matmul, DType, TensorDescriptor, TensorError};
+use tensor_engine_core::{infer_matmul, DType, Encoding, TensorDescriptor, TensorError};
 
 fn main() -> Result<(), TensorError> {
     let features = TensorDescriptor::new(DType::Float32, [64]);
-    let weights = TensorDescriptor::new(DType::Q8_0, [64, 3]);
+    let weights = TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [64, 3]);
     let result = infer_matmul(&features, &weights)?;
     assert_eq!(weights.byte_size(1)?, 3 * 2 * 34);
     assert_eq!(result.shape, [3]);
@@ -58,7 +149,7 @@ fn main() -> Result<(), TensorError> {
 
 ## Bind buffers
 
-Use `descriptor.byte_size(count)` for allocation and `dtype.align()` for
+Use `descriptor.byte_size(count)` for allocation and `descriptor.align()` for
 alignment. The length must match exactly. For a constant input, `count` is
 one even for a batch with zero logical rows. For every other input and for
 all outputs it is the logical row count. All batches agree on that count.
@@ -78,7 +169,7 @@ writing. After any failed operation discard the output.
 
 | Code | Name | Check |
 | ---: | --- | --- |
-| 1 | `UnsupportedDType` | Is the type supported by this operation? |
+| 1 | `UnsupportedDType` | Does this operation support the type and the encoding? |
 | 2 | `DTypeMismatch` | Is this pair of types allowed? |
 | 3 | `UnsupportedRank` | Check the number of axes. |
 | 4 | `ShapeMismatch` | Check dimensions, axes and block boundaries. |
@@ -91,3 +182,4 @@ writing. After any failed operation discard the output.
 | 11 | `InvalidGraph` | Check syntax, names and outputs. |
 | 12 | `InputMismatch` | Check binding order, descriptors and shared inputs. |
 | 13 | `IndexOutOfRange` | Check indices against the selected axis. |
+| 14 | `Cancelled` | The caller ended a loop or a query. |

@@ -57,10 +57,7 @@ impl Device for Trace {
 
 fn input(g: &mut GraphBuilder, cardinality: Cardinality) -> ValueId {
     g.input(
-        TensorType {
-            dtype: DType::Float32,
-            shape: ShapeConstraint::Unknown,
-        },
+        TensorType::new(DType::Float32, ShapeConstraint::Unknown),
         cardinality,
     )
 }
@@ -250,5 +247,123 @@ fn shared_matrix_stays_within_the_graph_budget() {
         assert_eq!(session.cached_bytes(), if budget == 0 { 0 } else { 8 });
         assert_eq!(session.device().uploads, uploads);
         assert_eq!(session.device().downloads, downloads);
+    }
+}
+
+/// Small panels force multiple K passes, including a short Int8 tail.
+/// The declared weights are shared across rows, never expanded to f32.
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "needs a CUDA GPU")]
+fn stream_quantized_products() {
+    use tensor_engine_core::{Encoding, Q8Block};
+    use tensor_engine_runtime::DeviceSession;
+    let mut gpu = Gpu::new().unwrap();
+    for (format, rows, k, n, budget) in [
+        ("Q8_0", 3, 224, 13, 1536),
+        ("Int8", 3, 229, 13, 1536),
+        ("Int8", 9, 512, 64, 8192),
+        ("Q8_0", 3, 64, 129, 4096),
+        ("Int8", 2, 17, 129, 1024),
+    ] {
+        let graph: Graph =
+            format!("(graph (per_row x Float32) (shared w {format}) (output (matmul x w)))")
+                .parse()
+                .unwrap();
+        let x: Vec<_> = (0..rows * k)
+            .map(|i| ((i * 17 % 43) as f32 - 21.) * (1 + i / 32 % 5) as f32 / 37.)
+            .collect();
+        let bytes: Vec<i8> = (0..k * n).map(|i| (i * 13 % 29) as i8 - 14).collect();
+        let blocks: Vec<_> = bytes
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Q8Block {
+                scale: [0x3800u16, 0x3c00, 0x4000][i % 3].to_le_bytes(),
+                values: *v,
+            })
+            .collect();
+        let (w, data) = if format == "Q8_0" {
+            (
+                TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [k, n]),
+                BufferView::from_slice(&blocks),
+            )
+        } else {
+            (
+                TensorDescriptor::new(DType::Int8, [k, n]),
+                BufferView::from_slice(&bytes),
+            )
+        };
+        let inputs = [
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Float32, [k]),
+                data: BufferView::from_slice(&x),
+                rows,
+                is_constant: false,
+            },
+            TensorBatch {
+                descriptor: w,
+                data,
+                rows,
+                is_constant: true,
+            },
+        ];
+        let g = graph
+            .resolve(&inputs.each_ref().map(|i| i.descriptor.clone()))
+            .unwrap();
+        let mut expected = vec![0f32; rows * n];
+        let mut actual = vec![f32::NAN; rows * n];
+        let descriptor = &g.output_descriptors()[0];
+        fn out<'a>(
+            descriptor: &TensorDescriptor,
+            rows: usize,
+            data: &'a mut [f32],
+        ) -> TensorBatchOutput<'a> {
+            TensorBatchOutput {
+                descriptor: descriptor.clone(),
+                rows,
+                data: MutableBufferView::from_slice(data),
+            }
+        }
+        execute(&g, &inputs, &mut [out(descriptor, rows, &mut expected)]).unwrap();
+        let mut session = DeviceSession::new(&mut gpu);
+        session.set_k_tiling(true);
+        session.set_k_pipeline(true);
+        for streaming in [false, true] {
+            actual.fill(f32::NAN);
+            let mut outputs = [out(descriptor, rows, &mut actual)];
+            let (up, down, peak) = if streaming {
+                let stats = session
+                    .execute_streaming(&g, &inputs, &[], &mut outputs, budget)
+                    .unwrap();
+                (
+                    stats.uploaded_bytes,
+                    stats.downloaded_bytes,
+                    stats.peak_bytes,
+                )
+            } else {
+                session
+                    .execute(&g, &inputs, &[], &mut outputs, budget)
+                    .unwrap();
+                let s = session.resources();
+                (s.uploaded_bytes, s.downloaded_bytes, s.peak_bytes)
+            };
+            assert!(peak > 0 && peak <= budget, "{format} {k} {peak}");
+            let minimum = data.byte_len() + 4 * rows * k;
+            assert!(up >= minimum);
+            if k == 64 {
+                // Full-depth Q8 column panels reuse the same activation.
+                assert_eq!(up, minimum);
+            }
+            assert!(down >= 4 * rows * n);
+            #[cfg(target_os = "linux")]
+            assert_eq!(down, 4 * rows * n);
+            for (&a, &b) in actual.iter().zip(&expected) {
+                assert!(
+                    (a - b).abs() <= 0.001 + 1e-5 * b.abs(),
+                    "{format} {k} {a} vs {b}"
+                );
+            }
+        }
     }
 }

@@ -68,17 +68,122 @@ fn elements_can_be_moved_and_converted() {
 }
 
 #[test]
-fn there_is_no_8_bit_arithmetic() {
-    for operator in [
-        "(exp x)",
-        "(add x x)",
-        "(add x 1)",
-        "(matmul x x)",
-        "(softmax x)",
-        "(reduce_sum x 1)",
-    ] {
+fn floating_only_operations_still_reject_int8() {
+    for operator in ["(exp x)", "(add x 1)", "(softmax x)"] {
         let text = format!("(graph (shared x Int8 (2 2 2)) (output {operator}))");
         let error: TensorError = text.parse::<Graph>().unwrap_err();
         assert_eq!(error.code(), ErrorCode::UnsupportedDType, "{operator}");
     }
+}
+
+/// `(dequantize w)` as the right operand of a product gives the `Float32`
+/// product. The left operand is not rounded to 8 bits, as it is for `w`.
+#[test]
+fn products_of_converted_matrices_are_not_rounded() {
+    let x = [1.0f32, 0.003, -0.7, 100.0];
+    let exact = |x: &[f32], w: &[i8]| -> Vec<f32> {
+        (0..3)
+            .map(|j| x[0] * f32::from(w[j]) + x[1] * f32::from(w[3 + j]))
+            .collect()
+    };
+    let close = |result: &[f32], expected: &[f32]| {
+        assert_eq!(result.len(), expected.len());
+        for (x, y) in result.iter().zip(expected) {
+            assert!((x - y).abs() <= y.abs() * 1e-6, "{result:?} {expected:?}");
+        }
+    };
+    let (first, second) = WEIGHTS.split_at(6);
+    let rows = [
+        exact(&x[..2], first),
+        exact(&x[2..], first),
+        exact(&x[..2], second),
+        exact(&x[2..], second),
+    ];
+
+    // Every matrix, a reshaped one, a slice, selected ones, and a vector.
+    let all = "(per_row x Float32) (output (matmul x (dequantize w)))";
+    close(&run(all, &[batch(&[1, 2, 2], &x)]), &rows.concat());
+    let flat = "(per_row x Float32) (output (matmul x (dequantize (reshape w 4 3))))";
+    let sum: Vec<f32> = (exact(&x[..2], first).iter())
+        .zip(exact(&x[2..], second))
+        .map(|(a, b)| a + b)
+        .collect();
+    close(&run(flat, &[batch(&[4], &x)]), &sum);
+    let slice = "(per_row x Float32)
+                 (output (matmul x (dequantize (reshape (slice w 0 1 1) 2 3))))";
+    close(&run(slice, &[batch(&[2, 2], &x)]), &rows[2..].concat());
+    let chosen = "(per_row x Float32) (per_row chosen UInt32)
+                  (output (matmul x (dequantize (gather w chosen 0))))";
+    let inputs = [batch(&[2, 1, 2], &x), batch(&[2], &[1u32, 0])];
+    close(
+        &run(chosen, &inputs),
+        &[rows[2].clone(), rows[1].clone()].concat(),
+    );
+
+    // The same matrices with other leading dimensions, for a matrix and a vector.
+    for reshape in [
+        "(reshape (gather w chosen 0) _ 2 3)",
+        "(reshape (gather w chosen 0) 1 _ 2 3)",
+    ] {
+        let body = format!(
+            "(per_row x Float32) (per_row chosen UInt32)
+             (output (matmul x (dequantize {reshape})))"
+        );
+        let inputs = [batch(&[2, 1, 2], &x), batch(&[1, 2], &[1u32, 0])];
+        close(
+            &run(&body, &inputs),
+            &[rows[2].clone(), rows[1].clone()].concat(),
+        );
+    }
+    let vector = "(per_row x Float32) (per_row chosen UInt32)
+                  (output (matmul x (dequantize (reshape (gather w chosen 0) 2 3))))";
+    let inputs = [batch(&[2], &x[..2]), batch(&[1], &[1u32])];
+    close(&run(vector, &inputs), &rows[2]);
+    // Other matrices than the selected ones.
+    let merged = "(per_row x Float32) (per_row chosen UInt32)
+                  (output (matmul x (dequantize (reshape (gather w chosen 0) 4 3))))";
+    let inputs = [batch(&[4], &x), batch(&[2], &[1u32, 0])];
+    let sum: Vec<f32> = (rows[2].iter().zip(&rows[1])).map(|(a, b)| a + b).collect();
+    close(&run(merged, &inputs), &sum);
+    // Something else also reads the selected matrices.
+    let read = "(per_row x Float32) (per_row chosen UInt32)
+                (let* ((g (gather w chosen 0)))
+                (output (add (matmul x (dequantize g))
+                    (reduce_sum (mul (dequantize (reshape g 2 2 3)) 0) 1))))";
+    let inputs = [batch(&[2, 1, 2], &x), batch(&[2], &[1u32, 0])];
+    let result = run(read, &inputs);
+    close(&result[..3], &rows[2]);
+    close(&result[result.len() - 3..], &rows[1]);
+
+    // Something else also reads the converted matrix.
+    let twice = "(per_row x Float32)
+                 (let* ((d (dequantize w))) (output (matmul x (add d d))))";
+    let doubled: Vec<f32> = rows.concat().iter().map(|x| x * 2.0).collect();
+    close(&run(twice, &[batch(&[1, 2, 2], &x)]), &doubled);
+    let shared = "(per_row x Float32)
+                  (let* ((d (dequantize w))) (output (add (matmul x d) (reduce_sum (mul d 0) 1))))";
+    close(&run(shared, &[batch(&[1, 2, 2], &x)]), &rows.concat());
+}
+
+#[test]
+fn narrow_between_operations_but_only_after_each_dot_product() {
+    let graph: Graph = "(graph (shared w Int8) (shared b Int8)
+        (output (reduce_sum (add (matmul w b) b) 1)))"
+        .parse()
+        .unwrap();
+    let inputs = [
+        batch(&[2, 2, 2], &[127i8, 127, 0, 0, -128, 127, 0, 0]),
+        batch(&[2, 2], &[2i8, 2, -2, 2]),
+    ];
+    let g = graph
+        .resolve(&inputs.each_ref().map(|x| x.descriptor.clone()))
+        .unwrap();
+    let mut result = [0i8; 4];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: g.output_descriptors()[0].clone(),
+        data: MutableBufferView::from_slice(&mut result),
+        rows: 1,
+    }];
+    execute(&g, &inputs, &mut outputs).unwrap();
+    assert_eq!(result, [0, 127, -128, 2]);
 }

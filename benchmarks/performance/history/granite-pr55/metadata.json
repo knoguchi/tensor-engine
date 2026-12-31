@@ -1,0 +1,30 @@
+{
+  "cpu": "Intel(R) Core(TM) i7-14700KF",
+  "model": "granite-3.1-1b-a400m-instruct-Q8_0.gguf",
+  "sha256": "087517eafc83e81a7b5ae440be1145fe96ffcd954c93b85d703c80f4f3399de8",
+  "revision": "275f048fef5e048e0bba0e32ae4a366b4b3baf83",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER, 16376 MiB, 595.112.07",
+  "nsys": "2025.5.2.266",
+  "ncu": "2025.4.1.0",
+  "prompt": 4096,
+  "decode": 128,
+  "phase": "prefill",
+  "kv": "F32",
+  "engine_cuda_mib": 6144,
+  "engine_q81": true,
+  "baseline": "../granite-pr54",
+  "tokens_sha256_ascii_space_separated": "d2e85af08e297beae89aaf33dbef849b3eb6b29124e2e0396ae59fe1c5ec1716",
+  "archive": "black:~/.local/share/tensor-engine/profiles/granite-pr31-275f048/granite-pr31-nsight.tar.gz",
+  "archive_sha256": "01b4b7644060f39ec4b9d49b2165a47ddb88bb3c67d8ecc423e659fb99e214ad",
+  "sweep": "../granite-pr55.json.gz",
+  "top1_matches_sweep": 129,
+  "expert_pipeline_stages": {
+    "glu": 2,
+    "down": 3
+  },
+  "expert_shared_bytes": {
+    "glu": 26624,
+    "down": 39936
+  },
+  "expert_async_min_routes_exclusive": 4096
+}

@@ -2,15 +2,20 @@
 // The names match the C header.
 #![allow(non_camel_case_types)]
 
+mod codec;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod gpu;
 mod model;
 mod tensor;
 
+pub use codec::{te_decode, te_decode_on_device, te_decode_scratch_bytes, te_encoded_block};
+
 pub use model::{
-    TE_MAX_RANK, te_model, te_model_execute, te_model_has_loop, te_model_input_count,
-    te_model_input_dtype, te_model_load, te_model_output_count, te_model_output_dtype,
-    te_model_release, te_model_resolve, te_model_result, te_shared,
+    TE_MAX_RANK, TE_UNKNOWN_DIM, te_graph_shared_inputs, te_model, te_model_check_on_device,
+    te_model_execute, te_model_execute_on_device, te_model_has_loop, te_model_input_count,
+    te_model_input_dtype, te_model_input_encoding, te_model_load, te_model_output_count,
+    te_model_output_dtype, te_model_output_encoding, te_model_output_shapes, te_model_release,
+    te_model_resolve, te_model_result, te_shared,
 };
 
 pub use tensor::{
@@ -20,12 +25,15 @@ pub use tensor::{
 
 use std::any::Any;
 use std::ffi::{c_char, c_void};
+use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
+use tensor_engine_core::memory::{Space, peak, reset_peaks};
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MatmulAccelerator, MutableBufferView, TensorBatch,
+    BufferView, DType, Encoding, ErrorCode, MatmulAccelerator, MutableBufferView, TensorBatch,
     TensorBatchOutput, TensorDescriptor, TensorError, infer_matmul,
 };
 use tensor_engine_cpu::matmul;
@@ -37,6 +45,43 @@ use tensor_engine_ir::ResolvedGraph;
 static DEVICE: Mutex<Option<gpu::Gpu>> = Mutex::new(None);
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 static DEVICE: Mutex<Option<NoDevice>> = Mutex::new(None);
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+type SelectedDevice = gpu::Gpu;
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+type SelectedDevice = NoDevice;
+
+/// What `te_device_constant_bytes` returns. Reading it does not wait for the
+/// device.
+static CONSTANT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Exclusive use of `DEVICE`. Updates `CONSTANT_BYTES` at the end.
+pub(crate) struct DeviceLock(MutexGuard<'static, Option<SelectedDevice>>);
+
+pub(crate) fn lock_device() -> DeviceLock {
+    DeviceLock(DEVICE.lock().unwrap_or_else(|error| error.into_inner()))
+}
+
+impl Deref for DeviceLock {
+    type Target = Option<SelectedDevice>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for DeviceLock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for DeviceLock {
+    fn drop(&mut self) {
+        let bytes = (self.0.as_ref()).map_or(0, |device| device.constant_bytes());
+        CONSTANT_BYTES.store(bytes as u64, Ordering::Relaxed);
+    }
+}
 
 /// The device of a build without GPU support. It has no values.
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -61,6 +106,10 @@ impl MatmulAccelerator for NoDevice {
 
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 impl NoDevice {
+    fn constant_bytes(&self) -> usize {
+        match *self {}
+    }
+
     fn release(&mut self, _: u64) {
         match *self {}
     }
@@ -86,7 +135,7 @@ pub(crate) fn execute_on_device(
     cache_keys: &[Option<[u8; 16]>],
     outputs: &mut [TensorBatchOutput<'_>],
 ) -> Result<bool, TensorError> {
-    let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut device = lock_device();
     let Some(device) = device.as_mut() else {
         return Ok(false);
     };
@@ -94,9 +143,76 @@ pub(crate) fn execute_on_device(
     Ok(true)
 }
 
+/// Runs a graph between buffers in the memory of the selected device, see `te_model_execute_on_device`.
+///
+/// # Safety
+///
+/// As for `Gpu::execute_on_device`.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) unsafe fn execute_in_device_memory(
+    model: u64,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[(TensorBatch<'_>, Option<u64>)],
+    cache_keys: &[Option<[u8; 16]>],
+    outputs: &[(u64, usize)],
+    cu_stream: *mut c_void,
+) -> Result<(), TensorError> {
+    let mut device = lock_device();
+    let Some(device) = device.as_mut() else {
+        return Err(TensorError::new(
+            ErrorCode::ResourceExhausted,
+            "no device is selected",
+        ));
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { device.execute_on_device(model, graph, inputs, cache_keys, outputs, cu_stream) }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub(crate) unsafe fn execute_in_device_memory(
+    _: u64,
+    _: &ResolvedGraph<'_>,
+    _: &[(TensorBatch<'_>, Option<u64>)],
+    _: &[Option<[u8; 16]>],
+    _: &[(u64, usize)],
+    _: *mut c_void,
+) -> Result<(), TensorError> {
+    Err(TensorError::new(
+        ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
+}
+
+/// See `te_model_check_on_device`.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) fn check_graph_on_device(
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+) -> Result<(), TensorError> {
+    let mut device = lock_device();
+    match device.as_mut() {
+        Some(device) => device.batch_rows(graph, inputs, 2).map(|_| ()),
+        None => Err(TensorError::new(
+            ErrorCode::ResourceExhausted,
+            "no device is selected",
+        )),
+    }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn check_graph_on_device(
+    _: &ResolvedGraph<'_>,
+    _: &[TensorBatch<'_>],
+) -> Result<(), TensorError> {
+    Err(TensorError::new(
+        ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
+}
+
 /// Frees what the device keeps for a model.
 pub(crate) fn release_on_device(model: u64) {
-    let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut device = lock_device();
     if let Some(device) = device.as_mut() {
         device.release(model);
     }
@@ -110,7 +226,7 @@ pub(crate) struct SharedDevice;
 
 impl MatmulAccelerator for SharedDevice {
     fn forget(&mut self, identity: &[u8; 16]) {
-        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut device = lock_device();
         if let Some(device) = device.as_mut() {
             device.forget(identity);
         }
@@ -123,7 +239,7 @@ impl MatmulAccelerator for SharedDevice {
         rhs: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
-        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut device = lock_device();
         match device.as_mut() {
             Some(device) => device.matmul(cache_key, lhs, rhs, output),
             None => Ok(false),
@@ -161,13 +277,14 @@ fn open_device(_: usize) -> Result<NoDevice, TensorError> {
     ))
 }
 
-pub const TE_ABI_VERSION: u32 = 2;
+pub const TE_ABI_VERSION: u32 = 3;
 pub const TE_OK: i32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct te_descriptor {
     pub dtype: u32,
+    pub encoding: u32,
     pub rank: u32,
     pub shape: *const u64,
 }
@@ -225,7 +342,7 @@ pub unsafe extern "C" fn te_gpu_set_device(index: i32, error: *mut te_error) -> 
         } else {
             Some(open_device(index as usize)?)
         };
-        *DEVICE.lock().unwrap_or_else(|error| error.into_inner()) = device;
+        *lock_device() = device;
         Ok(())
     });
     // SAFETY: guaranteed by the caller.
@@ -250,11 +367,7 @@ pub unsafe extern "C" fn te_forget_constant(identity: *const u8, error: *mut te_
         // SAFETY: guaranteed by the caller.
         let identity = unsafe { *identity.cast::<[u8; 16]>() };
         use tensor_engine_core::MatmulAccelerator as _;
-        if let Some(device) = DEVICE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_mut()
-        {
+        if let Some(device) = lock_device().as_mut() {
             device.forget(&identity);
         }
         Ok(())
@@ -295,7 +408,7 @@ pub unsafe extern "C" fn te_gpu_set_stream(
             ));
         }
         let device = open_device_on_stream(index as usize, cu_stream)?;
-        *DEVICE.lock().unwrap_or_else(|error| error.into_inner()) = Some(device);
+        *lock_device() = Some(device);
         Ok(())
     });
     // SAFETY: guaranteed by the caller.
@@ -305,6 +418,30 @@ pub unsafe extern "C" fn te_gpu_set_stream(
 #[unsafe(no_mangle)]
 pub extern "C" fn te_abi_version() -> u32 {
     TE_ABI_VERSION
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct te_memory {
+    pub host_bytes: u64,
+    pub device_bytes: u64,
+}
+
+/// The most memory that the last call on this thread that computed something
+/// used at once, besides its inputs, outputs and shared inputs.
+#[unsafe(no_mangle)]
+pub extern "C" fn te_last_call_memory() -> te_memory {
+    te_memory {
+        host_bytes: peak(Space::Host) as u64,
+        device_bytes: peak(Space::Device) as u64,
+    }
+}
+
+/// Device memory of the shared inputs and constants that stay there between
+/// calls, for the whole process.
+#[unsafe(no_mangle)]
+pub extern "C" fn te_device_constant_bytes() -> u64 {
+    CONSTANT_BYTES.load(Ordering::Relaxed)
 }
 
 /// Determines the output type and size of [`te_matmul`] without data.
@@ -374,7 +511,7 @@ pub unsafe extern "C" fn te_matmul(
     output: *const te_batch_output,
     error: *mut te_error,
 ) -> i32 {
-    let result = catch(|| {
+    let result = measure(|| {
         // SAFETY: the caller guarantees that non-null pointers are valid.
         let (lhs, rhs, output) = unsafe { (lhs.as_ref(), rhs.as_ref(), output.as_ref()) };
         let (Some(lhs), Some(rhs), Some(output)) = (lhs, rhs, output) else {
@@ -402,6 +539,108 @@ pub unsafe extern "C" fn te_matmul(
     unsafe { report(&result, error) }
 }
 
+/// Like [`te_matmul`], but `lhs.data` and `output.data` are addresses in the memory of the selected device. `rhs` is a
+/// constant in host memory with a cache key. The product is queued on `cu_stream`, and the call does not wait for it.
+///
+/// It never runs on the CPU: without a selected device it fails.
+///
+/// # Safety
+///
+/// As for [`te_matmul`], except that `lhs.data` and `output.data` point to device memory of the primary context of the
+/// selected device, valid until the work that this call queues on `cu_stream`, a stream of that context, is done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_matmul_on_device(
+    lhs: *const te_batch,
+    rhs: *const te_batch,
+    output: *const te_batch_output,
+    cu_stream: *mut c_void,
+    error: *mut te_error,
+) -> i32 {
+    let result = measure(|| {
+        // SAFETY: the caller guarantees that non-null pointers are valid.
+        let (lhs, rhs, output) = unsafe { (lhs.as_ref(), rhs.as_ref(), output.as_ref()) };
+        let (Some(lhs), Some(rhs), Some(output), false) = (lhs, rhs, output, cu_stream.is_null())
+        else {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "lhs, rhs, output, or the stream is null",
+            ));
+        };
+        check_cache_key(rhs, "rhs")?;
+        if rhs.cache_key.is_null() || lhs.is_constant != 0 {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                "a product in device memory needs a constant rhs with a cache key, and an lhs that is not constant",
+            ));
+        }
+        if lhs.rows != output.rows || lhs.rows != rhs.rows {
+            return Err(TensorError::new(
+                ErrorCode::RowCountMismatch,
+                format!(
+                    "row counts are {} (lhs), {} (rhs), {} (output)",
+                    lhs.rows, rhs.rows, output.rows
+                ),
+            ));
+        }
+        // SAFETY: the caller guarantees the pointers of `rhs`, the shapes, the device memory and the stream.
+        unsafe { matmul_on_device(lhs, rhs, output, cu_stream) }
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe { report(&result, error) }
+}
+
+/// # Safety
+///
+/// As for [`te_matmul_on_device`]. `rhs.cache_key` is not null.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+unsafe fn matmul_on_device(
+    lhs: &te_batch,
+    rhs: &te_batch,
+    output: &te_batch_output,
+    cu_stream: *mut c_void,
+) -> Result<(), TensorError> {
+    // SAFETY: guaranteed by the caller.
+    let (matrix, cache_key, lhs_type, output_type) = unsafe {
+        (
+            input(rhs)?,
+            *rhs.cache_key.cast::<[u8; 16]>(),
+            descriptor(&lhs.descriptor)?,
+            descriptor(&output.descriptor)?,
+        )
+    };
+    let product = tensor_engine_cuda::DeviceProduct {
+        lhs: &lhs_type,
+        lhs_data: lhs.data as u64,
+        lhs_bytes: size(lhs.byte_len)?,
+        output: &output_type,
+        output_data: output.data as u64,
+        output_bytes: size(output.byte_len)?,
+        rows: size(lhs.rows)?,
+    };
+    let mut device = lock_device();
+    let Some(device) = device.as_mut() else {
+        return Err(TensorError::new(
+            ErrorCode::ResourceExhausted,
+            "no device is selected",
+        ));
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { device.matmul_on_device(&cache_key, &product, &matrix, cu_stream) }
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+unsafe fn matmul_on_device(
+    _: &te_batch,
+    _: &te_batch,
+    _: &te_batch_output,
+    _: *mut c_void,
+) -> Result<(), TensorError> {
+    Err(TensorError::new(
+        ErrorCode::ResourceExhausted,
+        "this build has no GPU support",
+    ))
+}
+
 /// Sets the message and returns the code.
 ///
 /// # Safety
@@ -427,6 +666,13 @@ fn catch(f: impl FnOnce() -> Result<(), TensorError>) -> Result<(), TensorError>
             format!("panic: {}", panic_message(&*payload)),
         ))
     })
+}
+
+/// Like [`catch`], for a call that computes something, whose memory
+/// `te_last_call_memory` returns.
+fn measure(f: impl FnOnce() -> Result<(), TensorError>) -> Result<(), TensorError> {
+    reset_peaks();
+    catch(f)
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {
@@ -486,7 +732,7 @@ unsafe fn output_batch<'a>(batch: &te_batch_output) -> Result<TensorBatchOutput<
 ///
 /// `raw.shape` must be null or point to `raw.rank` readable values.
 unsafe fn descriptor(raw: &te_descriptor) -> Result<TensorDescriptor, TensorError> {
-    let dtype = DType::try_from(raw.dtype)?;
+    let (dtype, encoding) = element(raw)?;
     let shape = if raw.rank == 0 {
         &[]
     } else if raw.shape.is_null() {
@@ -503,7 +749,14 @@ unsafe fn descriptor(raw: &te_descriptor) -> Result<TensorDescriptor, TensorErro
         .iter()
         .map(|&dim| size(dim))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(TensorDescriptor::new(dtype, shape))
+    Ok(TensorDescriptor::encoded(dtype, encoding, shape))
+}
+
+fn element(raw: &te_descriptor) -> Result<(DType, Encoding), TensorError> {
+    Ok((
+        DType::try_from(raw.dtype)?,
+        Encoding::try_from(raw.encoding)?,
+    ))
 }
 
 fn size(value: u64) -> Result<usize, TensorError> {
@@ -555,13 +808,14 @@ mod tests {
     /// A CPU product in one thread must not wait for a product in another.
     #[test]
     fn products_without_an_identity_do_not_wait_for_the_device() {
-        let _busy = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        let _busy = lock_device();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (x, w, mut y) = ([2.0f32], [3.0f32], [0.0f32]);
             let (vector, matrix) = ([1u64], [1u64; 2]);
             let descriptor = |shape: &[u64]| te_descriptor {
                 dtype: DType::Float32 as u32,
+                encoding: 0,
                 rank: shape.len() as u32,
                 shape: shape.as_ptr(),
             };

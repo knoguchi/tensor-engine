@@ -1,7 +1,7 @@
 //! Graphs with `Q8_0` weights.
 
 use tensor_engine_core::{
-    BufferView, DType, Element, ErrorCode, MutableBufferView, Q8Block, TensorBatch,
+    BufferView, DType, Element, Encoding, ErrorCode, MutableBufferView, Q8Block, TensorBatch,
     TensorBatchOutput, TensorDescriptor,
 };
 use tensor_engine_ir::Graph;
@@ -35,15 +35,19 @@ fn run(body: &str, shape: &[usize], input: BufferView<'_>, dtype: DType) -> Vec<
     let text = graph.to_string();
     assert_eq!(text.parse::<Graph>().unwrap().to_string(), text);
     let weights = weights();
-    let batch = |dtype, shape: &[usize], data| TensorBatch {
-        descriptor: TensorDescriptor::new(dtype, shape),
-        data,
-        rows: 1,
-        is_constant: true,
-    };
     let inputs = [
-        batch(DType::Q8_0, &[3, N, 2], BufferView::from_slice(&weights)),
-        batch(dtype, shape, input),
+        TensorBatch {
+            descriptor: TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [3, N, 2]),
+            data: BufferView::from_slice(&weights),
+            rows: 1,
+            is_constant: true,
+        },
+        TensorBatch {
+            descriptor: TensorDescriptor::new(dtype, shape),
+            data: input,
+            rows: 1,
+            is_constant: true,
+        },
     ];
     let types = inputs.each_ref().map(|input| input.descriptor.clone());
     let resolved = graph.resolve(&types).unwrap();
@@ -96,7 +100,7 @@ fn blocks_can_be_an_output() {
     };
     let inputs = [
         batch(
-            TensorDescriptor::new(DType::Q8_0, [3, N, 2]),
+            TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [3, N, 2]),
             BufferView::from_slice(&weights),
         ),
         batch(

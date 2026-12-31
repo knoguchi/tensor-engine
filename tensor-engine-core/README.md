@@ -12,14 +12,15 @@ Read the [Tensor semantics guide](docs/tensor-semantics.md) or open the [crate d
 
 | Type | Purpose |
 |---|---|
-| `DType` | an element type |
-| `TensorDescriptor` | the element type and shape of one row |
+| `DType` | what an element is |
+| `Encoding` | how the elements are stored |
+| `TensorDescriptor` | the element type, the encoding and the shape of one row |
 | `BufferView`, `MutableBufferView` | memory that belongs to the caller |
 | `TensorBatch` | input: a descriptor, a buffer and a number of rows |
 | `TensorBatchOutput` | the same for a result |
 | `TensorError` | an error code and a message |
 
-A batch stores dense tensors in row-major order except for `Q8_0`, which stores columns of blocks.
+A batch stores dense tensors in row-major order except in the encoding `Q8_0`, which stores columns of blocks.
 With `is_constant`, it holds one tensor shared by all rows, such as a weight matrix.
 
 ## Element types
@@ -29,8 +30,12 @@ With `is_constant`, it holds one tensor shared by all rows, such as a weight mat
 | `Float32` | `f32` | arithmetic |
 | `Float64` | `f64` | arithmetic |
 | `UInt32` | `u32` | positions, for `gather` and `top_k_indices` |
-| `Int8` | `i8` | matrices that a `Float32` tensor is multiplied by |
-| `Q8_0` | `Q8Block` | block-quantized GGUF weights (experimental) |
+| `Int8` | `i8` | also matrices that a `Float32` tensor is multiplied by |
+| `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`, `UInt64` | `i16` to `u64` | data such as columns or the channels of an image, for `convert` |
+
+`Encoding` is `Plain`, or `Q8_0` for `Float32` weights in the blocks of GGUF files (experimental).
+Blocks of the column codecs `ALP` and `T64` are decoded to plain tensors first. See
+[encodings](docs/tensor-semantics.md#encodings) and [column codecs](docs/tensor-semantics.md#column-codecs).
 
 ## Example
 

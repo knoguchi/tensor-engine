@@ -171,3 +171,24 @@ extern "C" __global__ void q8_matrix(const float *x, const signed char *w,
     for (unsigned first = blockIdx.x%4*32 + warp/2*16; first < count; first += 128)
         q8_tile<4>(x,w,out,rows,first,count,col,divisor,k,n);
 }
+
+// Split K over 32 blocks of eight warps. Lanes load adjacent expert
+// weights, then warp zero writes one partial row per block.
+extern "C" __global__ void router_partial(const float *x, const float *w,
+                                          float *partial, unsigned k, unsigned n) {
+    const unsigned lane = threadIdx.x, warp = threadIdx.y;
+    __shared__ float sums[8][32];
+    float v = 0.f;
+    if (lane < n) {
+        #pragma unroll 4
+        for (unsigned j = blockIdx.x*8 + warp; j < k; j += 256)
+            v = fmaf(x[j], w[(size_t)j*n+lane], v);
+    }
+    sums[warp][lane] = v;
+    __syncthreads();
+    if (!warp && lane < n) {
+        #pragma unroll
+        for (unsigned j = 1; j < 8; ++j) v += sums[j][lane];
+        partial[blockIdx.x*32+lane] = v;
+    }
+}

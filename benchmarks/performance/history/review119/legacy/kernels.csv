@@ -1,0 +1,51 @@
+graph,k,n,right_n,rows,policy,h2d,d2h,kernels
+fork,64,64,64,1,1,256,512,elementwise_f32 gemv_bias gemv_bias
+fork,64,64,64,8,1,2048,4096,elementwise_f32 gemv_bias gemv_bias
+fork,64,64,64,64,1,16384,32768,elementwise_f32 gemm_bias gemm_bias
+fork,64,64,64,512,1,131072,262144,elementwise_f32 gemm_bias gemm_bias
+fork,64,64,64,4096,1,1048576,2097152,elementwise_f32 gemm_bias gemm_bias
+fork,128,512,64,1,1,512,2304,elementwise_f32 gemv_bias gemv_bias
+fork,128,512,64,8,1,4096,18432,elementwise_f32 gemv_bias gemv_bias
+fork,128,512,64,64,1,32768,147456,elementwise_f32 ampere_sgemm_32x32_sliced1x4_nn expression_map ampere_sgemm_32x32_sliced1x4_nn expression_chain
+fork,128,512,64,512,1,262144,1179648,elementwise_f32 ampere_sgemm_128x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,128,512,64,4096,1,2097152,9437184,elementwise_f32 ampere_sgemm_128x64_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,512,128,64,1,1,2048,768,elementwise_f32 gemv_bias gemv_bias
+fork,512,128,64,8,1,16384,6144,elementwise_f32 gemv_bias gemv_bias
+fork,512,128,64,64,1,131072,49152,elementwise_f32 ampere_sgemm_64x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,512,128,64,512,1,1048576,393216,elementwise_f32 ampere_sgemm_64x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,512,128,64,4096,1,8388608,3145728,elementwise_f32 Kernel2 expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,127,255,64,1,1,508,1276,elementwise_f32 gemv_bias gemv_bias
+fork,127,255,64,8,1,4064,10208,elementwise_f32 gemv_bias gemv_bias
+fork,127,255,64,64,1,32512,81664,elementwise_f32 ampere_sgemm_32x32_sliced1x4_nn expression_map ampere_sgemm_32x32_sliced1x4_nn expression_chain
+fork,127,255,64,512,1,260096,653312,elementwise_f32 ampere_sgemm_32x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,127,255,64,4096,1,2080768,5226496,elementwise_f32 ampere_sgemm_32x128_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,512,512,64,1,1,2048,2304,elementwise_f32 gemv_bias gemv_bias
+fork,512,512,64,8,1,16384,18432,elementwise_f32 gemv_bias gemv_bias
+fork,512,512,64,64,1,131072,147456,elementwise_f32 ampere_sgemm_64x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,512,512,64,512,1,1048576,1179648,elementwise_f32 ampere_sgemm_128x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+fork,512,512,64,4096,1,8388608,9437184,elementwise_f32 ampere_sgemm_128x64_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain
+join,64,64,64,1,1,256,256,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,64,64,64,8,1,2048,2048,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,64,64,64,64,1,16384,16384,elementwise_f32 gemm_bias gemm_bias warp_softmax warp_softmax elementwise_f32
+join,64,64,64,512,1,131072,131072,elementwise_f32 gemm_bias gemm_bias warp_softmax warp_softmax elementwise_f32
+join,64,64,64,4096,1,1048576,1048576,elementwise_f32 gemm_bias gemm_bias warp_softmax warp_softmax elementwise_f32
+join,128,512,512,1,1,512,2048,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,128,512,512,8,1,4096,16384,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,128,512,512,64,1,32768,131072,elementwise_f32 ampere_sgemm_32x32_sliced1x4_nn expression_map ampere_sgemm_32x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,128,512,512,512,1,262144,1048576,elementwise_f32 ampere_sgemm_128x32_sliced1x4_nn expression_map ampere_sgemm_128x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,128,512,512,4096,1,2097152,8388608,elementwise_f32 ampere_sgemm_128x64_nn expression_map ampere_sgemm_128x64_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,512,128,128,1,1,2048,512,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,512,128,128,8,1,16384,4096,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,512,128,128,64,1,131072,32768,elementwise_f32 ampere_sgemm_64x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,512,128,128,512,1,1048576,262144,elementwise_f32 ampere_sgemm_64x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,512,128,128,4096,1,8388608,2097152,elementwise_f32 Kernel2 expression_map Kernel2 expression_chain warp_softmax warp_softmax elementwise_f32
+join,127,255,255,1,1,508,1020,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,127,255,255,8,1,4064,8160,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,127,255,255,64,1,32512,65280,elementwise_f32 ampere_sgemm_32x32_sliced1x4_nn expression_map ampere_sgemm_32x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,127,255,255,512,1,260096,522240,elementwise_f32 ampere_sgemm_32x32_sliced1x4_nn expression_map ampere_sgemm_32x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,127,255,255,4096,1,2080768,4177920,elementwise_f32 ampere_sgemm_32x128_nn expression_map ampere_sgemm_32x128_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,512,512,512,1,1,2048,2048,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,512,512,512,8,1,16384,16384,elementwise_f32 gemv_bias gemv_bias warp_softmax warp_softmax elementwise_f32
+join,512,512,512,64,1,131072,131072,elementwise_f32 ampere_sgemm_64x32_sliced1x4_nn expression_map ampere_sgemm_64x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,512,512,512,512,1,1048576,1048576,elementwise_f32 ampere_sgemm_128x32_sliced1x4_nn expression_map ampere_sgemm_128x32_sliced1x4_nn expression_chain warp_softmax warp_softmax elementwise_f32
+join,512,512,512,4096,1,8388608,8388608,elementwise_f32 ampere_sgemm_128x64_nn expression_map ampere_sgemm_128x64_nn expression_chain warp_softmax warp_softmax elementwise_f32

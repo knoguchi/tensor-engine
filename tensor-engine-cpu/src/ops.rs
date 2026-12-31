@@ -3,14 +3,15 @@
 //! Each acts on every row of its operands. Shapes and dtypes must already
 //! fit together, as graph resolution ensures: a mismatch panics.
 
-use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
+use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    DType, Element, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
+    DType, Element, Encoding, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
 };
 
-use crate::{Float, Matrix};
+use crate::exp::Exp;
+use crate::{Float, Matrix, int8};
 
 /// Calls a function generic over the element type of a floating-point dtype.
 macro_rules! dispatch_float {
@@ -23,17 +24,33 @@ macro_rules! dispatch_float {
     };
 }
 
+macro_rules! dispatch_integer {
+    ($dtype:expr, $function:ident($($argument:expr),*)) => {
+        match $dtype {
+            DType::Int8 => $function::<i8>($($argument),*),
+            DType::Int16 => $function::<i16>($($argument),*),
+            DType::Int32 => $function::<i32>($($argument),*),
+            DType::Int64 => $function::<i64>($($argument),*),
+            DType::UInt8 => $function::<u8>($($argument),*),
+            DType::UInt16 => $function::<u16>($($argument),*),
+            DType::UInt32 => $function::<u32>($($argument),*),
+            DType::UInt64 => $function::<u64>($($argument),*),
+            other => Err($crate::ops::unsupported(other)),
+        }
+    };
+}
+pub(super) use dispatch_integer;
+
 macro_rules! dispatch {
     ($dtype:expr, $function:ident($($argument:expr),*)) => {
         match $dtype {
-            DType::UInt32 => $function::<u32>($($argument),*),
-            DType::Int8 => $function::<i8>($($argument),*),
-            other => dispatch_float!(other, $function($($argument),*)),
+            dtype if dtype.is_float() => dispatch_float!(dtype, $function($($argument),*)),
+            other => dispatch_integer!(other, $function($($argument),*)),
         }
     };
 }
 
-fn unsupported(dtype: DType) -> TensorError {
+pub(super) fn unsupported(dtype: DType) -> TensorError {
     TensorError::new(
         ErrorCode::UnsupportedDType,
         format!("operator does not support {dtype:?}"),
@@ -41,14 +58,14 @@ fn unsupported(dtype: DType) -> TensorError {
 }
 
 /// The elements of an operand, row by row.
-struct Rows<'a, T> {
+pub(super) struct Rows<'a, T> {
     elements: &'a [T],
     len: usize,
     is_constant: bool,
 }
 
 impl<'a, T: Element> Rows<'a, T> {
-    fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
+    pub(super) fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
         batch.check("operand")?;
         Ok(Self {
             elements: batch.data.as_slice()?,
@@ -57,14 +74,14 @@ impl<'a, T: Element> Rows<'a, T> {
         })
     }
 
-    fn row(&self, row: usize) -> &'a [T] {
+    pub(super) fn row(&self, row: usize) -> &'a [T] {
         let row = if self.is_constant { 0 } else { row };
         &self.elements[row * self.len..][..self.len]
     }
 }
 
 /// Calls `write` with each row of the output. It must initialize all of it.
-fn for_each_row<T: Element>(
+pub(super) fn for_each_row<T: Element>(
     output: &mut TensorBatchOutput<'_>,
     mut write: impl FnMut(usize, &mut [MaybeUninit<T>]) -> Result<(), TensorError>,
 ) -> Result<(), TensorError> {
@@ -99,7 +116,7 @@ fn count(shape: &[usize]) -> usize {
 }
 
 /// Sizes before, of, and after an axis.
-fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
+pub(super) fn split(shape: &[usize], axis: usize) -> (usize, usize, usize) {
     (
         count(&shape[..axis]),
         shape[axis],
@@ -173,9 +190,9 @@ pub fn copy_all(
             Ok(())
         })
     }
-    match output.descriptor.dtype {
-        DType::Q8_0 => run::<Q8Block>(input, output),
-        other => dispatch!(other, run(input, output)),
+    match output.descriptor.encoding {
+        Encoding::Q8_0 => run::<Q8Block>(input, output),
+        _ => dispatch!(output.descriptor.dtype, run(input, output)),
     }
 }
 
@@ -205,42 +222,95 @@ macro_rules! unary {
 }
 
 unary! {
-    exp => exp;
     sqrt => sqrt;
     reciprocal => recip;
+    abs => abs;
+}
+
+pub fn exp(input: &TensorBatch<'_>, output: &mut TensorBatchOutput<'_>) -> Result<(), TensorError> {
+    fn run<T: Exp>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        assert_shape(output, &input.descriptor.shape);
+        let input = Rows::<T>::new(input)?;
+        for_each_row(output, |row, out| {
+            T::exp_all(input.row(row), out);
+            Ok(())
+        })
+    }
+    dispatch_float!(output.descriptor.dtype, run(input, output))
+}
+
+macro_rules! binary {
+    ($($(#[$doc:meta])* $name:ident => $apply:expr;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(
+            lhs: &TensorBatch<'_>,
+            rhs: &TensorBatch<'_>,
+            output: &mut TensorBatchOutput<'_>,
+        ) -> Result<(), TensorError> {
+            fn run<T: Float>(
+                lhs: &TensorBatch<'_>,
+                rhs: &TensorBatch<'_>,
+                output: &mut TensorBatchOutput<'_>,
+            ) -> Result<(), TensorError> {
+                elementwise::<T>(lhs, rhs, output, $apply)
+            }
+            dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+        }
+    )*};
+}
+
+/// 1 or 0.
+fn truth<T: Float>(condition: bool) -> T {
+    T::from_f64(f64::from(u8::from(condition)))
 }
 
 pub fn add(
-    lhs: &TensorBatch<'_>,
-    rhs: &TensorBatch<'_>,
-    output: &mut TensorBatchOutput<'_>,
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float>(
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<(), TensorError> {
-        elementwise::<T>(lhs, rhs, output, |x, y| x + y)
-    }
-    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+    dispatch!(out.descriptor.dtype, add_values(a, b, out))
 }
-
 pub fn mul(
-    lhs: &TensorBatch<'_>,
-    rhs: &TensorBatch<'_>,
-    output: &mut TensorBatchOutput<'_>,
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float>(
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<(), TensorError> {
-        elementwise::<T>(lhs, rhs, output, |x, y| x * y)
-    }
-    dispatch_float!(output.descriptor.dtype, run(lhs, rhs, output))
+    dispatch!(out.descriptor.dtype, mul_values(a, b, out))
+}
+fn add_values<T: crate::widen::Arithmetic>(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    elementwise(a, b, out, T::plus)
+}
+fn mul_values<T: crate::widen::Arithmetic>(
+    a: &TensorBatch<'_>,
+    b: &TensorBatch<'_>,
+    out: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    elementwise(a, b, out, T::times)
 }
 
-fn elementwise<T: Float>(
+binary! {
+    /// The larger element. If one is NaN, the other one.
+    max => |x: T, y| x.larger(y);
+    /// The smaller element. If one is NaN, the other one.
+    min => |x: T, y| x.smaller(y);
+    /// 1 if the element on the left is less, and 0 otherwise.
+    less => |x, y| truth(x < y);
+    /// 1 if the elements are equal, and 0 otherwise.
+    equal => |x, y| truth(x == y);
+    /// The element on the left where the one on the right is not 0, and -0
+    /// elsewhere.
+    keep => |x, y| if y == T::default() { T::from_f64(-0.0) } else { x };
+}
+
+fn elementwise<T: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
@@ -289,6 +359,24 @@ fn elementwise<T: Float>(
     })
 }
 
+/// Adds eight interleaved partial sums, which the compiler can vectorize.
+/// Rounding can differ from adding the elements in order.
+fn sum_slice<T: Float>(elements: &[T]) -> T {
+    let mut partial = [T::default(); 8];
+    let (chunks, rest) = elements.as_chunks::<8>();
+    for chunk in chunks {
+        for (sum, &x) in partial.iter_mut().zip(chunk) {
+            *sum += x;
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = partial;
+    let mut total = (a + e) + (b + f) + (c + g) + (d + h);
+    for &x in rest {
+        total += x;
+    }
+    total
+}
+
 /// Sums along `axis`, which keeps size 1.
 pub fn reduce_sum(
     input: &TensorBatch<'_>,
@@ -307,18 +395,138 @@ pub fn reduce_sum(
             let input = input.row(row);
             for (outer, sums) in out.chunks_exact_mut(inner).enumerate() {
                 let block = &input[outer * len * inner..][..len * inner];
-                for (i, sum) in sums.iter_mut().enumerate() {
-                    let mut total = T::default();
-                    for &x in block.iter().skip(i).step_by(inner) {
-                        total += x;
+                if let [sum] = sums {
+                    sum.write(sum_slice(block));
+                    continue;
+                }
+                // Short lines are faster one sum at a time.
+                if inner < 8 {
+                    for (i, sum) in sums.iter_mut().enumerate() {
+                        let mut total = T::default();
+                        for &x in block.iter().skip(i).step_by(inner) {
+                            total += x;
+                        }
+                        sum.write(total);
                     }
-                    sum.write(total);
+                    continue;
+                }
+                sums.fill(MaybeUninit::new(T::default()));
+                for line in block.chunks_exact(inner) {
+                    for (sum, &x) in sums.iter_mut().zip(line) {
+                        // SAFETY: `fill` initialized every element.
+                        let total = unsafe { sum.assume_init() };
+                        sum.write(total + x);
+                    }
                 }
             }
             Ok(())
         })
     }
-    dispatch_float!(output.descriptor.dtype, run(input, axis, output))
+    if output.descriptor.dtype == DType::Float64 {
+        run::<f64>(input, axis, output)
+    } else {
+        crate::widen::sum(input, axis, output)
+    }
+}
+
+/// Combines the elements along `axis`. `identity` changes nothing.
+fn reduce<T: Float>(
+    input: &TensorBatch<'_>,
+    axis: usize,
+    output: &mut TensorBatchOutput<'_>,
+    identity: T,
+    combine: impl Fn(T, T) -> T + Copy,
+) -> Result<(), TensorError> {
+    assert_shape(output, &with_dim(&input.descriptor.shape, axis, 1));
+    let (_, len, inner) = split(&input.descriptor.shape, axis);
+    let input = Rows::<T>::new(input)?;
+    let mut lines = vec![identity; inner];
+    for_each_row(output, |row, out| {
+        let input = input.row(row);
+        for (outer, results) in out.chunks_exact_mut(inner).enumerate() {
+            let block = &input[outer * len * inner..][..len * inner];
+            if let [result] = results {
+                // Independent lanes, so that the loop vectorizes.
+                let mut lanes = [identity; 16];
+                let (chunks, rest) = block.as_chunks::<16>();
+                for chunk in chunks {
+                    for (lane, &x) in lanes.iter_mut().zip(chunk) {
+                        *lane = combine(*lane, x);
+                    }
+                }
+                let all = lanes.iter().chain(rest);
+                result.write(all.fold(identity, |a, &b| combine(a, b)));
+                continue;
+            }
+            lines.fill(identity);
+            for line in block.chunks_exact(inner) {
+                for (result, &x) in lines.iter_mut().zip(line) {
+                    *result = combine(*result, x);
+                }
+            }
+            for (result, &x) in results.iter_mut().zip(&lines) {
+                result.write(x);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// For each element, combines those up to it along the last axis.
+fn cumulative<T: Float>(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+    identity: T,
+    combine: impl Fn(T, T) -> T + Copy,
+) -> Result<(), TensorError> {
+    assert_shape(output, &input.descriptor.shape);
+    let len = last_dim(&input.descriptor.shape);
+    let input = Rows::<T>::new(input)?;
+    for_each_row(output, |row, out| {
+        for (xs, ys) in (input.row(row).chunks_exact(len)).zip(out.chunks_exact_mut(len)) {
+            let mut result = identity;
+            for (y, &x) in ys.iter_mut().zip(xs) {
+                result = combine(result, x);
+                y.write(result);
+            }
+        }
+        Ok(())
+    })
+}
+
+macro_rules! along_axis {
+    ($($(#[$doc:meta])* $name:ident($($axis:ident)?) => $function:ident, $identity:expr, $combine:expr;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(
+            input: &TensorBatch<'_>,
+            $($axis: usize,)?
+            output: &mut TensorBatchOutput<'_>,
+        ) -> Result<(), TensorError> {
+            fn run<T: Float>(
+                input: &TensorBatch<'_>,
+                $($axis: usize,)?
+                output: &mut TensorBatchOutput<'_>,
+            ) -> Result<(), TensorError> {
+                $function::<T>(input, $($axis,)? output, T::from_f64($identity), $combine)
+            }
+            dispatch_float!(output.descriptor.dtype, run(input, $($axis,)? output))
+        }
+    )*};
+}
+
+along_axis! {
+    /// The largest element along `axis`, or NaN if there is no number.
+    reduce_max(axis) => reduce, f64::NAN, |x, y| x.larger(y);
+    /// The smallest element along `axis`, or NaN if there is no number.
+    reduce_min(axis) => reduce, f64::NAN, |x, y| x.smaller(y);
+    /// The product of the elements along `axis`.
+    reduce_prod(axis) => reduce, 1.0, |x, y| x * y;
+    /// Sums of the elements up to each one along the last axis.
+    cumulative_sum() => cumulative, 0.0, |x, y| x + y;
+    /// The largest of the elements up to each one along the last axis.
+    cumulative_max() => cumulative, f64::NAN, |x, y| x.larger(y);
+    /// The smallest of the elements up to each one along the last axis.
+    cumulative_min() => cumulative, f64::NAN, |x, y| x.smaller(y);
 }
 
 /// Softmax along the last axis.
@@ -326,7 +534,7 @@ pub fn softmax(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float>(
+    fn run<T: Exp>(
         input: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
@@ -334,25 +542,7 @@ pub fn softmax(
         let len = last_dim(&input.descriptor.shape);
         let input = Rows::<T>::new(input)?;
         for_each_row(output, |row, out| {
-            for (xs, ys) in input
-                .row(row)
-                .chunks_exact(len)
-                .zip(out.chunks_exact_mut(len))
-            {
-                // Subtracting the largest keeps `exp` from overflowing.
-                let largest = xs.iter().fold(xs[0], |a, &b| if b > a { b } else { a });
-                let mut sum = T::default();
-                for (y, &x) in ys.iter_mut().zip(xs) {
-                    let e = (x - largest).exp();
-                    sum += e;
-                    y.write(e);
-                }
-                for y in ys {
-                    // SAFETY: the loop above initialized every element.
-                    let e = unsafe { y.assume_init() };
-                    y.write(e / sum);
-                }
-            }
+            T::softmax_all(input.row(row), out, len);
             Ok(())
         })
     }
@@ -425,6 +615,13 @@ pub fn slice(
         let input = Rows::<T>::new(input)?;
         for_each_row(output, |row, out| {
             let input = input.row(row);
+            if len == 1 {
+                // One channel of an image. A call for every element is slow.
+                for (y, &x) in out.iter_mut().zip(input[start..].iter().step_by(stride)) {
+                    y.write(x);
+                }
+                return Ok(());
+            }
             for (outer, block) in out.chunks_exact_mut(len).enumerate() {
                 copy(&input[(outer * stride + start) * inner..][..len], block);
             }
@@ -435,6 +632,57 @@ pub fn slice(
 }
 
 /// Axis `i` of the output is axis `permutation[i]` of the input.
+/// Rows and columns that `transpose_matrix` moves at once.
+const TILE: usize = 16;
+
+/// Writes the element at `row + column * input_stride` to
+/// `row * output_stride + column`.
+fn transpose_matrix<T: Element>(
+    input: &[T],
+    input_stride: usize,
+    out: &mut [MaybeUninit<T>],
+    output_stride: usize,
+    rows: usize,
+    columns: usize,
+) {
+    // Lines this far apart compete for the same places in the cache, so a tile
+    // is copied before it is used.
+    let conflicts = (input_stride * size_of::<T>()).is_multiple_of(4096);
+    for top in (0..rows).step_by(TILE) {
+        let height = TILE.min(rows - top);
+        for left in (0..columns).step_by(TILE) {
+            let width = TILE.min(columns - left);
+            let (from, to) = (top + left * input_stride, top * output_stride + left);
+            if height < TILE || width < TILE {
+                for i in 0..height {
+                    let line = &mut out[to + i * output_stride..][..width];
+                    for (j, y) in line.iter_mut().enumerate() {
+                        y.write(input[from + i + j * input_stride]);
+                    }
+                }
+                continue;
+            }
+            let tile: [&[T; TILE]; TILE] = std::array::from_fn(|j| {
+                let line = &input[from + j * input_stride..];
+                line.first_chunk().unwrap()
+            });
+            let copied;
+            let tile = if conflicts {
+                copied = tile.map(|line| *line);
+                copied.each_ref()
+            } else {
+                tile
+            };
+            for i in 0..TILE {
+                let line = &mut out[to + i * output_stride..][..TILE];
+                for (y, column) in line.iter_mut().zip(&tile) {
+                    y.write(column[i]);
+                }
+            }
+        }
+    }
+}
+
 pub fn transpose(
     input: &TensorBatch<'_>,
     permutation: &[usize],
@@ -468,6 +716,24 @@ pub fn transpose(
             _ => (permuted[outer], strides[outer]),
         };
         let input = Rows::<T>::new(input)?;
+        // Single elements of matrices that are not small move as matrices of the last axis of the output and
+        // the axis whose elements are adjacent in the input.
+        let adjacent =
+            (0..outer).find(|&axis| strides[axis] == 1 && permuted[axis] >= TILE && len >= TILE);
+        if let (1, Some(axis)) = (block, adjacent) {
+            let output_strides = broadcast_strides(&permuted, permuted.len());
+            let mut others = permuted[..outer].to_vec();
+            let rows = std::mem::replace(&mut others[axis], 1);
+            return for_each_row(output, |row, out| {
+                let input = input.row(row);
+                let steps = [&strides[..outer], &output_strides[..outer]];
+                for_each_position(&others, steps, |[from, to]| {
+                    let (input, out) = (&input[from..], &mut out[to..]);
+                    transpose_matrix(input, stride, out, output_strides[axis], rows, len);
+                });
+                Ok(())
+            });
+        }
         for_each_row(output, |row, out| {
             let input = input.row(row);
             let mut parts = out.chunks_exact_mut(len * block);
@@ -542,20 +808,114 @@ pub fn gather(
         let indices = Rows::<u32>::new(indices)?;
         for_each_row(output, |row, out| {
             let (input, indices) = (input.row(row), indices.row(row));
-            let positions = out.chunks_exact_mut(inner).enumerate();
-            for (position, block) in positions {
-                let outer = position / indices.len();
-                let index = indices[position % indices.len()] as usize;
-                copy(&input[(outer * len + index) * inner..][..inner], block);
+            let outputs = out.chunks_exact_mut(indices.len() * inner);
+            for (input, out) in input.chunks_exact(len * inner).zip(outputs) {
+                if inner == 1 {
+                    // Single elements, for which `copy` is slow.
+                    for (y, &index) in out.iter_mut().zip(indices) {
+                        y.write(input[index as usize]);
+                    }
+                    continue;
+                }
+                for (block, &index) in out.chunks_exact_mut(inner).zip(indices) {
+                    copy(&input[index as usize * inner..][..inner], block);
+                }
             }
             Ok(())
         })
     }
     check_indices(indices, input.descriptor.shape[axis])?;
-    match output.descriptor.dtype {
-        DType::Q8_0 => run::<Q8Block>(input, indices, axis, output),
-        other => dispatch!(other, run(input, indices, axis, output)),
+    match output.descriptor.encoding {
+        Encoding::Q8_0 => run::<Q8Block>(input, indices, axis, output),
+        _ => dispatch!(output.descriptor.dtype, run(input, indices, axis, output)),
     }
+}
+
+/// A type that `convert` writes.
+trait FromNumber<S> {
+    fn from_number(number: S) -> Self;
+}
+
+macro_rules! impl_from_number {
+    ($source:ident to $($target:ident)*, $number:ident => $convert:expr) => {$(
+        impl FromNumber<$source> for $target {
+            fn from_number($number: $source) -> Self {
+                type Target = $target;
+                $convert
+            }
+        }
+    )*};
+    (float $($source:ident)*) => {$(
+        // `as` drops the fraction, takes the closest number, and makes NaN 0.
+        impl_from_number!(
+            $source to f32 f64 i8 i16 i32 i64 u8 u16 u32 u64, x => x as Target
+        );
+    )*};
+    (integer $($source:ident)*) => {$(
+        impl_from_number!($source to f32 f64, x => x as Target);
+        // Between integers, `as` drops bits.
+        impl_from_number!($source to i8 i16 i32 i64 u8 u16 u32 u64, x => {
+            Target::try_from(x).unwrap_or(match i128::from(x) < 0 {
+                true => Target::MIN,
+                false => Target::MAX,
+            })
+        });
+    )*};
+}
+
+impl_from_number!(float f32 f64);
+impl_from_number!(integer i8 i16 i32 i64 u8 u16 u32 u64);
+
+/// The elements as numbers of the type of the output. An integer type takes the
+/// closest number that it has to the one without the fraction, and 0 for NaN.
+pub fn convert(
+    input: &TensorBatch<'_>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    fn write<S: Element, T: Element + FromNumber<S>>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let input = Rows::<S>::new(input)?;
+        for_each_row(output, |row, out| {
+            for (y, &x) in out.iter_mut().zip(input.row(row)) {
+                y.write(T::from_number(x));
+            }
+            Ok(())
+        })
+    }
+    fn run<S: Element>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError>
+    where
+        f32: FromNumber<S>,
+        f64: FromNumber<S>,
+        i8: FromNumber<S>,
+        i16: FromNumber<S>,
+        i32: FromNumber<S>,
+        i64: FromNumber<S>,
+        u8: FromNumber<S>,
+        u16: FromNumber<S>,
+        u32: FromNumber<S>,
+        u64: FromNumber<S>,
+    {
+        match output.descriptor.dtype {
+            DType::Float32 => write::<S, f32>(input, output),
+            DType::Float64 => write::<S, f64>(input, output),
+            DType::Int8 => write::<S, i8>(input, output),
+            DType::Int16 => write::<S, i16>(input, output),
+            DType::Int32 => write::<S, i32>(input, output),
+            DType::Int64 => write::<S, i64>(input, output),
+            DType::UInt8 => write::<S, u8>(input, output),
+            DType::UInt16 => write::<S, u16>(input, output),
+            DType::UInt32 => write::<S, u32>(input, output),
+            DType::UInt64 => write::<S, u64>(input, output),
+            other => Err(unsupported(other)),
+        }
+    }
+    assert_shape(output, &input.descriptor.shape);
+    dispatch!(input.descriptor.dtype, run(input, output))
 }
 
 /// The elements of an 8-bit tensor as `Float32`, row-major.
@@ -564,7 +924,7 @@ pub fn dequantize(
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     assert_shape(output, &input.descriptor.shape);
-    if input.descriptor.dtype == DType::Int8 {
+    if input.descriptor.plain() == Some(DType::Int8) {
         let input = Rows::<i8>::new(input)?;
         return for_each_row(output, |row, out| {
             for (y, &x) in out.iter_mut().zip(input.row(row)) {
@@ -576,6 +936,9 @@ pub fn dequantize(
     let [.., n, m] = input.descriptor.shape[..] else {
         return Err(unsupported(input.descriptor.dtype));
     };
+    if input.descriptor.encoding != Encoding::Q8_0 {
+        return Err(unsupported(input.descriptor.dtype));
+    }
     let input = Rows::<Q8Block>::new(input)?;
     for_each_row(output, |row, out| {
         let matrices = input.row(row).chunks_exact(n / Q8Block::LEN * m);
@@ -637,6 +1000,31 @@ pub fn contains(
     })
 }
 
+/// Elements that `top_k` skips at once.
+const CHUNK: usize = 32;
+
+/// The position of the first of the largest elements. NaN is the smallest.
+fn position_of_largest<T: Float>(xs: &[T]) -> u32 {
+    if xs.len() < 16 {
+        let keys = (0..).zip(xs).map(|(position, x)| x.key(position));
+        return keys.min().map_or(0, T::position);
+    }
+    let larger = |a: T, b: T| if b > a { b } else { a };
+    let mut lanes = [T::from_f64(f64::NEG_INFINITY); 16];
+    let (chunks, rest) = xs.as_chunks::<16>();
+    for chunk in chunks {
+        for (a, &b) in lanes.iter_mut().zip(chunk) {
+            *a = larger(*a, b);
+        }
+    }
+    let largest = lanes
+        .iter()
+        .chain(rest)
+        .fold(lanes[0], |a, &b| larger(a, b));
+    // Without a number, the first NaN.
+    xs.iter().position(|&x| x == largest).unwrap_or(0) as u32
+}
+
 fn top_k<T: Float, R: Element>(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
@@ -647,45 +1035,105 @@ fn top_k<T: Float, R: Element>(
     let axis = input.descriptor.rank() - 1;
     assert_shape(output, &with_dim(&input.descriptor.shape, axis, k));
     let input = Rows::<T>::new(input)?;
-    let mut order: Vec<u32> = Vec::new();
+    let mut order: Vec<T::Key> = Vec::new();
+    let mut held = hold(Space::Host, 0);
     for_each_row(output, |row, out| {
         for (xs, ys) in input
             .row(row)
             .chunks_exact(len)
             .zip(out.chunks_exact_mut(k))
         {
-            // Largest first, then in order of position. NaN comes last.
-            let compare = |&a: &u32, &b: &u32| {
-                let (x, y) = (xs[a as usize], xs[b as usize]);
-                y.partial_cmp(&x)
-                    .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
-                    .then(a.cmp(&b))
-            };
             if k == 1 {
-                let first = (0..len as u32).reduce(|a, b| match compare(&a, &b) {
-                    Ordering::Greater => b,
-                    _ => a,
-                });
-                ys[0].write(result(xs, first.unwrap_or(0)));
+                ys[0].write(result(xs, position_of_largest(xs)));
                 continue;
             }
             order.clear();
-            order.try_reserve_exact(len).map_err(|error| {
+            // Room for the results and as many candidates, and one chunk.
+            let limit = k + k.max(CHUNK);
+            let capacity = len.min(limit + CHUNK);
+            order.try_reserve_exact(capacity).map_err(|error| {
                 TensorError::new(
                     ErrorCode::ResourceExhausted,
-                    format!("cannot allocate {len} top-k indices: {error}"),
+                    format!("cannot allocate {capacity} top-k indices: {error}"),
                 )
             })?;
-            order.extend(0..len as u32);
-            if k < len {
-                order.select_nth_unstable_by(k, compare);
+            held.resize(order.capacity() * size_of::<T::Key>());
+            // The smallest of k elements. Later ones must be larger.
+            let mut least = None;
+            for (chunk, first) in xs.chunks(CHUNK).zip((0..).step_by(CHUNK)) {
+                if let Some(least) = least {
+                    if !chunk.iter().fold(false, |any, &x| any | (x > least)) {
+                        continue;
+                    }
+                    let larger = (first..).zip(chunk).filter(|&(_, &x)| x > least);
+                    order.extend(larger.map(|(position, &x)| x.key(position)));
+                } else {
+                    order.extend((first..).zip(chunk).map(|(position, &x)| x.key(position)));
+                }
+                if order.len() > limit {
+                    order.select_nth_unstable(k - 1);
+                    order.truncate(k);
+                    least = Some(xs[T::position(order[k - 1]) as usize]).filter(|x| !x.is_nan());
+                }
             }
-            order[..k].sort_unstable_by(compare);
-            for (y, &index) in ys.iter_mut().zip(&order) {
-                y.write(result(xs, index));
+            if k < order.len() {
+                order.select_nth_unstable(k);
+            }
+            order[..k].sort_unstable();
+            for (y, &key) in ys.iter_mut().zip(&order) {
+                y.write(result(xs, T::position(key)));
             }
         }
         Ok(())
+    })
+}
+
+/// `Matrix::multiply`, or another product of the same types.
+type Multiply<T, M> =
+    fn(&[T], &[M], &mut [MaybeUninit<T>], usize, usize) -> Result<(), TensorError>;
+
+pub(super) fn products<T: Element, M: Element>(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    selection: Option<&TensorBatch<'_>>,
+    output: &mut TensorBatchOutput<'_>,
+    multiply: Multiply<T, M>,
+) -> Result<(), TensorError> {
+    let batch_rank = output.descriptor.rank() - 2;
+    let (lhs_batch, lhs_matrix) = lhs.descriptor.shape.split_at(lhs.descriptor.rank() - 2);
+    let (rhs_batch, rhs_matrix) = rhs.descriptor.shape.split_at(rhs.descriptor.rank() - 2);
+    let rhs_batch = selection.map_or(rhs_batch, |indices| &indices.descriptor.shape);
+    let (batch, result) = output.descriptor.shape.split_at(batch_rank);
+    let batch = batch.to_vec();
+    let (result_len, n, m) = (count(result), rhs_matrix[0], rhs_matrix[1]);
+    assert_eq!(
+        (lhs_matrix, result),
+        (&[result[0], n][..], &[result[0], m][..])
+    );
+    if let Some(indices) = selection {
+        assert_eq!(rhs.descriptor.rank(), 3);
+        check_indices(indices, rhs.descriptor.shape[0])?;
+    }
+    let (lhs_len, rhs_len) = (count(lhs_matrix), count(rhs_matrix) / M::LEN);
+    let lhs_strides = broadcast_strides(lhs_batch, batch_rank);
+    let rhs_strides = broadcast_strides(rhs_batch, batch_rank);
+
+    let lhs = Rows::<T>::new(lhs)?;
+    let rhs = Rows::<M>::new(rhs)?;
+    let selection = selection.map(Rows::<u32>::new).transpose()?;
+    for_each_row(output, |row, out| {
+        let (a, b) = (lhs.row(row), rhs.row(row));
+        let selection = selection.as_ref().map(|indices| indices.row(row));
+        let mut results = out.chunks_exact_mut(result_len);
+        let mut outcome = Ok(());
+        for_each_position(&batch, [&lhs_strides, &rhs_strides], |[i, j]| {
+            let j = selection.map_or(j, |indices| indices[j] as usize);
+            if let (Ok(()), Some(out)) = (&outcome, results.next()) {
+                let (a, b) = (&a[i * lhs_len..][..lhs_len], &b[j * rhs_len..][..rhs_len]);
+                outcome = multiply(a, b, out, n, m);
+            }
+        });
+        outcome
     })
 }
 
@@ -701,54 +1149,217 @@ pub fn matmul_nd(
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
-    fn run<T: Float, M: Matrix<T>>(
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        selection: Option<&TensorBatch<'_>>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<(), TensorError> {
-        let batch_rank = output.descriptor.rank() - 2;
-        let (lhs_batch, lhs_matrix) = lhs.descriptor.shape.split_at(lhs.descriptor.rank() - 2);
-        let (rhs_batch, rhs_matrix) = rhs.descriptor.shape.split_at(rhs.descriptor.rank() - 2);
-        let rhs_batch = selection.map_or(rhs_batch, |indices| &indices.descriptor.shape);
-        let (batch, result) = output.descriptor.shape.split_at(batch_rank);
-        let batch = batch.to_vec();
-        let (result_len, n, m) = (count(result), rhs_matrix[0], rhs_matrix[1]);
-        assert_eq!(
-            (lhs_matrix, result),
-            (&[result[0], n][..], &[result[0], m][..])
-        );
-        if let Some(indices) = selection {
-            assert_eq!(rhs.descriptor.rank(), 3);
-            check_indices(indices, rhs.descriptor.shape[0])?;
-        }
-        let (lhs_len, rhs_len) = (count(lhs_matrix), count(rhs_matrix) / M::LEN);
-        let lhs_strides = broadcast_strides(lhs_batch, batch_rank);
-        let rhs_strides = broadcast_strides(rhs_batch, batch_rank);
-
-        let lhs = Rows::<T>::new(lhs)?;
-        let rhs = Rows::<M>::new(rhs)?;
-        let selection = selection.map(Rows::<u32>::new).transpose()?;
-        for_each_row(output, |row, out| {
-            let (a, b) = (lhs.row(row), rhs.row(row));
-            let selection = selection.as_ref().map(|indices| indices.row(row));
-            let mut results = out.chunks_exact_mut(result_len);
-            let mut outcome = Ok(());
-            for_each_position(&batch, [&lhs_strides, &rhs_strides], |[i, j]| {
-                let j = selection.map_or(j, |indices| indices[j] as usize);
-                if let (Ok(()), Some(out)) = (&outcome, results.next()) {
-                    let (a, b) = (&a[i * lhs_len..][..lhs_len], &b[j * rhs_len..][..rhs_len]);
-                    outcome = M::multiply(a, b, out, n, m);
-                }
-            });
-            outcome
-        })
+    if !lhs.descriptor.dtype.is_float() {
+        return crate::widen::nd(lhs, rhs, selection, output);
+    }
+    if rhs.descriptor.encoding == Encoding::Q8_0 {
+        let multiply = <Q8Block as Matrix<f32>>::multiply;
+        return products(lhs, rhs, selection, output, multiply);
     }
     match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
-        (DType::Float32, DType::Float32) => run::<f32, f32>(lhs, rhs, selection, output),
-        (DType::Float32, DType::Int8) => run::<f32, i8>(lhs, rhs, selection, output),
-        (DType::Float32, DType::Q8_0) => run::<f32, Q8Block>(lhs, rhs, selection, output),
-        (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, selection, output),
+        (DType::Float32, DType::Float32) => {
+            products(lhs, rhs, selection, output, <f32 as Matrix<f32>>::multiply)
+        }
+        (DType::Float32, DType::Int8) => {
+            products(lhs, rhs, selection, output, <i8 as Matrix<f32>>::multiply)
+        }
+        (DType::Float64, DType::Float64) => {
+            products(lhs, rhs, selection, output, <f64 as Matrix<f64>>::multiply)
+        }
         (_, other) => Err(unsupported(other)),
+    }
+}
+
+/// `matmul_nd(lhs, dequantize(rhs))` for an `Int8` tensor, without storing the
+/// `Float32` matrices. Unlike `matmul_nd(lhs, rhs)`, it does not round `lhs`.
+/// `lhs` can also be a vector. `selection` is that of [matmul_nd].
+pub fn matmul_converted(
+    lhs: &TensorBatch<'_>,
+    rhs: &TensorBatch<'_>,
+    selection: Option<&TensorBatch<'_>>,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    let types = [lhs, rhs].map(|operand| operand.descriptor.plain());
+    if types != [Some(DType::Float32), Some(DType::Int8)] {
+        return Err(unsupported(rhs.descriptor.dtype));
+    }
+    if lhs.descriptor.rank() != 1 {
+        return products(lhs, rhs, selection, output, int8::multiply_converted);
+    }
+    // A vector is a matrix of one row.
+    let mut lhs = lhs.clone();
+    lhs.descriptor.shape.insert(0, 1);
+    output.descriptor.shape.insert(0, 1);
+    let result = products(&lhs, rhs, selection, output, int8::multiply_converted);
+    output.descriptor.shape.remove(0);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use tensor_engine_core::{BufferView, MutableBufferView, TensorDescriptor};
+
+    use super::*;
+
+    #[test]
+    fn transpose_and_gather_every_element() {
+        const ROWS: usize = 2;
+        let batch = |shape: &[usize], dtype| TensorDescriptor::new(dtype, shape);
+        for shape in [
+            [1, 16, 16],
+            [3, 16, 40],
+            [2, 33, 17],
+            [17, 5, 50],
+            [40, 1, 31],
+            [4, 3, 2],
+        ] {
+            let size = count(&shape);
+            let x: Vec<u32> = (0..(ROWS * size) as u32).collect();
+            let input = TensorBatch {
+                descriptor: batch(&shape, DType::UInt32),
+                data: BufferView::from_slice(&x),
+                rows: ROWS,
+                is_constant: false,
+            };
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let to = order.map(|axis| shape[axis]);
+                let mut y = vec![u32::MAX; x.len()];
+                let mut output = TensorBatchOutput {
+                    descriptor: batch(&to, DType::UInt32),
+                    data: MutableBufferView::from_slice(&mut y),
+                    rows: ROWS,
+                };
+                transpose(&input, &order, &mut output).unwrap();
+                for (i, &y) in y.iter().enumerate() {
+                    let at = [i % size / (to[1] * to[2]), i / to[2] % to[1], i % to[2]];
+                    let mut from = [0; 3];
+                    (0..3).for_each(|axis| from[order[axis]] = at[axis]);
+                    let expected = (from[0] * shape[1] + from[1]) * shape[2] + from[2];
+                    assert_eq!(
+                        y as usize,
+                        i / size * size + expected,
+                        "{shape:?} {order:?}"
+                    );
+                }
+            }
+            for axis in 0..3 {
+                let indices: Vec<u32> = (0..5).map(|i| (i * 7 % shape[axis]) as u32).collect();
+                let mut to = shape;
+                to[axis] = indices.len();
+                let mut y = vec![u32::MAX; ROWS * count(&to)];
+                let indices_batch = TensorBatch {
+                    descriptor: batch(&[indices.len()], DType::UInt32),
+                    data: BufferView::from_slice(&indices),
+                    rows: ROWS,
+                    is_constant: true,
+                };
+                let mut output = TensorBatchOutput {
+                    descriptor: batch(&to, DType::UInt32),
+                    data: MutableBufferView::from_slice(&mut y),
+                    rows: ROWS,
+                };
+                gather(&input, &indices_batch, axis, &mut output).unwrap();
+                for (i, &y) in y.iter().enumerate() {
+                    let row = i / count(&to);
+                    let mut at = [
+                        i % count(&to) / (to[1] * to[2]),
+                        i / to[2] % to[1],
+                        i % to[2],
+                    ];
+                    at[axis] = indices[at[axis]] as usize;
+                    let expected = (at[0] * shape[1] + at[1]) * shape[2] + at[2];
+                    assert_eq!(y as usize, row * size + expected, "{shape:?} along {axis}");
+                }
+            }
+        }
+    }
+
+    /// Small integers, so that the order of the additions does not matter.
+    #[test]
+    fn sums_of_every_loop() {
+        const ROWS: usize = 2;
+        for outer in [1, 3] {
+            for len in [0, 1, 7, 8, 9, 16, 23] {
+                for inner in [1, 2, 7, 8, 9, 17] {
+                    let size = outer * len * inner;
+                    let x: Vec<f32> = (0..ROWS * size).map(|i| (i % 101) as f32 - 40.0).collect();
+                    let mut expected = vec![0.0; ROWS * outer * inner];
+                    for (i, x) in x.iter().enumerate() {
+                        expected[i / (len * inner) * inner + i % inner] += x;
+                    }
+                    let mut y = vec![f32::NAN; expected.len()];
+                    let input = TensorBatch {
+                        descriptor: TensorDescriptor::new(DType::Float32, [outer, len, inner]),
+                        data: BufferView::from_slice(&x),
+                        rows: ROWS,
+                        is_constant: false,
+                    };
+                    let mut output = TensorBatchOutput {
+                        descriptor: TensorDescriptor::new(DType::Float32, [outer, 1, inner]),
+                        data: MutableBufferView::from_slice(&mut y),
+                        rows: ROWS,
+                    };
+                    reduce_sum(&input, 1, &mut output).unwrap();
+                    assert_eq!(y, expected, "{outer} x {len} x {inner}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_k_of_any_values() {
+        let values: [fn(usize) -> f32; 7] = [
+            |i| (i * 7919 % 1009) as f32,
+            |_| 1.5,
+            |i| i as f32,
+            |i| -(i as f32),
+            |i| [0.0, -0.0, f32::NEG_INFINITY, f32::NAN, -f32::NAN][i * 7 % 5],
+            |i| if i % 90 == 80 { 3.0 } else { f32::NAN },
+            |_| f32::NEG_INFINITY,
+        ];
+        for len in [1, 15, 16, 17, 33, 100, 1000] {
+            for value in values {
+                let x: Vec<f32> = (0..2 * len).map(value).collect();
+                for k in [1, 2, 10, 40, 400, len].into_iter().filter(|&k| k <= len) {
+                    let mut expected = Vec::new();
+                    for line in x.chunks(len) {
+                        let mut order: Vec<u32> = (0..len as u32).collect();
+                        // A stable sort keeps equal elements in order.
+                        order.sort_by(|&a, &b| {
+                            let (x, y) = (line[a as usize], line[b as usize]);
+                            (y.partial_cmp(&x)).unwrap_or(x.is_nan().cmp(&y.is_nan()))
+                        });
+                        expected.extend_from_slice(&order[..k]);
+                    }
+                    let wide: Vec<f64> = x.iter().copied().map(f64::from).collect();
+                    for (dtype, data) in [
+                        (DType::Float32, BufferView::from_slice(&x)),
+                        (DType::Float64, BufferView::from_slice(&wide)),
+                    ] {
+                        let mut y = vec![u32::MAX; 2 * k];
+                        let input = TensorBatch {
+                            descriptor: TensorDescriptor::new(dtype, [2, len]),
+                            data,
+                            rows: 1,
+                            is_constant: false,
+                        };
+                        let mut output = TensorBatchOutput {
+                            descriptor: TensorDescriptor::new(DType::UInt32, [2, k]),
+                            data: MutableBufferView::from_slice(&mut y),
+                            rows: 1,
+                        };
+                        top_k_indices(&input, &mut output).unwrap();
+                        assert_eq!(y, expected, "{k} of {len} {dtype:?}, from {:?}", x[0]);
+                    }
+                }
+            }
+        }
     }
 }

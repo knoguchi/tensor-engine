@@ -1,0 +1,24 @@
+{
+  "host": "black",
+  "cpu": "Intel Core i7-14700KF",
+  "cpu_affinity": [2],
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "calibration": "costs-pr81/costs.json",
+  "calibration_stdin_sha256": "4772f8dce7383fa02eecf6c00c21a5a73b138cb4380c82116bcd7abf14ea32fb",
+  "warmup": 3,
+  "samples": 11,
+  "samples.csv.gz": {
+    "budget_mib": 16,
+    "modes": ["cpu", "gpu", "legacy", "cost"],
+    "measured_commit": "5579264b7dc06b3da25a6f2f9cec4a2eb8c32587",
+    "identical_tree_commit": "3334548f5850a81830ba20caadaba79d6d4c5122",
+    "tree": "15500e260fcef711aa0c1d9d7b493da80323ba1c"
+  },
+  "ample.csv.gz": {
+    "budget_mib": 128,
+    "modes": ["legacy", "cost"],
+    "measured_commit": "4bab95eb2b98056da3adcb61e692e008580a161b",
+    "controls": "Reuse cpu and gpu from samples.csv.gz"
+  }
+}

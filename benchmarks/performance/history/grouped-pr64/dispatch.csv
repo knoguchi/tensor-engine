@@ -1,0 +1,16 @@
+rows,depth,mode
+128,2,ordered
+128,4,ordered
+128,8,ordered
+512,2,ordered
+512,4,ordered
+512,8,ordered
+1024,2,fused
+1024,4,fused
+1024,8,fused
+2048,2,fused
+2048,4,fused
+2048,8,fused
+4096,2,fused
+4096,4,fused
+4096,8,fused

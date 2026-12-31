@@ -7,6 +7,7 @@ use tensor_engine_core::TensorError;
 use crate::bytes::{
     ACROSS, Block, Cpu, Full, LEN, PART_BYTES, Panel, TILE, WIDTH, reserve, zeroed,
 };
+use crate::kernel;
 
 /// From this number of rows on, rearranging the matrix pays off.
 const MIN_PACKED_ROWS: usize = if cfg!(miri) { 6 } else { 28 };
@@ -20,6 +21,39 @@ pub(crate) fn multiply(
     m: usize,
 ) -> Result<(), TensorError> {
     multiply_with(Cpu::best(), a, b, out, n, m)
+}
+
+/// How many columns are converted at once. They stay in the L2 cache.
+const CONVERTED: usize = if cfg!(miri) { 16 } else { 256 };
+
+/// Dense `[_, n] × [n, m]` with the elements of `b` as `Float32`. Nothing is
+/// rounded to 8 bits. Initializes all of `out`. `m` must not be 0.
+pub(crate) fn multiply_converted(
+    a: &[f32],
+    b: &[i8],
+    out: &mut [MaybeUninit<f32>],
+    n: usize,
+    m: usize,
+) -> Result<(), TensorError> {
+    let rows = out.len() / m;
+    assert!(out.len() == rows * m && a.len() == rows * n && b.len() == n * m);
+    let width = CONVERTED.min(m);
+    let mut part = reserve::<f32>(n * width)?;
+    let mut product = reserve::<f32>(rows * width)?;
+    for first in (0..m).step_by(width) {
+        let columns = width.min(m - first);
+        part.clear();
+        for row in b.chunks_exact(m) {
+            part.extend(row[first..][..columns].iter().map(|&x| f32::from(x)));
+        }
+        product.clear();
+        let result = &mut product.spare_capacity_mut()[..rows * columns];
+        kernel(a, &part, result, n, columns);
+        for (out, result) in out.chunks_exact_mut(m).zip(result.chunks_exact(columns)) {
+            out[first..][..columns].copy_from_slice(result);
+        }
+    }
+    Ok(())
 }
 
 fn multiply_with(
@@ -143,6 +177,33 @@ mod tests {
             }
         }
         assert_eq!(run(Cpu::best(), &[], &[], 0, 3, 2), [0.0; 6]);
+    }
+
+    /// The same product as the one with the converted matrix, to the last bit.
+    #[test]
+    fn converted_matrices_are_multiplied_like_float32() {
+        let sizes = if cfg!(miri) {
+            &[[1, 1], [3, 18]][..]
+        } else {
+            &[[1, 1], [33, 17], [64, 256], [70, 257], [40, 700]]
+        };
+        for &[n, m] in sizes {
+            let b: Vec<i8> = (0..n * m).map(|i| (i * 37 % 256) as u8 as i8).collect();
+            let converted: Vec<f32> = b.iter().map(|&x| f32::from(x)).collect();
+            for rows in [1, 2, 13] {
+                let a: Vec<f32> = (0..rows * n).map(|i| (i as f32 * 0.7).sin()).collect();
+                let mut results = [(); 2].map(|()| Box::new_uninit_slice(rows * m));
+                multiply_converted(&a, &b, &mut results[0], n, m).unwrap();
+                kernel(&a, &converted, &mut results[1], n, m);
+                // SAFETY: both initialize all of the output. Miri checks this.
+                let [result, expected] = results.map(|out| unsafe { out.assume_init() });
+                assert_eq!(result, expected, "{rows} {n} {m}");
+            }
+        }
+        let mut out = Box::new_uninit_slice(6);
+        multiply_converted(&[], &[], &mut out, 0, 3).unwrap();
+        // SAFETY: as above.
+        assert_eq!(*unsafe { out.assume_init() }, [0.0; 6]);
     }
 
     #[test]

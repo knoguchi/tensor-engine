@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-use tensor_engine_core::{DType, ErrorCode, TensorError};
+use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::{
-    BinaryOp, Cardinality, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK, Node, Program,
-    ShapeConstraint, Source, TensorType, UnaryOp, ValueId,
+    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK,
+    Node, Program, ReduceOp, ShapeConstraint, Source, Start, TensorType, UnaryOp, ValueId,
 };
 
 /// How deep expressions can be nested. Reading is recursive, so this bounds
@@ -34,7 +34,12 @@ impl fmt::Display for Graph {
                 Cardinality::PerRow => "per_row",
                 Cardinality::Shared => "shared",
             };
-            write!(f, "\n  ({cardinality} t{} {:?}", number(id), ty.dtype)?;
+            write!(f, "\n  ({cardinality} t{} ", number(id))?;
+            // The name of an encoding implies the type of the elements.
+            match ty.encoding {
+                Encoding::Plain => write!(f, "{:?}", ty.dtype)?,
+                encoding => write!(f, "{encoding:?}")?,
+            }
             if let ShapeConstraint::Fixed(shape) = &ty.shape {
                 let sizes: Vec<String> = shape.iter().map(usize::to_string).collect();
                 write!(f, " ({})", sizes.join(" "))?;
@@ -83,9 +88,10 @@ fn write_parameters(
     match node {
         // `{:?}` gives the digits that identify the value.
         Node::Scalar { dtype, value } => write!(f, " {dtype:?} {value:?}"),
-        Node::ReduceSum { axis, .. } | Node::Concat { axis, .. } | Node::Gather { axis, .. } => {
-            write!(f, " {axis}")
-        }
+        Node::ReduceSum { axis, .. }
+        | Node::Reduce { axis, .. }
+        | Node::Concat { axis, .. }
+        | Node::Gather { axis, .. } => write!(f, " {axis}"),
         Node::Slice {
             axis, start, len, ..
         } => {
@@ -106,9 +112,12 @@ fn write_parameters(
         | Node::MatMul { .. }
         | Node::Unary { .. }
         | Node::Binary { .. }
+        | Node::SumPartial { .. }
         | Node::Softmax { .. }
+        | Node::Cumulative { .. }
         | Node::Contains { .. }
         | Node::Dequantize { .. } => Ok(()),
+        Node::Convert { dtype, .. } => write!(f, " {dtype:?}"),
     }
 }
 
@@ -121,12 +130,29 @@ fn name(node: &Node) -> &'static str {
             UnaryOp::Exp => "exp",
             UnaryOp::Sqrt => "sqrt",
             UnaryOp::Reciprocal => "reciprocal",
+            UnaryOp::Abs => "abs",
         },
         Node::Binary { op, .. } => match op {
             BinaryOp::Add => "add",
             BinaryOp::Mul => "mul",
+            BinaryOp::Max => "max",
+            BinaryOp::Min => "min",
+            BinaryOp::Less => "less",
+            BinaryOp::Equal => "equal",
+            BinaryOp::Keep => "keep",
         },
+        Node::SumPartial { .. } => "sum_partial",
         Node::ReduceSum { .. } => "reduce_sum",
+        Node::Reduce { op, .. } => match op {
+            ReduceOp::Max => "reduce_max",
+            ReduceOp::Min => "reduce_min",
+            ReduceOp::Prod => "reduce_prod",
+        },
+        Node::Cumulative { op, .. } => match op {
+            CumulativeOp::Sum => "cumulative_sum",
+            CumulativeOp::Max => "cumulative_max",
+            CumulativeOp::Min => "cumulative_min",
+        },
         Node::Softmax { .. } => "softmax",
         Node::Concat { .. } => "concat",
         Node::Slice { .. } => "slice",
@@ -134,6 +160,7 @@ fn name(node: &Node) -> &'static str {
         Node::Transpose { .. } => "transpose",
         Node::Gather { .. } => "gather",
         Node::Dequantize { .. } => "dequantize",
+        Node::Convert { .. } => "convert",
         Node::TopKValues { .. } => "top_k_values",
         Node::TopKIndices { .. } => "top_k_indices",
         Node::Contains { .. } => "contains",
@@ -294,18 +321,17 @@ impl<'a> Parser<'a> {
         while !self.skip(")") {
             self.expect("(")?;
             let name = self.next()?;
-            let first = self.value(0)?;
+            let (element, start) = self.start()?;
             self.expect(")")?;
-            states.push((
-                name,
-                self.builder.dtype(first)?,
-                self.per_row(first, "the first value of a state")?,
-            ));
+            states.push((name, element, start));
         }
         // Declared together, so that no state starts with another one.
-        for &(name, dtype, _) in &states {
-            let shape = ShapeConstraint::Unknown;
-            let state = TensorType { dtype, shape };
+        for &(name, (dtype, encoding), _) in &states {
+            let state = TensorType {
+                dtype,
+                encoding,
+                shape: ShapeConstraint::Unknown,
+            };
             let state = self.builder.input(state, Cardinality::PerRow);
             self.define(name, state)?;
         }
@@ -319,9 +345,12 @@ impl<'a> Parser<'a> {
         self.expect("next")?;
         let next = self.outputs()?;
         let line = self.line;
-        let types = next.iter().map(|&id| self.builder.dtype(id));
+        let types = next.iter().map(|&id| self.builder.element(id));
         let types = types.collect::<Result<Vec<_>, _>>()?;
-        if !types.iter().eq(states.iter().map(|(_, dtype, _)| dtype)) {
+        if !types
+            .iter()
+            .eq(states.iter().map(|(_, element, _)| element))
+        {
             return Err(invalid(format!(
                 "the next values are {types:?}, which does not match the states"
             )));
@@ -338,6 +367,20 @@ impl<'a> Parser<'a> {
             self.expect("(")?;
         }
         self.expect("collect")?;
+        // The parenthesized option leaves a value named "every" unambiguous.
+        let (collect_every, collect_last) = if matches!(
+            self.tokens.get(self.position..self.position + 2),
+            Some([open, name]) if open.text == "(" && name.text == "every"
+        ) {
+            self.expect("(")?;
+            self.expect("every")?;
+            let stride = self.number::<std::num::NonZeroU32>()?;
+            let last = self.skip("last");
+            self.expect(")")?;
+            (stride, last)
+        } else {
+            (std::num::NonZeroU32::MIN, false)
+        };
         let collect = self.outputs()?;
         if collect.is_empty() {
             return Err(invalid("the loop collects nothing".to_owned()));
@@ -365,15 +408,38 @@ impl<'a> Parser<'a> {
                 false => Ok(Source::Output(output(id))),
             })
             .collect::<Result<_, _>>()?;
-        let states = states.into_iter().map(|(_, _, first)| first).collect();
+        let states = states.into_iter().map(|(_, _, start)| start).collect();
         let repeat = Loop {
             limit,
             states,
             next,
             until,
             collect,
+            collect_every,
+            collect_last,
         };
         Ok((outputs, repeat))
+    }
+
+    /// The first value of a state: an input, or zeros of a given shape.
+    fn start(&mut self) -> Result<((DType, Encoding), Start), TensorError> {
+        let is_zeros = matches!(
+            self.tokens.get(self.position..self.position + 2),
+            Some([open, name]) if open.text == "(" && name.text == "zeros"
+        );
+        if !is_zeros {
+            let first = self.value(0)?;
+            let input = self.per_row(first, "the first value of a state")?;
+            return Ok((self.builder.element(first)?, Start::Input(input)));
+        }
+        self.expect("(")?;
+        self.expect("zeros")?;
+        let dtype = self.dtype()?;
+        self.expect("(")?;
+        let zeros = TensorDescriptor::new(dtype, self.dimensions()?);
+        zeros.byte_size(1)?;
+        self.expect(")")?;
+        Ok(((dtype, Encoding::Plain), Start::Zeros(zeros)))
     }
 
     /// The position of an input among those that are not shared.
@@ -420,23 +486,36 @@ impl<'a> Parser<'a> {
 
     fn input(&mut self, cardinality: Cardinality) -> Result<(), TensorError> {
         let name = self.next()?;
-        let dtype = self.dtype()?;
+        let (dtype, encoding) = if self.skip("Q8_0") {
+            (DType::Float32, Encoding::Q8_0)
+        } else {
+            (self.dtype()?, Encoding::Plain)
+        };
         let shape = if self.skip("(") {
-            ShapeConstraint::Fixed(self.rest(Self::number)?)
+            ShapeConstraint::Fixed(self.dimensions()?)
         } else {
             ShapeConstraint::Unknown
         };
         self.expect(")")?;
-        if let ShapeConstraint::Fixed(shape) = &shape
-            && shape.len() > MAX_RANK
-        {
+        let ty = TensorType {
+            dtype,
+            encoding,
+            shape,
+        };
+        let value = self.builder.input(ty, cardinality);
+        self.define(name, value)
+    }
+
+    /// A shape after its opening parenthesis.
+    fn dimensions(&mut self) -> Result<Vec<usize>, TensorError> {
+        let shape: Vec<usize> = self.rest(Self::number)?;
+        if shape.len() > MAX_RANK {
             return Err(TensorError::new(
                 ErrorCode::UnsupportedRank,
                 format!("rank {} is above {MAX_RANK}", shape.len()),
             ));
         }
-        let value = self.builder.input(TensorType { dtype, shape }, cardinality);
-        self.define(name, value)
+        Ok(shape)
     }
 
     fn define(&mut self, name: &'a str, value: ValueId) -> Result<(), TensorError> {
@@ -493,15 +572,16 @@ impl<'a> Parser<'a> {
                 lhs: self.value(depth)?,
                 rhs: self.value(depth)?,
             },
-            "exp" | "sqrt" | "reciprocal" => Node::Unary {
+            "exp" | "sqrt" | "reciprocal" | "abs" => Node::Unary {
                 op: match name {
                     "exp" => UnaryOp::Exp,
                     "sqrt" => UnaryOp::Sqrt,
+                    "abs" => UnaryOp::Abs,
                     _ => UnaryOp::Reciprocal,
                 },
                 input: self.value(depth)?,
             },
-            "add" | "mul" => {
+            "add" | "mul" | "max" | "min" | "less" | "equal" | "keep" => {
                 let operands = (self.operand(depth)?, self.operand(depth)?);
                 let (lhs, rhs) = match operands {
                     (Operand::Value(lhs), Operand::Value(rhs)) => (lhs, rhs),
@@ -513,13 +593,35 @@ impl<'a> Parser<'a> {
                 };
                 let op = match name {
                     "add" => BinaryOp::Add,
-                    _ => BinaryOp::Mul,
+                    "mul" => BinaryOp::Mul,
+                    "max" => BinaryOp::Max,
+                    "min" => BinaryOp::Min,
+                    "less" => BinaryOp::Less,
+                    "equal" => BinaryOp::Equal,
+                    _ => BinaryOp::Keep,
                 };
                 Node::Binary { op, lhs, rhs }
             }
             "reduce_sum" => Node::ReduceSum {
                 input: self.value(depth)?,
                 axis: self.number()?,
+            },
+            "reduce_max" | "reduce_min" | "reduce_prod" => Node::Reduce {
+                op: match name {
+                    "reduce_max" => ReduceOp::Max,
+                    "reduce_min" => ReduceOp::Min,
+                    _ => ReduceOp::Prod,
+                },
+                input: self.value(depth)?,
+                axis: self.number()?,
+            },
+            "cumulative_sum" | "cumulative_max" | "cumulative_min" => Node::Cumulative {
+                op: match name {
+                    "cumulative_sum" => CumulativeOp::Sum,
+                    "cumulative_max" => CumulativeOp::Max,
+                    _ => CumulativeOp::Min,
+                },
+                input: self.value(depth)?,
             },
             "softmax" => Node::Softmax {
                 input: self.value(depth)?,
@@ -553,6 +655,14 @@ impl<'a> Parser<'a> {
                 input: self.value(depth)?,
                 indices: self.value(depth)?,
                 axis: self.number()?,
+            },
+            "convert" => Node::Convert {
+                input: self.value(depth)?,
+                dtype: self.dtype()?,
+            },
+            "to_uint32" => Node::Convert {
+                input: self.value(depth)?,
+                dtype: DType::UInt32,
             },
             "dequantize" => Node::Dequantize {
                 input: self.value(depth)?,
@@ -597,17 +707,13 @@ impl<'a> Parser<'a> {
     }
 
     fn dtype(&mut self) -> Result<DType, TensorError> {
-        match self.next()? {
-            "Float32" => Ok(DType::Float32),
-            "Float64" => Ok(DType::Float64),
-            "UInt32" => Ok(DType::UInt32),
-            "Q8_0" => Ok(DType::Q8_0),
-            "Int8" => Ok(DType::Int8),
-            other => Err(TensorError::new(
-                ErrorCode::UnsupportedDType,
-                format!("unknown dtype {other}"),
-            )),
-        }
+        let word = self.next()?;
+        let dtype = DType::ALL
+            .into_iter()
+            .find(|dtype| format!("{dtype:?}") == word);
+        dtype.ok_or_else(|| {
+            TensorError::new(ErrorCode::UnsupportedDType, format!("unknown dtype {word}"))
+        })
     }
 
     fn number<T: FromStr>(&mut self) -> Result<T, TensorError> {

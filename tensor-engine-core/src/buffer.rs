@@ -93,6 +93,7 @@ impl<'a> BufferView<'a> {
 /// The memory may be uninitialized.
 #[derive(Debug)]
 pub struct MutableBufferView<'a> {
+    initialized: bool,
     ptr: *mut u8,
     byte_len: usize,
     _borrow: PhantomData<&'a mut [MaybeUninit<u8>]>,
@@ -107,6 +108,7 @@ unsafe impl Sync for MutableBufferView<'_> {}
 impl<'a> MutableBufferView<'a> {
     pub fn from_slice<T: Element>(data: &'a mut [T]) -> Self {
         Self {
+            initialized: true,
             byte_len: size_of_val(data),
             ptr: data.as_mut_ptr().cast(),
             _borrow: PhantomData,
@@ -115,6 +117,7 @@ impl<'a> MutableBufferView<'a> {
 
     pub fn from_uninit_slice<T: Element>(data: &'a mut [MaybeUninit<T>]) -> Self {
         Self {
+            initialized: false,
             byte_len: size_of_val(data),
             ptr: data.as_mut_ptr().cast(),
             _borrow: PhantomData,
@@ -134,6 +137,7 @@ impl<'a> MutableBufferView<'a> {
     /// `byte_len` must not exceed `isize::MAX`.
     pub unsafe fn from_raw_parts(ptr: *mut u8, byte_len: usize) -> Self {
         Self {
+            initialized: false,
             ptr,
             byte_len,
             _borrow: PhantomData,
@@ -152,6 +156,42 @@ impl<'a> MutableBufferView<'a> {
         align: usize,
     ) -> Result<(), TensorError> {
         check(name, self.ptr, self.byte_len, expected_len, align)
+    }
+
+    /// Keep an initialized or uninitialized prefix without shortening
+    /// the lifetime of the exclusive borrow.
+    pub fn prefix(mut self, byte_len: usize) -> Self {
+        assert!(byte_len <= self.byte_len);
+        self.byte_len = byte_len;
+        self
+    }
+
+    /// Exclusively borrow a byte range without reading uninitialized output.
+    pub fn subview(&mut self, start: usize, byte_len: usize) -> MutableBufferView<'_> {
+        assert!(start <= self.byte_len && byte_len <= self.byte_len - start);
+        MutableBufferView {
+            initialized: self.initialized,
+            ptr: if self.ptr.is_null() {
+                self.ptr
+            } else {
+                self.ptr.wrapping_add(start)
+            },
+            byte_len,
+            _borrow: PhantomData,
+        }
+    }
+
+    /// Obtain initialized bytes for a full overwrite. Only typed, initialized
+    /// slices can skip the clearing pass. Raw and uninitialized buffers retain
+    /// the same initialization guarantee as [Self::zeroed_bytes].
+    pub fn overwrite_bytes(&mut self) -> Result<&mut [u8], TensorError> {
+        if !self.initialized {
+            return self.zeroed_bytes();
+        }
+        // SAFETY: from_slice holds a non-null exclusive slice of initialized,
+        // padding-free Elements. All bit patterns are valid. as_uninit_slice
+        // forbids writing uninitialized memory through this view.
+        Ok(unsafe { slice::from_raw_parts_mut(self.ptr, self.byte_len) })
     }
 
     /// Fills the buffer with zeros and returns its bytes.
@@ -209,4 +249,25 @@ fn check(
         return Ok(());
     };
     Err(TensorError::new(ErrorCode::InvalidBuffer, problem))
+}
+
+#[test]
+fn overwrite_initializes_only_unknown_memory() {
+    let mut data = [7i8; 5];
+    assert_eq!(
+        MutableBufferView::from_slice(&mut data)
+            .overwrite_bytes()
+            .unwrap(),
+        &[7; 5]
+    );
+    let mut raw = [MaybeUninit::<i8>::uninit(); 5];
+    assert_eq!(
+        MutableBufferView::from_uninit_slice(&mut raw)
+            .overwrite_bytes()
+            .unwrap(),
+        &[0; 5]
+    );
+    // SAFETY: data is exclusively borrowed for this view.
+    let mut view = unsafe { MutableBufferView::from_raw_parts(data.as_mut_ptr().cast(), 5) };
+    assert_eq!(view.overwrite_bytes().unwrap(), &[0; 5]);
 }

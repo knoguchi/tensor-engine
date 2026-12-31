@@ -3,21 +3,29 @@
 mod graph;
 mod infer;
 mod node;
+mod partial;
 mod program;
 mod resolve;
+mod stages;
 mod text;
+mod tiles;
 mod types;
 
 /// Limit for operator results and for tensors bound to inputs.
 pub const MAX_RANK: usize = 8;
 
 pub use graph::{Graph, GraphBuilder, ValueId};
-pub use node::{BinaryOp, Dim, Extent, Node, UnaryOp};
-pub use program::{Limit, Loop, Program, Source};
+pub use node::{BinaryOp, CumulativeOp, Dim, Extent, Node, ReduceOp, UnaryOp};
+pub use partial::PartialShape;
+pub use program::{Limit, Loop, Program, Source, Start};
 pub use resolve::ResolvedGraph;
+pub use tiles::TileMerge;
 pub use types::{Cardinality, ShapeConstraint, TensorType};
 
 /// Compiles and runs the examples of the README.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+mod axis;
+pub use axis::AxisTiles;

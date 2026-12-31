@@ -57,7 +57,8 @@ fn main() -> Result<(), TensorError> {
 | `Float64` | `Float64` | `Float64` |
 
 With an 8-bit matrix, `matmul` rounds the left operand to 8 bits too, with a scale for every 32 elements, and multiplies
-integers.
+integers. `ops::matmul_converted` multiplies by the elements of an `Int8` matrix as `Float32`, and rounds nothing to 8
+bits.
 
 `matmul` detects the instructions of the CPU at run time and uses the best ones. Each call uses one thread.
 
@@ -70,10 +71,16 @@ Other CPUs use portable Rust.
 
 ## Other operators
 
-The module `ops` has the rest: `add`, `mul`, `exp`, `sqrt`, `reciprocal`, `softmax`, `reduce_sum`, `concat`, `slice`,
-`transpose`, `gather`, `top_k_values`, `top_k_indices`, `contains`, `dequantize`, and `matmul_nd` for tensors with more
+The module `ops` has the rest: `add`, `mul`, `max`, `min`, `less`, `equal`, `keep`, `exp`, `sqrt`, `reciprocal`, `abs`, `softmax`,
+`reduce_sum`, `reduce_max`, `reduce_min`, `reduce_prod`, `cumulative_sum`, `cumulative_max`, `cumulative_min`, `concat`, `slice`,
+`transpose`, `gather`, `top_k_values`, `top_k_indices`, `contains`, `convert`, `dequantize`, and `matmul_nd` for tensors with more
 dimensions. [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir) describes what they compute, and
 [`tensor-engine-runtime`](https://crates.io/crates/tensor-engine-runtime) runs whole graphs of them.
+
+## Encoded columns
+
+`codec::decode` decodes a block of the ClickHouse codecs `ALP`, for floats, and
+`T64`, for integers, in all their variants. See [column codecs](https://knoguchi.github.io/tensor-engine/tensor-engine-core/docs/tensor-semantics.html#column-codecs).
 
 ## License
 

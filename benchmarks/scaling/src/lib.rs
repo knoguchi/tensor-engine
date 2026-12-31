@@ -75,10 +75,7 @@ pub fn weights(layers: usize) -> Vec<(Vec<f32>, Vec<f32>)> {
 /// Each layer is `1 / (1 + exp(-(x w + b)))`.
 pub fn graph(layers: usize) -> Graph {
     let mut g = GraphBuilder::new();
-    let any = || TensorType {
-        dtype: DType::Float32,
-        shape: ShapeConstraint::Unknown,
-    };
+    let any = || TensorType::new(DType::Float32, ShapeConstraint::Unknown);
     let mut x = g.input(any(), Cardinality::PerRow);
     for _ in 0..layers {
         let w = g.input(any(), Cardinality::Shared);

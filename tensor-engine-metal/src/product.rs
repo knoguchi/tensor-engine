@@ -1,0 +1,219 @@
+//! Products of `Float32` matrices, shared by direct and graph execution.
+//! Metal Performance Shaders computes them with kernels that Apple tunes for
+//! each GPU.
+use super::{Device, SharedBuffer, queue::Queue};
+use objc2::AnyThread;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_metal_performance_shaders::{
+    MPSDataType, MPSMatrix, MPSMatrixDescriptor, MPSMatrixMultiplication,
+};
+use tensor_engine_core::TensorError;
+use tensor_engine_runtime::strided::{Call, Strided};
+use tensor_engine_runtime::{DeviceOp, dense};
+
+const F32: usize = size_of::<f32>();
+
+/// `Product` of the kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Product {
+    batch: Strided,
+    rows: u32,
+    k: u32,
+    m: u32,
+    period: u32,
+}
+
+impl Product {
+    /// One product. If `period` is not 0, the left matrix has that many rows,
+    /// which repeat.
+    pub fn new(rows: u32, k: u32, m: u32, period: u32) -> Self {
+        let batch = Strided {
+            count: 1,
+            ..Default::default()
+        };
+        Self {
+            batch,
+            rows,
+            k,
+            m,
+            period,
+        }
+    }
+
+    /// None if the operation is not such a product, or if another device has
+    /// to compute it.
+    pub fn select(op: &DeviceOp<'_>) -> Option<Self> {
+        if let Some(dense::Kernel::MatMul {
+            rows,
+            n,
+            m,
+            lhs_period,
+        }) = dense::Kernel::select(op)
+        {
+            return Some(Self::new(rows, n, m, lhs_period));
+        }
+        let Call::MatMul {
+            mut batch,
+            mut rows,
+            k,
+            m,
+            bytes: false,
+        } = Call::select(op)?
+        else {
+            return None;
+        };
+        // Matrices next to each other that are multiplied by the same matrix
+        // are one matrix.
+        if let Some(last) = (batch.axes as usize).checked_sub(1)
+            && batch.b[last] == 0
+            && u64::from(batch.a[last]) == u64::from(rows) * u64::from(k)
+        {
+            rows = rows.checked_mul(batch.dims[last])?;
+            batch.count /= batch.dims[last];
+            batch.axes -= 1;
+        }
+        Some(Self {
+            batch,
+            rows,
+            k,
+            m,
+            period: 0,
+        })
+    }
+}
+
+/// A `Product` as calls of Metal Performance Shaders.
+struct Calls {
+    /// Elements before both operands and the result of each call.
+    starts: Vec<[usize; 3]>,
+    /// Matrices of each call, and the elements from one to the next.
+    count: usize,
+    steps: [usize; 3],
+}
+
+impl Calls {
+    /// None if the rows of the left matrix repeat, or for small matrices, for
+    /// which `product_elements` is faster.
+    fn new(product: &Product) -> Option<Self> {
+        let Product {
+            batch,
+            rows,
+            k,
+            m,
+            period,
+        } = product;
+        if *period != 0 && period < rows {
+            return None;
+        }
+        let mut axes: Vec<_> = (0..batch.axes as usize)
+            .map(|axis| [batch.dims[axis], batch.a[axis], batch.b[axis]].map(|x| x as usize))
+            .collect();
+        let size = *rows as usize * *m as usize;
+        // The matrices of one call cannot repeat.
+        let [count, a, b] = axes
+            .pop_if(|[_, a, b]| *a != 0 && *b != 0)
+            .unwrap_or([1, 0, 0]);
+        let calls: usize = axes.iter().map(|&[dim, ..]| dim).product();
+        // A call takes about as long as that kernel for this many products of
+        // elements.
+        let least = if calls == 1 { 1 << 13 } else { 1 << 22 };
+        if size.saturating_mul(*k as usize) < least {
+            return None;
+        }
+        let starts = (0..calls)
+            .map(|call| {
+                let mut starts = [
+                    batch.a_start as usize,
+                    batch.b_start as usize,
+                    call * count * size,
+                ];
+                let mut rest = call;
+                for &[dim, a, b] in axes.iter().rev() {
+                    let position = rest % dim;
+                    rest /= dim;
+                    starts[0] += position * a;
+                    starts[1] += position * b;
+                }
+                starts
+            })
+            .collect();
+        Some(Self {
+            starts,
+            count,
+            steps: [a, b, size],
+        })
+    }
+}
+
+impl Device {
+    /// Encodes `product`, whose operands must be inside of the buffers.
+    pub(super) fn product(
+        &self,
+        queue: &mut Queue,
+        product: &Product,
+        buffers: [&SharedBuffer; 3],
+    ) -> Result<(), TensorError> {
+        let Product {
+            rows, k, m, batch, ..
+        } = *product;
+        let [rows, k, m, count] = [rows, k, m, batch.count].map(|size| size as usize);
+        if let Some(calls) = Calls::new(product) {
+            // Metal Performance Shaders creates temporary objects.
+            return autoreleasepool(|_| {
+                let command = queue.command()?;
+                let shapes = [(rows, k), (k, m), (rows, m)];
+                // SAFETY: the device of this command, and sizes above 0.
+                let kernel = unsafe {
+                    MPSMatrixMultiplication::initWithDevice_resultRows_resultColumns_interiorColumns(
+                        MPSMatrixMultiplication::alloc(),
+                        &self.device,
+                        rows,
+                        m,
+                        k,
+                    )
+                };
+                let descriptors: [_; 3] = std::array::from_fn(|i| {
+                    let (rows, columns) = shapes[i];
+                    let bytes = (calls.steps[i].max(rows * columns)) * F32;
+                    // SAFETY: dense rows and matrices of `Float32`.
+                    unsafe {
+                        MPSMatrixDescriptor::matrixDescriptorWithRows_columns_matrices_rowBytes_matrixBytes_dataType(
+                        rows, columns, calls.count, columns * F32, bytes, MPSDataType::Float32,
+                    )
+                    }
+                });
+                for starts in &calls.starts {
+                    let [a, b, out]: [Retained<MPSMatrix>; 3] = std::array::from_fn(|i| {
+                        // SAFETY: the caller checked that the matrices are inside.
+                        unsafe {
+                            MPSMatrix::initWithBuffer_offset_descriptor(
+                                MPSMatrix::alloc(),
+                                buffers[i],
+                                starts[i] * F32,
+                                &descriptors[i],
+                            )
+                        }
+                    });
+                    // SAFETY: the shapes fit the kernel. The result is a separate
+                    // allocation.
+                    unsafe {
+                        kernel.encodeToCommandBuffer_leftMatrix_rightMatrix_resultMatrix(
+                            &command, &a, &b, &out,
+                        );
+                    }
+                }
+                Ok(())
+            });
+        }
+        let encoder = queue.encoder()?;
+        self.step(
+            &encoder,
+            &self.product_elements,
+            &buffers,
+            product,
+            [m, rows, count],
+        );
+        Ok(())
+    }
+}

@@ -1,0 +1,80 @@
+CPU vs WRF
+1 theta 3.0517578e-05
+1 vapor 4.656613e-09
+1 cloud 4.656613e-09
+1 rain 1.8626451e-09
+1 total 5.9604645e-08
+10 theta 6.1035156e-05
+10 vapor 3.7252903e-08
+10 cloud 2.9220246e-08
+10 rain 1.3038516e-08
+10 total 1.4305115e-06
+peak bytes 786440 0
+CUDA vs WRF
+1 theta 3.0517578e-05
+1 vapor 4.656613e-09
+1 cloud 4.656613e-09
+1 rain 1.8626451e-09
+1 total 5.9604645e-08
+10 theta 6.1035156e-05
+10 vapor 3.9115548e-08
+10 cloud 3.1810487e-08
+10 rain 1.3038516e-08
+10 total 1.4305115e-06
+peak bytes 0 983040
+CPU
+t=50s max w=2.2153 m/s cloud=0.0000 g/kg rain=0 mm
+t=100s max w=4.2327 m/s cloud=0.0000 g/kg rain=0 mm
+t=150s max w=5.8216 m/s cloud=0.0000 g/kg rain=0 mm
+t=200s max w=6.8233 m/s cloud=0.3602 g/kg rain=0 mm
+t=250s max w=8.4331 m/s cloud=0.9129 g/kg rain=0 mm
+t=300s max w=10.0833 m/s cloud=1.4368 g/kg rain=0 mm
+t=350s max w=12.5793 m/s cloud=2.0248 g/kg rain=0 mm
+t=400s max w=16.4690 m/s cloud=2.5660 g/kg rain=5.773899e-10 mm
+t=450s max w=20.9061 m/s cloud=3.0825 g/kg rain=2.719491e-07 mm
+t=500s max w=25.4386 m/s cloud=3.3520 g/kg rain=1.120449e-05 mm
+t=550s max w=29.8393 m/s cloud=3.3155 g/kg rain=0.0001546205 mm
+t=600s max w=33.4572 m/s cloud=2.8393 g/kg rain=0.001153575 mm
+init=0.0036s run=5.8448s peak host/device=[1703944       0] mass/water drift=[-6.92440960e-09  6.02744654e-09]
+CUDA
+t=50s max w=2.2153 m/s cloud=0.0000 g/kg rain=0 mm
+t=100s max w=4.2327 m/s cloud=0.0000 g/kg rain=0 mm
+t=150s max w=5.8216 m/s cloud=0.0000 g/kg rain=0 mm
+t=200s max w=6.8232 m/s cloud=0.3603 g/kg rain=0 mm
+t=250s max w=8.4332 m/s cloud=0.9128 g/kg rain=0 mm
+t=300s max w=10.0835 m/s cloud=1.4366 g/kg rain=0 mm
+t=350s max w=12.5800 m/s cloud=2.0248 g/kg rain=0 mm
+t=400s max w=16.4694 m/s cloud=2.5660 g/kg rain=5.760933e-10 mm
+t=450s max w=20.9074 m/s cloud=3.0826 g/kg rain=2.717959e-07 mm
+t=500s max w=25.4395 m/s cloud=3.3521 g/kg rain=1.120331e-05 mm
+t=550s max w=29.8414 m/s cloud=3.3155 g/kg rain=0.0001546317 mm
+t=600s max w=33.4585 m/s cloud=2.8392 g/kg rain=0.00115367 mm
+init=0.1609s run=3.9001s peak host/device=[ 196608 2097152] mass/water drift=[-3.99380318e-09 -3.45178489e-08]
+CPU vs CUDA
+rho 1.0371208e-05
+theta 0.002532959
+vapor 3.1841919e-06
+cloud 1.1383672e-06
+rain 1.3562385e-07
+u 0.002615966
+v 0.0028355122
+w 0.005171895
+pi 1.7285347e-06
+total 9.557698e-08
+CUDA 16 256 256
+t=50s max w=2.2153 m/s cloud=0.0000 g/kg rain=0 mm
+t=100s max w=4.2320 m/s cloud=0.0000 g/kg rain=0 mm
+t=150s max w=5.8324 m/s cloud=0.0000 g/kg rain=0 mm
+t=200s max w=6.8141 m/s cloud=0.3597 g/kg rain=0 mm
+t=250s max w=8.4490 m/s cloud=0.9121 g/kg rain=0 mm
+t=300s max w=10.0862 m/s cloud=1.4379 g/kg rain=0 mm
+t=350s max w=12.5722 m/s cloud=2.0251 g/kg rain=0 mm
+t=400s max w=16.4451 m/s cloud=2.5653 g/kg rain=5.810245e-10 mm
+t=450s max w=20.9144 m/s cloud=3.0843 g/kg rain=2.723949e-07 mm
+t=500s max w=25.4514 m/s cloud=3.3532 g/kg rain=1.121717e-05 mm
+t=550s max w=29.8601 m/s cloud=3.3153 g/kg rain=0.0001546685 mm
+t=600s max w=33.4840 m/s cloud=2.8401 g/kg rain=0.001153877 mm
+init=0.1524s run=79.4035s peak host/device=[ 12582912 134217728] mass/water drift=[-5.38046624e-08  1.35870535e-07]
+CH initial / raining
+matched 5 snapshots x 10 fields x 4096 cells
+matched 5 snapshots x 10 fields x 4096 cells

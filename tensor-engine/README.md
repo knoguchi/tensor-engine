@@ -25,7 +25,7 @@ To expose the C functions through an existing Rust library, add the dependency a
 
 ```toml
 [dependencies]
-tensor-engine = "0.3"
+tensor-engine = "0.4"
 ```
 
 ```rust
@@ -58,8 +58,8 @@ int main(void) {
     te_error error;
 
     const te_shared shared[] = {
-        {{TE_FLOAT32, 2, weights_shape}, weights, sizeof weights},
-        {{TE_FLOAT32, 1, bias_shape}, bias, sizeof bias},
+        {{TE_FLOAT32, TE_PLAIN, 2, weights_shape}, weights, sizeof weights},
+        {{TE_FLOAT32, TE_PLAIN, 1, bias_shape}, bias, sizeof bias},
     };
     te_model *model;
     if (te_model_load(graph, strlen(graph), shared, 2, &model, &error) != TE_OK) {
@@ -68,7 +68,7 @@ int main(void) {
     }
 
     /* The type and size of the result, known before there is any data. */
-    const te_descriptor input_type = {TE_FLOAT32, 1, features_shape};
+    const te_descriptor input_type = {TE_FLOAT32, TE_PLAIN, 1, features_shape};
     te_model_result type;
     int32_t code = te_model_resolve(model, &input_type, 1, 2, &type, 1, &error);
 
@@ -80,7 +80,7 @@ int main(void) {
     }
     if (code == TE_OK) {
         const te_batch input = {input_type, features, sizeof features, 2, 0, NULL};
-        const te_batch_output output = {{type.dtype, type.rank, type.shape}, result, sizeof result, 2};
+        const te_batch_output output = {{type.dtype, type.encoding, type.rank, type.shape}, result, sizeof result, 2};
         code = te_model_execute(model, &input, 1, &output, 1, &error);
     }
     te_model_release(model);
@@ -114,18 +114,26 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_load` | prepares a graph, with shared inputs that stay in the caller's memory |
 | `te_model_input_count`, `te_model_output_count` | return the number of inputs and outputs |
 | `te_model_input_dtype`, `te_model_output_dtype` | return their element types |
+| `te_model_input_encoding`, `te_model_output_encoding` | return how their elements are stored |
 | `te_model_resolve` | returns the types and sizes of the outputs |
+| `te_model_output_shapes` | returns the ranks and the known dimensions of the outputs before all shapes are known |
+| `te_graph_shared_inputs` | returns the types of the shared inputs that a graph declares |
 | `te_model_execute` | computes the outputs |
 | `te_model_run` | computes the outputs, or runs a loop, with tensors that the engine keeps |
 | `te_model_has_loop` | tells whether only `te_model_run` accepts the model |
 | `te_tensor_create`, `te_tensor_type`, `te_tensor_read`, `te_tensor_release` | copy, describe, read and free such a tensor |
 | `te_model_release` | frees the model |
+| `te_matmul_on_device` | queues a product between tensors in device memory |
+| `te_model_check_on_device`, `te_model_execute_on_device` | check for and run a graph between buffers in device memory |
 | `te_gpu_set_device` | selects the CUDA device for products with shared inputs, or the CPU with a negative index |
+| `te_decode`, `te_decode_on_device` | decode blocks of the column codecs `ALP` and `T64` |
+| `te_decode_scratch_bytes` | returns the scratch memory that `te_decode_on_device` needs |
+| `te_last_call_memory`, `te_device_constant_bytes` | return the working memory of the last call, and what stays on the device |
 | `te_forget_constant` | drops the device copy of a constant with a cache key |
 | `te_gpu_set_stream` | like `te_gpu_set_device`, but runs those products on a CUDA stream the caller owns |
 
 Functions that can fail return `TE_OK` or an error code and accept an optional `te_error`.
-The version, count and dtype accessors return values directly.
+The version, count, dtype, encoding and memory functions return values directly.
 
 The language of the graphs is described in [`tensor-engine-ir`](https://crates.io/crates/tensor-engine-ir).
 

@@ -1,0 +1,7769 @@
+{
+  "schema": 1,
+  "metadata": {
+    "revision": "565f925082c78f90afecbfc8401d57d06a78a920",
+    "host": "black",
+    "cpu": "Intel Core i7-14700KF",
+    "cpu_affinity": [
+      2
+    ],
+    "governor": "powersave",
+    "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+    "driver": "595.112.07",
+    "cuda": "13.1.115",
+    "nsight_systems": "2025.5.2",
+    "rustc": "1.100.0-nightly (e7769602a 2026-08-24)",
+    "dtype": "Float32",
+    "layout": "contiguous row-major",
+    "host_memory": "pageable",
+    "cpu_matmul": "unpacked",
+    "gpu_execution": "Device::enqueue plus finish",
+    "warmups": 3,
+    "wall_samples": 21,
+    "trace_samples": 11,
+    "archive_black": "~/.local/share/tensor-engine/profiles/graph-pr81/costs.tar.gz",
+    "archive_sha256": "6aa18ac35b8f3201df2e69703a5e4d2675ae43d46668bfb9240e41795db3c4db"
+  },
+  "costs": [
+    {
+      "op": "add",
+      "rows": 1,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 256,
+      "rhs_bytes": 256,
+      "out_bytes": 256,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 75,
+          "p95": 76
+        },
+        "idle_sync": {
+          "p50": 209,
+          "p95": 215
+        },
+        "x_upload": {
+          "p50": 4407,
+          "p95": 4663
+        },
+        "rhs_upload": {
+          "p50": 3771,
+          "p95": 4304
+        },
+        "submit": {
+          "p50": 1646,
+          "p95": 1822
+        },
+        "finish": {
+          "p50": 2980,
+          "p95": 3206
+        },
+        "download": {
+          "p50": 4028,
+          "p95": 4188
+        },
+        "total": {
+          "p50": 17098,
+          "p95": 17725
+        },
+        "resident": {
+          "p50": 4602,
+          "p95": 5035
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1056,
+          "p95": 1056
+        },
+        "x_dma": {
+          "p50": 320,
+          "p95": 320
+        },
+        "rhs_dma": {
+          "p50": 320,
+          "p95": 320
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 768
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 1,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 256,
+      "rhs_bytes": 256,
+      "out_bytes": 256,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 75,
+          "p95": 76
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 229
+        },
+        "x_upload": {
+          "p50": 4362,
+          "p95": 4515
+        },
+        "rhs_upload": {
+          "p50": 3875,
+          "p95": 4194
+        },
+        "submit": {
+          "p50": 1610,
+          "p95": 1980
+        },
+        "finish": {
+          "p50": 3004,
+          "p95": 3165
+        },
+        "download": {
+          "p50": 4025,
+          "p95": 4248
+        },
+        "total": {
+          "p50": 17029,
+          "p95": 18478
+        },
+        "resident": {
+          "p50": 4614,
+          "p95": 5020
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1056,
+          "p95": 1056
+        },
+        "x_dma": {
+          "p50": 288,
+          "p95": 320
+        },
+        "rhs_dma": {
+          "p50": 288,
+          "p95": 320
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 769
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 1,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 256,
+      "rhs_bytes": 0,
+      "out_bytes": 256,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 118,
+          "p95": 118
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 236
+        },
+        "x_upload": {
+          "p50": 4346,
+          "p95": 4534
+        },
+        "submit": {
+          "p50": 1683,
+          "p95": 1849
+        },
+        "finish": {
+          "p50": 2981,
+          "p95": 3068
+        },
+        "download": {
+          "p50": 4077,
+          "p95": 4263
+        },
+        "total": {
+          "p50": 13132,
+          "p95": 13479
+        },
+        "resident": {
+          "p50": 4654,
+          "p95": 4851
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 992,
+          "p95": 992
+        },
+        "x_dma": {
+          "p50": 320,
+          "p95": 320
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 768
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 1,
+      "k": 64,
+      "n": 1,
+      "x_bytes": 256,
+      "rhs_bytes": 0,
+      "out_bytes": 4,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 54,
+          "p95": 56
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 233
+        },
+        "x_upload": {
+          "p50": 4325,
+          "p95": 4463
+        },
+        "submit": {
+          "p50": 1604,
+          "p95": 1811
+        },
+        "finish": {
+          "p50": 3476,
+          "p95": 3718
+        },
+        "download": {
+          "p50": 3949,
+          "p95": 4134
+        },
+        "total": {
+          "p50": 13459,
+          "p95": 13806
+        },
+        "resident": {
+          "p50": 5067,
+          "p95": 5469
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1536,
+          "p95": 1536
+        },
+        "x_dma": {
+          "p50": 320,
+          "p95": 320
+        },
+        "out_dma": {
+          "p50": 736,
+          "p95": 960
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 1,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 256,
+      "rhs_bytes": 0,
+      "out_bytes": 256,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 3.7252903e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 174,
+          "p95": 176
+        },
+        "idle_sync": {
+          "p50": 210,
+          "p95": 216
+        },
+        "x_upload": {
+          "p50": 4317,
+          "p95": 4509
+        },
+        "submit": {
+          "p50": 1497,
+          "p95": 1631
+        },
+        "finish": {
+          "p50": 3695,
+          "p95": 3814
+        },
+        "download": {
+          "p50": 4091,
+          "p95": 4266
+        },
+        "total": {
+          "p50": 13712,
+          "p95": 13861
+        },
+        "resident": {
+          "p50": 5215,
+          "p95": 5345
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1696,
+          "p95": 1728
+        },
+        "x_dma": {
+          "p50": 320,
+          "p95": 320
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 768
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 1,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2048,
+      "rhs_bytes": 2048,
+      "out_bytes": 2048,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 95,
+          "p95": 99
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 228
+        },
+        "x_upload": {
+          "p50": 4617,
+          "p95": 4788
+        },
+        "rhs_upload": {
+          "p50": 3940,
+          "p95": 4267
+        },
+        "submit": {
+          "p50": 1611,
+          "p95": 1808
+        },
+        "finish": {
+          "p50": 3018,
+          "p95": 3170
+        },
+        "download": {
+          "p50": 4341,
+          "p95": 4470
+        },
+        "total": {
+          "p50": 17674,
+          "p95": 18072
+        },
+        "resident": {
+          "p50": 4630,
+          "p95": 4883
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1088,
+          "p95": 1120
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "rhs_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 832
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 1,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2048,
+      "rhs_bytes": 2048,
+      "out_bytes": 2048,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 99,
+          "p95": 100
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 224
+        },
+        "x_upload": {
+          "p50": 4512,
+          "p95": 4732
+        },
+        "rhs_upload": {
+          "p50": 4046,
+          "p95": 4211
+        },
+        "submit": {
+          "p50": 1606,
+          "p95": 1763
+        },
+        "finish": {
+          "p50": 3056,
+          "p95": 3311
+        },
+        "download": {
+          "p50": 4296,
+          "p95": 4495
+        },
+        "total": {
+          "p50": 17722,
+          "p95": 18367
+        },
+        "resident": {
+          "p50": 4683,
+          "p95": 5014
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1088,
+          "p95": 1120
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "rhs_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 832
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 1,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2048,
+      "rhs_bytes": 0,
+      "out_bytes": 2048,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 773,
+          "p95": 775
+        },
+        "idle_sync": {
+          "p50": 224,
+          "p95": 231
+        },
+        "x_upload": {
+          "p50": 4640,
+          "p95": 4778
+        },
+        "submit": {
+          "p50": 1647,
+          "p95": 1857
+        },
+        "finish": {
+          "p50": 3033,
+          "p95": 3174
+        },
+        "download": {
+          "p50": 4332,
+          "p95": 4466
+        },
+        "total": {
+          "p50": 13665,
+          "p95": 13937
+        },
+        "resident": {
+          "p50": 4685,
+          "p95": 4894
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1024,
+          "p95": 1024
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 832
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 1,
+      "k": 512,
+      "n": 1,
+      "x_bytes": 2048,
+      "rhs_bytes": 0,
+      "out_bytes": 4,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 215,
+          "p95": 215
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 227
+        },
+        "x_upload": {
+          "p50": 4490,
+          "p95": 4590
+        },
+        "submit": {
+          "p50": 1566,
+          "p95": 1754
+        },
+        "finish": {
+          "p50": 8086,
+          "p95": 8260
+        },
+        "download": {
+          "p50": 3908,
+          "p95": 4137
+        },
+        "total": {
+          "p50": 18186,
+          "p95": 18390
+        },
+        "resident": {
+          "p50": 9649,
+          "p95": 9927
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 5984,
+          "p95": 6016
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 736,
+          "p95": 768
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 1,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2048,
+      "rhs_bytes": 0,
+      "out_bytes": 2048,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 1.6298145e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1257,
+          "p95": 1281
+        },
+        "idle_sync": {
+          "p50": 216,
+          "p95": 225
+        },
+        "x_upload": {
+          "p50": 4817,
+          "p95": 4906
+        },
+        "submit": {
+          "p50": 1510,
+          "p95": 1739
+        },
+        "finish": {
+          "p50": 3875,
+          "p95": 4081
+        },
+        "download": {
+          "p50": 4373,
+          "p95": 4529
+        },
+        "total": {
+          "p50": 14648,
+          "p95": 14889
+        },
+        "resident": {
+          "p50": 5389,
+          "p95": 5690
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1824,
+          "p95": 1824
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 352
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 896
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 1,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8192,
+      "rhs_bytes": 8192,
+      "out_bytes": 8192,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 253,
+          "p95": 274
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 225
+        },
+        "x_upload": {
+          "p50": 5072,
+          "p95": 5286
+        },
+        "rhs_upload": {
+          "p50": 4834,
+          "p95": 5014
+        },
+        "submit": {
+          "p50": 1612,
+          "p95": 1789
+        },
+        "finish": {
+          "p50": 3161,
+          "p95": 3353
+        },
+        "download": {
+          "p50": 5283,
+          "p95": 5500
+        },
+        "total": {
+          "p50": 20035,
+          "p95": 20735
+        },
+        "resident": {
+          "p50": 4803,
+          "p95": 5107
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1152,
+          "p95": 1152
+        },
+        "x_dma": {
+          "p50": 544,
+          "p95": 576
+        },
+        "rhs_dma": {
+          "p50": 544,
+          "p95": 576
+        },
+        "out_dma": {
+          "p50": 960,
+          "p95": 1024
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 1,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8192,
+      "rhs_bytes": 8192,
+      "out_bytes": 8192,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 263,
+          "p95": 296
+        },
+        "idle_sync": {
+          "p50": 219,
+          "p95": 229
+        },
+        "x_upload": {
+          "p50": 5074,
+          "p95": 5397
+        },
+        "rhs_upload": {
+          "p50": 4868,
+          "p95": 5174
+        },
+        "submit": {
+          "p50": 1604,
+          "p95": 1829
+        },
+        "finish": {
+          "p50": 3119,
+          "p95": 3247
+        },
+        "download": {
+          "p50": 5269,
+          "p95": 5524
+        },
+        "total": {
+          "p50": 20160,
+          "p95": 20633
+        },
+        "resident": {
+          "p50": 4753,
+          "p95": 4962
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1120,
+          "p95": 1152
+        },
+        "x_dma": {
+          "p50": 544,
+          "p95": 608
+        },
+        "rhs_dma": {
+          "p50": 544,
+          "p95": 576
+        },
+        "out_dma": {
+          "p50": 960,
+          "p95": 960
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 1,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8192,
+      "rhs_bytes": 0,
+      "out_bytes": 8192,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3046,
+          "p95": 3070
+        },
+        "idle_sync": {
+          "p50": 211,
+          "p95": 219
+        },
+        "x_upload": {
+          "p50": 5090,
+          "p95": 5320
+        },
+        "submit": {
+          "p50": 1627,
+          "p95": 1787
+        },
+        "finish": {
+          "p50": 3072,
+          "p95": 3256
+        },
+        "download": {
+          "p50": 5559,
+          "p95": 5785
+        },
+        "total": {
+          "p50": 15467,
+          "p95": 15803
+        },
+        "resident": {
+          "p50": 4761,
+          "p95": 4911
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1056,
+          "p95": 1088
+        },
+        "x_dma": {
+          "p50": 544,
+          "p95": 576
+        },
+        "out_dma": {
+          "p50": 992,
+          "p95": 1088
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 1,
+      "k": 2048,
+      "n": 1,
+      "x_bytes": 8192,
+      "rhs_bytes": 0,
+      "out_bytes": 4,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 805,
+          "p95": 820
+        },
+        "idle_sync": {
+          "p50": 210,
+          "p95": 222
+        },
+        "x_upload": {
+          "p50": 4984,
+          "p95": 5911
+        },
+        "submit": {
+          "p50": 1611,
+          "p95": 1765
+        },
+        "finish": {
+          "p50": 23526,
+          "p95": 23629
+        },
+        "download": {
+          "p50": 3989,
+          "p95": 4117
+        },
+        "total": {
+          "p50": 34215,
+          "p95": 35116
+        },
+        "resident": {
+          "p50": 25160,
+          "p95": 25348
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 21536,
+          "p95": 21536
+        },
+        "x_dma": {
+          "p50": 576,
+          "p95": 608
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 768
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 1,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8192,
+      "rhs_bytes": 0,
+      "out_bytes": 8192,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 1.7462298e-10,
+      "wall_ns": {
+        "cpu": {
+          "p50": 5176,
+          "p95": 5188
+        },
+        "idle_sync": {
+          "p50": 204,
+          "p95": 213
+        },
+        "x_upload": {
+          "p50": 4711,
+          "p95": 4858
+        },
+        "submit": {
+          "p50": 1510,
+          "p95": 1621
+        },
+        "finish": {
+          "p50": 4478,
+          "p95": 4675
+        },
+        "download": {
+          "p50": 5619,
+          "p95": 5815
+        },
+        "total": {
+          "p50": 16385,
+          "p95": 16621
+        },
+        "resident": {
+          "p50": 5999,
+          "p95": 6195
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2528,
+          "p95": 2560
+        },
+        "x_dma": {
+          "p50": 576,
+          "p95": 576
+        },
+        "out_dma": {
+          "p50": 992,
+          "p95": 1120
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 256,
+      "rhs_bytes": 16384,
+      "out_bytes": 256,
+      "implementation": "GEMV",
+      "symbols": [
+        "gemv_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 236,
+          "p95": 316
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 279
+        },
+        "x_upload": {
+          "p50": 4355,
+          "p95": 4653
+        },
+        "rhs_upload": {
+          "p50": 5114,
+          "p95": 5530
+        },
+        "submit": {
+          "p50": 1559,
+          "p95": 1937
+        },
+        "finish": {
+          "p50": 2996,
+          "p95": 3075
+        },
+        "download": {
+          "p50": 4047,
+          "p95": 4347
+        },
+        "total": {
+          "p50": 18195,
+          "p95": 19596
+        },
+        "cached_weight": {
+          "p50": 12506,
+          "p95": 13463
+        },
+        "resident": {
+          "p50": 4555,
+          "p95": 4999
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1056,
+          "p95": 1088
+        },
+        "x_dma": {
+          "p50": 288,
+          "p95": 320
+        },
+        "rhs_dma": {
+          "p50": 1440,
+          "p95": 1632
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 832
+        },
+        "cached_kernel": {
+          "p50": 1088,
+          "p95": 1088
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2048,
+      "rhs_bytes": 1048576,
+      "out_bytes": 2048,
+      "implementation": "GEMV",
+      "symbols": [
+        "gemv_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 7989,
+          "p95": 8668
+        },
+        "idle_sync": {
+          "p50": 229,
+          "p95": 242
+        },
+        "x_upload": {
+          "p50": 4610,
+          "p95": 4825
+        },
+        "rhs_upload": {
+          "p50": 81574,
+          "p95": 85301
+        },
+        "submit": {
+          "p50": 1743,
+          "p95": 1866
+        },
+        "finish": {
+          "p50": 4618,
+          "p95": 4697
+        },
+        "download": {
+          "p50": 4722,
+          "p95": 4836
+        },
+        "total": {
+          "p50": 97415,
+          "p95": 101198
+        },
+        "cached_weight": {
+          "p50": 14213,
+          "p95": 14484
+        },
+        "resident": {
+          "p50": 6383,
+          "p95": 6505
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2368,
+          "p95": 2400
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "rhs_dma": {
+          "p50": 55744,
+          "p95": 56256
+        },
+        "out_dma": {
+          "p50": 928,
+          "p95": 1088
+        },
+        "cached_kernel": {
+          "p50": 2400,
+          "p95": 2432
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1,
+      "k": 512,
+      "n": 2048,
+      "x_bytes": 2048,
+      "rhs_bytes": 4194304,
+      "out_bytes": 8192,
+      "implementation": "GEMV",
+      "symbols": [
+        "gemv_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 47927,
+          "p95": 48143
+        },
+        "idle_sync": {
+          "p50": 228,
+          "p95": 241
+        },
+        "x_upload": {
+          "p50": 5389,
+          "p95": 5612
+        },
+        "rhs_upload": {
+          "p50": 267932,
+          "p95": 269690
+        },
+        "submit": {
+          "p50": 2787,
+          "p95": 2873
+        },
+        "finish": {
+          "p50": 5530,
+          "p95": 5600
+        },
+        "download": {
+          "p50": 5611,
+          "p95": 5762
+        },
+        "total": {
+          "p50": 287428,
+          "p95": 289087
+        },
+        "cached_weight": {
+          "p50": 16004,
+          "p95": 16343
+        },
+        "resident": {
+          "p50": 8309,
+          "p95": 8518
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 3264,
+          "p95": 3328
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "rhs_dma": {
+          "p50": 238753,
+          "p95": 243521
+        },
+        "out_dma": {
+          "p50": 1088,
+          "p95": 1184
+        },
+        "cached_kernel": {
+          "p50": 3264,
+          "p95": 3296
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1,
+      "k": 2048,
+      "n": 512,
+      "x_bytes": 8192,
+      "rhs_bytes": 4194304,
+      "out_bytes": 2048,
+      "implementation": "GEMV",
+      "symbols": [
+        "gemv_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 50799,
+          "p95": 53127
+        },
+        "idle_sync": {
+          "p50": 243,
+          "p95": 272
+        },
+        "x_upload": {
+          "p50": 5575,
+          "p95": 5777
+        },
+        "rhs_upload": {
+          "p50": 268385,
+          "p95": 270102
+        },
+        "submit": {
+          "p50": 2669,
+          "p95": 2723
+        },
+        "finish": {
+          "p50": 8131,
+          "p95": 8323
+        },
+        "download": {
+          "p50": 4999,
+          "p95": 5168
+        },
+        "total": {
+          "p50": 289972,
+          "p95": 291776
+        },
+        "cached_weight": {
+          "p50": 18510,
+          "p95": 18835
+        },
+        "resident": {
+          "p50": 10788,
+          "p95": 10988
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 5920,
+          "p95": 5952
+        },
+        "x_dma": {
+          "p50": 544,
+          "p95": 576
+        },
+        "rhs_dma": {
+          "p50": 238528,
+          "p95": 241089
+        },
+        "out_dma": {
+          "p50": 896,
+          "p95": 1056
+        },
+        "cached_kernel": {
+          "p50": 5888,
+          "p95": 5952
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 8,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 2048,
+      "rhs_bytes": 2048,
+      "out_bytes": 2048,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 185,
+          "p95": 189
+        },
+        "idle_sync": {
+          "p50": 222,
+          "p95": 224
+        },
+        "x_upload": {
+          "p50": 4459,
+          "p95": 4586
+        },
+        "rhs_upload": {
+          "p50": 3938,
+          "p95": 4132
+        },
+        "submit": {
+          "p50": 1593,
+          "p95": 1650
+        },
+        "finish": {
+          "p50": 3019,
+          "p95": 3219
+        },
+        "download": {
+          "p50": 4263,
+          "p95": 4569
+        },
+        "total": {
+          "p50": 17388,
+          "p95": 17738
+        },
+        "resident": {
+          "p50": 4639,
+          "p95": 4834
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1088,
+          "p95": 1088
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "rhs_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 832
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 8,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 2048,
+      "rhs_bytes": 2048,
+      "out_bytes": 2048,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 185,
+          "p95": 187
+        },
+        "idle_sync": {
+          "p50": 218,
+          "p95": 229
+        },
+        "x_upload": {
+          "p50": 4432,
+          "p95": 4565
+        },
+        "rhs_upload": {
+          "p50": 3924,
+          "p95": 4190
+        },
+        "submit": {
+          "p50": 1607,
+          "p95": 1696
+        },
+        "finish": {
+          "p50": 3047,
+          "p95": 3154
+        },
+        "download": {
+          "p50": 4258,
+          "p95": 4419
+        },
+        "total": {
+          "p50": 17422,
+          "p95": 17618
+        },
+        "resident": {
+          "p50": 4657,
+          "p95": 4763
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1088,
+          "p95": 1088
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "rhs_dma": {
+          "p50": 384,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 992
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 8,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 2048,
+      "rhs_bytes": 0,
+      "out_bytes": 2048,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 780,
+          "p95": 782
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 227
+        },
+        "x_upload": {
+          "p50": 4473,
+          "p95": 4616
+        },
+        "submit": {
+          "p50": 1628,
+          "p95": 1720
+        },
+        "finish": {
+          "p50": 2948,
+          "p95": 3009
+        },
+        "download": {
+          "p50": 4336,
+          "p95": 4529
+        },
+        "total": {
+          "p50": 13521,
+          "p95": 13698
+        },
+        "resident": {
+          "p50": 4565,
+          "p95": 4657
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1024,
+          "p95": 1024
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 352
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 800
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 8,
+      "k": 64,
+      "n": 1,
+      "x_bytes": 2048,
+      "rhs_bytes": 0,
+      "out_bytes": 32,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 236,
+          "p95": 239
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 224
+        },
+        "x_upload": {
+          "p50": 4443,
+          "p95": 4561
+        },
+        "submit": {
+          "p50": 1549,
+          "p95": 1639
+        },
+        "finish": {
+          "p50": 3517,
+          "p95": 3665
+        },
+        "download": {
+          "p50": 4019,
+          "p95": 4168
+        },
+        "total": {
+          "p50": 13579,
+          "p95": 13802
+        },
+        "resident": {
+          "p50": 5064,
+          "p95": 5207
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1632,
+          "p95": 1632
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 832
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 8,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 2048,
+      "rhs_bytes": 0,
+      "out_bytes": 2048,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 5.5879354e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1220,
+          "p95": 1226
+        },
+        "idle_sync": {
+          "p50": 212,
+          "p95": 220
+        },
+        "x_upload": {
+          "p50": 4684,
+          "p95": 4801
+        },
+        "submit": {
+          "p50": 1500,
+          "p95": 1597
+        },
+        "finish": {
+          "p50": 3721,
+          "p95": 3872
+        },
+        "download": {
+          "p50": 4361,
+          "p95": 4573
+        },
+        "total": {
+          "p50": 14373,
+          "p95": 14779
+        },
+        "resident": {
+          "p50": 5246,
+          "p95": 5392
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1728,
+          "p95": 1760
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 864
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 8,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 16384,
+      "rhs_bytes": 16384,
+      "out_bytes": 16384,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 541,
+          "p95": 562
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 225
+        },
+        "x_upload": {
+          "p50": 6130,
+          "p95": 6343
+        },
+        "rhs_upload": {
+          "p50": 5666,
+          "p95": 5865
+        },
+        "submit": {
+          "p50": 1644,
+          "p95": 1759
+        },
+        "finish": {
+          "p50": 3091,
+          "p95": 3244
+        },
+        "download": {
+          "p50": 6603,
+          "p95": 6817
+        },
+        "total": {
+          "p50": 23031,
+          "p95": 23667
+        },
+        "resident": {
+          "p50": 4735,
+          "p95": 4882
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1120,
+          "p95": 1152
+        },
+        "x_dma": {
+          "p50": 1472,
+          "p95": 1664
+        },
+        "rhs_dma": {
+          "p50": 1472,
+          "p95": 1600
+        },
+        "out_dma": {
+          "p50": 1280,
+          "p95": 1312
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 8,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 16384,
+      "rhs_bytes": 16384,
+      "out_bytes": 16384,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 529,
+          "p95": 583
+        },
+        "idle_sync": {
+          "p50": 222,
+          "p95": 225
+        },
+        "x_upload": {
+          "p50": 6311,
+          "p95": 6606
+        },
+        "rhs_upload": {
+          "p50": 5824,
+          "p95": 5985
+        },
+        "submit": {
+          "p50": 1625,
+          "p95": 1769
+        },
+        "finish": {
+          "p50": 3079,
+          "p95": 3232
+        },
+        "download": {
+          "p50": 6585,
+          "p95": 6837
+        },
+        "total": {
+          "p50": 23476,
+          "p95": 24224
+        },
+        "resident": {
+          "p50": 4708,
+          "p95": 4982
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1120,
+          "p95": 1152
+        },
+        "x_dma": {
+          "p50": 1472,
+          "p95": 1568
+        },
+        "rhs_dma": {
+          "p50": 1408,
+          "p95": 1664
+        },
+        "out_dma": {
+          "p50": 1280,
+          "p95": 1408
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 8,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 16384,
+      "rhs_bytes": 0,
+      "out_bytes": 16384,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 6058,
+          "p95": 6086
+        },
+        "idle_sync": {
+          "p50": 224,
+          "p95": 228
+        },
+        "x_upload": {
+          "p50": 6302,
+          "p95": 6519
+        },
+        "submit": {
+          "p50": 1648,
+          "p95": 1881
+        },
+        "finish": {
+          "p50": 3028,
+          "p95": 3160
+        },
+        "download": {
+          "p50": 6614,
+          "p95": 6760
+        },
+        "total": {
+          "p50": 17625,
+          "p95": 17979
+        },
+        "resident": {
+          "p50": 4655,
+          "p95": 4952
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1056,
+          "p95": 1088
+        },
+        "x_dma": {
+          "p50": 1472,
+          "p95": 1696
+        },
+        "out_dma": {
+          "p50": 1248,
+          "p95": 1408
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 8,
+      "k": 512,
+      "n": 1,
+      "x_bytes": 16384,
+      "rhs_bytes": 0,
+      "out_bytes": 32,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1550,
+          "p95": 1564
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 224
+        },
+        "x_upload": {
+          "p50": 5617,
+          "p95": 6297
+        },
+        "submit": {
+          "p50": 1560,
+          "p95": 1799
+        },
+        "finish": {
+          "p50": 8861,
+          "p95": 9053
+        },
+        "download": {
+          "p50": 3993,
+          "p95": 4185
+        },
+        "total": {
+          "p50": 20083,
+          "p95": 21251
+        },
+        "resident": {
+          "p50": 10435,
+          "p95": 10814
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 6880,
+          "p95": 6913
+        },
+        "x_dma": {
+          "p50": 1472,
+          "p95": 1568
+        },
+        "out_dma": {
+          "p50": 736,
+          "p95": 864
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 8,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 16384,
+      "rhs_bytes": 0,
+      "out_bytes": 16384,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 2.0954758e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 10046,
+          "p95": 10238
+        },
+        "idle_sync": {
+          "p50": 204,
+          "p95": 213
+        },
+        "x_upload": {
+          "p50": 5556,
+          "p95": 5748
+        },
+        "submit": {
+          "p50": 1514,
+          "p95": 1588
+        },
+        "finish": {
+          "p50": 3790,
+          "p95": 3973
+        },
+        "download": {
+          "p50": 6588,
+          "p95": 6793
+        },
+        "total": {
+          "p50": 17560,
+          "p95": 17905
+        },
+        "resident": {
+          "p50": 5325,
+          "p95": 5453
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1888,
+          "p95": 1888
+        },
+        "x_dma": {
+          "p50": 1536,
+          "p95": 1633
+        },
+        "out_dma": {
+          "p50": 1280,
+          "p95": 1408
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 8,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 65536,
+      "rhs_bytes": 65536,
+      "out_bytes": 65536,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1390,
+          "p95": 1406
+        },
+        "idle_sync": {
+          "p50": 211,
+          "p95": 225
+        },
+        "x_upload": {
+          "p50": 9476,
+          "p95": 9686
+        },
+        "rhs_upload": {
+          "p50": 9170,
+          "p95": 9343
+        },
+        "submit": {
+          "p50": 1631,
+          "p95": 1716
+        },
+        "finish": {
+          "p50": 3099,
+          "p95": 3285
+        },
+        "download": {
+          "p50": 14734,
+          "p95": 15108
+        },
+        "total": {
+          "p50": 38107,
+          "p95": 38743
+        },
+        "resident": {
+          "p50": 4746,
+          "p95": 4966
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1152,
+          "p95": 1184
+        },
+        "x_dma": {
+          "p50": 4256,
+          "p95": 4640
+        },
+        "rhs_dma": {
+          "p50": 4288,
+          "p95": 4512
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3168
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 8,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 65536,
+      "rhs_bytes": 65536,
+      "out_bytes": 65536,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1405,
+          "p95": 1423
+        },
+        "idle_sync": {
+          "p50": 222,
+          "p95": 227
+        },
+        "x_upload": {
+          "p50": 9462,
+          "p95": 9744
+        },
+        "rhs_upload": {
+          "p50": 9069,
+          "p95": 9327
+        },
+        "submit": {
+          "p50": 1632,
+          "p95": 1693
+        },
+        "finish": {
+          "p50": 3130,
+          "p95": 3269
+        },
+        "download": {
+          "p50": 14640,
+          "p95": 14860
+        },
+        "total": {
+          "p50": 37960,
+          "p95": 38735
+        },
+        "resident": {
+          "p50": 4753,
+          "p95": 4872
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1152,
+          "p95": 1184
+        },
+        "x_dma": {
+          "p50": 4256,
+          "p95": 4544
+        },
+        "rhs_dma": {
+          "p50": 4256,
+          "p95": 4512
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3296
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 8,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 65536,
+      "rhs_bytes": 0,
+      "out_bytes": 65536,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 24042,
+          "p95": 24065
+        },
+        "idle_sync": {
+          "p50": 224,
+          "p95": 237
+        },
+        "x_upload": {
+          "p50": 9642,
+          "p95": 9996
+        },
+        "submit": {
+          "p50": 1700,
+          "p95": 1766
+        },
+        "finish": {
+          "p50": 3033,
+          "p95": 3151
+        },
+        "download": {
+          "p50": 17453,
+          "p95": 18023
+        },
+        "total": {
+          "p50": 32011,
+          "p95": 33468
+        },
+        "resident": {
+          "p50": 4716,
+          "p95": 4898
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1088,
+          "p95": 1088
+        },
+        "x_dma": {
+          "p50": 4256,
+          "p95": 4320
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3136
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 8,
+      "k": 2048,
+      "n": 1,
+      "x_bytes": 65536,
+      "rhs_bytes": 0,
+      "out_bytes": 32,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 6036,
+          "p95": 6058
+        },
+        "idle_sync": {
+          "p50": 209,
+          "p95": 213
+        },
+        "x_upload": {
+          "p50": 9491,
+          "p95": 9729
+        },
+        "submit": {
+          "p50": 1608,
+          "p95": 1659
+        },
+        "finish": {
+          "p50": 27055,
+          "p95": 27134
+        },
+        "download": {
+          "p50": 4081,
+          "p95": 4192
+        },
+        "total": {
+          "p50": 42255,
+          "p95": 42581
+        },
+        "resident": {
+          "p50": 28654,
+          "p95": 28808
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 25056,
+          "p95": 25088
+        },
+        "x_dma": {
+          "p50": 4288,
+          "p95": 4448
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 896
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 8,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 65536,
+      "rhs_bytes": 0,
+      "out_bytes": 65536,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 8.731149e-10,
+      "wall_ns": {
+        "cpu": {
+          "p50": 40749,
+          "p95": 41852
+        },
+        "idle_sync": {
+          "p50": 213,
+          "p95": 224
+        },
+        "x_upload": {
+          "p50": 9741,
+          "p95": 10140
+        },
+        "submit": {
+          "p50": 1527,
+          "p95": 1639
+        },
+        "finish": {
+          "p50": 4536,
+          "p95": 4626
+        },
+        "download": {
+          "p50": 17527,
+          "p95": 17759
+        },
+        "total": {
+          "p50": 33330,
+          "p95": 33911
+        },
+        "resident": {
+          "p50": 6044,
+          "p95": 6256
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2592,
+          "p95": 2624
+        },
+        "x_dma": {
+          "p50": 4288,
+          "p95": 4448
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3296
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 8,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 2048,
+      "rhs_bytes": 16384,
+      "out_bytes": 2048,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "gemmSN_NN_kernel"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 786,
+          "p95": 1007
+        },
+        "idle_sync": {
+          "p50": 219,
+          "p95": 284
+        },
+        "x_upload": {
+          "p50": 4490,
+          "p95": 4808
+        },
+        "rhs_upload": {
+          "p50": 5138,
+          "p95": 5476
+        },
+        "submit": {
+          "p50": 3049,
+          "p95": 3830
+        },
+        "finish": {
+          "p50": 3729,
+          "p95": 3867
+        },
+        "download": {
+          "p50": 4365,
+          "p95": 4827
+        },
+        "total": {
+          "p50": 20840,
+          "p95": 22749
+        },
+        "cached_weight": {
+          "p50": 15155,
+          "p95": 16250
+        },
+        "resident": {
+          "p50": 6776,
+          "p95": 7492
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1824,
+          "p95": 1856
+        },
+        "x_dma": {
+          "p50": 352,
+          "p95": 384
+        },
+        "rhs_dma": {
+          "p50": 1440,
+          "p95": 1472
+        },
+        "out_dma": {
+          "p50": 800,
+          "p95": 992
+        },
+        "cached_kernel": {
+          "p50": 1856,
+          "p95": 1888
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 8,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 16384,
+      "rhs_bytes": 1048576,
+      "out_bytes": 16384,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "gemmSN_NN_kernel"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 48320,
+          "p95": 50933
+        },
+        "idle_sync": {
+          "p50": 224,
+          "p95": 242
+        },
+        "x_upload": {
+          "p50": 5916,
+          "p95": 6286
+        },
+        "rhs_upload": {
+          "p50": 82346,
+          "p95": 84606
+        },
+        "submit": {
+          "p50": 3522,
+          "p95": 3857
+        },
+        "finish": {
+          "p50": 7056,
+          "p95": 7151
+        },
+        "download": {
+          "p50": 6780,
+          "p95": 6994
+        },
+        "total": {
+          "p50": 105956,
+          "p95": 108250
+        },
+        "cached_weight": {
+          "p50": 21427,
+          "p95": 21809
+        },
+        "resident": {
+          "p50": 10591,
+          "p95": 11022
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4896,
+          "p95": 5056
+        },
+        "x_dma": {
+          "p50": 1504,
+          "p95": 1600
+        },
+        "rhs_dma": {
+          "p50": 55552,
+          "p95": 58240
+        },
+        "out_dma": {
+          "p50": 1408,
+          "p95": 1440
+        },
+        "cached_kernel": {
+          "p50": 4832,
+          "p95": 4928
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 8,
+      "k": 512,
+      "n": 2048,
+      "x_bytes": 16384,
+      "rhs_bytes": 4194304,
+      "out_bytes": 65536,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "gemmSN_NN_kernel"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 411119,
+          "p95": 545751
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 237
+        },
+        "x_upload": {
+          "p50": 6721,
+          "p95": 7030
+        },
+        "rhs_upload": {
+          "p50": 268204,
+          "p95": 271155
+        },
+        "submit": {
+          "p50": 5757,
+          "p95": 6181
+        },
+        "finish": {
+          "p50": 7477,
+          "p95": 7607
+        },
+        "download": {
+          "p50": 12852,
+          "p95": 13340
+        },
+        "total": {
+          "p50": 301001,
+          "p95": 304794
+        },
+        "cached_weight": {
+          "p50": 28168,
+          "p95": 28691
+        },
+        "resident": {
+          "p50": 13247,
+          "p95": 13641
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 5248,
+          "p95": 5312
+        },
+        "x_dma": {
+          "p50": 1472,
+          "p95": 1600
+        },
+        "rhs_dma": {
+          "p50": 240577,
+          "p95": 261824
+        },
+        "out_dma": {
+          "p50": 3392,
+          "p95": 3552
+        },
+        "cached_kernel": {
+          "p50": 5280,
+          "p95": 5376
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 8,
+      "k": 2048,
+      "n": 512,
+      "x_bytes": 65536,
+      "rhs_bytes": 4194304,
+      "out_bytes": 16384,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "gemmSN_NN_kernel"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 418947,
+          "p95": 470501
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 243
+        },
+        "x_upload": {
+          "p50": 10834,
+          "p95": 11217
+        },
+        "rhs_upload": {
+          "p50": 267649,
+          "p95": 272167
+        },
+        "submit": {
+          "p50": 5715,
+          "p95": 5865
+        },
+        "finish": {
+          "p50": 18374,
+          "p95": 18493
+        },
+        "download": {
+          "p50": 6813,
+          "p95": 7111
+        },
+        "total": {
+          "p50": 309830,
+          "p95": 313785
+        },
+        "cached_weight": {
+          "p50": 36840,
+          "p95": 40103
+        },
+        "resident": {
+          "p50": 24084,
+          "p95": 24414
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 16192,
+          "p95": 16256
+        },
+        "x_dma": {
+          "p50": 4256,
+          "p95": 4384
+        },
+        "rhs_dma": {
+          "p50": 239425,
+          "p95": 248192
+        },
+        "out_dma": {
+          "p50": 1408,
+          "p95": 1504
+        },
+        "cached_kernel": {
+          "p50": 16096,
+          "p95": 16256
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 64,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 16384,
+      "rhs_bytes": 16384,
+      "out_bytes": 16384,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1152,
+          "p95": 1175
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 230
+        },
+        "x_upload": {
+          "p50": 5602,
+          "p95": 5957
+        },
+        "rhs_upload": {
+          "p50": 5109,
+          "p95": 5377
+        },
+        "submit": {
+          "p50": 1628,
+          "p95": 1705
+        },
+        "finish": {
+          "p50": 3061,
+          "p95": 3236
+        },
+        "download": {
+          "p50": 6546,
+          "p95": 6712
+        },
+        "total": {
+          "p50": 22073,
+          "p95": 22529
+        },
+        "resident": {
+          "p50": 4702,
+          "p95": 4916
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1120,
+          "p95": 1152
+        },
+        "x_dma": {
+          "p50": 1440,
+          "p95": 1632
+        },
+        "rhs_dma": {
+          "p50": 1408,
+          "p95": 1696
+        },
+        "out_dma": {
+          "p50": 1280,
+          "p95": 1312
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 64,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 16384,
+      "rhs_bytes": 16384,
+      "out_bytes": 16384,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1158,
+          "p95": 1187
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 231
+        },
+        "x_upload": {
+          "p50": 5614,
+          "p95": 5754
+        },
+        "rhs_upload": {
+          "p50": 5203,
+          "p95": 5379
+        },
+        "submit": {
+          "p50": 1596,
+          "p95": 1655
+        },
+        "finish": {
+          "p50": 3128,
+          "p95": 3532
+        },
+        "download": {
+          "p50": 6568,
+          "p95": 6722
+        },
+        "total": {
+          "p50": 22123,
+          "p95": 22512
+        },
+        "resident": {
+          "p50": 4732,
+          "p95": 5189
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1120,
+          "p95": 1152
+        },
+        "x_dma": {
+          "p50": 1504,
+          "p95": 1728
+        },
+        "rhs_dma": {
+          "p50": 1472,
+          "p95": 1600
+        },
+        "out_dma": {
+          "p50": 1280,
+          "p95": 1312
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 64,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 16384,
+      "rhs_bytes": 0,
+      "out_bytes": 16384,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 6101,
+          "p95": 6114
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 234
+        },
+        "x_upload": {
+          "p50": 5582,
+          "p95": 5764
+        },
+        "submit": {
+          "p50": 1650,
+          "p95": 1710
+        },
+        "finish": {
+          "p50": 2985,
+          "p95": 3193
+        },
+        "download": {
+          "p50": 6605,
+          "p95": 6789
+        },
+        "total": {
+          "p50": 16950,
+          "p95": 17218
+        },
+        "resident": {
+          "p50": 4652,
+          "p95": 4885
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1056,
+          "p95": 1088
+        },
+        "x_dma": {
+          "p50": 1440,
+          "p95": 1664
+        },
+        "out_dma": {
+          "p50": 1248,
+          "p95": 1440
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 64,
+      "k": 64,
+      "n": 1,
+      "x_bytes": 16384,
+      "rhs_bytes": 0,
+      "out_bytes": 256,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1338,
+          "p95": 1667
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 228
+        },
+        "x_upload": {
+          "p50": 5522,
+          "p95": 5751
+        },
+        "submit": {
+          "p50": 1570,
+          "p95": 1639
+        },
+        "finish": {
+          "p50": 4774,
+          "p95": 4908
+        },
+        "download": {
+          "p50": 4018,
+          "p95": 4155
+        },
+        "total": {
+          "p50": 15988,
+          "p95": 16126
+        },
+        "resident": {
+          "p50": 6343,
+          "p95": 6489
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2816,
+          "p95": 2816
+        },
+        "x_dma": {
+          "p50": 1536,
+          "p95": 1600
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 768
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 64,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 16384,
+      "rhs_bytes": 0,
+      "out_bytes": 16384,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 9.313226e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 9641,
+          "p95": 9772
+        },
+        "idle_sync": {
+          "p50": 213,
+          "p95": 227
+        },
+        "x_upload": {
+          "p50": 5632,
+          "p95": 5770
+        },
+        "submit": {
+          "p50": 1482,
+          "p95": 1552
+        },
+        "finish": {
+          "p50": 3720,
+          "p95": 3931
+        },
+        "download": {
+          "p50": 6594,
+          "p95": 6812
+        },
+        "total": {
+          "p50": 17509,
+          "p95": 17753
+        },
+        "resident": {
+          "p50": 5206,
+          "p95": 5439
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1760,
+          "p95": 1792
+        },
+        "x_dma": {
+          "p50": 1504,
+          "p95": 1696
+        },
+        "out_dma": {
+          "p50": 1280,
+          "p95": 1312
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 64,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 131072,
+      "rhs_bytes": 131072,
+      "out_bytes": 131072,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3245,
+          "p95": 3279
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 236
+        },
+        "x_upload": {
+          "p50": 13680,
+          "p95": 13843
+        },
+        "rhs_upload": {
+          "p50": 13045,
+          "p95": 13166
+        },
+        "submit": {
+          "p50": 1643,
+          "p95": 1728
+        },
+        "finish": {
+          "p50": 3213,
+          "p95": 3419
+        },
+        "download": {
+          "p50": 20668,
+          "p95": 21664
+        },
+        "total": {
+          "p50": 52341,
+          "p95": 53412
+        },
+        "resident": {
+          "p50": 4864,
+          "p95": 5035
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1216,
+          "p95": 1248
+        },
+        "x_dma": {
+          "p50": 6496,
+          "p95": 6528
+        },
+        "rhs_dma": {
+          "p50": 6496,
+          "p95": 6688
+        },
+        "out_dma": {
+          "p50": 5632,
+          "p95": 5728
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 64,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 131072,
+      "rhs_bytes": 131072,
+      "out_bytes": 131072,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3406,
+          "p95": 3454
+        },
+        "idle_sync": {
+          "p50": 230,
+          "p95": 240
+        },
+        "x_upload": {
+          "p50": 13666,
+          "p95": 13873
+        },
+        "rhs_upload": {
+          "p50": 13004,
+          "p95": 13135
+        },
+        "submit": {
+          "p50": 1598,
+          "p95": 1657
+        },
+        "finish": {
+          "p50": 3219,
+          "p95": 3260
+        },
+        "download": {
+          "p50": 20955,
+          "p95": 21410
+        },
+        "total": {
+          "p50": 52486,
+          "p95": 53260
+        },
+        "resident": {
+          "p50": 4817,
+          "p95": 4917
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1216,
+          "p95": 1216
+        },
+        "x_dma": {
+          "p50": 6496,
+          "p95": 6528
+        },
+        "rhs_dma": {
+          "p50": 6528,
+          "p95": 6592
+        },
+        "out_dma": {
+          "p50": 5632,
+          "p95": 5760
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 64,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 131072,
+      "rhs_bytes": 0,
+      "out_bytes": 131072,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 48128,
+          "p95": 49350
+        },
+        "idle_sync": {
+          "p50": 224,
+          "p95": 227
+        },
+        "x_upload": {
+          "p50": 13586,
+          "p95": 13844
+        },
+        "submit": {
+          "p50": 1646,
+          "p95": 1707
+        },
+        "finish": {
+          "p50": 3141,
+          "p95": 3191
+        },
+        "download": {
+          "p50": 17914,
+          "p95": 18618
+        },
+        "total": {
+          "p50": 36377,
+          "p95": 36934
+        },
+        "resident": {
+          "p50": 4794,
+          "p95": 4858
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1184,
+          "p95": 1184
+        },
+        "x_dma": {
+          "p50": 6496,
+          "p95": 6560
+        },
+        "out_dma": {
+          "p50": 5632,
+          "p95": 5856
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 64,
+      "k": 512,
+      "n": 1,
+      "x_bytes": 131072,
+      "rhs_bytes": 0,
+      "out_bytes": 256,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 11947,
+          "p95": 11990
+        },
+        "idle_sync": {
+          "p50": 231,
+          "p95": 243
+        },
+        "x_upload": {
+          "p50": 13386,
+          "p95": 13721
+        },
+        "submit": {
+          "p50": 1578,
+          "p95": 1634
+        },
+        "finish": {
+          "p50": 15912,
+          "p95": 16006
+        },
+        "download": {
+          "p50": 4027,
+          "p95": 4167
+        },
+        "total": {
+          "p50": 34945,
+          "p95": 35316
+        },
+        "resident": {
+          "p50": 17467,
+          "p95": 17565
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 13984,
+          "p95": 14016
+        },
+        "x_dma": {
+          "p50": 6496,
+          "p95": 6560
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 800
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 64,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 131072,
+      "rhs_bytes": 0,
+      "out_bytes": 131072,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 3.259629e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 78653,
+          "p95": 80240
+        },
+        "idle_sync": {
+          "p50": 214,
+          "p95": 220
+        },
+        "x_upload": {
+          "p50": 13591,
+          "p95": 13722
+        },
+        "submit": {
+          "p50": 1511,
+          "p95": 1547
+        },
+        "finish": {
+          "p50": 3940,
+          "p95": 4118
+        },
+        "download": {
+          "p50": 17997,
+          "p95": 18341
+        },
+        "total": {
+          "p50": 37169,
+          "p95": 37521
+        },
+        "resident": {
+          "p50": 5460,
+          "p95": 5624
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1920,
+          "p95": 1952
+        },
+        "x_dma": {
+          "p50": 6496,
+          "p95": 6560
+        },
+        "out_dma": {
+          "p50": 5632,
+          "p95": 5728
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 64,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 524288,
+      "rhs_bytes": 524288,
+      "out_bytes": 524288,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 16936,
+          "p95": 18676
+        },
+        "idle_sync": {
+          "p50": 227,
+          "p95": 254
+        },
+        "x_upload": {
+          "p50": 45226,
+          "p95": 45805
+        },
+        "rhs_upload": {
+          "p50": 43775,
+          "p95": 44549
+        },
+        "submit": {
+          "p50": 2256,
+          "p95": 2371
+        },
+        "finish": {
+          "p50": 4081,
+          "p95": 4168
+        },
+        "download": {
+          "p50": 79625,
+          "p95": 80657
+        },
+        "total": {
+          "p50": 175012,
+          "p95": 176523
+        },
+        "resident": {
+          "p50": 6352,
+          "p95": 6450
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1888,
+          "p95": 1920
+        },
+        "x_dma": {
+          "p50": 28736,
+          "p95": 29024
+        },
+        "rhs_dma": {
+          "p50": 28128,
+          "p95": 28864
+        },
+        "out_dma": {
+          "p50": 29312,
+          "p95": 29856
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 64,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 524288,
+      "rhs_bytes": 524288,
+      "out_bytes": 524288,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 16882,
+          "p95": 18607
+        },
+        "idle_sync": {
+          "p50": 229,
+          "p95": 245
+        },
+        "x_upload": {
+          "p50": 45193,
+          "p95": 45965
+        },
+        "rhs_upload": {
+          "p50": 43575,
+          "p95": 44121
+        },
+        "submit": {
+          "p50": 2198,
+          "p95": 2431
+        },
+        "finish": {
+          "p50": 4099,
+          "p95": 4144
+        },
+        "download": {
+          "p50": 79159,
+          "p95": 80913
+        },
+        "total": {
+          "p50": 174439,
+          "p95": 176889
+        },
+        "resident": {
+          "p50": 6295,
+          "p95": 6526
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1888,
+          "p95": 1920
+        },
+        "x_dma": {
+          "p50": 28736,
+          "p95": 32256
+        },
+        "rhs_dma": {
+          "p50": 28320,
+          "p95": 28864
+        },
+        "out_dma": {
+          "p50": 29344,
+          "p95": 31232
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 64,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 524288,
+      "rhs_bytes": 0,
+      "out_bytes": 524288,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 199332,
+          "p95": 200544
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 231
+        },
+        "x_upload": {
+          "p50": 44020,
+          "p95": 44575
+        },
+        "submit": {
+          "p50": 2118,
+          "p95": 2279
+        },
+        "finish": {
+          "p50": 4077,
+          "p95": 4180
+        },
+        "download": {
+          "p50": 73111,
+          "p95": 75375
+        },
+        "total": {
+          "p50": 123398,
+          "p95": 126445
+        },
+        "resident": {
+          "p50": 6210,
+          "p95": 6398
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1856,
+          "p95": 1856
+        },
+        "x_dma": {
+          "p50": 28448,
+          "p95": 28768
+        },
+        "out_dma": {
+          "p50": 29473,
+          "p95": 31200
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 64,
+      "k": 2048,
+      "n": 1,
+      "x_bytes": 524288,
+      "rhs_bytes": 0,
+      "out_bytes": 256,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 47793,
+          "p95": 47823
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 236
+        },
+        "x_upload": {
+          "p50": 38596,
+          "p95": 38742
+        },
+        "submit": {
+          "p50": 1602,
+          "p95": 1727
+        },
+        "finish": {
+          "p50": 54475,
+          "p95": 54524
+        },
+        "download": {
+          "p50": 4022,
+          "p95": 4138
+        },
+        "total": {
+          "p50": 98757,
+          "p95": 99012
+        },
+        "resident": {
+          "p50": 56100,
+          "p95": 56210
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 52288,
+          "p95": 52321
+        },
+        "x_dma": {
+          "p50": 22944,
+          "p95": 22976
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 896
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 64,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 524288,
+      "rhs_bytes": 0,
+      "out_bytes": 524288,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 9.895302e-10,
+      "wall_ns": {
+        "cpu": {
+          "p50": 327537,
+          "p95": 331379
+        },
+        "idle_sync": {
+          "p50": 219,
+          "p95": 230
+        },
+        "x_upload": {
+          "p50": 44280,
+          "p95": 47256
+        },
+        "submit": {
+          "p50": 1957,
+          "p95": 2352
+        },
+        "finish": {
+          "p50": 5051,
+          "p95": 5188
+        },
+        "download": {
+          "p50": 73510,
+          "p95": 75136
+        },
+        "total": {
+          "p50": 124847,
+          "p95": 129565
+        },
+        "resident": {
+          "p50": 7071,
+          "p95": 7412
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2720,
+          "p95": 2752
+        },
+        "x_dma": {
+          "p50": 28544,
+          "p95": 29056
+        },
+        "out_dma": {
+          "p50": 29440,
+          "p95": 30496
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 64,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 16384,
+      "rhs_bytes": 16384,
+      "out_bytes": 16384,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_32x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 4322,
+          "p95": 5066
+        },
+        "idle_sync": {
+          "p50": 227,
+          "p95": 233
+        },
+        "x_upload": {
+          "p50": 5635,
+          "p95": 5773
+        },
+        "rhs_upload": {
+          "p50": 5144,
+          "p95": 5341
+        },
+        "submit": {
+          "p50": 3096,
+          "p95": 3223
+        },
+        "finish": {
+          "p50": 4815,
+          "p95": 4997
+        },
+        "download": {
+          "p50": 6576,
+          "p95": 6750
+        },
+        "total": {
+          "p50": 25401,
+          "p95": 25673
+        },
+        "cached_weight": {
+          "p50": 19677,
+          "p95": 20600
+        },
+        "resident": {
+          "p50": 7936,
+          "p95": 8088
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2912,
+          "p95": 2912
+        },
+        "x_dma": {
+          "p50": 1440,
+          "p95": 1601
+        },
+        "rhs_dma": {
+          "p50": 1472,
+          "p95": 1536
+        },
+        "out_dma": {
+          "p50": 1280,
+          "p95": 1280
+        },
+        "cached_kernel": {
+          "p50": 2912,
+          "p95": 2912
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 64,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 131072,
+      "rhs_bytes": 1048576,
+      "out_bytes": 131072,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_64x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 247397,
+          "p95": 253434
+        },
+        "idle_sync": {
+          "p50": 227,
+          "p95": 249
+        },
+        "x_upload": {
+          "p50": 16171,
+          "p95": 17725
+        },
+        "rhs_upload": {
+          "p50": 81633,
+          "p95": 85756
+        },
+        "submit": {
+          "p50": 5336,
+          "p95": 6986
+        },
+        "finish": {
+          "p50": 11226,
+          "p95": 11330
+        },
+        "download": {
+          "p50": 23019,
+          "p95": 23661
+        },
+        "total": {
+          "p50": 137371,
+          "p95": 142765
+        },
+        "cached_weight": {
+          "p50": 53683,
+          "p95": 55018
+        },
+        "resident": {
+          "p50": 16569,
+          "p95": 18103
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 9056,
+          "p95": 9088
+        },
+        "x_dma": {
+          "p50": 8000,
+          "p95": 8416
+        },
+        "rhs_dma": {
+          "p50": 52832,
+          "p95": 54816
+        },
+        "out_dma": {
+          "p50": 6208,
+          "p95": 6368
+        },
+        "cached_kernel": {
+          "p50": 9056,
+          "p95": 9088
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 64,
+      "k": 512,
+      "n": 2048,
+      "x_bytes": 131072,
+      "rhs_bytes": 4194304,
+      "out_bytes": 524288,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_32x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1040593,
+          "p95": 1076350
+        },
+        "idle_sync": {
+          "p50": 216,
+          "p95": 226
+        },
+        "x_upload": {
+          "p50": 16309,
+          "p95": 21385
+        },
+        "rhs_upload": {
+          "p50": 266455,
+          "p95": 270195
+        },
+        "submit": {
+          "p50": 6244,
+          "p95": 14112
+        },
+        "finish": {
+          "p50": 13571,
+          "p95": 13713
+        },
+        "download": {
+          "p50": 73082,
+          "p95": 75171
+        },
+        "total": {
+          "p50": 376069,
+          "p95": 387431
+        },
+        "cached_weight": {
+          "p50": 119477,
+          "p95": 122951
+        },
+        "resident": {
+          "p50": 19894,
+          "p95": 27448
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 11264,
+          "p95": 11392
+        },
+        "x_dma": {
+          "p50": 8096,
+          "p95": 8256
+        },
+        "rhs_dma": {
+          "p50": 236769,
+          "p95": 240705
+        },
+        "out_dma": {
+          "p50": 29184,
+          "p95": 31936
+        },
+        "cached_kernel": {
+          "p50": 11328,
+          "p95": 11456
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 64,
+      "k": 2048,
+      "n": 512,
+      "x_bytes": 524288,
+      "rhs_bytes": 4194304,
+      "out_bytes": 131072,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_64x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1110449,
+          "p95": 1229332
+        },
+        "idle_sync": {
+          "p50": 225,
+          "p95": 239
+        },
+        "x_upload": {
+          "p50": 45126,
+          "p95": 49242
+        },
+        "rhs_upload": {
+          "p50": 268005,
+          "p95": 270383
+        },
+        "submit": {
+          "p50": 6487,
+          "p95": 8764
+        },
+        "finish": {
+          "p50": 30736,
+          "p95": 30922
+        },
+        "download": {
+          "p50": 22188,
+          "p95": 23353
+        },
+        "total": {
+          "p50": 372475,
+          "p95": 379477
+        },
+        "cached_weight": {
+          "p50": 104006,
+          "p95": 106008
+        },
+        "resident": {
+          "p50": 37196,
+          "p95": 39297
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 28512,
+          "p95": 28576
+        },
+        "x_dma": {
+          "p50": 28032,
+          "p95": 28672
+        },
+        "rhs_dma": {
+          "p50": 239073,
+          "p95": 242145
+        },
+        "out_dma": {
+          "p50": 6272,
+          "p95": 6528
+        },
+        "cached_kernel": {
+          "p50": 28544,
+          "p95": 28608
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 256,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 65536,
+      "rhs_bytes": 65536,
+      "out_bytes": 65536,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 4170,
+          "p95": 4196
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 230
+        },
+        "x_upload": {
+          "p50": 9609,
+          "p95": 9946
+        },
+        "rhs_upload": {
+          "p50": 9136,
+          "p95": 9351
+        },
+        "submit": {
+          "p50": 1624,
+          "p95": 1726
+        },
+        "finish": {
+          "p50": 3083,
+          "p95": 3247
+        },
+        "download": {
+          "p50": 15883,
+          "p95": 17974
+        },
+        "total": {
+          "p50": 39904,
+          "p95": 41696
+        },
+        "resident": {
+          "p50": 4736,
+          "p95": 4892
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1152,
+          "p95": 1152
+        },
+        "x_dma": {
+          "p50": 4384,
+          "p95": 4448
+        },
+        "rhs_dma": {
+          "p50": 4320,
+          "p95": 4640
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3136
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 256,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 65536,
+      "rhs_bytes": 65536,
+      "out_bytes": 65536,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 4126,
+          "p95": 4183
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 231
+        },
+        "x_upload": {
+          "p50": 9675,
+          "p95": 9929
+        },
+        "rhs_upload": {
+          "p50": 9032,
+          "p95": 9306
+        },
+        "submit": {
+          "p50": 1609,
+          "p95": 1667
+        },
+        "finish": {
+          "p50": 3128,
+          "p95": 3161
+        },
+        "download": {
+          "p50": 17594,
+          "p95": 18205
+        },
+        "total": {
+          "p50": 41030,
+          "p95": 42124
+        },
+        "resident": {
+          "p50": 4735,
+          "p95": 4791
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1152,
+          "p95": 1184
+        },
+        "x_dma": {
+          "p50": 4256,
+          "p95": 4608
+        },
+        "rhs_dma": {
+          "p50": 4288,
+          "p95": 4512
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3200
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 256,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 65536,
+      "rhs_bytes": 0,
+      "out_bytes": 65536,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 24187,
+          "p95": 24212
+        },
+        "idle_sync": {
+          "p50": 213,
+          "p95": 224
+        },
+        "x_upload": {
+          "p50": 9620,
+          "p95": 9992
+        },
+        "submit": {
+          "p50": 1651,
+          "p95": 1721
+        },
+        "finish": {
+          "p50": 3027,
+          "p95": 3068
+        },
+        "download": {
+          "p50": 14792,
+          "p95": 14991
+        },
+        "total": {
+          "p50": 29136,
+          "p95": 29536
+        },
+        "resident": {
+          "p50": 4657,
+          "p95": 4732
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1088,
+          "p95": 1120
+        },
+        "x_dma": {
+          "p50": 4256,
+          "p95": 4640
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3296
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 256,
+      "k": 64,
+      "n": 1,
+      "x_bytes": 65536,
+      "rhs_bytes": 0,
+      "out_bytes": 1024,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 5168,
+          "p95": 5278
+        },
+        "idle_sync": {
+          "p50": 214,
+          "p95": 221
+        },
+        "x_upload": {
+          "p50": 9491,
+          "p95": 9767
+        },
+        "submit": {
+          "p50": 1574,
+          "p95": 1684
+        },
+        "finish": {
+          "p50": 9201,
+          "p95": 9276
+        },
+        "download": {
+          "p50": 4124,
+          "p95": 4294
+        },
+        "total": {
+          "p50": 24474,
+          "p95": 24770
+        },
+        "resident": {
+          "p50": 10789,
+          "p95": 10912
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 7264,
+          "p95": 7296
+        },
+        "x_dma": {
+          "p50": 4256,
+          "p95": 4480
+        },
+        "out_dma": {
+          "p50": 768,
+          "p95": 800
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 256,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 65536,
+      "rhs_bytes": 0,
+      "out_bytes": 65536,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 9.313226e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 37984,
+          "p95": 38999
+        },
+        "idle_sync": {
+          "p50": 208,
+          "p95": 216
+        },
+        "x_upload": {
+          "p50": 9759,
+          "p95": 9898
+        },
+        "submit": {
+          "p50": 1525,
+          "p95": 1581
+        },
+        "finish": {
+          "p50": 4581,
+          "p95": 4748
+        },
+        "download": {
+          "p50": 14768,
+          "p95": 15029
+        },
+        "total": {
+          "p50": 30642,
+          "p95": 31016
+        },
+        "resident": {
+          "p50": 6113,
+          "p95": 6240
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2624,
+          "p95": 2688
+        },
+        "x_dma": {
+          "p50": 4416,
+          "p95": 4481
+        },
+        "out_dma": {
+          "p50": 3136,
+          "p95": 3136
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 256,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 524288,
+      "rhs_bytes": 524288,
+      "out_bytes": 524288,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 16524,
+          "p95": 17872
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 244
+        },
+        "x_upload": {
+          "p50": 45049,
+          "p95": 46731
+        },
+        "rhs_upload": {
+          "p50": 43933,
+          "p95": 45790
+        },
+        "submit": {
+          "p50": 2337,
+          "p95": 2717
+        },
+        "finish": {
+          "p50": 4093,
+          "p95": 4166
+        },
+        "download": {
+          "p50": 81999,
+          "p95": 83127
+        },
+        "total": {
+          "p50": 177560,
+          "p95": 180212
+        },
+        "resident": {
+          "p50": 6421,
+          "p95": 6760
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1920,
+          "p95": 1920
+        },
+        "x_dma": {
+          "p50": 28384,
+          "p95": 28864
+        },
+        "rhs_dma": {
+          "p50": 28672,
+          "p95": 28928
+        },
+        "out_dma": {
+          "p50": 29184,
+          "p95": 29889
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 256,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 524288,
+      "rhs_bytes": 524288,
+      "out_bytes": 524288,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 16521,
+          "p95": 16728
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 235
+        },
+        "x_upload": {
+          "p50": 44638,
+          "p95": 45181
+        },
+        "rhs_upload": {
+          "p50": 43804,
+          "p95": 45121
+        },
+        "submit": {
+          "p50": 2249,
+          "p95": 2422
+        },
+        "finish": {
+          "p50": 4101,
+          "p95": 4151
+        },
+        "download": {
+          "p50": 81975,
+          "p95": 83459
+        },
+        "total": {
+          "p50": 177112,
+          "p95": 178350
+        },
+        "resident": {
+          "p50": 6349,
+          "p95": 6507
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1888,
+          "p95": 1920
+        },
+        "x_dma": {
+          "p50": 28224,
+          "p95": 28704
+        },
+        "rhs_dma": {
+          "p50": 28608,
+          "p95": 29248
+        },
+        "out_dma": {
+          "p50": 29440,
+          "p95": 30912
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 256,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 524288,
+      "rhs_bytes": 0,
+      "out_bytes": 524288,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 202983,
+          "p95": 204765
+        },
+        "idle_sync": {
+          "p50": 211,
+          "p95": 231
+        },
+        "x_upload": {
+          "p50": 43903,
+          "p95": 44469
+        },
+        "submit": {
+          "p50": 2080,
+          "p95": 2189
+        },
+        "finish": {
+          "p50": 4090,
+          "p95": 4159
+        },
+        "download": {
+          "p50": 73415,
+          "p95": 74995
+        },
+        "total": {
+          "p50": 123734,
+          "p95": 125899
+        },
+        "resident": {
+          "p50": 6203,
+          "p95": 6249
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1856,
+          "p95": 1856
+        },
+        "x_dma": {
+          "p50": 28384,
+          "p95": 29024
+        },
+        "out_dma": {
+          "p50": 29760,
+          "p95": 30144
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 256,
+      "k": 512,
+      "n": 1,
+      "x_bytes": 524288,
+      "rhs_bytes": 0,
+      "out_bytes": 1024,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 47524,
+          "p95": 48901
+        },
+        "idle_sync": {
+          "p50": 210,
+          "p95": 223
+        },
+        "x_upload": {
+          "p50": 38694,
+          "p95": 38961
+        },
+        "submit": {
+          "p50": 1575,
+          "p95": 1638
+        },
+        "finish": {
+          "p50": 52942,
+          "p95": 52987
+        },
+        "download": {
+          "p50": 4268,
+          "p95": 4499
+        },
+        "total": {
+          "p50": 97531,
+          "p95": 97800
+        },
+        "resident": {
+          "p50": 54526,
+          "p95": 54617
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 50753,
+          "p95": 50784
+        },
+        "x_dma": {
+          "p50": 23073,
+          "p95": 23104
+        },
+        "out_dma": {
+          "p50": 896,
+          "p95": 928
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 256,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 524288,
+      "rhs_bytes": 0,
+      "out_bytes": 524288,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 3.259629e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 322590,
+          "p95": 326108
+        },
+        "idle_sync": {
+          "p50": 207,
+          "p95": 279
+        },
+        "x_upload": {
+          "p50": 44249,
+          "p95": 45606
+        },
+        "submit": {
+          "p50": 2023,
+          "p95": 2212
+        },
+        "finish": {
+          "p50": 5330,
+          "p95": 5536
+        },
+        "download": {
+          "p50": 73312,
+          "p95": 75301
+        },
+        "total": {
+          "p50": 125401,
+          "p95": 128258
+        },
+        "resident": {
+          "p50": 7387,
+          "p95": 7598
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 3072,
+          "p95": 3104
+        },
+        "x_dma": {
+          "p50": 28384,
+          "p95": 30560
+        },
+        "out_dma": {
+          "p50": 29792,
+          "p95": 30432
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 256,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 2097152,
+      "rhs_bytes": 2097152,
+      "out_bytes": 2097152,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 81433,
+          "p95": 106329
+        },
+        "idle_sync": {
+          "p50": 227,
+          "p95": 246
+        },
+        "x_upload": {
+          "p50": 147724,
+          "p95": 149633
+        },
+        "rhs_upload": {
+          "p50": 145588,
+          "p95": 150572
+        },
+        "submit": {
+          "p50": 2771,
+          "p95": 2910
+        },
+        "finish": {
+          "p50": 6346,
+          "p95": 6392
+        },
+        "download": {
+          "p50": 215642,
+          "p95": 218709
+        },
+        "total": {
+          "p50": 518660,
+          "p95": 523470
+        },
+        "resident": {
+          "p50": 9101,
+          "p95": 9331
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4320,
+          "p95": 4352
+        },
+        "x_dma": {
+          "p50": 115680,
+          "p95": 133056
+        },
+        "rhs_dma": {
+          "p50": 115680,
+          "p95": 119232
+        },
+        "out_dma": {
+          "p50": 127329,
+          "p95": 135936
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 256,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 2097152,
+      "rhs_bytes": 2097152,
+      "out_bytes": 2097152,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 83650,
+          "p95": 109736
+        },
+        "idle_sync": {
+          "p50": 228,
+          "p95": 241
+        },
+        "x_upload": {
+          "p50": 147867,
+          "p95": 152142
+        },
+        "rhs_upload": {
+          "p50": 146545,
+          "p95": 149750
+        },
+        "submit": {
+          "p50": 2805,
+          "p95": 2977
+        },
+        "finish": {
+          "p50": 6344,
+          "p95": 6416
+        },
+        "download": {
+          "p50": 215845,
+          "p95": 223206
+        },
+        "total": {
+          "p50": 521321,
+          "p95": 533785
+        },
+        "resident": {
+          "p50": 9138,
+          "p95": 9417
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4320,
+          "p95": 4352
+        },
+        "x_dma": {
+          "p50": 115968,
+          "p95": 129185
+        },
+        "rhs_dma": {
+          "p50": 117504,
+          "p95": 118880
+        },
+        "out_dma": {
+          "p50": 127072,
+          "p95": 132769
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 256,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 2097152,
+      "rhs_bytes": 0,
+      "out_bytes": 2097152,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 779689,
+          "p95": 782595
+        },
+        "idle_sync": {
+          "p50": 212,
+          "p95": 241
+        },
+        "x_upload": {
+          "p50": 147951,
+          "p95": 149188
+        },
+        "submit": {
+          "p50": 2742,
+          "p95": 2915
+        },
+        "finish": {
+          "p50": 6368,
+          "p95": 6505
+        },
+        "download": {
+          "p50": 203391,
+          "p95": 207996
+        },
+        "total": {
+          "p50": 360032,
+          "p95": 366436
+        },
+        "resident": {
+          "p50": 9128,
+          "p95": 9420
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4352,
+          "p95": 4384
+        },
+        "x_dma": {
+          "p50": 116224,
+          "p95": 118816
+        },
+        "out_dma": {
+          "p50": 127777,
+          "p95": 129824
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 256,
+      "k": 2048,
+      "n": 1,
+      "x_bytes": 2097152,
+      "rhs_bytes": 0,
+      "out_bytes": 1024,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 190893,
+          "p95": 192856
+        },
+        "idle_sync": {
+          "p50": 225,
+          "p95": 246
+        },
+        "x_upload": {
+          "p50": 145327,
+          "p95": 146544
+        },
+        "submit": {
+          "p50": 2259,
+          "p95": 2403
+        },
+        "finish": {
+          "p50": 202002,
+          "p95": 202105
+        },
+        "download": {
+          "p50": 4605,
+          "p95": 4762
+        },
+        "total": {
+          "p50": 354227,
+          "p95": 355593
+        },
+        "resident": {
+          "p50": 204305,
+          "p95": 204434
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 199681,
+          "p95": 199745
+        },
+        "x_dma": {
+          "p50": 116289,
+          "p95": 118145
+        },
+        "out_dma": {
+          "p50": 896,
+          "p95": 896
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 256,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 2097152,
+      "rhs_bytes": 0,
+      "out_bytes": 2097152,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 9.895302e-10,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1291287,
+          "p95": 1308975
+        },
+        "idle_sync": {
+          "p50": 222,
+          "p95": 234
+        },
+        "x_upload": {
+          "p50": 147705,
+          "p95": 149290
+        },
+        "submit": {
+          "p50": 2552,
+          "p95": 2704
+        },
+        "finish": {
+          "p50": 6979,
+          "p95": 7124
+        },
+        "download": {
+          "p50": 202951,
+          "p95": 209013
+        },
+        "total": {
+          "p50": 360285,
+          "p95": 365998
+        },
+        "resident": {
+          "p50": 9523,
+          "p95": 9814
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4704,
+          "p95": 4800
+        },
+        "x_dma": {
+          "p50": 116384,
+          "p95": 119201
+        },
+        "out_dma": {
+          "p50": 127520,
+          "p95": 129600
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 256,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 65536,
+      "rhs_bytes": 16384,
+      "out_bytes": 65536,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_32x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 14180,
+          "p95": 15693
+        },
+        "idle_sync": {
+          "p50": 225,
+          "p95": 234
+        },
+        "x_upload": {
+          "p50": 9778,
+          "p95": 10230
+        },
+        "rhs_upload": {
+          "p50": 5192,
+          "p95": 5428
+        },
+        "submit": {
+          "p50": 3107,
+          "p95": 3246
+        },
+        "finish": {
+          "p50": 4840,
+          "p95": 5024
+        },
+        "download": {
+          "p50": 14392,
+          "p95": 14791
+        },
+        "total": {
+          "p50": 37237,
+          "p95": 38332
+        },
+        "cached_weight": {
+          "p50": 31544,
+          "p95": 32026
+        },
+        "resident": {
+          "p50": 7943,
+          "p95": 8136
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2944,
+          "p95": 2976
+        },
+        "x_dma": {
+          "p50": 4352,
+          "p95": 4832
+        },
+        "rhs_dma": {
+          "p50": 1472,
+          "p95": 1632
+        },
+        "out_dma": {
+          "p50": 3168,
+          "p95": 3200
+        },
+        "cached_kernel": {
+          "p50": 2944,
+          "p95": 2976
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 256,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 524288,
+      "rhs_bytes": 1048576,
+      "out_bytes": 524288,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_64x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 837518,
+          "p95": 841302
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 236
+        },
+        "x_upload": {
+          "p50": 45680,
+          "p95": 46754
+        },
+        "rhs_upload": {
+          "p50": 84495,
+          "p95": 85286
+        },
+        "submit": {
+          "p50": 5613,
+          "p95": 6102
+        },
+        "finish": {
+          "p50": 12417,
+          "p95": 12565
+        },
+        "download": {
+          "p50": 72934,
+          "p95": 74141
+        },
+        "total": {
+          "p50": 221284,
+          "p95": 224090
+        },
+        "cached_weight": {
+          "p50": 147792,
+          "p95": 151339
+        },
+        "resident": {
+          "p50": 18033,
+          "p95": 18974
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 10144,
+          "p95": 10240
+        },
+        "x_dma": {
+          "p50": 28224,
+          "p95": 28897
+        },
+        "rhs_dma": {
+          "p50": 55296,
+          "p95": 60480
+        },
+        "out_dma": {
+          "p50": 28896,
+          "p95": 29696
+        },
+        "cached_kernel": {
+          "p50": 10208,
+          "p95": 10272
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 256,
+      "k": 512,
+      "n": 2048,
+      "x_bytes": 524288,
+      "rhs_bytes": 4194304,
+      "out_bytes": 2097152,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_128x32_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3371788,
+          "p95": 3417088
+        },
+        "idle_sync": {
+          "p50": 222,
+          "p95": 233
+        },
+        "x_upload": {
+          "p50": 47068,
+          "p95": 48202
+        },
+        "rhs_upload": {
+          "p50": 269178,
+          "p95": 276334
+        },
+        "submit": {
+          "p50": 6625,
+          "p95": 7045
+        },
+        "finish": {
+          "p50": 30635,
+          "p95": 30811
+        },
+        "download": {
+          "p50": 215874,
+          "p95": 224525
+        },
+        "total": {
+          "p50": 570166,
+          "p95": 582298
+        },
+        "cached_weight": {
+          "p50": 302638,
+          "p95": 311226
+        },
+        "resident": {
+          "p50": 37288,
+          "p95": 37724
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 28416,
+          "p95": 28576
+        },
+        "x_dma": {
+          "p50": 28448,
+          "p95": 28896
+        },
+        "rhs_dma": {
+          "p50": 240032,
+          "p95": 244225
+        },
+        "out_dma": {
+          "p50": 127681,
+          "p95": 128737
+        },
+        "cached_kernel": {
+          "p50": 28448,
+          "p95": 28544
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 256,
+      "k": 2048,
+      "n": 512,
+      "x_bytes": 2097152,
+      "rhs_bytes": 4194304,
+      "out_bytes": 524288,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_64x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3431988,
+          "p95": 3511447
+        },
+        "idle_sync": {
+          "p50": 226,
+          "p95": 242
+        },
+        "x_upload": {
+          "p50": 147214,
+          "p95": 150140
+        },
+        "rhs_upload": {
+          "p50": 269568,
+          "p95": 278845
+        },
+        "submit": {
+          "p50": 6247,
+          "p95": 8634
+        },
+        "finish": {
+          "p50": 32515,
+          "p95": 32689
+        },
+        "download": {
+          "p50": 72271,
+          "p95": 74165
+        },
+        "total": {
+          "p50": 527542,
+          "p95": 541962
+        },
+        "cached_weight": {
+          "p50": 259758,
+          "p95": 261165
+        },
+        "resident": {
+          "p50": 38888,
+          "p95": 41076
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 30432,
+          "p95": 30528
+        },
+        "x_dma": {
+          "p50": 116865,
+          "p95": 118785
+        },
+        "rhs_dma": {
+          "p50": 240385,
+          "p95": 244032
+        },
+        "out_dma": {
+          "p50": 29152,
+          "p95": 29664
+        },
+        "cached_kernel": {
+          "p50": 30400,
+          "p95": 30624
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 1024,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 262144,
+      "rhs_bytes": 262144,
+      "out_bytes": 262144,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 15837,
+          "p95": 15995
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 232
+        },
+        "x_upload": {
+          "p50": 21991,
+          "p95": 22154
+        },
+        "rhs_upload": {
+          "p50": 21283,
+          "p95": 21421
+        },
+        "submit": {
+          "p50": 1799,
+          "p95": 1906
+        },
+        "finish": {
+          "p50": 3353,
+          "p95": 3545
+        },
+        "download": {
+          "p50": 43691,
+          "p95": 46014
+        },
+        "total": {
+          "p50": 92162,
+          "p95": 94548
+        },
+        "resident": {
+          "p50": 5166,
+          "p95": 5384
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1408,
+          "p95": 1408
+        },
+        "x_dma": {
+          "p50": 11968,
+          "p95": 12064
+        },
+        "rhs_dma": {
+          "p50": 11968,
+          "p95": 12032
+        },
+        "out_dma": {
+          "p50": 13984,
+          "p95": 14880
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 1024,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 262144,
+      "rhs_bytes": 262144,
+      "out_bytes": 262144,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 18545,
+          "p95": 18691
+        },
+        "idle_sync": {
+          "p50": 226,
+          "p95": 234
+        },
+        "x_upload": {
+          "p50": 21990,
+          "p95": 22131
+        },
+        "rhs_upload": {
+          "p50": 21302,
+          "p95": 21545
+        },
+        "submit": {
+          "p50": 1790,
+          "p95": 1874
+        },
+        "finish": {
+          "p50": 3361,
+          "p95": 3562
+        },
+        "download": {
+          "p50": 42756,
+          "p95": 45027
+        },
+        "total": {
+          "p50": 91363,
+          "p95": 94014
+        },
+        "resident": {
+          "p50": 5152,
+          "p95": 5330
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1408,
+          "p95": 1408
+        },
+        "x_dma": {
+          "p50": 11936,
+          "p95": 12000
+        },
+        "rhs_dma": {
+          "p50": 11968,
+          "p95": 13344
+        },
+        "out_dma": {
+          "p50": 13792,
+          "p95": 16544
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 1024,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 262144,
+      "rhs_bytes": 0,
+      "out_bytes": 262144,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 96524,
+          "p95": 98015
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 227
+        },
+        "x_upload": {
+          "p50": 22045,
+          "p95": 22277
+        },
+        "submit": {
+          "p50": 1775,
+          "p95": 2125
+        },
+        "finish": {
+          "p50": 3330,
+          "p95": 3413
+        },
+        "download": {
+          "p50": 32798,
+          "p95": 34871
+        },
+        "total": {
+          "p50": 60022,
+          "p95": 62176
+        },
+        "resident": {
+          "p50": 5092,
+          "p95": 5388
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 1376,
+          "p95": 1376
+        },
+        "x_dma": {
+          "p50": 12064,
+          "p95": 12160
+        },
+        "out_dma": {
+          "p50": 10848,
+          "p95": 11008
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 1024,
+      "k": 64,
+      "n": 1,
+      "x_bytes": 262144,
+      "rhs_bytes": 0,
+      "out_bytes": 4096,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 20361,
+          "p95": 20528
+        },
+        "idle_sync": {
+          "p50": 220,
+          "p95": 224
+        },
+        "x_upload": {
+          "p50": 21668,
+          "p95": 21834
+        },
+        "submit": {
+          "p50": 1599,
+          "p95": 1670
+        },
+        "finish": {
+          "p50": 9265,
+          "p95": 9328
+        },
+        "download": {
+          "p50": 4565,
+          "p95": 4696
+        },
+        "total": {
+          "p50": 37160,
+          "p95": 37351
+        },
+        "resident": {
+          "p50": 10871,
+          "p95": 10922
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 7296,
+          "p95": 7328
+        },
+        "x_dma": {
+          "p50": 11936,
+          "p95": 12001
+        },
+        "out_dma": {
+          "p50": 864,
+          "p95": 928
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 1024,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 262144,
+      "rhs_bytes": 0,
+      "out_bytes": 262144,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 1.1175871e-08,
+      "wall_ns": {
+        "cpu": {
+          "p50": 154399,
+          "p95": 155338
+        },
+        "idle_sync": {
+          "p50": 215,
+          "p95": 233
+        },
+        "x_upload": {
+          "p50": 22068,
+          "p95": 22407
+        },
+        "submit": {
+          "p50": 1620,
+          "p95": 1705
+        },
+        "finish": {
+          "p50": 8938,
+          "p95": 9003
+        },
+        "download": {
+          "p50": 32764,
+          "p95": 33800
+        },
+        "total": {
+          "p50": 65452,
+          "p95": 66675
+        },
+        "resident": {
+          "p50": 10549,
+          "p95": 10672
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 6976,
+          "p95": 7008
+        },
+        "x_dma": {
+          "p50": 12064,
+          "p95": 12160
+        },
+        "out_dma": {
+          "p50": 10848,
+          "p95": 11840
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 1024,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2097152,
+      "rhs_bytes": 2097152,
+      "out_bytes": 2097152,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 84189,
+          "p95": 107582
+        },
+        "idle_sync": {
+          "p50": 216,
+          "p95": 252
+        },
+        "x_upload": {
+          "p50": 147856,
+          "p95": 153980
+        },
+        "rhs_upload": {
+          "p50": 146045,
+          "p95": 150067
+        },
+        "submit": {
+          "p50": 2802,
+          "p95": 3348
+        },
+        "finish": {
+          "p50": 6355,
+          "p95": 6455
+        },
+        "download": {
+          "p50": 216085,
+          "p95": 220709
+        },
+        "total": {
+          "p50": 521905,
+          "p95": 527930
+        },
+        "resident": {
+          "p50": 9147,
+          "p95": 9815
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4320,
+          "p95": 4352
+        },
+        "x_dma": {
+          "p50": 116193,
+          "p95": 116928
+        },
+        "rhs_dma": {
+          "p50": 117152,
+          "p95": 119553
+        },
+        "out_dma": {
+          "p50": 128641,
+          "p95": 132321
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 1024,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2097152,
+      "rhs_bytes": 2097152,
+      "out_bytes": 2097152,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 83945,
+          "p95": 107979
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 242
+        },
+        "x_upload": {
+          "p50": 146900,
+          "p95": 150463
+        },
+        "rhs_upload": {
+          "p50": 145652,
+          "p95": 149578
+        },
+        "submit": {
+          "p50": 2795,
+          "p95": 2992
+        },
+        "finish": {
+          "p50": 6343,
+          "p95": 6416
+        },
+        "download": {
+          "p50": 213092,
+          "p95": 218524
+        },
+        "total": {
+          "p50": 516929,
+          "p95": 523528
+        },
+        "resident": {
+          "p50": 9139,
+          "p95": 9273
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4352,
+          "p95": 4352
+        },
+        "x_dma": {
+          "p50": 116512,
+          "p95": 119297
+        },
+        "rhs_dma": {
+          "p50": 116768,
+          "p95": 119969
+        },
+        "out_dma": {
+          "p50": 127777,
+          "p95": 130112
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 1024,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2097152,
+      "rhs_bytes": 0,
+      "out_bytes": 2097152,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 773374,
+          "p95": 773969
+        },
+        "idle_sync": {
+          "p50": 214,
+          "p95": 240
+        },
+        "x_upload": {
+          "p50": 147329,
+          "p95": 149259
+        },
+        "submit": {
+          "p50": 2836,
+          "p95": 2964
+        },
+        "finish": {
+          "p50": 6345,
+          "p95": 6498
+        },
+        "download": {
+          "p50": 203034,
+          "p95": 207176
+        },
+        "total": {
+          "p50": 359376,
+          "p95": 367342
+        },
+        "resident": {
+          "p50": 9142,
+          "p95": 9438
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4352,
+          "p95": 4352
+        },
+        "x_dma": {
+          "p50": 116896,
+          "p95": 119904
+        },
+        "out_dma": {
+          "p50": 127744,
+          "p95": 132161
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 1024,
+      "k": 512,
+      "n": 1,
+      "x_bytes": 2097152,
+      "rhs_bytes": 0,
+      "out_bytes": 4096,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 189814,
+          "p95": 191849
+        },
+        "idle_sync": {
+          "p50": 221,
+          "p95": 234
+        },
+        "x_upload": {
+          "p50": 144768,
+          "p95": 146835
+        },
+        "submit": {
+          "p50": 2329,
+          "p95": 2527
+        },
+        "finish": {
+          "p50": 53137,
+          "p95": 53222
+        },
+        "download": {
+          "p50": 4934,
+          "p95": 5101
+        },
+        "total": {
+          "p50": 205318,
+          "p95": 207232
+        },
+        "resident": {
+          "p50": 55477,
+          "p95": 55630
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 50848,
+          "p95": 50849
+        },
+        "x_dma": {
+          "p50": 117216,
+          "p95": 122400
+        },
+        "out_dma": {
+          "p50": 928,
+          "p95": 992
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 1024,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2097152,
+      "rhs_bytes": 0,
+      "out_bytes": 2097152,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 3.4924597e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 1265872,
+          "p95": 1279271
+        },
+        "idle_sync": {
+          "p50": 208,
+          "p95": 228
+        },
+        "x_upload": {
+          "p50": 147285,
+          "p95": 148902
+        },
+        "submit": {
+          "p50": 2524,
+          "p95": 2738
+        },
+        "finish": {
+          "p50": 10374,
+          "p95": 10484
+        },
+        "download": {
+          "p50": 203077,
+          "p95": 208525
+        },
+        "total": {
+          "p50": 363519,
+          "p95": 368688
+        },
+        "resident": {
+          "p50": 12897,
+          "p95": 13170
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 8128,
+          "p95": 8192
+        },
+        "x_dma": {
+          "p50": 116993,
+          "p95": 120288
+        },
+        "out_dma": {
+          "p50": 127840,
+          "p95": 129921
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 1024,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8388608,
+      "rhs_bytes": 8388608,
+      "out_bytes": 8388608,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 557943,
+          "p95": 604305
+        },
+        "idle_sync": {
+          "p50": 225,
+          "p95": 241
+        },
+        "x_upload": {
+          "p50": 550818,
+          "p95": 568475
+        },
+        "rhs_upload": {
+          "p50": 551387,
+          "p95": 567885
+        },
+        "submit": {
+          "p50": 6528,
+          "p95": 7032
+        },
+        "finish": {
+          "p50": 14806,
+          "p95": 14938
+        },
+        "download": {
+          "p50": 662519,
+          "p95": 688110
+        },
+        "total": {
+          "p50": 1786311,
+          "p95": 1824317
+        },
+        "resident": {
+          "p50": 21196,
+          "p95": 21848
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 13984,
+          "p95": 13984
+        },
+        "x_dma": {
+          "p50": 492865,
+          "p95": 508450
+        },
+        "rhs_dma": {
+          "p50": 492257,
+          "p95": 512161
+        },
+        "out_dma": {
+          "p50": 581794,
+          "p95": 595137
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 1024,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8388608,
+      "rhs_bytes": 8388608,
+      "out_bytes": 8388608,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 542415,
+          "p95": 603666
+        },
+        "idle_sync": {
+          "p50": 219,
+          "p95": 256
+        },
+        "x_upload": {
+          "p50": 551760,
+          "p95": 567141
+        },
+        "rhs_upload": {
+          "p50": 553708,
+          "p95": 565380
+        },
+        "submit": {
+          "p50": 6567,
+          "p95": 8120
+        },
+        "finish": {
+          "p50": 14775,
+          "p95": 14943
+        },
+        "download": {
+          "p50": 704453,
+          "p95": 728162
+        },
+        "total": {
+          "p50": 1829629,
+          "p95": 1892517
+        },
+        "resident": {
+          "p50": 21418,
+          "p95": 22931
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 13984,
+          "p95": 14016
+        },
+        "x_dma": {
+          "p50": 494817,
+          "p95": 508450
+        },
+        "rhs_dma": {
+          "p50": 493985,
+          "p95": 500994
+        },
+        "out_dma": {
+          "p50": 580065,
+          "p95": 599105
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 1024,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8388608,
+      "rhs_bytes": 0,
+      "out_bytes": 8388608,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3107892,
+          "p95": 3157357
+        },
+        "idle_sync": {
+          "p50": 227,
+          "p95": 251
+        },
+        "x_upload": {
+          "p50": 533795,
+          "p95": 551054
+        },
+        "submit": {
+          "p50": 5379,
+          "p95": 7766
+        },
+        "finish": {
+          "p50": 15175,
+          "p95": 15349
+        },
+        "download": {
+          "p50": 647265,
+          "p95": 677477
+        },
+        "total": {
+          "p50": 1198215,
+          "p95": 1252069
+        },
+        "resident": {
+          "p50": 20600,
+          "p95": 22606
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 14208,
+          "p95": 14240
+        },
+        "x_dma": {
+          "p50": 487586,
+          "p95": 490946
+        },
+        "out_dma": {
+          "p50": 573442,
+          "p95": 579010
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 1024,
+      "k": 2048,
+      "n": 1,
+      "x_bytes": 8388608,
+      "rhs_bytes": 0,
+      "out_bytes": 4096,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 765331,
+          "p95": 766406
+        },
+        "idle_sync": {
+          "p50": 211,
+          "p95": 243
+        },
+        "x_upload": {
+          "p50": 516184,
+          "p95": 520285
+        },
+        "submit": {
+          "p50": 2848,
+          "p95": 3028
+        },
+        "finish": {
+          "p50": 202075,
+          "p95": 202189
+        },
+        "download": {
+          "p50": 5054,
+          "p95": 5222
+        },
+        "total": {
+          "p50": 726203,
+          "p95": 730343
+        },
+        "resident": {
+          "p50": 204947,
+          "p95": 205169
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 199776,
+          "p95": 199808
+        },
+        "x_dma": {
+          "p50": 485889,
+          "p95": 493921
+        },
+        "out_dma": {
+          "p50": 864,
+          "p95": 960
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 1024,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 8388608,
+      "rhs_bytes": 0,
+      "out_bytes": 8388608,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 1.0477379e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 5157428,
+          "p95": 5223137
+        },
+        "idle_sync": {
+          "p50": 214,
+          "p95": 239
+        },
+        "x_upload": {
+          "p50": 534481,
+          "p95": 562193
+        },
+        "submit": {
+          "p50": 5063,
+          "p95": 7245
+        },
+        "finish": {
+          "p50": 15814,
+          "p95": 16289
+        },
+        "download": {
+          "p50": 649052,
+          "p95": 680253
+        },
+        "total": {
+          "p50": 1204862,
+          "p95": 1246196
+        },
+        "resident": {
+          "p50": 20767,
+          "p95": 22057
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 13664,
+          "p95": 14016
+        },
+        "x_dma": {
+          "p50": 486273,
+          "p95": 489857
+        },
+        "out_dma": {
+          "p50": 574305,
+          "p95": 591425
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1024,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 262144,
+      "rhs_bytes": 16384,
+      "out_bytes": 262144,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_32x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 53879,
+          "p95": 56647
+        },
+        "idle_sync": {
+          "p50": 224,
+          "p95": 243
+        },
+        "x_upload": {
+          "p50": 22237,
+          "p95": 22842
+        },
+        "rhs_upload": {
+          "p50": 5237,
+          "p95": 5325
+        },
+        "submit": {
+          "p50": 3411,
+          "p95": 4231
+        },
+        "finish": {
+          "p50": 5011,
+          "p95": 5162
+        },
+        "download": {
+          "p50": 32741,
+          "p95": 33274
+        },
+        "total": {
+          "p50": 68810,
+          "p95": 70295
+        },
+        "cached_weight": {
+          "p50": 62672,
+          "p95": 63720
+        },
+        "resident": {
+          "p50": 8442,
+          "p95": 9173
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 3169,
+          "p95": 3200
+        },
+        "x_dma": {
+          "p50": 12128,
+          "p95": 12352
+        },
+        "rhs_dma": {
+          "p50": 1440,
+          "p95": 1664
+        },
+        "out_dma": {
+          "p50": 10816,
+          "p95": 10848
+        },
+        "cached_kernel": {
+          "p50": 3168,
+          "p95": 3200
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1024,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 2097152,
+      "rhs_bytes": 1048576,
+      "out_bytes": 2097152,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_128x32_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3174196,
+          "p95": 3181259
+        },
+        "idle_sync": {
+          "p50": 219,
+          "p95": 227
+        },
+        "x_upload": {
+          "p50": 147692,
+          "p95": 149542
+        },
+        "rhs_upload": {
+          "p50": 84793,
+          "p95": 88861
+        },
+        "submit": {
+          "p50": 5932,
+          "p95": 6424
+        },
+        "finish": {
+          "p50": 30682,
+          "p95": 30834
+        },
+        "download": {
+          "p50": 217274,
+          "p95": 223755
+        },
+        "total": {
+          "p50": 486806,
+          "p95": 492239
+        },
+        "cached_weight": {
+          "p50": 401188,
+          "p95": 416046
+        },
+        "resident": {
+          "p50": 36612,
+          "p95": 37191
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 28480,
+          "p95": 28608
+        },
+        "x_dma": {
+          "p50": 116288,
+          "p95": 126304
+        },
+        "rhs_dma": {
+          "p50": 55808,
+          "p95": 58176
+        },
+        "out_dma": {
+          "p50": 127424,
+          "p95": 136512
+        },
+        "cached_kernel": {
+          "p50": 28416,
+          "p95": 28577
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1024,
+      "k": 512,
+      "n": 2048,
+      "x_bytes": 2097152,
+      "rhs_bytes": 4194304,
+      "out_bytes": 8388608,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_128x64_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 12965696,
+          "p95": 13032310
+        },
+        "idle_sync": {
+          "p50": 225,
+          "p95": 243
+        },
+        "x_upload": {
+          "p50": 162715,
+          "p95": 171785
+        },
+        "rhs_upload": {
+          "p50": 285591,
+          "p95": 293073
+        },
+        "submit": {
+          "p50": 13019,
+          "p95": 17402
+        },
+        "finish": {
+          "p50": 98353,
+          "p95": 98749
+        },
+        "download": {
+          "p50": 693412,
+          "p95": 713259
+        },
+        "total": {
+          "p50": 1253352,
+          "p95": 1279168
+        },
+        "cached_weight": {
+          "p50": 964249,
+          "p95": 998929
+        },
+        "resident": {
+          "p50": 110869,
+          "p95": 115002
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 96544,
+          "p95": 97569
+        },
+        "x_dma": {
+          "p50": 116672,
+          "p95": 120192
+        },
+        "rhs_dma": {
+          "p50": 247233,
+          "p95": 257889
+        },
+        "out_dma": {
+          "p50": 573665,
+          "p95": 604866
+        },
+        "cached_kernel": {
+          "p50": 96576,
+          "p95": 97537
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 1024,
+      "k": 2048,
+      "n": 512,
+      "x_bytes": 8388608,
+      "rhs_bytes": 4194304,
+      "out_bytes": 2097152,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_128x32_sliced1x4_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 12822900,
+          "p95": 12874472
+        },
+        "idle_sync": {
+          "p50": 224,
+          "p95": 244
+        },
+        "x_upload": {
+          "p50": 523349,
+          "p95": 532331
+        },
+        "rhs_upload": {
+          "p50": 275864,
+          "p95": 280466
+        },
+        "submit": {
+          "p50": 10114,
+          "p95": 12170
+        },
+        "finish": {
+          "p50": 105158,
+          "p95": 105431
+        },
+        "download": {
+          "p50": 215126,
+          "p95": 219442
+        },
+        "total": {
+          "p50": 1130821,
+          "p95": 1146103
+        },
+        "cached_weight": {
+          "p50": 851130,
+          "p95": 862171
+        },
+        "resident": {
+          "p50": 115028,
+          "p95": 117134
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 103360,
+          "p95": 104257
+        },
+        "x_dma": {
+          "p50": 486849,
+          "p95": 492257
+        },
+        "rhs_dma": {
+          "p50": 239392,
+          "p95": 242592
+        },
+        "out_dma": {
+          "p50": 128416,
+          "p95": 130272
+        },
+        "cached_kernel": {
+          "p50": 103296,
+          "p95": 104160
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 4096,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 1048576,
+      "rhs_bytes": 1048576,
+      "out_bytes": 1048576,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 68316,
+          "p95": 74227
+        },
+        "idle_sync": {
+          "p50": 231,
+          "p95": 261
+        },
+        "x_upload": {
+          "p50": 84888,
+          "p95": 88322
+        },
+        "rhs_upload": {
+          "p50": 84447,
+          "p95": 85680
+        },
+        "submit": {
+          "p50": 2512,
+          "p95": 2601
+        },
+        "finish": {
+          "p50": 4869,
+          "p95": 5008
+        },
+        "download": {
+          "p50": 137393,
+          "p95": 139159
+        },
+        "total": {
+          "p50": 314493,
+          "p95": 317399
+        },
+        "resident": {
+          "p50": 7401,
+          "p95": 7579
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2688,
+          "p95": 2720
+        },
+        "x_dma": {
+          "p50": 55265,
+          "p95": 56449
+        },
+        "rhs_dma": {
+          "p50": 55648,
+          "p95": 56672
+        },
+        "out_dma": {
+          "p50": 60544,
+          "p95": 60961
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 4096,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 1048576,
+      "rhs_bytes": 1048576,
+      "out_bytes": 1048576,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 68684,
+          "p95": 75502
+        },
+        "idle_sync": {
+          "p50": 239,
+          "p95": 291
+        },
+        "x_upload": {
+          "p50": 85399,
+          "p95": 90059
+        },
+        "rhs_upload": {
+          "p50": 84865,
+          "p95": 87395
+        },
+        "submit": {
+          "p50": 2509,
+          "p95": 2845
+        },
+        "finish": {
+          "p50": 4847,
+          "p95": 4945
+        },
+        "download": {
+          "p50": 137147,
+          "p95": 141890
+        },
+        "total": {
+          "p50": 315220,
+          "p95": 320562
+        },
+        "resident": {
+          "p50": 7361,
+          "p95": 7661
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2688,
+          "p95": 2720
+        },
+        "x_dma": {
+          "p50": 55360,
+          "p95": 55713
+        },
+        "rhs_dma": {
+          "p50": 56000,
+          "p95": 56192
+        },
+        "out_dma": {
+          "p50": 60064,
+          "p95": 60992
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 4096,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 1048576,
+      "rhs_bytes": 0,
+      "out_bytes": 1048576,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 386020,
+          "p95": 391901
+        },
+        "idle_sync": {
+          "p50": 236,
+          "p95": 275
+        },
+        "x_upload": {
+          "p50": 85410,
+          "p95": 87519
+        },
+        "submit": {
+          "p50": 2482,
+          "p95": 2835
+        },
+        "finish": {
+          "p50": 4872,
+          "p95": 5022
+        },
+        "download": {
+          "p50": 133616,
+          "p95": 136222
+        },
+        "total": {
+          "p50": 226563,
+          "p95": 228980
+        },
+        "resident": {
+          "p50": 7349,
+          "p95": 7719
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 2656,
+          "p95": 2688
+        },
+        "x_dma": {
+          "p50": 55424,
+          "p95": 56128
+        },
+        "out_dma": {
+          "p50": 60096,
+          "p95": 60640
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 4096,
+      "k": 64,
+      "n": 1,
+      "x_bytes": 1048576,
+      "rhs_bytes": 0,
+      "out_bytes": 16384,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 81143,
+          "p95": 101892
+        },
+        "idle_sync": {
+          "p50": 230,
+          "p95": 239
+        },
+        "x_upload": {
+          "p50": 81365,
+          "p95": 97093
+        },
+        "submit": {
+          "p50": 1662,
+          "p95": 1842
+        },
+        "finish": {
+          "p50": 9639,
+          "p95": 9815
+        },
+        "download": {
+          "p50": 6490,
+          "p95": 7960
+        },
+        "total": {
+          "p50": 99507,
+          "p95": 115063
+        },
+        "resident": {
+          "p50": 11293,
+          "p95": 11588
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 7328,
+          "p95": 7360
+        },
+        "x_dma": {
+          "p50": 55456,
+          "p95": 56352
+        },
+        "out_dma": {
+          "p50": 1408,
+          "p95": 1568
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 4096,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 1048576,
+      "rhs_bytes": 0,
+      "out_bytes": 1048576,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 1.3038516e-08,
+      "wall_ns": {
+        "cpu": {
+          "p50": 617960,
+          "p95": 624861
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 261
+        },
+        "x_upload": {
+          "p50": 85267,
+          "p95": 89723
+        },
+        "submit": {
+          "p50": 2287,
+          "p95": 2565
+        },
+        "finish": {
+          "p50": 25889,
+          "p95": 25999
+        },
+        "download": {
+          "p50": 134098,
+          "p95": 138556
+        },
+        "total": {
+          "p50": 247775,
+          "p95": 258446
+        },
+        "resident": {
+          "p50": 28159,
+          "p95": 28564
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 23776,
+          "p95": 23840
+        },
+        "x_dma": {
+          "p50": 55232,
+          "p95": 56224
+        },
+        "out_dma": {
+          "p50": 59841,
+          "p95": 61312
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 4096,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 8388608,
+      "rhs_bytes": 8388608,
+      "out_bytes": 8388608,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 621773,
+          "p95": 658879
+        },
+        "idle_sync": {
+          "p50": 218,
+          "p95": 228
+        },
+        "x_upload": {
+          "p50": 550119,
+          "p95": 571385
+        },
+        "rhs_upload": {
+          "p50": 548071,
+          "p95": 567156
+        },
+        "submit": {
+          "p50": 6670,
+          "p95": 7963
+        },
+        "finish": {
+          "p50": 14785,
+          "p95": 14933
+        },
+        "download": {
+          "p50": 651624,
+          "p95": 686264
+        },
+        "total": {
+          "p50": 1783467,
+          "p95": 1813815
+        },
+        "resident": {
+          "p50": 21465,
+          "p95": 22714
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 13984,
+          "p95": 14016
+        },
+        "x_dma": {
+          "p50": 496001,
+          "p95": 516129
+        },
+        "rhs_dma": {
+          "p50": 494530,
+          "p95": 500801
+        },
+        "out_dma": {
+          "p50": 575201,
+          "p95": 594881
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 4096,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 8388608,
+      "rhs_bytes": 8388608,
+      "out_bytes": 8388608,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 605517,
+          "p95": 647718
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 268
+        },
+        "x_upload": {
+          "p50": 549696,
+          "p95": 558748
+        },
+        "rhs_upload": {
+          "p50": 549084,
+          "p95": 559976
+        },
+        "submit": {
+          "p50": 6523,
+          "p95": 7458
+        },
+        "finish": {
+          "p50": 14813,
+          "p95": 14853
+        },
+        "download": {
+          "p50": 650655,
+          "p95": 669541
+        },
+        "total": {
+          "p50": 1773559,
+          "p95": 1805871
+        },
+        "resident": {
+          "p50": 21306,
+          "p95": 22226
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 13984,
+          "p95": 14017
+        },
+        "x_dma": {
+          "p50": 496258,
+          "p95": 502049
+        },
+        "rhs_dma": {
+          "p50": 492833,
+          "p95": 497089
+        },
+        "out_dma": {
+          "p50": 583234,
+          "p95": 616386
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 4096,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 8388608,
+      "rhs_bytes": 0,
+      "out_bytes": 8388608,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3102561,
+          "p95": 3147959
+        },
+        "idle_sync": {
+          "p50": 209,
+          "p95": 267
+        },
+        "x_upload": {
+          "p50": 532873,
+          "p95": 547477
+        },
+        "submit": {
+          "p50": 5052,
+          "p95": 5932
+        },
+        "finish": {
+          "p50": 15129,
+          "p95": 15379
+        },
+        "download": {
+          "p50": 697358,
+          "p95": 723779
+        },
+        "total": {
+          "p50": 1250410,
+          "p95": 1284157
+        },
+        "resident": {
+          "p50": 20266,
+          "p95": 21170
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 14208,
+          "p95": 14240
+        },
+        "x_dma": {
+          "p50": 485953,
+          "p95": 490433
+        },
+        "out_dma": {
+          "p50": 569090,
+          "p95": 579650
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 4096,
+      "k": 512,
+      "n": 1,
+      "x_bytes": 8388608,
+      "rhs_bytes": 0,
+      "out_bytes": 16384,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 761563,
+          "p95": 771620
+        },
+        "idle_sync": {
+          "p50": 223,
+          "p95": 236
+        },
+        "x_upload": {
+          "p50": 516353,
+          "p95": 524082
+        },
+        "submit": {
+          "p50": 2832,
+          "p95": 2978
+        },
+        "finish": {
+          "p50": 53132,
+          "p95": 64353
+        },
+        "download": {
+          "p50": 6816,
+          "p95": 7149
+        },
+        "total": {
+          "p50": 579144,
+          "p95": 591704
+        },
+        "resident": {
+          "p50": 55978,
+          "p95": 67113
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 50880,
+          "p95": 50912
+        },
+        "x_dma": {
+          "p50": 487457,
+          "p95": 512673
+        },
+        "out_dma": {
+          "p50": 1408,
+          "p95": 1504
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 4096,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 8388608,
+      "rhs_bytes": 0,
+      "out_bytes": 8388608,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 3.4924597e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 5086231,
+          "p95": 6104035
+        },
+        "idle_sync": {
+          "p50": 218,
+          "p95": 252
+        },
+        "x_upload": {
+          "p50": 544813,
+          "p95": 735655
+        },
+        "submit": {
+          "p50": 5358,
+          "p95": 12233
+        },
+        "finish": {
+          "p50": 29843,
+          "p95": 30104
+        },
+        "download": {
+          "p50": 697810,
+          "p95": 740071
+        },
+        "total": {
+          "p50": 1274475,
+          "p95": 1518136
+        },
+        "resident": {
+          "p50": 35197,
+          "p95": 41857
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 28001,
+          "p95": 28096
+        },
+        "x_dma": {
+          "p50": 492834,
+          "p95": 569025
+        },
+        "out_dma": {
+          "p50": 578177,
+          "p95": 601889
+        }
+      }
+    },
+    {
+      "op": "add",
+      "rows": 4096,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 33554432,
+      "rhs_bytes": 33554432,
+      "out_bytes": 33554432,
+      "implementation": "add",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3258774,
+          "p95": 3310535
+        },
+        "idle_sync": {
+          "p50": 377,
+          "p95": 550
+        },
+        "x_upload": {
+          "p50": 2738968,
+          "p95": 2815221
+        },
+        "rhs_upload": {
+          "p50": 2243677,
+          "p95": 2282108
+        },
+        "submit": {
+          "p50": 41693,
+          "p95": 48910
+        },
+        "finish": {
+          "p50": 115973,
+          "p95": 116883
+        },
+        "download": {
+          "p50": 2390086,
+          "p95": 2424223
+        },
+        "total": {
+          "p50": 7543822,
+          "p95": 7630182
+        },
+        "resident": {
+          "p50": 158070,
+          "p95": 164481
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 117088,
+          "p95": 118240
+        },
+        "x_dma": {
+          "p50": 2098118,
+          "p95": 2172422
+        },
+        "rhs_dma": {
+          "p50": 2153862,
+          "p95": 2186118
+        },
+        "out_dma": {
+          "p50": 2293351,
+          "p95": 2317190
+        }
+      }
+    },
+    {
+      "op": "mul",
+      "rows": 4096,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 33554432,
+      "rhs_bytes": 33554432,
+      "out_bytes": 33554432,
+      "implementation": "mul",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3253456,
+          "p95": 3539178
+        },
+        "idle_sync": {
+          "p50": 355,
+          "p95": 537
+        },
+        "x_upload": {
+          "p50": 2739311,
+          "p95": 2836928
+        },
+        "rhs_upload": {
+          "p50": 2243210,
+          "p95": 2291880
+        },
+        "submit": {
+          "p50": 42588,
+          "p95": 53749
+        },
+        "finish": {
+          "p50": 115869,
+          "p95": 116302
+        },
+        "download": {
+          "p50": 2387917,
+          "p95": 2420088
+        },
+        "total": {
+          "p50": 7521952,
+          "p95": 7705204
+        },
+        "resident": {
+          "p50": 158533,
+          "p95": 169008
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 116897,
+          "p95": 118145
+        },
+        "x_dma": {
+          "p50": 2104614,
+          "p95": 2140774
+        },
+        "rhs_dma": {
+          "p50": 2138598,
+          "p95": 2178150
+        },
+        "out_dma": {
+          "p50": 2305958,
+          "p95": 2356454
+        }
+      }
+    },
+    {
+      "op": "exp",
+      "rows": 4096,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 33554432,
+      "rhs_bytes": 0,
+      "out_bytes": 33554432,
+      "implementation": "exp",
+      "symbols": [
+        "elementwise_f32"
+      ],
+      "max_abs_error": 1.1920929e-07,
+      "wall_ns": {
+        "cpu": {
+          "p50": 12354900,
+          "p95": 12392204
+        },
+        "idle_sync": {
+          "p50": 334,
+          "p95": 434
+        },
+        "x_upload": {
+          "p50": 2732257,
+          "p95": 2806061
+        },
+        "submit": {
+          "p50": 54471,
+          "p95": 63220
+        },
+        "finish": {
+          "p50": 98830,
+          "p95": 99791
+        },
+        "download": {
+          "p50": 2388598,
+          "p95": 2429573
+        },
+        "total": {
+          "p50": 5272776,
+          "p95": 5369281
+        },
+        "resident": {
+          "p50": 154262,
+          "p95": 161413
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 100736,
+          "p95": 101952
+        },
+        "x_dma": {
+          "p50": 2092198,
+          "p95": 2150214
+        },
+        "out_dma": {
+          "p50": 2311302,
+          "p95": 2333862
+        }
+      }
+    },
+    {
+      "op": "sum",
+      "rows": 4096,
+      "k": 2048,
+      "n": 1,
+      "x_bytes": 33554432,
+      "rhs_bytes": 0,
+      "out_bytes": 16384,
+      "implementation": "sum",
+      "symbols": [
+        "reduce_sum"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 3253632,
+          "p95": 3274262
+        },
+        "idle_sync": {
+          "p50": 304,
+          "p95": 385
+        },
+        "x_upload": {
+          "p50": 2640523,
+          "p95": 2662672
+        },
+        "submit": {
+          "p50": 10235,
+          "p95": 12473
+        },
+        "finish": {
+          "p50": 201954,
+          "p95": 202166
+        },
+        "download": {
+          "p50": 9169,
+          "p95": 9754
+        },
+        "total": {
+          "p50": 2863404,
+          "p95": 2888981
+        },
+        "resident": {
+          "p50": 212098,
+          "p95": 214224
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 199841,
+          "p95": 199841
+        },
+        "x_dma": {
+          "p50": 2011462,
+          "p95": 2023718
+        },
+        "out_dma": {
+          "p50": 1408,
+          "p95": 1440
+        }
+      }
+    },
+    {
+      "op": "softmax",
+      "rows": 4096,
+      "k": 2048,
+      "n": 2048,
+      "x_bytes": 33554432,
+      "rhs_bytes": 0,
+      "out_bytes": 33554432,
+      "implementation": "softmax",
+      "symbols": [
+        "softmax"
+      ],
+      "max_abs_error": 1.0477379e-09,
+      "wall_ns": {
+        "cpu": {
+          "p50": 20442735,
+          "p95": 20652379
+        },
+        "idle_sync": {
+          "p50": 339,
+          "p95": 424
+        },
+        "x_upload": {
+          "p50": 2733883,
+          "p95": 2787200
+        },
+        "submit": {
+          "p50": 51159,
+          "p95": 58978
+        },
+        "finish": {
+          "p50": 98116,
+          "p95": 99144
+        },
+        "download": {
+          "p50": 2388163,
+          "p95": 2413521
+        },
+        "total": {
+          "p50": 5276236,
+          "p95": 5339045
+        },
+        "resident": {
+          "p50": 149226,
+          "p95": 156725
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 95585,
+          "p95": 97568
+        },
+        "x_dma": {
+          "p50": 2083878,
+          "p95": 2159686
+        },
+        "out_dma": {
+          "p50": 2303718,
+          "p95": 2320934
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 4096,
+      "k": 64,
+      "n": 64,
+      "x_bytes": 1048576,
+      "rhs_bytes": 16384,
+      "out_bytes": 1048576,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_32x128_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 216214,
+          "p95": 233764
+        },
+        "idle_sync": {
+          "p50": 231,
+          "p95": 247
+        },
+        "x_upload": {
+          "p50": 87870,
+          "p95": 90319
+        },
+        "rhs_upload": {
+          "p50": 6135,
+          "p95": 6268
+        },
+        "submit": {
+          "p50": 6133,
+          "p95": 11966
+        },
+        "finish": {
+          "p50": 6525,
+          "p95": 6682
+        },
+        "download": {
+          "p50": 133452,
+          "p95": 141312
+        },
+        "total": {
+          "p50": 241006,
+          "p95": 249958
+        },
+        "cached_weight": {
+          "p50": 240646,
+          "p95": 250220
+        },
+        "resident": {
+          "p50": 12708,
+          "p95": 18233
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 4640,
+          "p95": 4673
+        },
+        "x_dma": {
+          "p50": 55264,
+          "p95": 55712
+        },
+        "rhs_dma": {
+          "p50": 1408,
+          "p95": 1696
+        },
+        "out_dma": {
+          "p50": 61024,
+          "p95": 62176
+        },
+        "cached_kernel": {
+          "p50": 4672,
+          "p95": 4704
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 4096,
+      "k": 512,
+      "n": 512,
+      "x_bytes": 8388608,
+      "rhs_bytes": 1048576,
+      "out_bytes": 8388608,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "ampere_sgemm_128x64_nn"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 13232854,
+          "p95": 13435691
+        },
+        "idle_sync": {
+          "p50": 302,
+          "p95": 335
+        },
+        "x_upload": {
+          "p50": 1106690,
+          "p95": 1148249
+        },
+        "rhs_upload": {
+          "p50": 132711,
+          "p95": 140593
+        },
+        "submit": {
+          "p50": 24554,
+          "p95": 31858
+        },
+        "finish": {
+          "p50": 97865,
+          "p95": 98861
+        },
+        "download": {
+          "p50": 662700,
+          "p95": 751026
+        },
+        "total": {
+          "p50": 2026178,
+          "p95": 2163397
+        },
+        "cached_weight": {
+          "p50": 1498450,
+          "p95": 1610715
+        },
+        "resident": {
+          "p50": 122344,
+          "p95": 129370
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 96640,
+          "p95": 97600
+        },
+        "x_dma": {
+          "p50": 488770,
+          "p95": 506273
+        },
+        "rhs_dma": {
+          "p50": 55360,
+          "p95": 56192
+        },
+        "out_dma": {
+          "p50": 581217,
+          "p95": 599298
+        },
+        "cached_kernel": {
+          "p50": 96704,
+          "p95": 97600
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 4096,
+      "k": 512,
+      "n": 2048,
+      "x_bytes": 8388608,
+      "rhs_bytes": 4194304,
+      "out_bytes": 33554432,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "Kernel2"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 51678126,
+          "p95": 53471126
+        },
+        "idle_sync": {
+          "p50": 436,
+          "p95": 1095
+        },
+        "x_upload": {
+          "p50": 1052558,
+          "p95": 1067168
+        },
+        "rhs_upload": {
+          "p50": 330247,
+          "p95": 349817
+        },
+        "submit": {
+          "p50": 85587,
+          "p95": 95536
+        },
+        "finish": {
+          "p50": 293202,
+          "p95": 294322
+        },
+        "download": {
+          "p50": 2383748,
+          "p95": 2419150
+        },
+        "total": {
+          "p50": 4140075,
+          "p95": 4185810
+        },
+        "cached_weight": {
+          "p50": 3285558,
+          "p95": 3320223
+        },
+        "resident": {
+          "p50": 378782,
+          "p95": 388041
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 291969,
+          "p95": 293569
+        },
+        "x_dma": {
+          "p50": 482977,
+          "p95": 522050
+        },
+        "rhs_dma": {
+          "p50": 262177,
+          "p95": 300449
+        },
+        "out_dma": {
+          "p50": 2304262,
+          "p95": 2374054
+        },
+        "cached_kernel": {
+          "p50": 292352,
+          "p95": 293760
+        }
+      }
+    },
+    {
+      "op": "matmul",
+      "rows": 4096,
+      "k": 2048,
+      "n": 512,
+      "x_bytes": 33554432,
+      "rhs_bytes": 4194304,
+      "out_bytes": 8388608,
+      "implementation": "cuBLAS_SGEMM",
+      "symbols": [
+        "Kernel2"
+      ],
+      "max_abs_error": 0.0,
+      "wall_ns": {
+        "cpu": {
+          "p50": 51998420,
+          "p95": 52290590
+        },
+        "idle_sync": {
+          "p50": 384,
+          "p95": 562
+        },
+        "x_upload": {
+          "p50": 2710393,
+          "p95": 2748287
+        },
+        "rhs_upload": {
+          "p50": 320489,
+          "p95": 329071
+        },
+        "submit": {
+          "p50": 32070,
+          "p95": 36821
+        },
+        "finish": {
+          "p50": 274459,
+          "p95": 277513
+        },
+        "download": {
+          "p50": 656510,
+          "p95": 694134
+        },
+        "total": {
+          "p50": 3993256,
+          "p95": 4030123
+        },
+        "cached_weight": {
+          "p50": 3184430,
+          "p95": 3222588
+        },
+        "resident": {
+          "p50": 306326,
+          "p95": 310931
+        }
+      },
+      "device_ns": {
+        "kernel": {
+          "p50": 273633,
+          "p95": 275009
+        },
+        "x_dma": {
+          "p50": 2053958,
+          "p95": 2151174
+        },
+        "rhs_dma": {
+          "p50": 252833,
+          "p95": 263936
+        },
+        "out_dma": {
+          "p50": 567937,
+          "p95": 584705
+        },
+        "cached_kernel": {
+          "p50": 279809,
+          "p95": 280417
+        }
+      }
+    }
+  ]
+}

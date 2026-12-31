@@ -6,16 +6,22 @@
 //! in one launch instead. It looks through `reshape`, `slice` and `transpose`,
 //! which only change where an element is, and computes the parts of nested
 //! `concat` directly into the result. It works on any graph.
+mod epilogue;
+mod u8_product;
 use super::graph::GraphBuffer;
+use super::strided::{Adders, blocks};
 use super::{Device, driver_error, error};
 use cudarc::driver::{
     CudaFunction, CudaModule, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
 };
+pub use epilogue::EpilogueMode;
+use epilogue::Projection;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tensor_engine_core::{DType, ErrorCode, TensorError};
 use tensor_engine_ir::{BinaryOp, Extent, Graph, MAX_RANK, Node, ResolvedGraph, UnaryOp, ValueId};
+use tensor_engine_runtime::strided::{binary_code, unary_code};
 use tensor_engine_runtime::{DeviceOp, Fusion, Replacement};
 
 const LEAVES: usize = 8;
@@ -23,16 +29,23 @@ const STEPS: usize = 32;
 /// The axes of the output, and the one that `reduce_sum` adds up.
 const AXES: usize = MAX_RANK + 1;
 const SUM_AXIS: usize = MAX_RANK;
-/// From this length on, a sum gets a block of threads.
-const LONG_SUM: usize = 64;
 
 const LOAD: u8 = 5;
 const CONSTANT: u8 = 6;
+/// Converts the bits of a `UInt32`.
+const FROM_UINT32: u8 = 14;
 
 pub(super) struct Functions {
+    gemv_u8: CudaFunction,
+    gemm_u8: CudaFunction,
+    gemv_bias: CudaFunction,
+    gemm_bias: CudaFunction,
     map: CudaFunction,
+    chain: CudaFunction,
+    warp_sum: CudaFunction,
     sum: CudaFunction,
     long_sum: CudaFunction,
+    join_sums: CudaFunction,
 }
 
 impl Functions {
@@ -43,9 +56,16 @@ impl Functions {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            gemv_u8: function("gemv_u8_f32")?,
+            gemm_u8: function("gemm_u8_f32")?,
+            gemv_bias: function("gemv_bias")?,
+            gemm_bias: function("gemm_bias")?,
             map: function("expression_map")?,
+            chain: function("expression_chain")?,
+            warp_sum: function("expression_warp_sum")?,
             sum: function("expression_sum")?,
             long_sum: function("expression_long_sum")?,
+            join_sums: function("expression_join_sums")?,
         })
     }
 }
@@ -58,7 +78,9 @@ struct Leaf {
     start: i64,
     steps: [u32; MAX_RANK],
     reduce_step: u32,
-    is_int8: u32,
+    /// 0 for elements of 32 bits, 1 for `Int8`, and 2 for `UInt8`.
+    kind: u32,
+    row_step: u32,
 }
 
 #[repr(C)]
@@ -81,6 +103,7 @@ struct Expression {
     leaves: u32,
     steps: u32,
     reduce_len: u32,
+    row_step: u32,
     dims: [u32; MAX_RANK],
     out_steps: [u32; MAX_RANK],
     leaf: [Leaf; LEAVES],
@@ -110,6 +133,8 @@ struct Region {
 /// Which operations of a graph can be computed together. Does not depend on
 /// the shapes, so it can be kept with the graph.
 pub struct Cones {
+    byte_products: HashMap<ValueId, [ValueId; 2]>,
+    projections: HashMap<ValueId, Projection>,
     /// For the last operation of each cone, the others, in order of position.
     absorbed: Vec<Option<Vec<ValueId>>>,
 }
@@ -124,7 +149,14 @@ fn is_view(node: &Node) -> bool {
 fn is_elementwise(node: &Node) -> bool {
     matches!(
         node,
-        Node::Scalar { .. } | Node::Unary { .. } | Node::Binary { .. } | Node::Dequantize { .. }
+        Node::Scalar { .. }
+            | Node::Unary { .. }
+            | Node::Binary { .. }
+            | Node::Dequantize { .. }
+            | Node::Convert {
+                dtype: DType::Float32,
+                ..
+            }
     )
 }
 
@@ -147,7 +179,7 @@ impl Cones {
                 readers[operand.index()].push(id);
             }
         }
-        let absorbed = graph
+        let absorbed: Vec<_> = graph
             .nodes()
             .map(|(id, node)| {
                 let is_root = is_elementwise(node) && !matches!(node, Node::Scalar { .. })
@@ -161,7 +193,36 @@ impl Cones {
                 (is_root && graph.is_required(id)).then(|| Self::absorb(graph, &readers, id))
             })
             .collect();
-        Self { absorbed }
+        let projections = graph
+            .nodes()
+            .filter_map(|(id, _)| {
+                Some((
+                    id,
+                    Projection::detect(graph, id, absorbed[id.index()].as_deref()?, &readers)?,
+                ))
+            })
+            .collect();
+        Self {
+            byte_products: graph
+                .nodes()
+                .filter_map(|(id, node)| {
+                    let Node::MatMul { lhs, rhs } = *node else {
+                        return None;
+                    };
+                    let Node::Convert {
+                        input,
+                        dtype: DType::Float32,
+                    } = *graph.node(lhs)
+                    else {
+                        return None;
+                    };
+                    (readers[lhs.index()] == [id] && !graph.outputs().contains(&lhs))
+                        .then_some((id, [input, rhs]))
+                })
+                .collect(),
+            absorbed,
+            projections,
+        }
     }
 
     /// Whether every use of `id` is in the cone, directly or through views.
@@ -242,7 +303,7 @@ struct Builder<'a> {
 struct Unsupported;
 
 struct Steps {
-    leaves: Vec<(ValueId, Position, bool)>,
+    leaves: Vec<(ValueId, Position, u32)>,
     steps: Vec<Step>,
 }
 
@@ -251,8 +312,9 @@ impl<'a> Builder<'a> {
         self.graph.descriptor(id).map_or(&[], |ty| &ty.shape)
     }
 
+    /// `None` also for encoded elements, which the kernels do not read.
     fn dtype(&self, id: ValueId) -> Option<DType> {
-        self.graph.descriptor(id).map(|ty| ty.dtype)
+        self.graph.descriptor(id).and_then(|ty| ty.plain())
     }
 
     fn is_absorbed(&self, id: ValueId) -> bool {
@@ -392,25 +454,26 @@ impl<'a> Builder<'a> {
                     ..Default::default()
                 },
                 // Loading converts the elements.
-                Node::Dequantize { input } if self.dtype(input) == Some(DType::Int8) => {
+                Node::Dequantize { input } | Node::Convert { input, .. }
+                    if matches!(
+                        self.dtype(input),
+                        Some(DType::Float32 | DType::Int8 | DType::UInt8)
+                    ) =>
+                {
                     return operand(input, to);
                 }
+                Node::Convert { input, .. } if self.dtype(input) == Some(DType::UInt32) => Step {
+                    op: FROM_UINT32,
+                    a: operand(input, to)?,
+                    ..Default::default()
+                },
                 Node::Unary { op, input } => Step {
-                    op: match op {
-                        UnaryOp::Exp => 2,
-                        UnaryOp::Sqrt => 3,
-                        UnaryOp::Reciprocal => 4,
-                        _ => return Err(Unsupported),
-                    },
+                    op: unary_code(op).ok_or(Unsupported)?,
                     a: operand(input, to)?,
                     ..Default::default()
                 },
                 Node::Binary { op, lhs, rhs } => Step {
-                    op: match op {
-                        BinaryOp::Add => 0,
-                        BinaryOp::Mul => 1,
-                        _ => return Err(Unsupported),
-                    },
+                    op: binary_code(op).ok_or(Unsupported)?,
                     a: operand(lhs, to)?,
                     b: operand(rhs, to)?,
                     ..Default::default()
@@ -418,9 +481,10 @@ impl<'a> Builder<'a> {
                 _ => return Err(Unsupported),
             }
         } else {
-            let is_int8 = match self.dtype(id) {
-                Some(DType::Float32 | DType::UInt32) => false,
-                Some(DType::Int8) => true,
+            let kind = match self.dtype(id) {
+                Some(DType::Float32 | DType::UInt32) => 0,
+                Some(DType::Int8) => 1,
+                Some(DType::UInt8) => 2,
                 _ => return Err(Unsupported),
             };
             let (owner, first) = self.storage(id);
@@ -436,7 +500,7 @@ impl<'a> Builder<'a> {
                 }
                 size *= dim as u32;
             }
-            let leaf = (owner, place, is_int8);
+            let leaf = (owner, place, kind);
             let index = to.leaves.iter().position(|other| *other == leaf);
             let index = index.unwrap_or(to.leaves.len());
             if index == LEAVES {
@@ -476,7 +540,7 @@ impl<'a> Builder<'a> {
         };
         expression.step[..steps.steps.len()].copy_from_slice(&steps.steps);
         let mut inputs = [0; LEAVES];
-        for (index, (owner, place, is_int8)) in steps.leaves.iter().enumerate() {
+        for (index, (owner, place, kind)) in steps.leaves.iter().enumerate() {
             let known = self.inputs.iter().position(|input| input == owner);
             inputs[index] = known.unwrap_or_else(|| {
                 self.inputs.push(*owner);
@@ -488,7 +552,7 @@ impl<'a> Builder<'a> {
                 leaf.start += region.from[axis] * i64::from(place.steps[axis]);
             }
             leaf.reduce_step = place.steps[SUM_AXIS];
-            leaf.is_int8 = u32::from(*is_int8);
+            leaf.kind = *kind;
         }
 
         // From the last axis on. An axis that continues the one before it in
@@ -604,7 +668,8 @@ fn reshape(after: &[usize], before: &[usize], access: &Access) -> Option<Access>
 /// execution.
 pub struct Expressions<'a> {
     cones: &'a Cones,
-    programs: RefCell<HashMap<ValueId, Program>>,
+    programs: RefCell<HashMap<ValueId, Option<Program>>>,
+    mode: EpilogueMode,
 }
 
 impl<'a> Expressions<'a> {
@@ -613,12 +678,51 @@ impl<'a> Expressions<'a> {
         Self {
             cones,
             programs: RefCell::default(),
+            mode: EpilogueMode::Auto,
         }
     }
-}
+    /// Override automatic selection for dense projections and UInt8 input fusion.
+    pub fn with_epilogues(mut self, mode: EpilogueMode) -> Self {
+        self.mode = mode;
+        self
+    }
 
-impl Fusion<Device> for Expressions<'_> {
-    fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+    fn select_rows(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        mode: EpilogueMode,
+    ) -> Option<Replacement> {
+        if matches!(graph.node(id), Node::ReduceSum { .. })
+            && graph.descriptor(id)?.dtype != DType::Float32
+        {
+            return None;
+        }
+        // The kernels write 32 bits for each element.
+        if !matches!(
+            graph.descriptor(id)?.plain()?,
+            DType::Float32 | DType::UInt32
+        ) {
+            return None;
+        }
+        if rows > 1 {
+            // Each part has at most one block per output element, or `MAX_PARTS`. Keep both
+            // the linear thread index and grid.x within CUDA limits.
+            let output = graph.descriptor(id)?;
+            if output.byte_size(rows).ok()? / 4 > i32::MAX as usize {
+                return None;
+            }
+        }
+        if let Some(&inputs) = self.cones.byte_products.get(&id) {
+            return u8_product::select(graph, id, inputs, rows, mode);
+        }
+        if let Some(projection) = self.cones.projections.get(&id)
+            && let Some(spec) = projection.select(graph, id, rows, mode)
+        {
+            self.programs.borrow_mut().insert(id, None);
+            return Some(spec);
+        }
         let mut absorbed = self.cones.absorbed.get(id.index())?.as_deref()?;
         // Empty tensors, and any size that does not fit the kernels.
         u32::try_from(graph.descriptor(id)?.byte_size(1).ok()?)
@@ -640,7 +744,7 @@ impl Fusion<Device> for Expressions<'_> {
                         .is_some_and(|bytes| u32::try_from(bytes).is_ok())
                 })
             {
-                self.programs.borrow_mut().insert(id, program);
+                self.programs.borrow_mut().insert(id, Some(program));
                 return Some(Replacement {
                     name: "Expression",
                     inputs,
@@ -650,6 +754,62 @@ impl Fusion<Device> for Expressions<'_> {
             absorbed = &absorbed[absorbed.len().div_ceil(2)..];
         }
         None
+    }
+}
+
+impl Fusion<Device> for Expressions<'_> {
+    fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+        self.select_rows(graph, id, 1, self.mode)
+    }
+
+    fn select_batch(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+    ) -> Option<Replacement> {
+        self.select_rows(graph, id, rows, self.mode)
+    }
+
+    fn select_region(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        // The projection belongs to this root, regardless of output order.
+        let mode = if fused {
+            EpilogueMode::Fused
+        } else if self.cones.projections.contains_key(&id) {
+            EpilogueMode::Separate
+        } else {
+            return None;
+        };
+        self.select_rows(graph, id, rows, mode)
+    }
+
+    fn select_priced(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        // For a projection the separate baseline still combines bias and
+        // activation. For an expression-only graph it runs each operation.
+        let mode = if fused {
+            EpilogueMode::Fused
+        } else if self
+            .cones
+            .projections
+            .contains_key(graph.graph().outputs().first()?)
+        {
+            EpilogueMode::Separate
+        } else {
+            return None;
+        };
+        self.select_rows(graph, id, rows, mode)
     }
 
     fn compute(
@@ -669,46 +829,95 @@ impl Fusion<Device> for Expressions<'_> {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
+        if self.cones.byte_products.contains_key(&op.id) {
+            return u8_product::launch(device, op, inputs);
+        }
         let programs = self.programs.borrow();
         let program = programs
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?;
+        let Some(program) = program else {
+            return self.cones.projections[&op.id].launch(device, op, inputs);
+        };
+        let out = device.graph_output(op)?;
         let stream = &device.stream;
-        let out = GraphBuffer::uninit(stream, op.output.byte_size(1)?)?;
         let address = |buffer: &GraphBuffer| buffer.values().device_ptr(stream).0;
         for part in &program.parts {
             let mut expression = part.expression;
             expression.out = address(&out);
-            for (leaf, &input) in expression.leaf.iter_mut().zip(&part.inputs) {
-                if let Some(input) = inputs.get(input) {
-                    leaf.data = address(input);
+            if op.rows > 1 {
+                // Parts of a concat span only part of each output row.
+                // The stride is the entire storage owner, not the part.
+                expression.row_step = (op.output.byte_size(1)? / 4) as u32;
+                expression.count *= op.rows as u32;
+            }
+            for (leaf, &index) in expression.leaf[..expression.leaves as usize]
+                .iter_mut()
+                .zip(&part.inputs)
+            {
+                leaf.data = address(inputs[index]);
+                let operand = &op.operands[index];
+                if op.rows > 1 && !operand.is_constant {
+                    let bytes = operand.descriptor.byte_size(1)?;
+                    leaf.row_step = (if leaf.kind != 0 { bytes } else { bytes / 4 }) as u32;
                 }
             }
-            let is_long = program.sums && expression.reduce_len as usize >= LONG_SUM;
-            let function = match (program.sums, is_long) {
-                (false, _) => &device.expression.map,
-                (true, false) => &device.expression.sum,
-                (true, true) => &device.expression.long_sum,
-            };
-            let blocks = if is_long {
-                expression.count
+            let kernels = &device.expression;
+            let mut parts = None;
+            let (function, count) = if !program.sums {
+                let function = if expression.is_chain() {
+                    &kernels.chain
+                } else {
+                    &kernels.map
+                };
+                (function, expression.count.div_ceil(256))
             } else {
-                expression.count.div_ceil(256)
+                match Adders::select(expression.count, expression.reduce_len) {
+                    Adders::Thread => (&kernels.sum, expression.count.div_ceil(256)),
+                    Adders::Warp => (&kernels.warp_sum, expression.count.div_ceil(8)),
+                    Adders::Blocks(n) => {
+                        parts = Some(n);
+                        (&kernels.long_sum, expression.count * n)
+                    }
+                }
             };
+            let failed = |e| driver_error("launch an expression", &e);
             let mut launch = stream.launch_builder(function);
             launch.arg(&expression);
+            if let Some(parts) = &parts {
+                launch.arg(&mut device.partial_sums).arg(parts);
+            }
             // SAFETY: every leaf stays inside of a value of the graph, whose
             // buffer the runtime provides, and the parts cover the output.
             // The stream frees memory in order, after this launch.
-            unsafe {
-                launch.launch(LaunchConfig {
-                    grid_dim: (blocks, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
+            unsafe { launch.launch(blocks(count)) }.map_err(failed)?;
+            if let Some(parts) = parts.filter(|&parts| parts > 1) {
+                let mut launch = stream.launch_builder(&kernels.join_sums);
+                launch
+                    .arg(&expression)
+                    .arg(&device.partial_sums)
+                    .arg(&parts);
+                // SAFETY: the launch above wrote the parts, on the same stream.
+                unsafe { launch.launch(blocks(expression.count)) }.map_err(failed)?;
             }
-            .map_err(|e| driver_error("launch an expression", &e))?;
         }
         Ok(out)
+    }
+}
+
+// Two loads followed by a linear chain can stay in registers. Each
+// arithmetic step uses the previous result and optionally either load.
+// General DAGs, constants and copies use the full interpreter.
+impl Expression {
+    fn is_chain(&self) -> bool {
+        let steps = &self.step[..self.steps as usize];
+        self.leaves == 2
+            && steps.len() >= 3
+            && steps[0].op == LOAD
+            && steps[1].op == LOAD
+            && steps[2..].iter().enumerate().all(|(i, step)| {
+                let available = |r: u8| r < 2 || r as usize == i + 1;
+                step.op < LOAD && available(step.a) && (step.op >= 2 || available(step.b))
+            })
     }
 }

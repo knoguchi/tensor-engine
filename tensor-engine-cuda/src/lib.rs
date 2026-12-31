@@ -7,10 +7,12 @@
 //! device, runs the kernels, waits for the stream and copies the result back.
 //! The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The supported operands are the same as for `tensor_engine_cpu::matmul`:
+//! The direct API supports same-type integers and these floating products.
 //! `Float32` times `Float32`, `Int8` or `Q8_0`, and `Float64` times `Float64`.
-//! For the 8-bit operands the left rows are rounded to 8 bits in groups of 32
+//! For Float32 times 8-bit weights the left rows are rounded to 8 bits in groups of 32
 //! values, as the CPU does, and products are summed in integers.
+//! [Device::upload_q81] opts into binary16 activation scales and a
+//! different rounding rule for dense Q8_0 weights.
 //!
 //! The CUDA driver is loaded when `Device::new` runs. Building the crate
 //! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
@@ -19,11 +21,26 @@
 
 #![cfg(target_os = "linux")]
 
+mod codec;
+pub use codec::{Decoder, EncodedBlock};
 mod expression;
 mod graph;
+mod graph_pipeline;
+pub use graph_pipeline::{GraphBatch, GraphPipeline, RowGraphs};
+mod grouped;
+mod grouped_graph;
+pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};
+pub use grouped_graph::{
+    GroupedBatch, GroupedGraph, GroupedGraphCache, GroupedPipeline, SharedGroupedGraphCache,
+};
+mod on_device;
+pub use on_device::DeviceProduct;
 mod product;
+mod q81;
+mod tile_pipeline;
+pub use q81::Q81Gemm;
 mod strided;
-pub use expression::{Cones, Expressions};
+pub use expression::{Cones, EpilogueMode, Expressions};
 pub use graph::GraphBuffer;
 
 use std::collections::HashMap;
@@ -35,13 +52,13 @@ use cudarc::driver::{
     PushKernelArg, ValidAsZeroBits,
 };
 use cudarc::nvrtc::Ptx;
+use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    DType, Element, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError, infer_matmul,
+    DType, Element, Encoding, ErrorCode, MatmulAccelerator, Q8Block, TensorBatch,
+    TensorBatchOutput, TensorDescriptor, TensorError, infer_matmul,
 };
 
-/// Kernels. Each output element is one thread, except in `quantize`, where
-/// one thread rounds one group of up to 32 values of the left operand.
+/// Compiled CUDA kernels. The quantizer rounds groups of up to 32 values.
 ///
 /// `lhs_period` is 0 when the left operand has a row for every output row,
 /// and otherwise the number of rows it is stored with, since a constant
@@ -62,6 +79,13 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     kernel_f32: CudaFunction,
+    graph_scratch: graph::Scratch,
+    graph_upload: graph::Upload,
+    tile_pipeline: Option<tile_pipeline::Pipeline>,
+    graph_readback: graph::Readback,
+    graph_prefetch: graph::Prefetch,
+    graph_inputs: graph::InputQueue,
+    graph_outputs: Vec<(tensor_engine_ir::ValueId, GraphBuffer)>,
     graph_kernel: Option<&'static str>,
     gemv: CudaFunction,
     blas: Option<cudarc::cublas::CudaBlas>,
@@ -70,18 +94,32 @@ pub struct Device {
     kernel_f64: CudaFunction,
     quantize: CudaFunction,
     kernel_i8: CudaFunction,
+    kernel_i8_mma: CudaFunction,
     kernel_q8: CudaFunction,
+    q81: Q81Gemm,
+    grouped: GroupedQ81,
+    recording: Option<Arc<CudaStream>>,
     strided: strided::Functions,
     expression: expression::Functions,
     /// Set to 1 by a kernel that finds an index out of range.
     status: CudaSlice<u32>,
     /// Whether a kernel that writes `status` was queued since the last check.
     check_status: bool,
+    /// Sums of the parts of long sums, for the next launch on the stream.
+    partial_sums: CudaSlice<f64>,
+    /// The same for the parts of long lines of `top_k`.
+    partial_keys: CudaSlice<u64>,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
         prepare_to_free(self.status.stream());
+        if matches!(
+            self.graph_upload,
+            graph::Upload::Pinned { pending: true, .. }
+        ) {
+            self.stream.context().record_err(self.stream.synchronize());
+        }
     }
 }
 
@@ -109,6 +147,8 @@ struct CachedMatrix {
     matrix: DeviceMatrix,
     bytes: usize,
     last_use: u64,
+    /// Whether streams of callers read the matrix, see `CachedDevice::matmul_on_device`.
+    shared: bool,
 }
 
 impl CachedDevice {
@@ -166,36 +206,19 @@ impl CachedDevice {
     }
 }
 
-impl MatmulAccelerator for CachedDevice {
-    fn forget(&mut self, identity: &[u8; 16]) {
-        let cached_bytes = &mut self.cached_bytes;
-        self.matrices.retain(|(id, _, _), entry| {
-            if id != identity {
-                return true;
-            }
-            *cached_bytes -= entry.bytes;
-            false
-        });
-    }
+/// Names a constant matrix. Equal cache keys name equal contents. The
+/// descriptor and size are part of the key, so a mismatched reuse cannot happen.
+type MatrixKey = ([u8; 16], TensorDescriptor, usize);
 
-    fn matmul(
-        &mut self,
-        cache_key: &[u8; 16],
-        lhs: &TensorBatch<'_>,
-        rhs: &TensorBatch<'_>,
-        output: &mut TensorBatchOutput<'_>,
-    ) -> Result<bool, TensorError> {
-        // Equal cache_keys name equal contents, and the descriptor and size
-        // are part of the key, so a mismatched reuse cannot happen.
-        let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
+impl CachedDevice {
+    /// Uploads the matrix of `key` unless the device has it. Returns false,
+    /// without an upload, for a matrix over the whole limit.
+    fn keep(&mut self, key: &MatrixKey, rhs: &TensorBatch<'_>) -> Result<bool, TensorError> {
         self.clock += 1;
-        if !self.matrices.contains_key(&key) {
+        if !self.matrices.contains_key(key) {
             let bytes = rhs.data.byte_len();
             if bytes > self.limit {
-                // Too large to keep: compute with a matrix that is dropped.
-                let matrix = self.device.upload(rhs)?;
-                self.device.matmul(lhs, &matrix, output)?;
-                return Ok(true);
+                return Ok(false);
             }
             while self.cached_bytes + bytes > self.limit {
                 let oldest = self
@@ -204,9 +227,7 @@ impl MatmulAccelerator for CachedDevice {
                     .min_by_key(|(_, entry)| entry.last_use)
                     .map(|(key, _)| key.clone());
                 let Some(oldest) = oldest else { break };
-                if let Some(entry) = self.matrices.remove(&oldest) {
-                    self.cached_bytes -= entry.bytes;
-                }
+                self.remove(&oldest)?;
             }
             let matrix = self.device.upload(rhs)?;
             self.cached_bytes += bytes;
@@ -216,14 +237,71 @@ impl MatmulAccelerator for CachedDevice {
                     matrix,
                     bytes,
                     last_use: 0,
+                    shared: false,
                 },
             );
         }
+        let clock = self.clock;
+        self.entry(key)?.last_use = clock;
+        Ok(true)
+    }
+
+    fn entry(&mut self, key: &MatrixKey) -> Result<&mut CachedMatrix, TensorError> {
+        self.matrices
+            .get_mut(key)
+            .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a matrix"))
+    }
+
+    /// Frees a matrix, once the streams that read it are done.
+    fn remove(&mut self, key: &MatrixKey) -> Result<(), TensorError> {
+        if self.matrices.get(key).is_some_and(|entry| entry.shared) {
+            self.device
+                .stream
+                .context()
+                .synchronize()
+                .map_err(|e| driver_error("wait for the device", &e))?;
+        }
+        if let Some(entry) = self.matrices.remove(key) {
+            self.cached_bytes -= entry.bytes;
+        }
+        Ok(())
+    }
+}
+
+impl MatmulAccelerator for CachedDevice {
+    fn forget(&mut self, identity: &[u8; 16]) {
+        let keys: Vec<_> = self
+            .matrices
+            .keys()
+            .filter(|(id, _, _)| id == identity)
+            .cloned()
+            .collect();
+        for key in keys {
+            // If the wait fails, the device has failed. The matrix is then
+            // kept: other streams may still read it.
+            let _ = self.remove(&key);
+        }
+    }
+
+    fn matmul(
+        &mut self,
+        cache_key: &[u8; 16],
+        lhs: &TensorBatch<'_>,
+        rhs: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<bool, TensorError> {
+        let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
+        if !self.keep(&key, rhs)? {
+            // Too large to keep: compute with a matrix that is dropped.
+            let _held = hold(Space::Device, rhs.data.byte_len());
+            let matrix = self.device.upload(rhs)?;
+            self.device.matmul(lhs, &matrix, output)?;
+            return Ok(true);
+        }
         let entry = self
             .matrices
-            .get_mut(&key)
+            .get(&key)
             .ok_or_else(|| error(ErrorCode::Internal, "the cache lost a matrix"))?;
-        entry.last_use = self.clock;
         self.device.matmul(lhs, &entry.matrix, output)?;
         Ok(true)
     }
@@ -239,9 +317,10 @@ pub struct DeviceMatrix {
 enum Buffer {
     F32(CudaSlice<f32>),
     F64(CudaSlice<f64>),
-    I8(CudaSlice<i8>),
+    Integer(CudaSlice<i8>), // raw bytes, also used by Float32 × Int8
     /// The raw bytes of the blocks, see `matmul_q8`.
     Q8(CudaSlice<u8>),
+    Q81(CudaSlice<u8>),
 }
 
 impl Drop for DeviceMatrix {
@@ -249,8 +328,8 @@ impl Drop for DeviceMatrix {
         prepare_to_free(match &self.buffer {
             Buffer::F32(values) => values.stream(),
             Buffer::F64(values) => values.stream(),
-            Buffer::I8(values) => values.stream(),
-            Buffer::Q8(values) => values.stream(),
+            Buffer::Integer(values) => values.stream(),
+            Buffer::Q8(values) | Buffer::Q81(values) => values.stream(),
         });
     }
 }
@@ -286,6 +365,30 @@ struct Dims {
     lhs_period: u32,
 }
 
+// Four independent 16×32 warp tiles. Both strides must permit aligned
+// word loads and complete MMA fragments. Leave tall grids to the
+// chunked graph implementation when they exceed CUDA's Y limit.
+fn int8_mma_grid(rows: u32, k: u32, cols: u32) -> Option<LaunchConfig> {
+    let y = rows.div_ceil(16);
+    (rows >= 8 && y <= 65535 && k.is_multiple_of(32) && cols.is_multiple_of(32)).then_some(
+        LaunchConfig {
+            grid_dim: (cols.div_ceil(128), y, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        },
+    )
+}
+
+impl Dims {
+    fn scalar_grid(self) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: (self.m.div_ceil(BLOCK), self.rows.div_ceil(BLOCK), 1),
+            block_dim: (BLOCK, BLOCK, 1),
+            shared_mem_bytes: 0,
+        }
+    }
+}
+
 impl Device {
     /// Opens the first CUDA device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
@@ -314,16 +417,7 @@ impl Device {
     }
 
     fn open(ordinal: usize, external_stream: Option<CUstream>) -> Result<Self, TensorError> {
-        // Without the libraries, cudarc panics instead of returning an error.
-        // Check first, so that callers without a GPU get an error.
-        // SAFETY: the checks only try to load the libraries.
-        if !unsafe { cudarc::driver::sys::is_culib_present() } {
-            return Err(error(
-                ErrorCode::ResourceExhausted,
-                "no CUDA driver library (libcuda)",
-            ));
-        }
-        let context = CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))?;
+        let context = open_context(ordinal)?;
         let stream = match external_stream {
             // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
             // and outlives the device.
@@ -347,13 +441,28 @@ impl Device {
         let status = stream
             .alloc_zeros::<u32>(1)
             .map_err(|e| driver_error("allocate index status", &e))?;
+        let partial_sums = stream
+            .alloc_zeros::<f64>(strided::MAX_PARTS as usize)
+            .map_err(|e| driver_error("allocate partial sums", &e))?;
+        let partial_keys = stream
+            .alloc_zeros::<u64>(strided::PARTIAL_KEYS)
+            .map_err(|e| driver_error("allocate partial keys", &e))?;
         Ok(Self {
+            partial_keys,
+            partial_sums,
             strided: strided::Functions::load(&module)?,
             expression: expression::Functions::load(&module)?,
             status,
             check_status: false,
             blas: product::open_blas(&stream),
             stream,
+            graph_scratch: Default::default(),
+            graph_upload: Default::default(),
+            tile_pipeline: None,
+            graph_readback: Default::default(),
+            graph_prefetch: Default::default(),
+            graph_inputs: Default::default(),
+            graph_outputs: Vec::new(),
             graph_kernel: None,
             gemv: function("gemv_f32")?,
             kernel_f32: function("matmul_f32")?,
@@ -362,24 +471,20 @@ impl Device {
             kernel_f64: function("matmul_f64")?,
             quantize: function("quantize")?,
             kernel_i8: function("matmul_i8")?,
+            kernel_i8_mma: function("matmul_i8_mma")?,
             kernel_q8: function("matmul_q8")?,
+            q81: Q81Gemm::load(function)?,
+            recording: None,
+            grouped: GroupedQ81::load(&context, &module)
+                .map_err(|e| driver_error("load grouped GEMM", &e))?,
         })
     }
 
     /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, `Float64`, `Int8` or `Q8_0`. The row count of
+    /// type is `Float32`, also encoded as `Q8_0`, `Float64` or any integer. The row count of
     /// `matrix` is not kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
-        if !matches!(
-            descriptor.dtype,
-            DType::Float32 | DType::Float64 | DType::Int8 | DType::Q8_0
-        ) {
-            return Err(error(
-                ErrorCode::UnsupportedDType,
-                format!("CUDA matmul does not support {:?}", descriptor.dtype),
-            ));
-        }
         if descriptor.rank() != 2 {
             return Err(error(
                 ErrorCode::UnsupportedRank,
@@ -394,10 +499,12 @@ impl Device {
         }
         matrix.check("matrix")?;
         let buffer = match descriptor.dtype {
+            _ if descriptor.encoding == Encoding::Q8_0 => {
+                Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?)
+            }
             DType::Float32 => Buffer::F32(self.upload_values(matrix.data.as_slice::<f32>()?)?),
             DType::Float64 => Buffer::F64(self.upload_values(matrix.data.as_slice::<f64>()?)?),
-            DType::Int8 => Buffer::I8(self.upload_values(matrix.data.as_slice::<i8>()?)?),
-            _ => Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?),
+            _ => Buffer::Integer(self.upload_values(matrix.data.as_slice::<i8>()?)?),
         };
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),
@@ -460,6 +567,18 @@ impl Device {
         to_u32(out_elements)?;
         to_u32(stored_rows * n)?;
 
+        let output_bytes = result.byte_size(output.rows)?;
+        let rounded_bytes = match &rhs.buffer {
+            Buffer::F32(_) | Buffer::F64(_) => 0,
+            Buffer::Integer(_) if !result.dtype.is_float() => 0,
+            _ => stored_rows * (n + blocks * size_of::<f32>()),
+        };
+        let _on_device = hold(
+            Space::Device,
+            lhs.data.byte_len() + rounded_bytes + output_bytes,
+        );
+        let _on_host = hold(Space::Host, output_bytes);
+
         // `infer_matmul` has checked that the operand types are supported.
         match &rhs.buffer {
             Buffer::F32(weights) => {
@@ -491,16 +610,43 @@ impl Device {
                     self.run(&self.kernel_f64, lhs_values, weights, dims, out_elements)?;
                 write_output(output, &computed)
             }
-            Buffer::I8(weights) => {
+            Buffer::Integer(weights) if !result.dtype.is_float() => {
+                let params = tensor_engine_runtime::strided::Wide::direct(
+                    result.dtype,
+                    dims.stored_rows,
+                    dims.n,
+                    dims.m,
+                );
+                self.direct_integer(
+                    lhs.data.as_slice::<u8>()?,
+                    weights,
+                    output.data.overwrite_bytes()?,
+                    params,
+                    out_elements as u32,
+                )
+            }
+            Buffer::Integer(weights) => {
                 let lhs_values = lhs.data.as_slice::<f32>()?;
+                let launch = match int8_mma_grid(dims.rows, dims.n, dims.m) {
+                    Some(grid) => (&self.kernel_i8_mma, grid),
+                    None => (&self.kernel_i8, dims.scalar_grid()),
+                };
                 let computed =
-                    self.run_quantized(&self.kernel_i8, lhs_values, weights, dims, out_elements)?;
+                    self.run_quantized(launch, lhs_values, weights, dims, out_elements)?;
                 write_output(output, &computed)
+            }
+            Buffer::Q81(weights) => {
+                self.run_q81(lhs.data.as_slice::<f32>()?, weights, dims, output)
             }
             Buffer::Q8(weights) => {
                 let lhs_values = lhs.data.as_slice::<f32>()?;
-                let computed =
-                    self.run_quantized(&self.kernel_q8, lhs_values, weights, dims, out_elements)?;
+                let computed = self.run_quantized(
+                    (&self.kernel_q8, dims.scalar_grid()),
+                    lhs_values,
+                    weights,
+                    dims,
+                    out_elements,
+                )?;
                 write_output(output, &computed)
             }
         }
@@ -521,11 +667,7 @@ impl Device {
             .alloc_zeros::<T>(out_elements)
             .map_err(|e| driver_error("allocate output", &e))?;
 
-        let config = LaunchConfig {
-            grid_dim: (dims.m.div_ceil(BLOCK), dims.rows.div_ceil(BLOCK), 1),
-            block_dim: (BLOCK, BLOCK, 1),
-            shared_mem_bytes: 0,
-        };
+        let config = dims.scalar_grid();
         let mut builder = self.stream.launch_builder(kernel);
         builder
             .arg(&lhs_buffer)
@@ -548,7 +690,7 @@ impl Device {
     /// 8-bit weights.
     fn run_quantized<W: DeviceRepr>(
         &self,
-        kernel: &CudaFunction,
+        (kernel, config): (&CudaFunction, LaunchConfig),
         lhs: &[f32],
         weights: &CudaSlice<W>,
         dims: Dims,
@@ -592,11 +734,6 @@ impl Device {
         unsafe { builder.launch(rounding) }
             .map_err(|e| driver_error("launch the rounding kernel", &e))?;
 
-        let config = LaunchConfig {
-            grid_dim: (dims.m.div_ceil(BLOCK), dims.rows.div_ceil(BLOCK), 1),
-            block_dim: (BLOCK, BLOCK, 1),
-            shared_mem_bytes: 0,
-        };
         let mut builder = self.stream.launch_builder(kernel);
         builder
             .arg(&quantized)
@@ -655,6 +792,19 @@ fn write_output<T: Scalar>(
         slot.write(value);
     }
     Ok(())
+}
+
+fn open_context(ordinal: usize) -> Result<Arc<CudaContext>, TensorError> {
+    // Without the libraries, cudarc panics instead of returning an error.
+    // Check first, so that callers without a GPU get an error.
+    // SAFETY: the checks only try to load the libraries.
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        return Err(error(
+            ErrorCode::ResourceExhausted,
+            "no CUDA driver library (libcuda)",
+        ));
+    }
+    CudaContext::new(ordinal).map_err(|e| driver_error("open the device", &e))
 }
 
 fn to_u32(value: usize) -> Result<u32, TensorError> {

@@ -7,12 +7,20 @@
 - [Getting started](getting-started.md)
 - [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
+- [v0.4.0 cross-platform validation](validation.md)
 
 # Embedding
 
 - [Rust classifier](../tensor-engine-runtime/README.md)
 - [C and C++ classifier](../tensor-engine/README.md)
 - [ClickHouse integration](clickhouse-integration.md)
+  - [Follow a query](clickhouse/architecture.md)
+  - [Store tensors in columns](clickhouse/storage.md)
+  - [Compute scores with array functions](clickhouse/sql.md)
+  - [Run explicit graphs](clickhouse/graphs.md)
+  - [Run on a GPU](clickhouse/gpu.md)
+  - [Apply a graph to real data](clickhouse/applications.md)
+  - [Performance and limits](clickhouse/performance.md)
 
 # Reference
 
@@ -30,9 +38,19 @@
 - [CUDA](../tensor-engine-cuda/README.md)
 - [Metal](../tensor-engine-metal/README.md)
 
+# Examples
+
+- [Standalone Tensor Engine](../examples/README.md)
+  - [Wind tunnel on CUDA](../examples/lbm/README.md)
+  - [Moist convection and rainfall](../examples/weather/README.md)
+- [ClickHouse integration examples](../examples/clickhouse.md)
+  - [Wind tunnel in SQL](../examples/lbm/clickhouse.md)
+  - [Rainfall nowcast in SQL](../examples/mrms/README.md)
+
 # Performance
 
 - [Evaluation plan](../benchmarks/performance/README.md)
+- [Granite inference in ClickHouse](../benchmarks/performance/clickhouse_llm/README.md)
 - [CUDA memory budget](../benchmarks/cuda-budget/README.md)
 - [Runtime optimization](../benchmarks/scaling/README.md)
 
@@ -40,6 +58,7 @@
 
 - [Granite inference](../tensor-engine-llm/README.md)
 - [Benchmark against llama.cpp](../benchmarks/granite/README.md)
+- [Metal and CUDA expert split](../benchmarks/granite/history/hybrid/README.md)
 
 # Development
 

@@ -3,14 +3,17 @@
 #![cfg(target_os = "linux")]
 
 use tensor_engine_core::{
-    BufferView, DType, ErrorCode, MutableBufferView, Q8Block, TensorBatch, TensorBatchOutput,
-    TensorDescriptor, TensorError,
+    BufferView, DType, Encoding, ErrorCode, MutableBufferView, Q8Block, TensorBatch,
+    TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_cuda::{Cones, Device, Expressions};
 use tensor_engine_ir::Graph;
 use tensor_engine_runtime::{DeviceSession, execute};
 
 const BUDGET: usize = 1 << 28;
+
+const CONVERTED: &str =
+    "(graph (per_row x Float32) (shared w Int8) (output (matmul x (dequantize w))))";
 
 enum Data {
     F32(Vec<f32>),
@@ -85,10 +88,14 @@ impl Input {
             Data::F32(data) => (DType::Float32, BufferView::from_slice(data)),
             Data::I8(data) => (DType::Int8, BufferView::from_slice(data)),
             Data::U32(data) => (DType::UInt32, BufferView::from_slice(data)),
-            Data::Q8(data) => (DType::Q8_0, BufferView::from_slice(data)),
+            Data::Q8(data) => (DType::Float32, BufferView::from_slice(data)),
+        };
+        let encoding = match self.data {
+            Data::Q8(_) => Encoding::Q8_0,
+            _ => Encoding::Plain,
         };
         TensorBatch {
-            descriptor: TensorDescriptor::new(dtype, self.shape.as_slice()),
+            descriptor: TensorDescriptor::encoded(dtype, encoding, self.shape.as_slice()),
             data,
             rows,
             is_constant: self.shared,
@@ -222,6 +229,20 @@ fn every_operator_matches_the_cpu() {
                 "(reshape (transpose x 1 0 2 3) (size 1) _)",
                 "(top_k_values x 2)",
                 "(top_k_indices x 2)",
+                "(to_uint32 (mul x 3e9))",
+                "(gather x (to_uint32 (abs (slice x 0 0 1))) 3)",
+                "(max x 0.5)",
+                "(min x (reduce_max x 3))",
+                "(less x (exp x))",
+                "(equal x (reduce_max x 3))",
+                "(add (keep x (less x 0.5)) (keep 2.0 (equal (less x 0.5) 0.0)))",
+                "(abs x)",
+                "(reduce_max x 0)",
+                "(reduce_min x 2)",
+                "(reduce_max x 3)",
+                "(cumulative_max x)",
+                "(cumulative_min x)",
+                "(reduce_max (abs (add x 0.1)) 1)",
             ] {
                 check(device, &on(body), rows, &[x(shape)]);
             }
@@ -238,9 +259,21 @@ fn every_operator_matches_the_cpu() {
             (&[4, 2, 3, 16][..], &[4, 1, 16, 9][..]),
             (&[3, 16], &[5, 16, 2]),
             (&[5, 1, 16], &[16, 2]),
+            // cuBLAS: one matrix, one on a side, a batch, and several calls.
+            (&[65, 33], &[33, 70]),
+            (&[1, 300], &[300, 1]),
+            (&[3, 40, 65], &[65, 70]),
+            (&[40, 65], &[3, 65, 70]),
+            (&[3, 40, 65], &[3, 65, 70]),
+            (&[2, 1, 3, 256, 128], &[1, 2, 3, 128, 192]),
+            // Several calls would be slower.
+            (&[2, 1, 40, 65], &[1, 3, 65, 70]),
         ] {
             check(device, two, rows, &[x(a), x(b)]);
         }
+        let sliced = "(graph (per_row x Float32) (per_row y Float32)
+            (output (matmul (slice x 0 1 2) (slice y 0 2 2))))";
+        check(device, sliced, rows, &[x(&[4, 40, 65]), x(&[5, 65, 70])]);
 
         let gather = |axis: usize, kind: &str| {
             format!("(graph {kind} (per_row i UInt32) (output (gather x i {axis})))")
@@ -265,6 +298,13 @@ fn every_operator_matches_the_cpu() {
             check(device, product, rows, &[x(&[3, k]), Input::i8(&[k, m])]);
             check(device, product, rows, &[x(&[k]), Input::i8(&[k, m])]);
         }
+        // The same weights as Float32, which round nothing.
+        for (k, m) in [(1, 1), (32, 33), (65, 40), (1024, 100), (300, 31)] {
+            check(device, CONVERTED, rows, &[x(&[3, k]), Input::i8(&[k, m])]);
+            check(device, CONVERTED, rows, &[x(&[k]), Input::i8(&[k, m])]);
+            let inputs = [x(&[2, 1, 3, k]), Input::i8(&[4, k, m])];
+            check(device, CONVERTED, rows, &inputs);
+        }
         let product = product.replace("Int8", "Q8_0");
         for (k, m) in [(32, 33), (320, 40)] {
             check(device, &product, rows, &[x(&[3, k]), Input::q8(&[k, m])]);
@@ -288,10 +328,115 @@ fn every_operator_matches_the_cpu() {
     ];
     check(device, &selected.replace("Int8", "Q8_0"), 1, &inputs);
 
+    // More rows than a tile, or than a grid has tiles.
+    for (rows, k, m) in [
+        (130, 70, 33),
+        (64, 32, 32),
+        (70000, 4, 2),
+        (5_000_000, 1, 1),
+    ] {
+        let inputs = [Input::f32(&[k], rows, false), Input::i8(&[k, m])];
+        check(device, CONVERTED, rows, &inputs);
+    }
+    let inputs = [Input::f32(&[70000, 1, 4], 1, false), Input::i8(&[4, 2])];
+    check(device, CONVERTED, 1, &inputs);
+
+    let converted = selected.replace("(gather w i 0)", "(dequantize (gather w i 0))");
+    for (choices, k, m) in [(1, 32, 64), (3, 65, 33), (3, 1024, 512)] {
+        let inputs = [
+            Input::f32(&[2, choices, 1, k], 1, false),
+            Input::i8(&[4, k, m]),
+            Input::u32(&[2, 3], 1, 4),
+        ];
+        check(device, &converted, 1, &inputs);
+    }
+
+    // The last warp tile has one live row. The final block also has idle warps.
+    let product = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";
+    let inputs = [Input::f32(&[96], 17, false), Input::i8(&[96, 160])];
+    check(device, product, 17, &inputs);
+
     // More rows than a grid has blocks.
     let product = "(graph (per_row x Float32) (shared w Int8) (output (matmul x w)))";
     let inputs = [Input::f32(&[4], 70000, false), Input::i8(&[4, 2])];
     check(device, product, 70000, &inputs);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn converted_matrices_are_selected_in_place() {
+    let device = &mut Device::new().unwrap();
+    let graph = |matrices: &str| {
+        format!(
+            "(graph (per_row x Float32) (shared w Int8) (per_row i UInt32)
+            (output (matmul x (dequantize {matrices}))))"
+        )
+    };
+    let (direct, flat) = (
+        graph("(gather w i 0)"),
+        graph("(reshape (gather w i 0) _ 65 70)"),
+    );
+    // One and several rows of the left operand and of the batch, and more
+    // products than a grid has blocks.
+    for (graph, x, bank, ids, rows) in [
+        (&direct, &[2, 1, 1, 65][..], [4, 65, 33], &[2, 3][..], 1),
+        (&direct, &[2, 3, 1, 65], [4, 65, 33], &[2, 3], 5),
+        (&direct, &[64, 1, 1, 65], [32, 65, 70], &[64, 8], 1),
+        (&direct, &[64, 8, 1, 65], [32, 65, 70], &[64, 8], 1),
+        (&direct, &[3, 1, 65], [7, 65, 33], &[3], 100),
+        (&direct, &[300, 1, 64], [1, 64, 32], &[300], 1),
+        (&direct, &[6, 70, 40], [4, 40, 33], &[6], 1),
+        (&direct, &[70, 40], [4, 40, 33], &[2, 3], 2),
+        (&direct, &[70000, 1, 3], [70000, 3, 2], &[70000], 1),
+        (&direct, &[70000, 2, 3], [5, 3, 2], &[70000], 1),
+        (&flat, &[512, 1, 65], [32, 65, 70], &[64, 8], 1),
+        (&flat, &[6, 2, 65], [32, 65, 70], &[2, 3], 1),
+    ] {
+        let inputs = [
+            Input::f32(x, rows, false),
+            Input::i8(&bank),
+            Input::u32(ids, rows, bank[0] as u32),
+        ];
+        check(device, graph, rows, &inputs);
+        // The product is the only step.
+        let outcome = run(Some(device), graph, rows, &inputs, false).unwrap();
+        assert_eq!(outcome.on_device, [true], "{x:?} {ids:?} {rows}");
+    }
+
+    // Something else reads the selected matrices.
+    let read = "(graph (per_row x Float32) (shared w Int8) (per_row i UInt32)
+        (let* ((g (dequantize (gather w i 0)))) (output (matmul x g) (exp g))))";
+    let inputs = [
+        Input::f32(&[3, 1, 8], 1, false),
+        Input::i8(&[4, 8, 5]),
+        Input::u32(&[3], 1, 4),
+    ];
+    check(device, read, 1, &inputs);
+
+    // One index is out of range.
+    for (x, ids) in [
+        (&[3, 1, 8][..], &[3][..]),
+        (&[3, 9, 8], &[3]),
+        (&[200, 1, 8], &[200]),
+    ] {
+        let mut inputs = [
+            Input::f32(x, 1, false),
+            Input::i8(&[4, 8, 5]),
+            Input::u32(ids, 1, 4),
+        ];
+        *ids_of(&mut inputs[2]).last_mut().unwrap() = 4;
+        let error = run(Some(device), &direct, 1, &inputs, false).err().unwrap();
+        assert_eq!(error.code(), ErrorCode::IndexOutOfRange);
+        *ids_of(&mut inputs[2]).last_mut().unwrap() = 3;
+        check(device, &direct, 1, &inputs);
+    }
+}
+
+fn ids_of(input: &mut Input) -> &mut Vec<u32> {
+    match &mut input.data {
+        Data::U32(ids) => ids,
+        _ => unreachable!(),
+    }
 }
 
 #[test]
@@ -334,6 +479,137 @@ fn an_invalid_index_fails_once() {
         .unwrap();
     assert_eq!(error.code(), ErrorCode::IndexOutOfRange);
     check(&mut device, graph, 1, &inputs(4));
+}
+
+/// Warps, blocks, and several blocks for each line. The reference has double
+/// precision, because the results of long lines are small.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn softmax_of_any_length_is_exact() {
+    let mut device = Device::new().unwrap();
+    let values: [fn(usize) -> f32; 5] = [
+        |i| (i * 7919 % 1000) as f32 / 100.0 - 5.0,
+        // Whole parts of a line have no finite element.
+        |i| {
+            if i % 100_000 == 5 {
+                2.0
+            } else {
+                f32::NEG_INFINITY
+            }
+        },
+        // The parts have very different largest elements.
+        |i| i as f32 / 50.0,
+        |i| if i == 3 { f32::NAN } else { 1.0 },
+        |_| f32::NEG_INFINITY,
+    ];
+    let graph = "(graph (per_row x Float32) (output (softmax x)))";
+    for (lines, len) in [
+        (9, 1),
+        (9, 33),
+        (9, 127),
+        (9, 128),
+        (9, 129),
+        (3, 512),
+        (3, 513),
+        (2, 8191),
+        (3, 8193),
+        (63, 8192),
+        (1, 300_001),
+    ] {
+        for value in values {
+            let xs: Vec<f32> = (0..lines * len).map(value).collect();
+            let input = Input {
+                shape: vec![lines, len],
+                data: Data::F32(xs.clone()),
+                shared: false,
+            };
+            let result = run(Some(&mut device), graph, 1, &[input], false).unwrap();
+            assert!(result.on_device.iter().all(|&on_device| on_device));
+            for (xs, ys) in xs.chunks(len).zip(result.data[0].chunks(len)) {
+                let largest = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exp = |&x: &f32| (f64::from(x) - f64::from(largest)).exp();
+                let sum: f64 = xs.iter().map(exp).sum();
+                for (x, &y) in xs.iter().zip(ys) {
+                    let (expected, y) = (exp(x) / sum, f64::from(f32::from_bits(y)));
+                    let same = expected.is_nan() && y.is_nan()
+                        || (expected - y).abs() <= 1e-5 * expected + 1e-37;
+                    assert!(same, "{lines} x {len}: {expected:e} {y:e}");
+                }
+            }
+        }
+    }
+}
+
+/// Order, ties, and values that defeat the search for few candidates.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn top_k_matches_the_cpu_for_any_values() {
+    let mut device = Device::new().unwrap();
+    let values: [fn(usize) -> f32; 6] = [
+        |_| 1.5,
+        |i| i as f32,
+        |i| -(i as f32),
+        // The largest elements are all in one thread of a block of 256.
+        |i| if i % 256 == 7 { i as f32 } else { -1.0 },
+        |i| [0.0, -0.0, f32::NEG_INFINITY, f32::NAN, -f32::NAN][i * 7 % 5],
+        |i| {
+            if i % 1000 == 3 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        },
+    ];
+    for shape in [
+        &[3, 64][..],
+        &[3, 128],
+        &[3, 129],
+        &[2, 5000],
+        &[300, 300],
+        &[300_001],
+    ] {
+        for value in values {
+            for k in [1, 2, 64] {
+                let input = Input {
+                    shape: shape.to_vec(),
+                    data: Data::F32((0..shape.iter().product()).map(value).collect()),
+                    shared: false,
+                };
+                let graph = format!(
+                    "(graph (per_row x Float32) (output (top_k_indices x {k}) (top_k_values x {k})))"
+                );
+                compare(&mut device, &graph, 1, &[input], false);
+            }
+        }
+    }
+}
+
+/// Threads, warps and blocks add, depending on the number of sums and elements.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn sums_of_any_length_match_the_cpu() {
+    let mut device = Device::new().unwrap();
+    for (shape, axis) in [
+        (&[3, 31][..], 1),
+        (&[3, 32], 1),
+        (&[3, 257], 1),
+        (&[3, 2048], 1),
+        (&[3, 2049], 1),
+        (&[2, 5000, 3], 1),
+        (&[1100, 257], 1),
+        (&[257, 1100], 0),
+        (&[40, 2049], 0),
+        (&[300_001], 0),
+    ] {
+        for rows in [1, 3] {
+            for value in ["x", "(mul x x)"] {
+                let graph =
+                    format!("(graph (per_row x Float32) (output (reduce_sum {value} {axis})))");
+                let inputs = [Input::f32(shape, rows, false)];
+                check(&mut device, &graph, rows, &inputs);
+            }
+        }
+    }
 }
 
 /// Each graph becomes the given number of steps.
@@ -454,5 +730,288 @@ fn resident_values_survive_any_budget() {
                 assert!((x - y).abs() <= 1e-5 * x.abs().max(1.), "{budget}: {x} {y}");
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn fused_rows_keep_their_own_offsets_and_share_constants() {
+    let mut device = Device::new().unwrap();
+    for rows in [2, 7, 129] {
+        // A constant-only concat part has no leaf address to copy from.
+        let graph =
+            "(graph (per_row x Float32) (output (concat x (reshape (scalar Float32 1) 1) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[3], rows, false)],
+                true
+            ),
+            1
+        );
+        for width in [17, 64, 127, 128, 257] {
+            let graph = "(graph (per_row x Float32) (shared b Float32) (output (reduce_sum (mul (add x b) x) 1)))";
+            let inputs = [
+                Input::f32(&[3, width], rows, false),
+                Input::f32(&[width], rows, true),
+            ];
+            assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+        }
+        let graph =
+            "(graph (per_row x Float32) (output (concat (slice (exp x) 0 1 2) (mul x x) 0)))";
+        assert_eq!(
+            compare(
+                &mut device,
+                graph,
+                rows,
+                &[Input::f32(&[5, 7], rows, false)],
+                true
+            ),
+            1
+        );
+        let graph = "(graph (per_row x Float32) (per_row b Float32) (output (sqrt (mul (add x b) (add x b)))))";
+        let inputs = [
+            Input::f32(&[2, 1, 2, 1, 2, 1, 2, 7], rows, false),
+            Input::f32(&[7], rows, true),
+        ];
+        assert_eq!(compare(&mut device, graph, rows, &inputs, true), 1);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn batch_fusion_checks_all_rows_against_budget() {
+    let graph: Graph = "(graph (per_row x Float32) (shared b Float32) (output (exp (add x b))))"
+        .parse()
+        .unwrap();
+    let rows = 7;
+    let values = [Input::f32(&[5], rows, false), Input::f32(&[5], rows, true)];
+    let inputs = values.each_ref().map(|x| x.batch(rows));
+    let resolved = graph
+        .resolve(&inputs.each_ref().map(|v| v.descriptor.clone()))
+        .unwrap();
+    let mut device = Device::new().unwrap();
+    let cones = Cones::new(&graph);
+    let mut s = DeviceSession::new(&mut device);
+    s.set_fusion(Expressions::new(&cones));
+    s.set_profiling(true);
+    let budget = 4 * 5 * (rows * 2 + 1);
+    let mut actual = vec![0f32; 5 * rows];
+    let mut reference = actual.clone();
+    let desc = inputs[0].descriptor.clone();
+    execute(
+        &resolved,
+        &inputs,
+        &mut [TensorBatchOutput {
+            descriptor: desc.clone(),
+            rows,
+            data: MutableBufferView::from_slice(&mut reference),
+        }],
+    )
+    .unwrap();
+    for (limit, expected) in [(budget - 1, false), (budget, true)] {
+        s.execute(
+            &resolved,
+            &inputs,
+            &[],
+            &mut [TensorBatchOutput {
+                descriptor: desc.clone(),
+                rows,
+                data: MutableBufferView::from_slice(&mut actual),
+            }],
+            limit,
+        )
+        .unwrap();
+        assert_eq!(s.profile().iter().any(|op| op.fused.is_some()), expected);
+        assert!(s.resources().peak_bytes <= limit);
+        for (a, b) in actual.iter().zip(&reference) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn projection_epilogues_respect_shapes_and_readers() {
+    let mut device = Device::new().unwrap();
+    for (rows, k, n, inner, expected) in [
+        (1, 17, 35, 1, 1),
+        (8, 127, 65, 1, 1),
+        (9, 17, 35, 1, 1),
+        (23, 31, 67, 3, 1),
+        (64, 127, 65, 1, 2),
+    ] {
+        let x = if inner == 1 { vec![k] } else { vec![inner, k] };
+        let inputs = [
+            Input::f32(&x, rows, false),
+            Input::f32(&[k, n], rows, true),
+            Input::f32(&[n], rows, true),
+        ];
+        for body in ["s", "(mul s z)", "(mul z z)"] {
+            let graph = format!(
+                "(graph (per_row x Float32) (shared w Float32) (shared b Float32)
+                (let* ((z (add b (matmul x w))) (s (reciprocal (add 1.0 (exp (mul -1.0 z))))))
+                (output {body})))"
+            );
+            assert_eq!(compare(&mut device, &graph, rows, &inputs, true), expected);
+        }
+    }
+    let inputs = [
+        Input::f32(&[7], 3, false),
+        Input::f32(&[7, 13], 3, true),
+        Input::f32(&[13], 3, true),
+    ];
+    let graph = "(graph (per_row x Float32) (shared w Float32) (shared b Float32)
+        (let* ((y (matmul x w)) (z (add y b))) (output y (mul z z))))";
+    assert_eq!(compare(&mut device, graph, 3, &inputs, true), 2);
+    let inputs = [
+        Input::f32(&[7], 3, false),
+        Input::f32(&[7, 13], 3, true),
+        Input::f32(&[13], 3, false),
+    ];
+    let graph = "(graph (per_row x Float32) (shared w Float32) (per_row b Float32)
+        (let* ((z (add (matmul x w) b))) (output (mul z z))))";
+    assert_eq!(compare(&mut device, graph, 3, &inputs, true), 2);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn discover_projection_and_expressions_in_graph_order() {
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32) (shared b Float32)
+        (let* ((p (add (matmul x w) b)) (a (mul p p))
+               (z (add x x)) (r (reduce_sum (mul z z) 0)) (s (exp (mul z -1.0))))
+         (output s a r z)))"
+        .parse()
+        .unwrap();
+    let mut device = Device::new().unwrap();
+    let cones = Cones::new(&graph);
+    let mut session = DeviceSession::new(&mut device);
+    session.set_fusion(Expressions::new(&cones));
+    for rows in [1, 64] {
+        let data = [
+            Input::f32(&[127], rows, false),
+            Input::f32(&[127, 65], rows, true),
+            Input::f32(&[65], rows, true),
+        ];
+        let inputs = data.each_ref().map(|v| v.batch(rows));
+        let resolved = graph
+            .resolve(&inputs.each_ref().map(|v| v.descriptor.clone()))
+            .unwrap();
+        let candidates = session
+            .fusion_candidates(&resolved, &inputs, rows, BUDGET)
+            .unwrap();
+        let outputs = graph.outputs();
+        assert_eq!(
+            candidates.iter().map(|c| c.root).collect::<Vec<_>>(),
+            [outputs[1], outputs[2], outputs[0]]
+        );
+        assert_eq!(candidates[0].name, "MatMulBiasActivation");
+        assert_eq!(candidates[0].default_fused, rows == 1);
+        assert!(
+            candidates[1..]
+                .iter()
+                .all(|c| c.name == "Expression" && c.default_fused)
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn queued_graph_inputs_reuse_staging_across_sizes() {
+    use tensor_engine_runtime::Device as Backend;
+    let mut d = Device::new().unwrap();
+    let mut pending = Vec::new();
+    for (i, n) in [
+        2048, 1, 4096, 4097, 16384, 16383, 16385, 32767, 32768, 32769, 0, 31, 2048,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut data = vec![(i + 1) as i8; n];
+        let buffer = d.enqueue_input(BufferView::from_slice(&data)).unwrap();
+        data.fill(0);
+        pending.push((i, n, buffer));
+    }
+    for (i, n, buffer) in pending.into_iter().rev() {
+        let mut output = vec![0; n];
+        d.download(&buffer, &mut output).unwrap();
+        assert_eq!(output, vec![(i + 1) as u8; n]);
+    }
+    d.finish().unwrap();
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn graph_readback_reuses_prefixes_and_preserves_output_bounds() {
+    use tensor_engine_runtime::Device as Backend;
+    let mut device = Device::new().unwrap();
+    for n in [
+        32767, 32768, 32769, 65535, 65536, 524287, 524288, 524289, 1048576, 131073, 1048575,
+        1048577, 65537,
+    ] {
+        let data: Vec<u8> = (0..n).map(|i| (i ^ n ^ (i >> 18)) as u8).collect();
+        let input: Vec<i8> = data.iter().map(|&x| x as i8).collect();
+        let buffer = Backend::upload(&mut device, BufferView::from_slice(&input)).unwrap();
+        let mut out = vec![0xaa; n + 2];
+        device.download(&buffer, &mut out[1..=n]).unwrap();
+        assert_eq!(&out[1..=n], data);
+        assert_eq!((out[0], out[n + 1]), (0xaa, 0xaa));
+        assert!(device.download(&buffer, &mut out[..n - 1]).is_err());
+    }
+}
+
+/// Lines for threads and blocks, sorted ones, and special values.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn reductions_cumulative_operators_and_sorts_match_the_cpu() {
+    let mut device = Device::new().unwrap();
+    let values: [fn(usize) -> f32; 3] = [
+        |i| ((i * 7919 + 13) % 1009) as f32 / 300. - 1.5,
+        |i| [0.5, 2.0, 1.0, f32::NEG_INFINITY, f32::NAN][i * 7 % 5],
+        |_| f32::NAN,
+    ];
+    for shape in [
+        &[3, 7][..],
+        &[2, 65, 3],
+        &[5000, 70],
+        &[2, 300],
+        &[3, 2048],
+        &[1, 100_003],
+    ] {
+        for value in values {
+            let input = || Input {
+                shape: shape.to_vec(),
+                data: Data::F32((0..shape.iter().product()).map(value).collect()),
+                shared: false,
+            };
+            let (axis, len) = (shape.len() - 1, shape[shape.len() - 1]);
+            let mut graph = format!(
+                "(graph (per_row x Float32) (output (reduce_max x {axis}) (reduce_min x 0)
+                    (cumulative_max x) (cumulative_min x)"
+            );
+            if len <= 2048 {
+                graph += &format!("(top_k_indices x {len}) (top_k_values x {len})");
+            }
+            graph += "))";
+            check(&mut device, &graph, 1, &[input()]);
+        }
+    }
+
+    // Sums and products of integers are exact.
+    for len in [5, 100, 300, 10_000] {
+        let input = Input {
+            shape: vec![2, len],
+            data: Data::F32(
+                (0..2 * len)
+                    .map(|i| if i % 97 == 3 { 2.0 } else { 1.0 })
+                    .collect(),
+            ),
+            shared: false,
+        };
+        let graph = "(graph (per_row x Float32)
+            (output (cumulative_sum x) (reduce_prod x 1) (reduce_prod x 0)))";
+        check(&mut device, graph, 1, &[input]);
     }
 }

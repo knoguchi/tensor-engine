@@ -1,6 +1,8 @@
 #![doc = include_str!("../docs/cpu-execution.md")]
 
 mod bytes;
+pub mod codec;
+mod exp;
 mod int8;
 pub mod ops;
 mod packed;
@@ -10,14 +12,18 @@ mod q8;
     allow(unused)
 )]
 mod vector;
+mod widen;
+pub use widen::matmul_integer_tiled;
+#[doc(hidden)]
+pub use widen::{capped_product, sum_partial};
 
 use std::mem::MaybeUninit;
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
 pub use packed::{PackedMatrix, matmul_packed};
 use tensor_engine_core::{
-    DType, Element, ErrorCode, MatmulDims, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
-    validate_matmul,
+    DType, Element, Encoding, ErrorCode, MatmulDims, Q8Block, TensorBatch, TensorBatchOutput,
+    TensorError, validate_matmul,
 };
 use vector::{Panels, Simd};
 
@@ -31,10 +37,16 @@ pub fn matmul(
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     let dims = validate_matmul(lhs, rhs, output)?;
+    // Of the encodings, `validate_matmul` accepts this one.
+    if rhs.descriptor.encoding == Encoding::Q8_0 {
+        return run::<f32, Q8Block>(lhs, rhs, output, dims);
+    }
+    if !lhs.descriptor.dtype.is_float() {
+        return widen::matmul(lhs, rhs, output, dims);
+    }
     match (lhs.descriptor.dtype, rhs.descriptor.dtype) {
         (DType::Float32, DType::Float32) => run::<f32, f32>(lhs, rhs, output, dims),
         (DType::Float32, DType::Int8) => run::<f32, i8>(lhs, rhs, output, dims),
-        (DType::Float32, DType::Q8_0) => run::<f32, Q8Block>(lhs, rhs, output, dims),
         (DType::Float64, DType::Float64) => run::<f64, f64>(lhs, rhs, output, dims),
         (lhs, rhs) => Err(TensorError::new(
             ErrorCode::UnsupportedDType,
@@ -104,10 +116,18 @@ trait Float:
     + AddAssign
 {
     fn from_f64(value: f64) -> Self;
-    fn exp(self) -> Self;
     fn sqrt(self) -> Self;
     fn recip(self) -> Self;
+    fn abs(self) -> Self;
+    /// If one is NaN, the other one.
+    fn larger(self, other: Self) -> Self;
+    fn smaller(self, other: Self) -> Self;
     fn is_nan(self) -> bool;
+    /// An element and its position as one integer.
+    type Key: Ord + Copy;
+    /// Smaller for larger elements, then for lower positions. NaN comes last.
+    fn key(self, position: u32) -> Self::Key;
+    fn position(key: Self::Key) -> u32;
     /// Does the work of `kernel` with vector instructions, which must be
     /// available.
     fn vector_kernel(
@@ -121,17 +141,14 @@ trait Float:
     );
     /// Copies the `[n, m]` matrix `b` for `vector_kernel` with the same
     /// instructions. Returns `None` without memory for the copy.
-    fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<Box<Panels>>;
+    fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<(Box<Panels>, usize)>;
 }
 
 macro_rules! impl_float {
-    ($($ty:ty => $module:ident),*) => {$(
+    ($($ty:ty => $module:ident, $bits:ty, $key:ty);*) => {$(
         impl Float for $ty {
             fn from_f64(value: f64) -> Self {
                 value as $ty
-            }
-            fn exp(self) -> Self {
-                self.exp()
             }
             fn sqrt(self) -> Self {
                 self.sqrt()
@@ -139,8 +156,34 @@ macro_rules! impl_float {
             fn recip(self) -> Self {
                 self.recip()
             }
+            fn abs(self) -> Self {
+                self.abs()
+            }
+            fn larger(self, other: Self) -> Self {
+                self.max(other)
+            }
+            fn smaller(self, other: Self) -> Self {
+                self.min(other)
+            }
             fn is_nan(self) -> bool {
                 self.is_nan()
+            }
+            type Key = $key;
+            fn key(self, position: u32) -> $key {
+                const SIGN: $bits = 1 << (<$bits>::BITS - 1);
+                // Adding 0 makes -0 equal to 0.
+                let bits = (self + 0.0).to_bits();
+                let descending = if self.is_nan() {
+                    <$bits>::MAX
+                } else if bits & SIGN != 0 {
+                    bits
+                } else {
+                    !(bits | SIGN)
+                };
+                <$key>::from(descending) << 32 | <$key>::from(position)
+            }
+            fn position(key: $key) -> u32 {
+                key as u32
             }
             #[cfg_attr(
                 not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -171,7 +214,7 @@ macro_rules! impl_float {
                 not(any(target_arch = "x86_64", target_arch = "aarch64")),
                 expect(unused_variables)
             )]
-            fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<Box<Panels>> {
+            fn pack(simd: Simd, b: &[Self], n: usize, m: usize) -> Option<(Box<Panels>, usize)> {
                 match simd {
                     // SAFETY: `Simd::available` found the instructions.
                     #[cfg(target_arch = "x86_64")]
@@ -187,7 +230,7 @@ macro_rules! impl_float {
         }
     )*};
 }
-impl_float!(f32 => float32, f64 => float64);
+impl_float!(f32 => float32, u32, u64; f64 => float64, u64, u128);
 
 fn run<T: Float, M: Matrix<T>>(
     lhs: &TensorBatch<'_>,
@@ -200,7 +243,7 @@ fn run<T: Float, M: Matrix<T>>(
 
 /// Splits a batch into products and computes each with `multiply`, which is
 /// used like `Matrix::multiply`.
-fn run_with<T: Float, M: Matrix<T>>(
+fn run_with<T: Element, M: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
@@ -364,7 +407,7 @@ mod tests {
                 let all = multiply(simd, &a, &b, n, m);
                 assert_eq!(all, single, "{simd:?} {rows} {n} {m}");
                 if let Some(simd) = simd {
-                    let panels = f32::pack(simd, &b, n, m).unwrap();
+                    let (panels, _) = f32::pack(simd, &b, n, m).unwrap();
                     let mut out = vec![MaybeUninit::new(f32::NAN); rows * m];
                     f32::vector_kernel(simd, &a, &b, Some(&*panels), &mut out, n, m);
                     // SAFETY: all elements were initialized above.

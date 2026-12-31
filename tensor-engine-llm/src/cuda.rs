@@ -19,7 +19,10 @@ pub(super) fn error(e: DriverError) -> TensorError {
 #[path = "decode.rs"]
 mod decode;
 pub(super) use decode::Decoder;
-pub use decode::{GraniteQ8, Q8Session};
+pub use decode::{
+    BatchToken, ContinuousBatch, ExpertRankStats, ExternalExperts, GraniteQ8, KvPagePool,
+    KvPageStats, PreparedQ8, Q8Session,
+};
 
 #[derive(Clone)]
 pub(super) struct Kernels<'a> {
@@ -30,6 +33,10 @@ pub(super) struct Kernels<'a> {
     rotary: CudaFunction,
     append: CudaFunction,
     attention: CudaFunction,
+    prefill: CudaFunction,
+    flash: CudaFunction,
+    split: CudaFunction,
+    merge: CudaFunction,
     operations: Arc<HashMap<ValueId, (Kernel, Replacement)>>,
     rms: CudaFunction,
     silu: CudaFunction,
@@ -45,6 +52,32 @@ pub(super) struct Kernels<'a> {
 }
 
 impl<'a> Kernels<'a> {
+    // The tiled kernel has a fixed width and takes the token count for
+    // its last tile. The original kernel takes the runtime head width.
+    fn attention_launch(
+        &self,
+        rows: u32,
+        heads: u32,
+        width: u32,
+    ) -> (&CudaFunction, LaunchConfig, u32) {
+        let (kernel, blocks, threads, size) = if rows >= 64 && width == 64 {
+            (&self.flash, rows.div_ceil(64) * heads, 128, rows)
+        } else if rows > 1 && width == 64 {
+            (&self.prefill, rows.div_ceil(4) * heads, 128, rows)
+        } else {
+            (&self.attention, rows * heads, 256, width)
+        };
+        (
+            kernel,
+            LaunchConfig {
+                grid_dim: (blocks, 1, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            size,
+        )
+    }
+
     pub fn new(model: &'a Granite, device: &Device) -> Result<Self, TensorError> {
         let graph = model.session_graph();
         // Reshapes preserve the flat storage consumed by these kernels.
@@ -102,6 +135,10 @@ impl<'a> Kernels<'a> {
             embed: module.load_function("embed").map_err(error)?,
             rotary: module.load_function("rotary_table").map_err(error)?,
             append: module.load_function("append_kv").map_err(error)?,
+            split: module.load_function("attention_split").map_err(error)?,
+            merge: module.load_function("attention_merge").map_err(error)?,
+            flash: module.load_function("flash_prefill").map_err(error)?,
+            prefill: module.load_function("prefill_attention").map_err(error)?,
             attention: module.load_function("causal_attention").map_err(error)?,
 
             rms: module.load_function("rms").map_err(error)?,
@@ -410,8 +447,8 @@ impl Fusion<Device> for Kernels<'_> {
                 // SAFETY: the layer slice has two capacity-sized planes. Checked
                 // even head width and tail bounds cover both elements of every pair.
                 unsafe { append.launch(cfg) }.map_err(error)?;
-                cfg.grid_dim.0 = n / width;
-                let mut launch = stream.launch_builder(&self.attention);
+                let (kernel, cfg, size) = self.attention_launch(tokens as u32, heads, width);
+                let mut launch = stream.launch_builder(kernel);
                 let cache = cache.as_view();
                 launch
                     .arg(q.values())
@@ -420,10 +457,10 @@ impl Fusion<Device> for Kernels<'_> {
                     .arg(&mut output)
                     .arg(&heads)
                     .arg(&kv_heads)
-                    .arg(&width)
+                    .arg(&size)
                     .arg(&plane)
                     .arg(&kv.scale);
-                // SAFETY: one 256-thread block per query head. The validated
+                // SAFETY: width 64 gives aligned float4 rows and planes. The validated
                 // grouped-head mapping and causal limit stay inside both planes.
                 unsafe { launch.launch(cfg) }.map_err(error)?;
                 state.written += 1;
@@ -621,6 +658,121 @@ mod tests {
 
     #[test]
     #[ignore = "requires a CUDA GPU"]
+    fn split_attention_matches_reference_across_partition_boundaries() {
+        let model =
+            Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
+        let device = Device::new().unwrap();
+        let kernels = Kernels::new(&model, &device).unwrap();
+        let stream = device.graph_stream().clone();
+        for (width, groups, parts, visible) in [
+            (32u32, 1u32, 4u32, 1u32),
+            (64, 2, 16, 129),
+            (64, 2, 16, 192),
+            (64, 2, 16, 256),
+            (128, 4, 7, 227),
+            (256, 2, 32, 2051),
+        ] {
+            let heads = 4u32;
+            let stride = (groups * width) as usize;
+            let plane = (visible as usize + 3) * stride;
+            let scale = 0.125f32;
+            let mut table = vec![f32::from_bits(visible - 1)];
+            for i in 0..width / 2 {
+                let (s, c) = (i as f32 * 0.13).sin_cos();
+                table.extend([c, s]);
+            }
+            let q: Vec<_> = (0..width * heads)
+                .map(|i| ((i * 17 % 53) as f32 - 26.) / 8.)
+                .collect();
+            // Poison the unused tail and vary maxima across partitions.
+            let mut cache = vec![f32::NAN; 2 * plane];
+            for j in 0..visible as usize * stride {
+                cache[j] = ((j * 19 % 101) as f32 - 50.) / 4.;
+                cache[plane + j] = ((j * 7 % 43) as f32 - 21.) / 21.;
+            }
+            let query = stream.clone_htod(&q).unwrap();
+            let rotary = stream.clone_htod(&table).unwrap();
+            let kv = stream.clone_htod(&cache).unwrap();
+            let mut tmp = stream
+                .alloc_zeros::<f32>((heads * parts * (width + 2)) as usize)
+                .unwrap();
+            let mut out = stream.alloc_zeros::<f32>(q.len()).unwrap();
+            let plane_arg = plane as u64;
+            // SAFETY: one 256-thread block per head/part and one complete
+            // record per block. The merge uses width threads and <=32 parts.
+            unsafe {
+                stream
+                    .launch_builder(&kernels.split)
+                    .arg(&query)
+                    .arg(&rotary)
+                    .arg(&kv)
+                    .arg(&mut tmp)
+                    .arg(&groups)
+                    .arg(&width)
+                    .arg(&plane_arg)
+                    .arg(&scale)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads, parts, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&kernels.merge)
+                    .arg(&tmp)
+                    .arg(&mut out)
+                    .arg(&width)
+                    .arg(&parts)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads, 1, 1),
+                        block_dim: (width, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+            }
+            let result = stream.clone_dtoh(&out).unwrap();
+            let w = width as usize;
+            for (head, x) in q.chunks_exact(w).enumerate() {
+                let base = head / (heads / groups) as usize * w;
+                let mut rotated = Vec::new();
+                for (i, &[a, b]) in x.as_chunks::<2>().0.iter().enumerate() {
+                    let (c, s) = (table[1 + 2 * i], table[2 + 2 * i]);
+                    rotated.extend([a * c - b * s, b * c + a * s]);
+                }
+                let mut scores: Vec<f64> = (0..visible as usize)
+                    .map(|j| {
+                        rotated
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| v as f64 * cache[base + j * stride + i] as f64)
+                            .sum::<f64>()
+                            * scale as f64
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                for s in &mut scores {
+                    *s = (*s - max).exp();
+                }
+                let denom = scores.iter().sum::<f64>();
+                for col in 0..w {
+                    let expected = scores
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &p)| p * cache[plane + base + j * stride + col] as f64)
+                        .sum::<f64>()
+                        / denom;
+                    let got = result[head * w + col] as f64;
+                    assert!(
+                        (got - expected).abs() < 2e-5,
+                        "width {w} visible {visible} head {head} col {col}: {got} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
     fn router_ranks_ties_and_reuses_indices_for_softmax() {
         let model =
             Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
@@ -642,6 +794,7 @@ mod tests {
             descriptor,
             offset: 0,
             is_constant: true,
+            is_converted: false,
         });
         let mut run = |name, inputs: &[&GraphBuffer], dtype| {
             let id = *kernels
@@ -757,6 +910,7 @@ mod tests {
             descriptor,
             offset: 0,
             is_constant: true,
+            is_converted: false,
         });
         let id = model
             .kernels
@@ -791,12 +945,34 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA GPU"]
     fn attention_matches_causal_gqa_across_softmax_tiles() {
+        // Partial query groups, prefixes crossing a 64-key tile, a full
+        // prompt, and the original single-row and other-width kernels.
+        for (old, tokens, groups, width) in [
+            (0, 2, 1, 64),
+            (0, 3, 4, 64),
+            (0, 63, 2, 64),
+            (0, 64, 1, 64),
+            (0, 65, 2, 64),
+            (0, 128, 2, 64),
+            (35, 71, 4, 64),
+            (127, 129, 2, 64),
+            (62, 7, 2, 64),
+            (127, 5, 1, 64),
+            (255, 4, 2, 64),
+            (255, 1, 2, 64),
+            (255, 4, 2, 128),
+        ] {
+            check_attention(old, tokens, groups, width);
+        }
+    }
+
+    fn check_attention(old: usize, tokens: usize, groups: usize, width: usize) {
         let model =
             Granite::read(include_str!("../tests/tiny.txt"), &vec![0u8; 452 * 4][..]).unwrap();
         let mut device = Device::new().unwrap();
         let mut kernels = Kernels::new(&model, &device).unwrap();
         let stream = device.graph_stream().clone();
-        let (old, tokens, heads, groups, width) = (255, 4, 4, 2, 64);
+        let heads = 4;
         let stride = groups * width;
         let capacity = old + tokens;
         let plane = capacity * stride;
@@ -817,7 +993,15 @@ mod tests {
         }
         let mut q = values(tokens * heads * width, 43);
         let mut k = values(tokens * stride, 17);
-        let v = values(tokens * stride, 31);
+        let mut v = values(tokens * stride, 31);
+        if tokens == 3 {
+            // Any contribution from a masked future row poisons the result.
+            v[2 * stride..].fill(f32::NAN);
+        } else if tokens == 65 {
+            v[33 * stride] = f32::NAN;
+            v[63 * stride + 3] = f32::NAN;
+            v[64 * stride + 3] = f32::NAN;
+        }
         let upload = |v: &[f32]| GraphBuffer::from_values(stream.clone_htod(v).unwrap());
         let inputs = [upload(&q), upload(&k), upload(&v)];
         let id = model
@@ -872,9 +1056,16 @@ mod tests {
                     .map(|(j, w)| w * cache[plane + start(j) + col])
                     .sum::<f32>()
                     / sum;
+                let actual = got[i * width + col];
+                // Flash rounds rotated Q/K, V and softmax weights to half.
+                let tolerance = if tokens >= 64 && width == 64 {
+                    1e-3
+                } else {
+                    1e-5
+                };
                 assert!(
-                    (got[i * width + col] - expected).abs() < 1e-5,
-                    "query {i} col {col}"
+                    (actual - expected).abs() < tolerance || (actual.is_nan() && expected.is_nan()),
+                    "prefix {old} tokens {tokens} width {width} query {i} col {col}: {actual} vs {expected}"
                 );
             }
         }
@@ -934,6 +1125,7 @@ mod tests {
                 descriptor,
                 offset: 0,
                 is_constant: true,
+                is_converted: false,
             });
             let id = model
                 .kernels
@@ -1006,6 +1198,7 @@ mod tests {
                 descriptor,
                 offset: 0,
                 is_constant: true,
+                is_converted: false,
             });
             let op = DeviceOp {
                 id,

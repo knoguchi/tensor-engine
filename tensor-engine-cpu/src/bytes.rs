@@ -10,7 +10,9 @@
 //! instructions, give the same result to the last bit.
 
 use std::mem::MaybeUninit;
+use std::ops::{Deref, DerefMut};
 
+use tensor_engine_core::memory::{Held, Space, hold};
 use tensor_engine_core::{Element, ErrorCode, Q8Block, TensorError};
 
 /// Elements with a common scale.
@@ -203,7 +205,7 @@ impl Cpu {
 
     /// Rounds rows of `n` elements. Every row has its own blocks, the last of
     /// which is filled up with zeros.
-    pub(crate) fn round(self, a: &[f32], n: usize) -> Result<Vec<Block>, TensorError> {
+    pub(crate) fn round(self, a: &[f32], n: usize) -> Result<Buffer<Block>, TensorError> {
         let mut blocks = reserve(a.len() / n * n.div_ceil(LEN))?;
         let round = |x: &[f32; LEN]| match self {
             Cpu::Portable => Block::round(x),
@@ -323,8 +325,28 @@ pub(crate) const COLUMNS: usize = 4;
 /// Columns that `add_rows` multiplies. Their sums fit into the L1 cache.
 pub(crate) const ACROSS: usize = 4096;
 
+/// Memory of a call.
+pub(crate) struct Buffer<T> {
+    values: Vec<T>,
+    _held: Held,
+}
+
+impl<T> Deref for Buffer<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.values
+    }
+}
+
+impl<T> DerefMut for Buffer<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.values
+    }
+}
+
 /// An empty vector for `len` elements.
-pub(crate) fn reserve<T>(len: usize) -> Result<Vec<T>, TensorError> {
+pub(crate) fn reserve<T>(len: usize) -> Result<Buffer<T>, TensorError> {
     let mut memory = Vec::new();
     memory.try_reserve_exact(len).map_err(|error| {
         TensorError::new(
@@ -332,7 +354,11 @@ pub(crate) fn reserve<T>(len: usize) -> Result<Vec<T>, TensorError> {
             format!("no memory for {len} blocks: {error}"),
         )
     })?;
-    Ok(memory)
+    let held = hold(Space::Host, memory.capacity() * size_of::<T>());
+    Ok(Buffer {
+        values: memory,
+        _held: held,
+    })
 }
 
 /// Marks results as initialized, with zeros.
@@ -438,6 +464,14 @@ mod rounding {
     }
 }
 
+/// A local variable of this type aligns the stack frame of a function, with the
+/// vectors that do not fit in the registers. Otherwise the caller decides where
+/// they are, and a product takes three times as long if they cross a page.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[repr(align(64))]
+#[expect(dead_code, reason = "only its alignment matters")]
+struct AlignedFrame(std::mem::MaybeUninit<[u8; 64]>);
+
 /// Products of a panel, with `$vectors` for the vectors and `$products` for
 /// the instruction that multiplies.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -449,13 +483,14 @@ macro_rules! panel_kernels {
                 Bytes, Floats, Ints, LANES, add_scaled, load, load_ps, splat, splat_group,
                 store_ps, zero,
             };
-            use super::{Block, Full, GROUP, Panel, Sums, TILE, WIDTH};
+            use super::{AlignedFrame, Block, Full, GROUP, Panel, Sums, TILE, WIDTH};
 
             /// Vectors that the sums of a row take.
             const VECTORS: usize = WIDTH / LANES;
 
             #[target_feature(enable = $features)]
             pub(super) fn panel(full: Full, panel: &[Panel], rows: &[Block], sums: &mut Sums) {
+                std::hint::black_box(&mut AlignedFrame(std::mem::MaybeUninit::uninit()));
                 match full {
                     Full::Panel => tile::<false>(panel, rows, sums),
                     Full::Blocks => tile::<true>(panel, rows, sums),
@@ -1207,7 +1242,7 @@ mod tests {
             assert_eq!(block.values.iter().map(|x| x.abs()).max(), Some(127));
         }
         for cpu in Cpu::available() {
-            for (block, expected) in cpu.round(&a, a.len()).unwrap().iter().zip(&expected) {
+            for (block, expected) in cpu.round(&a, a.len()).unwrap().iter().zip(&*expected) {
                 assert_eq!(block.values, expected.values, "{cpu:?}");
                 assert_eq!(block.scale.to_bits(), expected.scale.to_bits(), "{cpu:?}");
                 assert_eq!(block.offset, expected.offset, "{cpu:?}");

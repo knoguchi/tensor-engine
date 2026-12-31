@@ -22,8 +22,8 @@ int main(void) {
     if (te_abi_version() != TE_ABI_VERSION) return 1;
     const uint64_t xs[] = {3}, ws[] = {3, 2};
     const float x[] = {1, 2, 3}, w[] = {1, 0, 0, 1, 1, 1};
-    const te_batch a = {{TE_FLOAT32, 1, xs}, x, sizeof x, 1, 0, NULL};
-    const te_batch b = {{TE_FLOAT32, 2, ws}, w, sizeof w, 1, 1, NULL};
+    const te_batch a = {{TE_FLOAT32, TE_PLAIN, 1, xs}, x, sizeof x, 1, 0, NULL};
+    const te_batch b = {{TE_FLOAT32, TE_PLAIN, 2, ws}, w, sizeof w, 1, 1, NULL};
     te_matmul_result type;
     te_error error;
     if (te_matmul_resolve(&a.descriptor, &b.descriptor, 1, &type, &error) != TE_OK) {
@@ -32,7 +32,7 @@ int main(void) {
     }
     float y[2];
     if (type.dtype != TE_FLOAT32 || type.byte_len != sizeof y) return 1;
-    te_batch_output out = {{type.dtype, type.rank, type.shape}, y, sizeof y, 1};
+    te_batch_output out = {{type.dtype, TE_PLAIN, type.rank, type.shape}, y, sizeof y, 1};
     if (te_matmul(&a, &b, &out, &error) != TE_OK) {
         fprintf(stderr, "%s\n", error.message);
         return 1;
@@ -54,7 +54,7 @@ cc -std=c99 -Iinclude product.c target/release/libtensor_engine.a -lpthread -ldl
 Expected output is `4 5`. For each row, the left shape is `[n]` or `[k, n]`
 and the right shape is `[n, m]`. The output is `[m]` or `[k, m]`. Use
 matching floating types or a `TE_FLOAT32` left operand with `TE_INT8` or
-`TE_Q8_0` weights. The latter paths round the input in groups of up to 32
+weights in the encoding `TE_Q8_0`. The latter paths round the input in groups of up to 32
 values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 
 ## Run a model
@@ -76,8 +76,10 @@ values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
    the shared inputs.
 2. **Inspect.** `te_model_input_count` counts only per-row inputs. Here it
    returns one for `x`. Use `te_model_output_count` to size the result array.
-   The two `*_dtype` accessors take zero-based indices and return zero
-   for an invalid index.
+   The accessors of the dtype and the encoding take zero-based indices.
+   A dtype of zero means an invalid index. Before all shapes are known,
+   `te_model_output_shapes` returns the ranks and the known dimensions.
+   `te_graph_shared_inputs` tells which weights a graph needs before loading.
 3. **Resolve.** Pass per-row descriptors to `te_model_resolve` in declaration
    order. Allocate a `te_model_result` for each output. Its `shape` describes
    one tensor and its `byte_len` covers the whole batch. If a descriptor
@@ -116,6 +118,7 @@ tensors is not part of the limits below.
 fastest way to generate a sequence, since the states never leave the engine.
 The number of steps can depend on the data, so `te_model_resolve` and
 `te_model_execute` reject such models. Check with `te_model_has_loop`.
+Use `(collect (every 8) result)` to copy only every eighth result to the host.
 Pass a function as `is_cancelled` to end a long loop early. The call then returns
 `TE_CANCELLED`.
 
@@ -123,12 +126,12 @@ Pass a function as `is_cancelled` to end a long loop early. The call then return
 
 On Linux, build the library with `--features cuda`. A model with shared inputs
 then runs on the device as a whole. Its shared inputs stay there until the
-model is released, or until other models need the space. Operators on `Float64`,
-and gathers from Q8_0, run on the CPU, and the values that they need move
-between the memories. For one row, chains of elementwise operators are
-[computed together](../../docs/backends.md).
+model is released, or until other models need the space. This includes models with `Float64` shared
+inputs. Unsupported operations such as gathers from Q8_0 run on the CPU
+and transfer the values they need. Chains of elementwise operators are
+[computed together](../../docs/backends.md#expressions-on-cuda).
 
-`te_matmul`, and models without shared inputs or with `Float64` ones, use the
+`te_matmul` and models without shared inputs use the
 device only for products with a constant that has a cache key.
 
 Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
@@ -137,6 +140,24 @@ whose key it has seen, so equal keys must mean equal contents. The key is read
 only during the call. Pass `NULL` when there is none. The product then runs on
 the CPU and nothing is cached. Call `te_forget_constant` with a key to drop the
 copy when its contents are no longer needed.
+
+`te_matmul_on_device` multiplies tensors that are already in the memory of the
+device, and leaves the result there. It queues the product on a stream of the
+caller and does not wait. The right operand is a constant with a cache key.
+
+`te_model_execute_on_device` runs a graph with caller-owned CUDA buffers.
+It waits for prior work on the caller stream and synchronizes the graph
+stream before returning direct results. Keep all buffers valid until the
+caller stream finishes. Outputs must be disjoint from inputs and each other.
+Use `te_model_check_on_device` to check operator support.
+
+The graph reads nonconstant inputs and writes materialized results directly
+when byte lengths are multiples of four and addresses are aligned to four
+bytes, or to eight for 64-bit elements. Constants still come
+from host memory. Views, duplicate exports, partial words and results evicted
+under memory pressure can require copies. For repeated calls the device can
+keep one private intermediate of up to 16 MiB matching an output size.
+Caller memory never enters this cache.
 
 Models use up to 4 GiB of device memory, and constants with a cache key another
 4 GiB.
@@ -150,16 +171,64 @@ caller owns. Its stream must outlive the device selection.
 Models and products on the device run one at a time. Work on the CPU runs on the
 calling threads at the same time. A new selection waits for the running one.
 
+## Decode columns
+
+`te_decode` reads blocks of the ClickHouse codecs `ALP`, for floats, and `T64`,
+for integers, as they are in the files of a table. A block compressed further,
+such as `CODEC(ALP, LZ4)`, has to be decompressed first.
+
+Set `dtype` to the type that the column has as a tensor. A block does not tell
+it: `T64` stores `Enum8` without a sign, for example. Decoding fails with
+`TE_DTYPE_MISMATCH` if the block has values of another width, if `ALP` is read
+as an integer, or if `T64` is read as a float.
+
+| ClickHouse | `dtype` |
+| --- | --- |
+| `Date` | `TE_UINT16` |
+| `DateTime`, `IPv4` | `TE_UINT32` |
+| `Date32`, `Time`, `Decimal32` | `TE_INT32` |
+| `DateTime64`, `Time64`, `Decimal64` | `TE_INT64` |
+| `Enum8`, `Enum16` | `TE_INT8`, `TE_INT16` |
+
+A block can start or end within a value. The caller puts the blocks of a column
+one after another, and checks the shape and alignment before passing the data to
+a model. A graph can calculate with the integers after `convert`. `Float64` cannot
+represent every integer above 2^53.
+
+`te_decode_on_device` does the same with blocks in device memory, so that only
+the encoded bytes are sent there. The caller gives the scratch memory, of
+`te_decode_scratch_bytes` bytes, and one `uint32_t` for each block:
+
+1. Queue the upload of the blocks, or their decompression, on a stream.
+2. Call `te_decode_on_device` with the same stream.
+3. Queue the work that reads the values.
+4. Once the stream is done, check that all numbers in `failures` are 0. They do not tell
+   a corrupted block from one of another type.
+
+## Measure memory
+
+`te_last_call_memory` returns the working memory of the last call on this
+thread that computed something, as the most bytes in use at once, for the host
+and for the device. It includes intermediate results, transfers, the workspace
+of the kernels and the states of a loop. It leaves out the caller's memory and
+what stays for the next call.
+
+`te_device_constant_bytes` returns what stays on the device: the shared inputs
+of all models, and the constants with a cache key. Add both for the memory that
+the device needs. The CUDA context itself and unused memory in the pool of the
+driver come on top, so tools like `nvidia-smi` show more.
+
 ## Memory and errors
 
-- A descriptor contains the dtype, rank and a pointer to `rank` dimensions.
+- A descriptor contains the dtype, the encoding, the rank and a pointer to
+  `rank` dimensions.
   Model inputs and results support up to `TE_MAX_RANK` dimensions. Rank zero
   denotes a scalar. A dimension of zero denotes an empty tensor.
 - Give all batches the same logical row count. A nonzero `is_constant` means
   one stored input tensor. Outputs always store one tensor per row.
-- Use exact byte lengths. Align 32-bit elements to four bytes, 64-bit elements
-  to eight bytes and byte types to one byte. Store ordinary tensors in row-major
-  order. Q8_0 stores columns of 34-byte blocks, each with a little-endian
+- Use exact byte lengths. Align plain elements to their size, which is one, two,
+  four or eight bytes, and Q8_0 blocks to one byte. Store plain tensors in
+  row-major order. Q8_0 stores columns of 34-byte blocks, each with a little-endian
   binary16 scale followed by 32 signed bytes.
 - Inputs must be readable and initialized. Outputs must be writable and
   disjoint from inputs, shared inputs and other outputs. A null data pointer is

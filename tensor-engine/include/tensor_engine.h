@@ -14,26 +14,38 @@ extern "C" {
 #endif
 
 /* Changes whenever a type or function below changes incompatibly. */
-#define TE_ABI_VERSION 2u
+#define TE_ABI_VERSION 3u
 
-/* Values of te_descriptor.dtype. */
+/* Values of te_descriptor.dtype: what an element is. */
 enum {
     TE_FLOAT32 = 1,
     TE_FLOAT64 = 2,
-    TE_UINT32 = 3, /* indices; not accepted by te_matmul */
+    TE_UINT32 = 3, /* also indices */
     /*
-     * 8-bit matrices, the right operand of a product with TE_FLOAT32. A block
-     * of 34 bytes is a little-endian half precision scale and 32 int8_t; an
-     * element is the scale times its int8_t. Blocks divide the columns of a
-     * matrix, and the columns are contiguous: unlike all other tensors, these
-     * are column-major. The number of rows is a multiple of 32.
+     * Also the right operand of a product with TE_FLOAT32, which rounds the left
+     * operand to 8 bits too, 32 elements of a row at a time.
      */
-    TE_Q8_0 = 4,
-    TE_INT8 = 5 /* the right operand of a product with TE_FLOAT32 */
+    TE_INT8 = 5,
+    TE_UINT8 = 6,
+    TE_INT16 = 7,
+    TE_INT32 = 8,
+    TE_INT64 = 9,
+    TE_UINT16 = 10,
+    TE_UINT64 = 11
+};
+
+/* Values of te_descriptor.encoding: how the elements are stored. */
+enum {
+    TE_PLAIN = 0, /* one after another */
     /*
-     * A product with TE_Q8_0 or TE_INT8 rounds the left operand to 8 bits
-     * too, 32 elements of a row at a time.
+     * TE_FLOAT32 rounded to 8 bits, for matrices on the right of a product, which
+     * rounds the left operand like with TE_INT8. A block of 34 bytes is a
+     * little-endian half precision scale and 32 int8_t; an element is the scale
+     * times its int8_t. Blocks divide the columns of a matrix, and the columns
+     * are contiguous: unlike plain tensors, these are column-major. The number
+     * of rows is a multiple of 32.
      */
+    TE_Q8_0 = 1
 };
 
 /* Return codes. New codes may be added; treat unknown ones as failure. */
@@ -58,6 +70,7 @@ enum {
 /* Type of one row. `shape` has `rank` entries; NULL only if rank is 0. */
 typedef struct {
     uint32_t dtype;
+    uint32_t encoding;
     uint32_t rank;
     const uint64_t *shape;
 } te_descriptor;
@@ -118,6 +131,7 @@ typedef struct {
 /* Output of te_model_execute. The fields are as in te_matmul_result. */
 typedef struct {
     uint32_t dtype;
+    uint32_t encoding;
     uint32_t rank;
     uint64_t shape[TE_MAX_RANK];
     uint64_t byte_len;
@@ -170,6 +184,33 @@ int32_t te_gpu_set_stream(int32_t index, void *cu_stream, te_error *error);
  */
 int32_t te_forget_constant(const uint8_t *identity, te_error *error);
 
+/* Bytes in host memory and in the memory of the device. */
+typedef struct {
+    uint64_t host_bytes;
+    uint64_t device_bytes;
+} te_memory;
+
+/*
+ * The most working memory that the last te_matmul, te_model_execute, te_model_run
+ * or their variant on the device used at once on this thread, also if it failed:
+ * intermediate results, copies of inputs and outputs in the other memory, and
+ * workspace of the kernels. The states of a loop are part of it.
+ *
+ * It leaves out the memory of the caller, the tensors that te_model_run returns
+ * outside of a loop once they are complete, and what stays for the next calls:
+ * te_device_constant_bytes, and the rearranged copies of te_model_load. Bytes are
+ * those that the engine asked for, without the overhead of the allocators.
+ */
+te_memory te_last_call_memory(void);
+
+/*
+ * Device memory of the shared inputs and constants that the engine keeps there
+ * for the next calls, of all models in the process. It changes when a call
+ * uploads or evicts one, with te_model_release and te_forget_constant, and when
+ * another device is selected. Does not wait for the device.
+ */
+uint64_t te_device_constant_bytes(void);
+
 /*
  * Determines the output of te_matmul from the input types, without data.
  *
@@ -198,6 +239,83 @@ int32_t te_matmul(const te_batch *lhs,
                   const te_batch *rhs,
                   const te_batch_output *output,
                   te_error *error);
+
+/*
+ * Like te_matmul, but `lhs->data` and `output->data` are addresses in the
+ * memory of the selected device, and nothing goes through host memory. `rhs`
+ * is a constant in host memory with a cache key, which is copied to the device
+ * once. The elements are TE_FLOAT32 or TE_FLOAT64. `lhs` is not constant.
+ *
+ * The product is queued on `cu_stream`, a CUstream of the primary context of
+ * the device. The call does not wait for it: the device memory must stay valid
+ * until the stream is done with it. `rhs` is read only during the call.
+ *
+ * It never runs on the CPU. Without a selected device it fails.
+ */
+int32_t te_matmul_on_device(const te_batch *lhs,
+                            const te_batch *rhs,
+                            const te_batch_output *output,
+                            void *cu_stream,
+                            te_error *error);
+
+/*
+ * A block of the codec ALP or T64 as ClickHouse stores it, from the method byte
+ * in its header on, and where its values go. `output_len` is the size of the
+ * values, as in the header.
+ *
+ * `dtype` is what the values are read as: a type of the width that the block has,
+ * TE_FLOAT32 or TE_FLOAT64 for ALP, and an integer for T64. Otherwise it fails.
+ * The sign may differ, since T64 stores Enum8 and Enum16 without one.
+ */
+typedef struct {
+    const void *data;
+    uint64_t byte_len;
+    void *output;
+    uint64_t output_len;
+    uint32_t dtype;
+} te_encoded_block;
+
+/*
+ * Decodes blocks in host memory, one after another, on the calling thread.
+ *
+ * Returns TE_OK, or another code if a block is corrupted, of another type or of another codec.
+ * All outputs must then be discarded.
+ */
+int32_t te_decode(const te_encoded_block *blocks,
+                  uint64_t count,
+                  te_error *error);
+
+/*
+ * The bytes of device memory that te_decode_on_device needs as `scratch`. Reads
+ * none of that memory. 0 on failure, and without CUDA support.
+ */
+uint64_t te_decode_scratch_bytes(const te_encoded_block *blocks,
+                                 uint64_t count);
+
+/*
+ * Like te_decode, but in the memory of the CUDA device with the ordinal `index`.
+ * `blocks` is an array in host memory, with addresses in device memory of any
+ * alignment. `scratch` is device memory aligned to 8 bytes.
+ *
+ * The work is queued on `cu_stream`, a CUstream of the primary context of the
+ * device, and the call does not wait for it: the device memory must stay valid
+ * until the stream is done with it. Work queued there before may still write the
+ * blocks. `blocks` is read only during the call.
+ *
+ * `failures` is device memory with a number for each block. Once the stream is
+ * done it is 0 for a block that is decoded, and not 0 for one that is corrupted,
+ * of another type or of another codec. Such a block changes nothing outside of its output.
+ *
+ * It needs no selected device, and does not wait for other calls.
+ */
+int32_t te_decode_on_device(int32_t index,
+                            const te_encoded_block *blocks,
+                            uint64_t count,
+                            void *scratch,
+                            uint64_t scratch_len,
+                            uint32_t *failures,
+                            void *cu_stream,
+                            te_error *error);
 
 /*
  * Prepares a graph for execution.
@@ -241,6 +359,12 @@ uint32_t te_model_input_dtype(const te_model *model, uint64_t index);
 
 uint32_t te_model_output_dtype(const te_model *model, uint64_t index);
 
+/* How the elements are stored, likewise. 0, which is TE_PLAIN, if there is no
+ * such input or output. */
+uint32_t te_model_input_encoding(const te_model *model, uint64_t index);
+
+uint32_t te_model_output_encoding(const te_model *model, uint64_t index);
+
 /*
  * Determines the outputs of te_model_execute from the input types, without
  * data. Writes `result_count` results, which must be the number of outputs.
@@ -255,6 +379,44 @@ int32_t te_model_resolve(const te_model *model,
                          uint64_t result_count,
                          te_error *error);
 
+/* A dimension in te_model_output_shapes that is not known. */
+#define TE_UNKNOWN_DIM UINT64_MAX
+
+/*
+ * Determines the ranks of the outputs before the shapes of all inputs are
+ * known, also for a graph with a loop.
+ *
+ * A dimension of `inputs` can be TE_UNKNOWN_DIM. So is a dimension of a result
+ * that depends on it, or on the number of steps of a loop. `byte_len` of the
+ * results is 0. Writes `result_count` results, which must be the number of
+ * outputs. Fails if the rank of a state changes from step to step.
+ *
+ * Returns TE_OK, or another code on failure. `results` is then unwritten.
+ */
+int32_t te_model_output_shapes(const te_model *model,
+                               const te_descriptor *inputs,
+                               uint64_t input_count,
+                               te_model_result *results,
+                               uint64_t result_count,
+                               te_error *error);
+
+/*
+ * Reads the types of the shared inputs that a graph declares, to bind data that
+ * comes without a shape to te_model_load.
+ *
+ * Writes their number to `count`. `results` may be NULL to get only that.
+ * Otherwise it has space for `result_count` values, which must be that number.
+ * Fails if a shared input is declared without a shape.
+ *
+ * Returns TE_OK, or another code on failure. `results` is then unwritten.
+ */
+int32_t te_graph_shared_inputs(const char *graph,
+                               uint64_t graph_len,
+                               te_model_result *results,
+                               uint64_t result_count,
+                               uint64_t *count,
+                               te_error *error);
+
 /*
  * Computes the outputs for every row.
  *
@@ -268,6 +430,40 @@ int32_t te_model_execute(const te_model *model,
                          const te_batch_output *outputs,
                          uint64_t output_count,
                          te_error *error);
+
+/*
+ * Like te_model_execute, but `data` of the outputs, and of the inputs that are
+ * not constant, is an address in the memory of the selected device, and these
+ * values do not go through host memory. Constant inputs are in host memory.
+ * All inputs (including constants) and outputs must have the same logical
+ * row count. A mismatch returns TE_ROW_COUNT_MISMATCH before GPU work.
+ *
+ * The inputs are read after the work queued on `cu_stream`, a CUstream of the
+ * primary context of the device, and the outputs are ready for the work queued
+ * on it after the call. The device memory must stay valid until the stream is
+ * done.
+ *
+ * It never computes on the CPU. It fails without a selected device, and with an
+ * operation that the device does not support. See
+ * te_model_check_on_device. Rows that need too much device memory together are
+ * computed in parts.
+ */
+int32_t te_model_execute_on_device(const te_model *model,
+                                   const te_batch *inputs,
+                                   uint64_t input_count,
+                                   const te_batch_output *outputs,
+                                   uint64_t output_count,
+                                   void *cu_stream,
+                                   te_error *error);
+
+/*
+ * Returns TE_OK if te_model_execute_on_device supports all operations of the
+ * model for inputs of these types, none of which is constant.
+ */
+int32_t te_model_check_on_device(const te_model *model,
+                                 const te_descriptor *inputs,
+                                 uint64_t input_count,
+                                 te_error *error);
 
 /*
  * Copies one tensor from the caller. `value->rows` must be 1. Release the

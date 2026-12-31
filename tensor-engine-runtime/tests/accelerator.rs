@@ -36,10 +36,7 @@ impl MatmulAccelerator for Recorder {
 }
 
 fn unknown() -> TensorType {
-    TensorType {
-        dtype: tensor_engine_core::DType::Float32,
-        shape: ShapeConstraint::Unknown,
-    }
+    TensorType::new(tensor_engine_core::DType::Float32, ShapeConstraint::Unknown)
 }
 
 /// `input 0` times `input 1`, with the right operand optionally sliced.

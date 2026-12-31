@@ -1,0 +1,55 @@
+{
+  "host": "black",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "driver": "595.112.07",
+  "nsight_systems": "2025.5.2",
+  "example": "tensor-engine-cuda/examples/graph_pipeline.rs",
+  "uniform": [
+    128,
+    512,
+    1024,
+    2048,
+    4096
+  ],
+  "skew": [
+    128,
+    512,
+    1024,
+    512,
+    2048,
+    512,
+    4096,
+    512
+  ],
+  "budget_bytes": [
+    34605060,
+    35129348,
+    36702212,
+    38799364,
+    42993668,
+    51382276
+  ],
+  "cycles": {
+    "cold": 1,
+    "warm": 5
+  },
+  "archive_directory": "~/.local/share/tensor-engine/profiles/graph-pr79",
+  "experiments": [
+    {
+      "directory": "reuse",
+      "revision": "93216e57234c23b0ae6bd08b80f21dfaa522664e",
+      "arguments": "pipeline BUDGET [--skew] --reuse",
+      "archive": "reuse.tar.gz",
+      "sha256": "6720a7403549387b5c4fec14839fb68b271818ff0d97b8fdccb57f4108052c96"
+    },
+    {
+      "directory": "planned",
+      "revision": "7615ba2b2d0e3b9d33c678a2a4864cc0791e8ca6",
+      "arguments": "pipeline BUDGET [--skew] --reuse",
+      "archive": "planned.tar.gz",
+      "sha256": "6c61e598b4ad2527106499623016d68c0514502a47f0d5ef9b5f64a36f8f31cb"
+    }
+  ],
+  "baseline": "graph-pr78/reuse",
+  "extra_runs": "Five unprofiled pipeline processes per order per revision at 51382276 bytes, repeat-1.csv through repeat-5.csv. Not included in the primary comparison."
+}

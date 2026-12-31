@@ -1,0 +1,33 @@
+2,589365,189174784
+checked 128 rows, 2 stages, iteration=0, max_abs_error=0
+checked 512 rows, 2 stages, iteration=0, max_abs_error=0
+checked 1024 rows, 2 stages, iteration=0, max_abs_error=0.000011444092
+checked 2048 rows, 2 stages, iteration=0, max_abs_error=0.000011444092
+checked 4096 rows, 2 stages, iteration=0, max_abs_error=0.000011444092
+checked 128 rows, 2 stages, iteration=1, max_abs_error=0
+checked 512 rows, 2 stages, iteration=1, max_abs_error=0
+checked 1024 rows, 2 stages, iteration=1, max_abs_error=0.000011444092
+checked 2048 rows, 2 stages, iteration=1, max_abs_error=0.000011444092
+checked 4096 rows, 2 stages, iteration=1, max_abs_error=0.000011444092
+4,585727,189174784
+checked 128 rows, 4 stages, iteration=0, max_abs_error=0
+checked 512 rows, 4 stages, iteration=0, max_abs_error=0
+checked 1024 rows, 4 stages, iteration=0, max_abs_error=0.000011444092
+checked 2048 rows, 4 stages, iteration=0, max_abs_error=0.000011444092
+checked 4096 rows, 4 stages, iteration=0, max_abs_error=0.000011444092
+checked 128 rows, 4 stages, iteration=1, max_abs_error=0
+checked 512 rows, 4 stages, iteration=1, max_abs_error=0
+checked 1024 rows, 4 stages, iteration=1, max_abs_error=0.000011444092
+checked 2048 rows, 4 stages, iteration=1, max_abs_error=0.000011444092
+checked 4096 rows, 4 stages, iteration=1, max_abs_error=0.000011444092
+8,637021,189174784
+checked 128 rows, 8 stages, iteration=0, max_abs_error=0
+checked 512 rows, 8 stages, iteration=0, max_abs_error=0
+checked 1024 rows, 8 stages, iteration=0, max_abs_error=0.000011444092
+checked 2048 rows, 8 stages, iteration=0, max_abs_error=0.000015258789
+checked 4096 rows, 8 stages, iteration=0, max_abs_error=0.000015258789
+checked 128 rows, 8 stages, iteration=1, max_abs_error=0
+checked 512 rows, 8 stages, iteration=1, max_abs_error=0
+checked 1024 rows, 8 stages, iteration=1, max_abs_error=0.000011444092
+checked 2048 rows, 8 stages, iteration=1, max_abs_error=0.000015258789
+checked 4096 rows, 8 stages, iteration=1, max_abs_error=0.000015258789

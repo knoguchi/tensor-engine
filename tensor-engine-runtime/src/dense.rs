@@ -43,7 +43,7 @@ pub enum Kernel {
 }
 
 fn elements(desc: &TensorDescriptor, rows: usize) -> Option<u32> {
-    if desc.dtype != DType::Float32 {
+    if desc.plain() != Some(DType::Float32) {
         return None;
     }
     let len = desc.byte_size(rows).ok()? / size_of::<f32>();
@@ -179,10 +179,7 @@ mod tests {
     fn decline_interior_broadcast_and_invalid_physical_bindings() {
         let mut builder = GraphBuilder::new();
         let id = builder.input(
-            TensorType {
-                dtype: DType::Float32,
-                shape: ShapeConstraint::Unknown,
-            },
+            TensorType::new(DType::Float32, ShapeConstraint::Unknown),
             Cardinality::PerRow,
         );
         let output = TensorDescriptor::new(DType::Float32, [2, 3]);
@@ -199,11 +196,13 @@ mod tests {
                     descriptor: &output,
                     offset: 0,
                     is_constant: false,
+                    is_converted: false,
                 },
                 Operand {
                     descriptor: desc,
                     offset,
                     is_constant: true,
+                    is_converted: false,
                 },
             ];
             let call = DeviceOp {

@@ -4,20 +4,21 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::rc::Rc;
 
+use tensor_engine_core::memory::{Held, Space, hold};
 use tensor_engine_core::{
     BufferView, ErrorCode, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     TensorError,
 };
-use tensor_engine_ir::{Limit, Loop, Source};
+use tensor_engine_ir::{Limit, Loop, Source, Start};
 use tensor_engine_runtime::execute_packed;
 
 use crate::model::{array, null};
-#[cfg(all(feature = "cuda", target_os = "linux"))]
-use crate::{DEVICE, gpu::Gpu};
 use crate::{
-    SharedDevice, TE_MAX_RANK, catch, input, report, size, te_batch, te_error, te_model,
+    SharedDevice, TE_MAX_RANK, catch, input, measure, report, size, te_batch, te_error, te_model,
     te_model_result,
 };
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use crate::{gpu::Gpu, lock_device};
 
 /// One immutable tensor, in host memory or on the device that computed it.
 pub struct te_tensor {
@@ -63,6 +64,13 @@ impl Memory {
 }
 
 impl te_tensor {
+    fn zeros(descriptor: &TensorDescriptor) -> Result<Self, TensorError> {
+        Ok(Self {
+            descriptor: descriptor.clone(),
+            storage: Storage::Host(Memory::zeroed(descriptor.byte_size(1)?)?),
+        })
+    }
+
     fn byte_len(&self) -> Result<usize, TensorError> {
         self.descriptor.byte_size(1)
     }
@@ -166,6 +174,7 @@ pub unsafe extern "C" fn te_tensor_create(
 pub unsafe extern "C" fn te_tensor_type(tensor: *const te_tensor) -> te_model_result {
     let mut result = te_model_result {
         dtype: 0,
+        encoding: 0,
         rank: 0,
         shape: [0; TE_MAX_RANK],
         byte_len: 0,
@@ -173,6 +182,7 @@ pub unsafe extern "C" fn te_tensor_type(tensor: *const te_tensor) -> te_model_re
     // SAFETY: guaranteed by the caller.
     if let Some(tensor) = unsafe { tensor.as_ref() } {
         result.dtype = tensor.descriptor.dtype as u32;
+        result.encoding = tensor.descriptor.encoding as u32;
         result.rank = tensor.descriptor.rank() as u32;
         for (to, &dim) in result.shape.iter_mut().zip(&tensor.descriptor.shape) {
             *to = dim as u64;
@@ -268,7 +278,7 @@ pub unsafe extern "C" fn te_model_run(
     context: *mut c_void,
     error: *mut te_error,
 ) -> i32 {
-    let outcome = catch(|| {
+    let outcome = measure(|| {
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
         // SAFETY: guaranteed by the caller.
@@ -310,11 +320,32 @@ fn check_output_count(expected: usize, actual: u64) -> Result<(), TensorError> {
     ))
 }
 
+/// A tensor that a loop needs, but not its caller.
+struct Kept {
+    tensor: te_tensor,
+    _held: Held,
+}
+
+impl Kept {
+    fn new(tensor: te_tensor) -> Result<Self, TensorError> {
+        let space = match tensor.storage {
+            Storage::Host(_) => Space::Host,
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Storage::Device(_) => Space::Device,
+        };
+        let held = hold(space, tensor.byte_len()?);
+        Ok(Self {
+            tensor,
+            _held: held,
+        })
+    }
+}
+
 /// A value that goes through a loop.
 #[derive(Clone)]
 enum Value<'a> {
     Borrowed(&'a te_tensor),
-    Owned(Rc<te_tensor>),
+    Owned(Rc<Kept>),
 }
 
 impl Deref for Value<'_> {
@@ -323,7 +354,7 @@ impl Deref for Value<'_> {
     fn deref(&self) -> &te_tensor {
         match self {
             Value::Borrowed(tensor) => tensor,
-            Value::Owned(tensor) => tensor,
+            Value::Owned(kept) => &kept.tensor,
         }
     }
 }
@@ -332,6 +363,7 @@ impl Deref for Value<'_> {
 struct Collected {
     descriptor: TensorDescriptor,
     data: Vec<u8>,
+    held: Held,
 }
 
 impl Collected {
@@ -350,6 +382,7 @@ impl Collected {
         Ok(Self {
             descriptor,
             data: Vec::new(),
+            held: hold(Space::Host, 0),
         })
     }
 
@@ -370,11 +403,13 @@ impl Collected {
                 format!("cannot allocate {bytes} bytes: {error}"),
             )
         })?;
+        self.held.resize(self.data.capacity());
         self.data.resize(old + bytes, 0);
         value.read(&mut self.data[old..])
     }
 
     fn finish(self) -> Result<te_tensor, TensorError> {
+        let _held = hold(Space::Host, self.data.len());
         let mut memory = Memory::zeroed(self.data.len())?;
         memory.bytes_mut().copy_from_slice(&self.data);
         Ok(te_tensor {
@@ -417,10 +452,22 @@ fn run_loop(
         Limit::Fixed(limit) => limit,
         Limit::Input(index) => read_one(inputs[index], "the limit")?,
     };
+    let mut values: Vec<_> = inputs.iter().map(|&input| Value::Borrowed(input)).collect();
+    for start in &repeat.states {
+        if let Start::Zeros(descriptor) = start {
+            let zeros = Kept::new(te_tensor::zeros(descriptor)?)?;
+            values.push(Value::Owned(Rc::new(zeros)));
+        }
+    }
     // Otherwise, every step would copy them.
-    let mut values = place_on_device(model, inputs)?;
-    let states: Vec<_> = repeat.states.iter().map(|&i| values[i].clone()).collect();
-    values.extend(states);
+    let mut values = place_on_device(model, values)?;
+    let mut zeros = values.split_off(expected).into_iter();
+    for start in &repeat.states {
+        values.extend(match start {
+            Start::Input(index) => Some(values[*index].clone()),
+            Start::Zeros(_) => zeros.next(),
+        });
+    }
 
     // Checks the first step, and gives types to the results of no steps.
     let types = values.iter().map(|value| value.descriptor.clone());
@@ -429,22 +476,26 @@ fn run_loop(
         .map(|&index| Collected::new(&first.output_descriptors()[index]))
         .collect::<Result<Vec<_>, _>>()?;
 
-    for _ in 0..limit {
+    for tick in 1..=limit {
         if is_cancelled() {
             return Err(TensorError::new(ErrorCode::Cancelled, "cancelled"));
         }
         let step: Vec<&te_tensor> = values.iter().map(|value| &**value).collect();
         let output_count = model.graph.outputs().len() as u64;
         let results: Vec<_> = (run(model, &step, output_count)?.into_iter())
-            .map(Rc::new)
-            .collect();
+            .map(|result| Kept::new(result).map(Rc::new))
+            .collect::<Result<_, _>>()?;
         if let Some(index) = repeat.until
-            && read_one(&results[index], "the value of until")? != 0
+            && read_one(&results[index].tensor, "the value of until")? != 0
         {
             break;
         }
-        for (collected, &index) in collected.iter_mut().zip(&repeat.collect) {
-            collected.push(&results[index])?;
+        // Skip the host copy and history allocation, never the state update.
+        if tick.is_multiple_of(repeat.collect_every.get()) || (repeat.collect_last && tick == limit)
+        {
+            for (collected, &index) in collected.iter_mut().zip(&repeat.collect) {
+                collected.push(&results[index].tensor)?;
+            }
         }
         let next: Vec<_> = (repeat.next.iter())
             .map(|&source| match source {
@@ -458,27 +509,34 @@ fn run_loop(
     collected.into_iter().map(Collected::finish).collect()
 }
 
-/// Copies inputs to the device if it runs the model.
+/// Copies values to the device if it runs the model.
 fn place_on_device<'a>(
     model: &te_model,
-    inputs: &[&'a te_tensor],
+    values: Vec<Value<'a>>,
 ) -> Result<Vec<Value<'a>>, TensorError> {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     if model.runs_on_device() {
-        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut device = lock_device();
         if let Some(device) = device.as_mut() {
-            let upload = |&input: &&'a te_tensor| match &input.storage {
-                Storage::Device(_) => Ok(Value::Borrowed(input)),
-                Storage::Host(memory) => Ok(Value::Owned(Rc::new(te_tensor {
-                    descriptor: input.descriptor.clone(),
+            let upload = |value: Value<'a>| {
+                let Storage::Host(memory) = &value.storage else {
+                    return Ok(value);
+                };
+                Ok(Value::Owned(Rc::new(Kept::new(te_tensor {
+                    descriptor: value.descriptor.clone(),
                     storage: Storage::Device(device.upload(memory.view())?),
-                }))),
+                })?)))
             };
-            return inputs.iter().map(upload).collect();
+            return values.into_iter().map(upload).collect();
         }
     }
     let _ = model;
-    Ok(inputs.iter().map(|&input| Value::Borrowed(input)).collect())
+    Ok(values)
+}
+
+fn hold_copies(copies: &[Option<Memory>]) -> Held {
+    let bytes = copies.iter().flatten().map(|copy| copy.byte_len).sum();
+    hold(Space::Host, bytes)
 }
 
 fn run(
@@ -497,7 +555,7 @@ fn run(
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     if model.runs_on_device() {
-        let mut device = DEVICE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut device = lock_device();
         if let Some(device) = device.as_mut() {
             let results = run_on_device(device, model, &resolved, inputs, &cache_keys)?;
             return Ok(results
@@ -514,6 +572,7 @@ fn run(
     let copies = (inputs.iter())
         .map(|input| input.to_host())
         .collect::<Result<Vec<_>, _>>()?;
+    let _held = hold_copies(&copies);
     let batches = inputs.iter().zip(&copies).map(|(x, copy)| x.batch(copy));
     let bound = model.bind(|_, shared| shared.clone(), batches.collect())?;
     let mut results = descriptors
@@ -575,6 +634,7 @@ fn run_on_device(
             }
         }
     }
+    let _held = hold_copies(&copies);
     let batches = inputs.iter().zip(&copies).map(|(x, copy)| x.batch(copy));
     let bound = model.bind(|_, shared| shared.clone(), batches.collect())?;
     let buffers = model.bind(|_, _| None, buffers)?;

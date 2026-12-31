@@ -1,11 +1,20 @@
 //! Synchronous execution with a single optional device and CPU fallback.
+mod admission;
+pub(crate) mod inputs;
+mod shared;
+mod stream;
 use super::{
-    Plan, Pool, Scratch, State, check_inputs, check_outputs, internal, placement::Placement,
+    FusionChoice, Plan, Pool, Scratch, State, check_inputs, check_outputs, internal,
+    placement::Placement,
 };
+pub use admission::{Admission, SharedDeviceBudget};
+pub use shared::SharedModelCache;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub use stream::{HostStreamStats, StreamStats, TileIo};
+use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    BufferView, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+    BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
 };
 use tensor_engine_ir::{Cardinality, Node, ResolvedGraph, ValueId};
 
@@ -16,6 +25,12 @@ pub struct Operand<'a> {
     pub offset: usize,
     /// One stored tensor supplies every logical row.
     pub is_constant: bool,
+    /// The operand is `(dequantize x)`, and this is the `Int8` tensor `x`. The
+    /// product is the one with the `Float32` elements, so it must not round the
+    /// left operand. Only for [Device::converts_matrices]. `x` can also be the
+    /// matrix bank of a selected product. The indices then have any leading
+    /// dimensions that broadcast with those of the left operand.
+    pub is_converted: bool,
 }
 
 /// Everything needed to decide whether to run one materialized operation.
@@ -45,6 +60,32 @@ pub trait Device {
     fn selected_workspace(&self, _op: &DeviceOp<'_>) -> Option<usize> {
         None
     }
+    /// Whether `workspace` and `compute` accept an `Int8` matrix with
+    /// [Operand::is_converted] as the right operand of MatMul. Otherwise, the
+    /// matrix is converted before the call.
+    fn converts_matrices(&self) -> bool {
+        false
+    }
+    /// Supports a resident three-word accumulator for integer K panels.
+    fn supports_integer_panels(&self) -> bool {
+        false
+    }
+
+    /// Multiply packed `[rows,K]` and `[K,N]` integer panels. Initialize the
+    /// accumulator on the first call, then add without narrowing. Return
+    /// three native u64 words per output, least significant word first.
+    fn integer_panel(
+        &mut self,
+        _op: &DeviceOp<'_>,
+        _inputs: [&Self::Buffer; 2],
+        _previous: Option<Self::Buffer>,
+    ) -> Result<Self::Buffer, TensorError> {
+        Err(TensorError::new(
+            ErrorCode::UnsupportedDType,
+            "integer panels unavailable",
+        ))
+    }
+
     /// Optional implementation name for the most recent successful compute.
     /// Queried only when profiling a non-fused device operation.
     fn last_kernel(&self) -> Option<&'static str> {
@@ -52,8 +93,52 @@ pub trait Device {
     }
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
+    /// Replace a completed panel, reusing its allocation when possible.
+    /// Release the previous allocation before growing or replacing it.
+    fn upload_panel(
+        &mut self,
+        previous: Option<Self::Buffer>,
+        data: BufferView<'_>,
+    ) -> Result<Self::Buffer, TensorError> {
+        drop(previous);
+        self.upload(data)
+    }
+
+    /// Queue a varying input for ordered consumers. The caller can reuse
+    /// its bytes immediately. Deferred backends must own any staging memory
+    /// through completion. The default performs the normal blocking upload.
+    fn enqueue_input(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError> {
+        self.upload(data)
+    }
+    /// After the preceding kernel has been enqueued, copy a host input on
+    /// a separate queue. Own staging until completion and order subsequent
+    /// kernels after the transfer before returning the buffer. Decline
+    /// before submission if the input exceeds the lookahead byte limit.
+    fn prefetch_input(
+        &mut self,
+        _data: BufferView<'_>,
+        _limit: usize,
+    ) -> Result<Option<Self::Buffer>, TensorError> {
+        Ok(None)
+    }
+    /// Optionally start a readback of this immutable result. Keep the
+    /// transfer alive until download or buffer destruction, even on errors.
+    /// Decline before submission if staging would exceed the host limit.
+    fn prefetch(&mut self, _buffer: &mut Self::Buffer, _limit: usize) -> Result<bool, TensorError> {
+        Ok(false)
+    }
     /// Copy the whole allocation into an equally sized host buffer.
     fn download(&mut self, buffer: &Self::Buffer, data: &mut [u8]) -> Result<(), TensorError>;
+
+    /// Direct result download. Backends writing every byte can use
+    /// MutableBufferView::overwrite_bytes to avoid redundant initialization.
+    fn download_output(
+        &mut self,
+        buffer: &Self::Buffer,
+        data: &mut tensor_engine_core::MutableBufferView<'_>,
+    ) -> Result<(), TensorError> {
+        self.download(buffer, data.zeroed_bytes()?)
+    }
     /// Return a new dense buffer with the specified output shape and row count.
     /// Each input buffer is paired with the corresponding operand in `op`.
     fn compute(
@@ -64,13 +149,84 @@ pub trait Device {
 
     /// Submit a computation in order. Backends that defer work must keep all
     /// allocations valid through their last queued use, even after drop.
-    /// Downloads must wait for producers. Host transfers remain synchronous.
+    /// Downloads must wait for producers, including queued input copies.
     fn enqueue(
         &mut self,
         op: &DeviceOp<'_>,
         inputs: &[&Self::Buffer],
     ) -> Result<Self::Buffer, TensorError> {
         self.compute(op, inputs)
+    }
+
+    /// Optionally add a dense Float32 product into an initialized output
+    /// with no extra workspace. Return false without modifying the output
+    /// to request host accumulation. Dimensions are (M,K,N).
+    fn accumulate_matmul(
+        &mut self,
+        _shape: (usize, usize, usize),
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<bool, TensorError> {
+        Ok(false)
+    }
+
+    /// Add a dense Float64 product to an initialized Float64 result with
+    /// no extra workspace. Decline without writing to merge on the host.
+    fn accumulate_matmul_f64(
+        &mut self,
+        _shape: (usize, usize, usize),
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<bool, TensorError> {
+        Ok(false)
+    }
+
+    /// Add a direct Int8 or Q8_0 panel product to a Float32 output using
+    /// at most the workspace of the same standalone operation. Decline
+    /// without modifying the accumulator to merge partials on the host.
+    fn accumulate_quantized(
+        &mut self,
+        _op: &DeviceOp<'_>,
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<bool, TensorError> {
+        Ok(false)
+    }
+
+    /// Reusable pinned byte capacities for two weight slots, two input
+    /// slots and the optional output staging slot, in that order.
+    fn k_pinned_capacity(&self) -> [usize; 5] {
+        [0; 5]
+    }
+
+    /// Stream dense Float32 (M,K,N) with a single output tile and two
+    /// input slots sharing the planned tile depth. Return actual upload
+    /// and peak device bytes, or None before submission to run synchronously.
+    fn pipeline_contraction(
+        &mut self,
+        _shape: [usize; 3],
+        _tile: [usize; 3],
+        _x: &[f32],
+        _w: &[f32],
+        _out: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, TensorError> {
+        Ok(None)
+    }
+
+    /// Optionally execute a host-backed tiled Float32 product. Return the
+    /// actual upload bytes after completing all output writes. Decline with
+    /// None before submission. Stay within the plan's device peak.
+    fn pipeline_matmul(
+        &mut self,
+        _plan: &crate::MatmulTiles,
+        _x: &[f32],
+        _w: &[f32],
+        _out: &mut [u8],
+    ) -> Result<Option<usize>, TensorError> {
+        Ok(None)
     }
 
     /// Drain queued work and report deferred errors before the session returns.
@@ -92,6 +248,47 @@ pub struct Replacement {
 /// before pruning, e.g. for small budgets or inputs restricted to the host.
 pub trait Fusion<D: Device> {
     fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement>;
+
+    /// Opt in to batches of multiple logical rows. Existing kernels only
+    /// receive single-row calls unless they explicitly support this layout.
+    fn select_batch(
+        &self,
+        _graph: &ResolvedGraph<'_>,
+        _id: ValueId,
+        _rows: usize,
+    ) -> Option<Replacement> {
+        None
+    }
+
+    /// Choose the calibrated GPU variant. The default compares no
+    /// replacements with regular selection, preserving batch opt-in.
+    fn select_priced(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        if !fused {
+            None
+        } else if rows == 1 {
+            self.select(graph, id)
+        } else {
+            self.select_batch(graph, id, rows)
+        }
+    }
+
+    /// Select one calibrated replacement independently of the graph outputs.
+    fn select_region(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+        fused: bool,
+    ) -> Option<Replacement> {
+        self.select_priced(graph, id, rows, fused)
+    }
+
     fn compute(
         &self,
         device: &mut D,
@@ -131,12 +328,16 @@ pub fn execute_on<D: Device>(
 /// this node, excluding final export and backend-private workspace.
 #[derive(Debug, Clone)]
 pub struct OpProfile {
+    /// Synchronous compute without transfers. None for tiled operations.
+    pub compute_elapsed: Option<Duration>,
     pub id: ValueId,
     pub selected: bool,
     /// Backend implementation, when reported by the device.
     pub kernel: Option<&'static str>,
     pub fused: Option<&'static str>,
     pub on_device: bool,
+    /// Rows assigned to the CPU alongside a device MatMul. Zero for unsplit calls.
+    pub shared_cpu_rows: usize,
     pub elapsed: Duration,
     pub uploaded: usize,
     pub downloaded: usize,
@@ -159,6 +360,22 @@ impl<B> Default for DeviceCache<B> {
 }
 
 impl<B> DeviceCache<B> {
+    pub(super) fn slots(&self) -> impl Iterator<Item = (usize, usize, u8)> + '_ {
+        self.weights.iter().map(|(&slot, w)| {
+            (
+                slot,
+                w.descriptor.byte_size(1).expect("validated shared input"),
+                w.recent,
+            )
+        })
+    }
+
+    pub(super) fn discard(&mut self, slot: usize) {
+        if let Some(old) = self.weights.remove(&slot) {
+            self.bytes -= old.descriptor.byte_size(1).expect("validated shared input");
+        }
+    }
+
     /// Logical bytes held on the device.
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -166,15 +383,147 @@ impl<B> DeviceCache<B> {
 }
 
 struct Weight<B> {
+    // Bit zero represents the most recent execution of this model.
+    recent: u8,
     key: [u8; 16],
     descriptor: TensorDescriptor,
     buffer: Arc<B>,
+}
+
+impl<B> Weight<B> {
+    fn matches(&self, key: &[u8; 16], descriptor: &TensorDescriptor) -> bool {
+        self.key == *key && self.descriptor == *descriptor
+    }
 }
 
 /// Values of a call that do not leave the device.
 struct Resident<'a, B> {
     inputs: &'a [Option<Arc<B>>],
     outputs: &'a mut Vec<Arc<B>>,
+    rows: usize,
+    /// Fail instead of computing an operation on the CPU.
+    device_only: bool,
+}
+
+/// A live replacement offered by the installed backend, in graph order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FusionCandidate {
+    pub root: ValueId,
+    pub name: &'static str,
+    pub default_fused: bool,
+}
+
+// Only the cost-relevant state matters. Two different absent keys
+// for one slot incur identical transfer costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JointWeight {
+    Transient,
+    Missing,
+    Resident,
+}
+
+struct KeyedSearch<'s> {
+    costs: &'s crate::JointCosts,
+    mode: crate::JointSearch,
+    weights: Vec<JointWeight>,
+}
+
+/// A priced host-output plan for a fixed batch. The exclusive session
+/// borrow keeps the selected backend programs, budget and policy stable.
+/// Input buffers and weight keys are supplied afresh on every execution.
+pub struct PreparedRegions<'s, 'g, 'd, D: Device> {
+    session: &'s mut DeviceSession<'d, D>,
+    keyed: Option<KeyedSearch<'s>>,
+    plan: Plan<'g>,
+    rows: usize,
+    budget: usize,
+}
+
+impl<D: Device> PreparedRegions<'_, '_, '_, D> {
+    /// Joint search diagnostics, absent for independently priced regions.
+    pub fn joint_stats(&self) -> Option<crate::JointStats> {
+        self.plan.joint.as_ref().map(|(_, stats)| *stats)
+    }
+    pub fn resources(&self) -> super::DeviceResources {
+        self.session.resources()
+    }
+    pub fn profile(&self) -> &[OpProfile] {
+        self.session.profile()
+    }
+
+    pub fn execute(
+        &mut self,
+        inputs: &[TensorBatch<'_>],
+        cache_keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+    ) -> Result<(), TensorError> {
+        if self.keyed.is_none()
+            && self.plan.joint.is_some()
+            && cache_keys.iter().any(Option::is_some)
+        {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                "joint plans require unkeyed inputs",
+            ));
+        }
+        let graph = self.plan.graph;
+        self.session.begin_host(self.budget);
+        self.session.finish(self.budget, |s| {
+            if check_outputs(graph, outputs)? != self.rows {
+                return Err(TensorError::new(
+                    ErrorCode::RowCountMismatch,
+                    "output rows changed after preparation",
+                ));
+            }
+            check_inputs::<()>(graph, inputs, &[], self.rows)?;
+            if !declared_inputs(graph, inputs) {
+                return Err(TensorError::new(
+                    ErrorCode::InputMismatch,
+                    "input cardinality changed after preparation",
+                ));
+            }
+            if let Some(search) = &mut self.keyed {
+                let weights = s.joint_weights(graph, inputs, cache_keys, self.budget);
+                if weights != search.weights {
+                    self.plan = s
+                        .joint_plan(
+                            graph,
+                            inputs,
+                            self.rows,
+                            self.budget,
+                            search.costs,
+                            search.mode,
+                            &weights,
+                        )?
+                        .ok_or_else(|| {
+                            TensorError::new(
+                                ErrorCode::InputMismatch,
+                                "missing joint costs after weight residency changed",
+                            )
+                        })?;
+                    search.weights = weights;
+                }
+            }
+            s.run_plan(
+                &self.plan,
+                inputs,
+                cache_keys,
+                outputs,
+                None,
+                self.rows,
+                self.budget,
+                None,
+            )
+        })
+    }
+}
+
+fn declared_inputs(graph: &ResolvedGraph<'_>, inputs: &[TensorBatch<'_>]) -> bool {
+    let ir = graph.graph();
+    ir.inputs()
+        .iter()
+        .zip(inputs)
+        .all(|(&v, input)| input.is_constant == (ir.cardinality(v) == Cardinality::Shared))
 }
 
 /// Keep immutable shared graph inputs on one device across synchronous calls.
@@ -182,10 +531,28 @@ struct Resident<'a, B> {
 /// Drop the session or call [Self::clear] to release them.
 pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
+    shared_aliases: Option<Vec<(ValueId, ValueId)>>,
+    pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     cache: DeviceCache<D::Buffer>,
+    // Shift on first execution in a frequency-tracked callback, then zero.
+    pub(super) age: Option<u32>,
+    pub(super) budget_limit: usize,
     profile: Option<Vec<OpProfile>>,
+    costs: Option<Arc<super::CostModel>>,
+    choice: Option<FusionChoice>,
+    resources: super::DeviceResources,
     host_inputs: std::collections::BTreeSet<usize>,
+    branch_overlap: bool,
+    branch_costs: Option<Arc<super::CostModel>>,
+    tile_overlap: bool,
+    prefetch_limit: usize,
+    input_prefetch_limit: usize,
+    matmul_tiling: bool,
+    k_tiling: bool,
+    tile_pipeline: bool,
+    k_pipeline: Option<bool>,
+    worker: crate::worker::Worker,
 }
 
 impl<'d, D: Device> DeviceSession<'d, D> {
@@ -199,9 +566,26 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         Self {
             device,
             fusion: None,
+            shared_aliases: None,
+            query: None,
             cache,
+            age: None,
+            budget_limit: usize::MAX,
             profile: None,
+            costs: None,
+            choice: None,
+            resources: Default::default(),
             host_inputs: Default::default(),
+            branch_overlap: false,
+            branch_costs: None,
+            tile_overlap: false,
+            prefetch_limit: 0,
+            input_prefetch_limit: 0,
+            matmul_tiling: false,
+            k_tiling: false,
+            tile_pipeline: false,
+            k_pipeline: None,
+            worker: Default::default(),
         }
     }
 
@@ -210,7 +594,20 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.cache
     }
 
-    /// Install optional single-row kernels for subsequent executions.
+    /// Enable calibrated placement for ordinary host-output calls. Passing
+    /// None restores capacity-based placement. Resident calls and graphs
+    /// with forced host inputs or missing measurements use ordinary placement.
+    pub fn set_cost_model(&mut self, model: Option<Arc<super::CostModel>>) {
+        self.costs = model;
+    }
+
+    /// Preferred whole-graph variant for the last successful call.
+    /// None means no matching calibration. Kernel eligibility still applies.
+    pub fn fusion_choice(&self) -> Option<FusionChoice> {
+        self.choice
+    }
+
+    /// Install optional replacement kernels for subsequent executions.
     pub fn set_fusion(&mut self, fusion: impl Fusion<D> + 'd) {
         self.fusion = Some(Box::new(fusion));
     }
@@ -221,10 +618,78 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     pub fn set_host_inputs(&mut self, inputs: impl IntoIterator<Item = usize>) {
         self.host_inputs = inputs.into_iter().collect();
         for index in &self.host_inputs {
-            if let Some(old) = self.cache.weights.remove(index) {
-                self.cache.bytes -= old.descriptor.byte_size(1).expect("validated shared input");
-            }
+            self.cache.discard(*index);
         }
+    }
+
+    /// Allow independent device and CPU branches to overlap on host-output
+    /// calls. Off by default. The scheduler keeps placement decisions and
+    /// checks candidate orders against graph-order traffic under pressure.
+    /// Profiling and resident calls always retain graph order.
+    pub fn set_branch_overlap(&mut self, enabled: bool) {
+        self.branch_overlap = enabled;
+    }
+
+    /// Rank ready branches by their remaining compute and transfer path.
+    /// Used only with branch overlap enabled. This calibration affects
+    /// scheduling alone, leaving the device assignment unchanged. Missing
+    /// operator samples retain the ordinary branch order.
+    pub fn set_branch_cost_model(&mut self, costs: Option<Arc<super::CostModel>>) {
+        self.branch_costs = costs;
+    }
+
+    /// With branch overlap enabled, let a scoped CPU worker consume the
+    /// terminal host region of a row tile while the next tile runs on the
+    /// device. Other graphs retain ordinary streaming. Off by default.
+    pub fn set_tile_overlap(&mut self, enabled: bool) {
+        self.tile_overlap = enabled;
+    }
+
+    /// Stage host inputs for the next device operation on a separate
+    /// queue. The limit bounds early upload bytes per step independently
+    /// of pinned readback storage. Zero disables input prefetch (the default).
+    pub fn set_input_prefetch_limit(&mut self, bytes: usize) {
+        self.input_prefetch_limit = bytes;
+    }
+
+    /// Enable early device-to-host transfers for CPU edges during branch
+    /// overlap. Zero (default) disables prefetch. The backend may decline.
+    pub fn set_prefetch_limit(&mut self, host_bytes: usize) {
+        self.prefetch_limit = host_bytes;
+    }
+
+    /// Try row and column tiles for oversized Float32 or Float64 × shared matrix
+    /// products on host-output calls. Disabled by default. Tiles use only
+    /// free capacity and never evict other live buffers.
+    pub fn set_matmul_tiling(&mut self, enabled: bool) {
+        self.matmul_tiling = enabled;
+    }
+
+    /// Stream Float32 rows with shared Float32, Int8 or Q8_0 weights along K,
+    /// Float64 rows with Float64 weights, or matching plain integer operands, optionally splitting
+    /// rows and columns too. Takes precedence over
+    /// M/N tiling. Off by default. Requires host-backed execution.
+    pub fn set_k_tiling(&mut self, enabled: bool) {
+        self.k_tiling = enabled;
+    }
+
+    /// Override automatic K panel selection with a fixed preference.
+    /// Requires set_k_tiling(true). Independent of M/N pipelining because
+    /// the extra host staging can dominate short products.
+    pub fn set_k_pipeline(&mut self, enabled: bool) {
+        self.k_pipeline = Some(enabled);
+    }
+
+    /// Restore the default. A calibrated cost model selects K pipelining,
+    /// otherwise K panels are uploaded synchronously.
+    pub fn set_k_pipeline_auto(&mut self) {
+        self.k_pipeline = None;
+    }
+
+    /// Allow the backend to overlap transfers and computation for tiled
+    /// MatMul. Requires set_matmul_tiling(true). Off by default.
+    pub fn set_tile_pipeline(&mut self, enabled: bool) {
+        self.tile_pipeline = enabled;
     }
 
     /// Enable per-operation wall-clock sampling for subsequent calls.
@@ -235,6 +700,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
 
     pub fn profile(&self) -> &[OpProfile] {
         self.profile.as_deref().unwrap_or_default()
+    }
+
+    /// Logical peak and pressure transfers for the last successful call.
+    /// Reset on an empty call or error.
+    pub fn resources(&self) -> super::DeviceResources {
+        self.resources
+    }
+
+    /// Host resources for shared MatMul calls.
+    pub fn worker_stats(&self) -> crate::WorkerStats {
+        self.worker.stats
     }
 
     /// Inspect backend statistics without replacing the device.
@@ -254,8 +730,242 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     }
 
     pub fn clear(&mut self) {
+        self.worker = Default::default();
         self.cache.weights.clear();
         self.cache.bytes = 0;
+    }
+
+    /// Discover maximal replacements by walking back from all exports.
+    /// Probe the fused variant even where the default shape rule declines it.
+    /// Dead, absorbed and over-budget replacements are omitted.
+    pub fn fusion_candidates(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+    ) -> Result<Vec<FusionCandidate>, TensorError> {
+        check_inputs::<()>(graph, inputs, &[], rows)?;
+        let budget = budget.min(self.budget_limit);
+        let Some(fusion) = &self.fusion else {
+            return Ok(Vec::new());
+        };
+        if budget == 0
+            || rows == 0
+            || !self.host_inputs.is_empty()
+            || !declared_inputs(graph, inputs)
+        {
+            return Ok(Vec::new());
+        }
+        let mut plan = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
+        plan.fuse(budget, |id| fusion.select_region(graph, id, rows, true));
+        Ok(graph
+            .graph()
+            .nodes()
+            .filter_map(|(root, _)| {
+                let spec = plan.fused[root.index()].as_ref()?;
+                let normal = if rows == 1 {
+                    fusion.select(graph, root)
+                } else {
+                    fusion.select_batch(graph, root, rows)
+                };
+                let default_fused =
+                    normal.is_some_and(|r| r.name == spec.name && r.inputs == spec.inputs);
+                Some(FusionCandidate {
+                    root,
+                    name: spec.name,
+                    default_fused,
+                })
+            })
+            .collect())
+    }
+
+    /// Joint placement and fusion for serial, unkeyed host calls. Supply
+    /// transfer prices through set_cost_model. None requests ordinary
+    /// execution when the graph, costs or session policy are unsupported.
+    pub fn prepare_joint<'s, 'g>(
+        &'s mut self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+        costs: &crate::JointCosts,
+        mode: crate::JointSearch,
+    ) -> Result<Option<PreparedRegions<'s, 'g, 'd, D>>, TensorError> {
+        let budget = budget.min(self.budget_limit);
+        let Some(plan) = self.joint_plan(graph, inputs, rows, budget, costs, mode, &[])? else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedRegions {
+            session: self,
+            keyed: None,
+            plan,
+            rows,
+            budget,
+        }))
+    }
+
+    /// Price shared immutable weights using the same slot, key and descriptor
+    /// contract as [Self::execute]. On reuse the prepared plan refreshes when
+    /// a slot changes between transient, absent and resident.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_joint_keyed<'s, 'g>(
+        &'s mut self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        keys: &[Option<[u8; 16]>],
+        rows: usize,
+        budget: usize,
+        costs: &'s crate::JointCosts,
+        mode: crate::JointSearch,
+    ) -> Result<Option<PreparedRegions<'s, 'g, 'd, D>>, TensorError> {
+        let budget = budget.min(self.budget_limit);
+        let weights = self.joint_weights(graph, inputs, keys, budget);
+        let Some(plan) = self.joint_plan(graph, inputs, rows, budget, costs, mode, &weights)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedRegions {
+            session: self,
+            keyed: Some(KeyedSearch {
+                costs,
+                mode,
+                weights,
+            }),
+            plan,
+            rows,
+            budget,
+        }))
+    }
+
+    fn joint_weights(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        keys: &[Option<[u8; 16]>],
+        budget: usize,
+    ) -> Vec<JointWeight> {
+        let ir = graph.graph();
+        ir.inputs()
+            .iter()
+            .zip(inputs)
+            .enumerate()
+            .map(|(index, (&id, x))| {
+                let Some(Some(key)) = keys.get(index) else {
+                    return JointWeight::Transient;
+                };
+                if !ir.is_required(id) || ir.cardinality(id) != Cardinality::Shared {
+                    return JointWeight::Transient;
+                }
+                // begin_host drops the entire cache on a budget reduction.
+                if self.cache.bytes <= budget
+                    && self
+                        .cache
+                        .weights
+                        .get(&index)
+                        .is_some_and(|old| old.matches(key, &x.descriptor))
+                {
+                    JointWeight::Resident
+                } else {
+                    JointWeight::Missing
+                }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn joint_plan<'g>(
+        &self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+        costs: &crate::JointCosts,
+        mode: crate::JointSearch,
+        weights: &[JointWeight],
+    ) -> Result<Option<Plan<'g>>, TensorError> {
+        check_inputs::<()>(graph, inputs, &[], rows)?;
+        let (Some(model), Some(fusion)) = (&self.costs, &self.fusion) else {
+            return Ok(None);
+        };
+        if budget == 0
+            || rows == 0
+            || !self.host_inputs.is_empty()
+            || self.branch_overlap
+            || self.matmul_tiling
+            || self.k_tiling
+            || self.shared_aliases.is_some()
+            || self.input_prefetch_limit > 0
+            || !declared_inputs(graph, inputs)
+            || !costs.matches(graph, rows)
+        {
+            return Ok(None);
+        }
+        let base = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
+        costs.search(
+            base,
+            inputs,
+            self.device,
+            &**fusion,
+            model,
+            budget,
+            mode,
+            weights,
+        )
+    }
+
+    /// Resolve calibrated region choices and liveness once. None means
+    /// the usual execute path should be used for this shape or policy.
+    pub fn prepare_regions<'s, 'g>(
+        &'s mut self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+    ) -> Result<Option<PreparedRegions<'s, 'g, 'd, D>>, TensorError> {
+        check_inputs::<()>(graph, inputs, &[], rows)?;
+        let budget = budget.min(self.budget_limit);
+        let Some(regions) = self.region_choices(graph, inputs, rows, budget) else {
+            return Ok(None);
+        };
+        if rows == 0 {
+            return Ok(None);
+        }
+        let plan = self.build_plan(graph, inputs, rows, budget, false, Some(regions), None)?;
+        Ok(Some(PreparedRegions {
+            session: self,
+            keyed: None,
+            plan,
+            rows,
+            budget,
+        }))
+    }
+
+    fn region_choices(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+    ) -> Option<&std::collections::BTreeMap<usize, bool>> {
+        let model = self.costs.as_ref()?;
+        if budget == 0
+            || !self.host_inputs.is_empty()
+            || self.fusion.is_none()
+            || !declared_inputs(graph, inputs)
+        {
+            return None;
+        }
+        model.regions(graph, rows)
+    }
+
+    fn begin_host(&mut self, budget: usize) {
+        if let Some(profile) = &mut self.profile {
+            profile.clear();
+        }
+        if budget == 0 || self.cache.bytes > budget {
+            self.clear();
+        }
     }
 
     /// Like [execute_on], with content keys in graph input order.
@@ -274,12 +984,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         outputs: &mut [TensorBatchOutput<'_>],
         budget: usize,
     ) -> Result<(), TensorError> {
-        if let Some(profile) = &mut self.profile {
-            profile.clear();
-        }
-        if budget == 0 || self.cache.bytes > budget {
-            self.clear();
-        }
+        let budget = budget.min(self.budget_limit);
+        self.begin_host(budget);
         self.finish(budget, |session| {
             session.run(graph, inputs, cache_keys, outputs, None, budget)
         })
@@ -300,17 +1006,63 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         cache_keys: &[Option<[u8; 16]>],
         budget: usize,
     ) -> Result<Vec<Arc<D::Buffer>>, TensorError> {
+        let budget = budget.min(self.budget_limit);
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }
         if self.cache.bytes > budget {
             self.clear();
         }
+        self.run_resident(graph, inputs, on_device, cache_keys, (1, false), budget)
+    }
+
+    /// Like [Self::execute_resident], for `rows` rows, and without the CPU: an
+    /// operation that the device does not support or has no memory for is an
+    /// error. An output has the tensors of all rows, one after another.
+    pub fn execute_batch_resident(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        on_device: &[Option<Arc<D::Buffer>>],
+        cache_keys: &[Option<[u8; 16]>],
+        rows: usize,
+        budget: usize,
+    ) -> Result<Vec<Arc<D::Buffer>>, TensorError> {
+        let ir = graph.graph();
+        if let Some(id) =
+            (ir.outputs().iter()).find(|&&id| ir.cardinality(id) == Cardinality::Shared)
+        {
+            return Err(internal(
+                *id,
+                "is an output that does not depend on the rows",
+            ));
+        }
+        let budget = budget.min(self.budget_limit);
+        if let Some(profile) = &mut self.profile {
+            profile.clear();
+        }
+        if self.cache.bytes > budget {
+            self.clear();
+        }
+        self.run_resident(graph, inputs, on_device, cache_keys, (rows, true), budget)
+    }
+
+    fn run_resident(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        on_device: &[Option<Arc<D::Buffer>>],
+        cache_keys: &[Option<[u8; 16]>],
+        (rows, device_only): (usize, bool),
+        budget: usize,
+    ) -> Result<Vec<Arc<D::Buffer>>, TensorError> {
         let mut outputs = Vec::new();
         self.finish(budget, |session| {
             let resident = Resident {
                 inputs: on_device,
                 outputs: &mut outputs,
+                rows,
+                device_only,
             };
             session.run(graph, inputs, cache_keys, &mut [], Some(resident), budget)
         })?;
@@ -322,6 +1074,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         budget: usize,
         run: impl FnOnce(&mut Self) -> Result<(), TensorError>,
     ) -> Result<(), TensorError> {
+        self.choice = None;
+        self.resources = Default::default();
         let result = run(self);
         // Also drain after a failed submission. Keep the first error and
         // invalidate cached weights on a deferred execution failure.
@@ -331,6 +1085,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             result
         };
         if result.is_err() {
+            self.choice = None;
+            self.resources = Default::default();
             if let Some(profile) = &mut self.profile {
                 profile.clear();
             }
@@ -354,8 +1110,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let on_device = resident
             .as_ref()
             .map_or(&[][..], |resident| resident.inputs);
-        let rows = match resident {
-            Some(_) => 1,
+        let rows = match &resident {
+            Some(resident) => resident.rows,
             None => check_outputs(graph, outputs)?,
         };
         check_inputs(graph, inputs, on_device, rows)?;
@@ -364,28 +1120,146 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
 
         let ir = graph.graph();
-        let mut plan = Plan::new(graph, rows, inputs)?;
-        if resident.is_some() {
+        let regions = if resident.is_none() {
+            self.region_choices(graph, inputs, rows, budget)
+        } else {
+            None
+        };
+        let choice = if regions.is_none()
+            && budget > 0
+            && resident.is_none()
+            && self.host_inputs.is_empty()
+            && self.fusion.is_some()
+            && let Some(model) = &self.costs
+        {
+            model.fusion_choice(graph, inputs, budget, |i| {
+                self.cache.weights.get(&i).is_some_and(|w| {
+                    cache_keys.get(i) == Some(&Some(w.key)) && w.descriptor == inputs[i].descriptor
+                })
+            })
+        } else {
+            None
+        };
+        let cpu = choice == Some(FusionChoice::Cpu);
+        // For a calibrated host call, avoid building GPU liveness and eviction
+        // state if the cache can pass through unchanged. Keep the regular path
+        // for stale entries, pool frequency accounting and per-op profiling.
+        if cpu
+            && self.profile.is_none()
+            && self.age.is_none()
+            && self.cache.weights.iter().all(|(&i, w)| {
+                ir.inputs().get(i).is_some_and(|&v| {
+                    ir.is_required(v)
+                        && ir.cardinality(v) == Cardinality::Shared
+                        && cache_keys.get(i) == Some(&Some(w.key))
+                        && w.descriptor == inputs[i].descriptor
+                })
+            })
+        {
+            self.choice = choice;
+            self.resources.peak_bytes = self.cache.bytes;
+            self.resources.matched_weight_bytes = self.cache.bytes;
+            return super::execute(graph, inputs, outputs);
+        }
+        let mut plan = self.build_plan(
+            graph,
+            inputs,
+            rows,
+            budget,
+            resident.is_some(),
+            regions,
+            choice,
+        )?;
+        // Collapse equal immutable inputs and all their views before computing readers.
+        if let Some(aliases) = &self.shared_aliases {
+            for &(alias, source) in aliases {
+                for owner in &mut plan.storage {
+                    if *owner == alias {
+                        *owner = source;
+                    }
+                }
+                plan.last_use[source.index()] =
+                    plan.last_use[source.index()].max(plan.last_use[alias.index()]);
+            }
+        }
+        self.choice = choice;
+        self.run_plan(
+            &plan, inputs, cache_keys, outputs, resident, rows, budget, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_plan<'g>(
+        &self,
+        graph: &'g ResolvedGraph<'g>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        budget: usize,
+        resident: bool,
+        regions: Option<&std::collections::BTreeMap<usize, bool>>,
+        choice: Option<FusionChoice>,
+    ) -> Result<Plan<'g>, TensorError> {
+        let ir = graph.graph();
+        let mut plan = Plan::new(graph, rows, inputs, self.device.converts_matrices())?;
+        if resident {
             // The results stay where they are computed.
             plan.direct_output.fill(None);
         }
         let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         if budget > 0
-            && rows == 1
+            && choice != Some(FusionChoice::Cpu)
             && let Some(fusion) = &self.fusion
         {
             plan.fuse(budget, |id| {
-                fusion.select(graph, id).filter(|spec| {
-                    spec.inputs
-                        .iter()
-                        .all(|v| v.index() < id.index() && !host_only(v))
+                let selected = if let Some(&fused) = regions.and_then(|r| r.get(&id.index())) {
+                    fusion.select_region(graph, id, rows, fused)
+                } else if let Some(choice) = choice {
+                    fusion.select_priced(graph, id, rows, choice == FusionChoice::Fused)
+                } else if rows == 1 {
+                    fusion.select(graph, id)
+                } else {
+                    fusion.select_batch(graph, id, rows)
+                };
+                selected.filter(|spec| {
+                    !regions.is_some_and(|r| crosses_region(ir, id, &spec.inputs, r))
+                        && spec
+                            .inputs
+                            .iter()
+                            .all(|v| v.index() < id.index() && !host_only(v))
                 })
             });
         }
+        Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_plan(
+        &mut self,
+        plan: &Plan<'_>,
+        inputs: &[TensorBatch<'_>],
+        cache_keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        resident: Option<Resident<'_, D::Buffer>>,
+        rows: usize,
+        budget: usize,
+        mut transfer: Option<&mut stream::Handoff<'_>>,
+    ) -> Result<(), TensorError> {
+        let graph = plan.graph;
+        let ir = graph.graph();
+        let cpu = self.choice == Some(FusionChoice::Cpu);
+        let on_device = resident.as_ref().map_or(&[][..], |r| r.inputs);
+        let device_only = resident.as_ref().is_some_and(|r| r.device_only);
+        let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         let mut host = State::new(graph, inputs, &[], None, None, rows);
         host.is_on_device = on_device.iter().map(Option::is_some).collect();
         let mut pool = Pool::default();
-        let mut placement = Placement::new(ir, &plan, budget);
+        if let Some(tile) = &mut transfer {
+            for result in tile.results.drain(..).flatten() {
+                pool.put(result);
+            }
+        }
+        let mut placement = Placement::new(ir, plan, budget);
+        placement.query = self.query.clone();
         let weight_key = |id: ValueId| {
             if cache_keys.is_empty() || ir.cardinality(id) != Cardinality::Shared {
                 return None;
@@ -403,13 +1277,26 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 .take(cache_keys.len())
                 .filter_map(|(index, id)| Some((id, index, weight_key(id)?)))
         };
+        // Carry history across a validated slot only. A successful pool
+        // callback counts once even when it executes multiple graphs.
+        let mut recent = std::collections::BTreeMap::new();
+        let age = self.age;
+        self.age = age.map(|_| 0);
         for (id, index, key) in weights() {
             if ir.is_required(id)
                 && let Some(old) = self.cache.weights.remove(&index)
-                && old.key == key
-                && old.descriptor == inputs[index].descriptor
+                && old.matches(&key, &inputs[index].descriptor)
             {
-                placement.insert(id, old.buffer);
+                if let Some(shift) = age {
+                    recent.insert(index, old.recent.checked_shl(shift).unwrap_or(0));
+                }
+                placement.stats.matched_weight_bytes += plan.byte_len[id.index()];
+                placement.insert_kept(id, old.buffer);
+                // The pool keeps its own reference until commit, so eviction
+                // would not free any memory for another allocation.
+                if self.shared_aliases.is_some() {
+                    placement.pin(id);
+                }
             }
         }
         for (&id, buffer) in ir.inputs().iter().zip(on_device) {
@@ -417,7 +1304,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 continue;
             };
             if placement.has_room(id) {
-                placement.insert(id, buffer.clone());
+                placement.insert_kept(id, buffer.clone());
             } else {
                 let bytes = plan.byte_len[id.index()];
                 let device = &mut *self.device;
@@ -426,12 +1313,109 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 })?);
             }
         }
-        // Drop stale or unused entries before allocating anything. Cached inputs
-        // now participate in exactly the same victim selection as fresh uploads.
+        // Drop stale or unused entries before allocating anything. Only
+        // weights still held by the shared pool are pinned against eviction.
         self.cache.weights.clear();
         self.cache.bytes = 0;
+        let decisions = self
+            .costs
+            .as_ref()
+            .filter(|_| {
+                plan.joint.is_none()
+                    && self.choice.is_none()
+                    && budget > 0
+                    && resident.is_none()
+                    && self.host_inputs.is_empty()
+            })
+            .and_then(|model| {
+                model.place(graph, plan, inputs, self.device, &placement, |v| {
+                    weight_key(v).is_some()
+                })
+            });
+        let host_step = |id: ValueId, reads: &[ValueId]| {
+            cpu || budget == 0
+                || plan.joint.as_ref().is_some_and(|(gpu, _)| !gpu[id.index()])
+                || decisions.as_ref().is_some_and(|d| !d[id.index()])
+                || (!self.host_inputs.is_empty() && reads.iter().any(host_only))
+        };
+        let classify =
+            |id: ValueId, node: &Node, reads: &[ValueId]| -> Result<Option<usize>, TensorError> {
+                if host_step(id, reads) {
+                    return Ok(None);
+                }
+                if plan.fused.get(id.index()).is_some_and(Option::is_some) {
+                    return Ok(Some(0));
+                }
+                let (selection, converted) = selection_of(plan, node).unzip();
+                let values = selection
+                    .into_iter()
+                    .flatten()
+                    .chain(node.operands().filter(|_| selection.is_none()));
+                let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+                let op = operation(graph, id, &operands, rows)?;
+                Ok(if selection.is_some() {
+                    self.device.selected_workspace(&op)
+                } else {
+                    self.device.workspace(&op)
+                })
+            };
+        let mut prefetch = Vec::new();
+        let schedule = if self.branch_overlap
+            && !cpu
+            && budget > 0
+            && self.profile.is_none()
+            && resident.is_none()
+        {
+            if self.prefetch_limit > 0 {
+                prefetch.resize(plan.storage.len(), false);
+            }
+            placement.branch_order(
+                plan,
+                |v| weight_key(v).is_some(),
+                &mut prefetch,
+                transfer.as_ref().map_or(&[], |t| t.consumer),
+                self.branch_costs
+                    .as_deref()
+                    .filter(|_| transfer.is_none() && !self.matmul_tiling && !self.k_tiling)
+                    .and_then(|costs| {
+                        super::placement::Prices::new(
+                            plan,
+                            costs,
+                            self.input_prefetch_limit,
+                            |id, node| {
+                                let operands =
+                                    operands_of(graph, plan, inputs, node.operands(), None);
+                                costs.lookup(&operation(graph, id, &operands, rows).ok()?)
+                            },
+                        )
+                    }),
+                classify,
+            )?
+        } else {
+            None
+        };
+        let uploads = if self.input_prefetch_limit > 0
+            && budget > 0
+            && !cpu
+            && self.profile.is_none()
+            && resident.is_none()
+        {
+            inputs::lookahead(plan, schedule.as_ref(), classify, &placement)?
+        } else {
+            Vec::new()
+        };
         let device = &mut *self.device;
-        for (id, node) in ir.nodes() {
+        let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
+        for (position, original) in ir.nodes().enumerate() {
+            if let Some(query) = &self.query {
+                query.check()?;
+            }
+            let (id, node) = if let Some(ids) = &mut scheduled {
+                let Some(&id) = ids.next() else { break };
+                (id, ir.node(id))
+            } else {
+                original
+            };
             if !ir.is_required(id) || plan.skip[id.index()] {
                 continue;
             }
@@ -439,12 +1423,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let (mut uploaded, mut downloaded) = (0, 0);
             let reads = plan.reads(id, node);
             let fused = plan.fused.get(id.index()).and_then(Option::as_ref);
-            let selection = match *node {
-                Node::MatMul { lhs, rhs } if fused.is_none() => {
-                    plan.selection(rhs).map(|(w, i)| [lhs, w, i])
-                }
-                _ => None,
-            };
+            let (selection, converted) =
+                selection_of(plan, node).filter(|_| fused.is_none()).unzip();
             // Preserve repeated operands and aliases in kernel order. Placement
             // separately charges each distinct backing allocation once.
             let bindings = || {
@@ -458,69 +1438,75 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         ),
                     )
             };
-            let operands: Vec<_> = bindings()
-                .map(|input| {
-                    let owner = plan.storage[input.index()];
-                    let is_constant = match *ir.node(owner) {
-                        Node::Input { index } => inputs[index].is_constant,
-                        _ => ir.cardinality(owner) == Cardinality::Shared,
-                    };
-                    Operand {
-                        descriptor: graph.descriptor(input).expect("resolved operand"),
-                        offset: plan.start[input.index()].unwrap_or(0),
-                        is_constant,
-                    }
-                })
-                .collect();
-            let op = DeviceOp {
-                id,
-                node: graph.node(id),
-                operands: &operands,
-                output: graph
-                    .descriptor(id)
-                    .ok_or_else(|| internal(id, "has no type"))?,
-                rows: if ir.cardinality(id) == Cardinality::Shared {
-                    1
-                } else {
-                    rows
-                },
-            };
-            let victims =
-                if budget == 0 || (!self.host_inputs.is_empty() && reads.iter().any(host_only)) {
-                    None
-                } else if fused.is_some() {
-                    Some(0)
-                } else if selection.is_some() {
-                    device.selected_workspace(&op)
-                } else {
-                    device.workspace(&op)
-                }
-                .and_then(|workspace| {
-                    placement.victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
+            let operands = operands_of(graph, plan, inputs, bindings(), converted.flatten());
+            let op = operation(graph, id, &operands, rows)?;
+            let victims = if let Some(schedule) = &schedule {
+                schedule.workspace[id.index()]
+            } else if host_step(id, &reads) {
+                None
+            } else if fused.is_some() {
+                Some(0)
+            } else if selection.is_some() {
+                device.selected_workspace(&op)
+            } else {
+                device.workspace(&op)
+            }
+            .and_then(|workspace| {
+                placement
+                    .victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
                         host.available(owner)
                     })
-                });
-            let on_device = victims.is_some();
-            if let Some(victims) = victims {
+                    .map(|victims| (victims, workspace))
+            });
+            let mut compute_elapsed = None;
+            let mut on_device = victims.is_some();
+            let mut shared_cpu_rows = 0;
+            if let Some(tile) = transfer.as_ref().filter(|t| t.consumer[id.index()]) {
+                // The CPU reader moves to the next stage. Its backing
+                // allocation can leave the device after the last GPU read,
+                // but the host copy must survive until the worker reads it.
+                for &owner in &reads {
+                    if !tile.consumer[owner.index()] {
+                        downloaded += host.ensure(owner, plan, &mut pool, device, &placement)?;
+                    }
+                }
+                on_device = false;
+            } else if let Some((victims, workspace)) = victims {
                 for owner in victims {
-                    downloaded += host.ensure(owner, &plan, &mut pool, device, &placement)?;
-                    placement.remove(owner);
+                    let spill = host.ensure(owner, plan, &mut pool, device, &placement)?;
+                    downloaded += spill;
+                    placement.evict(owner, spill);
                 }
                 for &owner in &reads {
                     if placement.get(owner).is_none() {
-                        let data = host.operand(owner, &plan, rows)?.data;
+                        let data = host.operand(owner, plan, rows)?.data;
                         uploaded += data.byte_len();
-                        placement.insert(owner, Arc::new(device.upload(data)?));
+                        let buffer = Arc::new(
+                            if self.profile.is_none()
+                                && matches!(ir.node(owner),Node::Input{index} if !inputs[*index].is_constant)
+                            {
+                                device.enqueue_input(data)?
+                            } else {
+                                device.upload(data)?
+                            },
+                        );
+                        match weight_key(owner) {
+                            Some(_) => placement.insert_kept(owner, buffer),
+                            None => placement.insert(owner, buffer),
+                        }
                     }
                 }
                 let buffers: Vec<_> = bindings()
-                    .map(|input| {
+                    .map(|value| {
+                        let input = plan.converted(value).unwrap_or(value);
                         &**placement
                             .get(plan.storage[input.index()])
                             .expect("resident operand")
                     })
                     .collect();
-                let result = if fused.is_some() {
+                let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
+                let kernel_start = start.map(|_| Instant::now());
+                let mut result = if fused.is_some() {
                     let fusion = self.fusion.as_ref().unwrap();
                     if self.profile.is_some() {
                         fusion.compute(device, &op, &buffers)?
@@ -532,27 +1518,226 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 } else {
                     device.enqueue(&op, &buffers)?
                 };
+                compute_elapsed = kernel_start.map(|t| t.elapsed());
+                drop(held);
+                if prefetch.get(id.index()) == Some(&true)
+                    && plan.byte_len[id.index()] <= self.prefetch_limit
+                    && device.prefetch(&mut result, self.prefetch_limit)?
+                {
+                    placement.stats.prefetched_bytes += plan.byte_len[id.index()];
+                }
+                if let Some(Some(next)) = uploads.get(id.index()) {
+                    let mut free = placement.remaining() - plan.byte_len[id.index()] - workspace;
+                    let mut staging = self.input_prefetch_limit;
+                    for &owner in &next.reads {
+                        let Node::Input { index } = *ir.node(owner) else {
+                            continue;
+                        };
+                        let bytes = plan.byte_len[owner.index()];
+                        if placement.get(owner).is_some() || bytes == 0 || bytes > staging {
+                            continue;
+                        }
+                        if bytes > free {
+                            free += placement.make_input_room(
+                                next,
+                                bytes - free,
+                                id,
+                                &reads,
+                                position,
+                                |v| weight_key(v).is_some(),
+                                |v| host.available(v),
+                                plan,
+                            );
+                        }
+                        if bytes <= free
+                            && let Some(buffer) = device
+                                .prefetch_input(inputs[index].data, self.input_prefetch_limit)?
+                        {
+                            free -= bytes;
+                            staging -= bytes;
+                            uploaded += bytes;
+                            placement.stats.prefetched_input_bytes += bytes;
+                            if weight_key(owner).is_some() {
+                                placement.insert_kept(owner, Arc::new(buffer));
+                            } else {
+                                placement.insert(owner, Arc::new(buffer));
+                            }
+                        }
+                    }
+                }
                 placement.insert(id, Arc::new(result));
+                placement.account_workspace(workspace);
+            } else if device_only {
+                return Err(TensorError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!(
+                        "the device has no kernel or no memory for {:?} with {rows} rows",
+                        graph.node(id)
+                    ),
+                ));
             } else {
                 for &owner in &reads {
-                    downloaded += host.ensure(owner, &plan, &mut pool, device, &placement)?;
+                    downloaded += host.ensure(owner, plan, &mut pool, device, &placement)?;
                 }
-                host.compute_host(id, &plan, &mut pool, outputs)?;
+                let tiled = (self.matmul_tiling || self.k_tiling)
+                    && resident.is_none()
+                    && schedule.is_none()
+                    && fused.is_none()
+                    && selection.is_none()
+                    && !cpu
+                    && budget > 0
+                    && !reads.iter().any(host_only)
+                    && matches!(node, Node::MatMul { .. })
+                    // A whole-product CPU decision can only be reconsidered
+                    // when capacity ruled out the ordinary device product.
+                    && (!host_step(id, &reads)
+                        || (self.k_tiling && placement.room(&reads, plan.byte_len[id.index()], 0).is_none())
+                        || device.workspace(&op).is_some_and(|w| {
+                        placement.room(&reads, plan.byte_len[id.index()], w).is_none()
+                    }));
+                if tiled
+                    && (self.k_tiling
+                        || op.output.plain() == Some(tensor_engine_core::DType::Float64))
+                    && let Node::MatMul { lhs, rhs } = *node
+                    && let Some(p) = super::tiles::Contraction::plan(
+                        device,
+                        &op,
+                        placement.remaining(),
+                        self.k_tiling,
+                    )
+                {
+                    let x = host.operand(lhs, plan, rows)?;
+                    let w = host.operand(rhs, plan, rows)?;
+                    let active = self.costs.as_ref().map(|model| model.enter_panels());
+                    let sessions = active.as_ref().map_or(1, |v| v.0);
+                    placement.stats.k_sessions = placement.stats.k_sessions.max(sessions);
+                    let pipeline = self.k_pipeline.unwrap_or_else(|| {
+                        self.costs.as_deref().is_some_and(|model| {
+                            p.pipeline(model, sessions, device.k_pinned_capacity())
+                        })
+                    });
+                    let mut actual_peak = p.peak;
+                    let run = |out: &mut [u8]| {
+                        let (up, down, peak, used) = p.run(
+                            device,
+                            &op,
+                            x.data,
+                            super::tiles::Weights::Resident(w.data),
+                            out,
+                            pipeline,
+                        )?;
+                        placement.stats.k_pipelines += usize::from(used);
+                        actual_peak = peak;
+                        uploaded += up;
+                        downloaded += down;
+                        Ok(())
+                    };
+                    if let Some(index) = plan.direct_output[id.index()] {
+                        let mut run = run;
+                        run(outputs[index].data.overwrite_bytes()?)?;
+                    } else {
+                        host.results[id.index()] = Some(Scratch::download(
+                            &mut pool,
+                            plan.byte_len[id.index()],
+                            run,
+                        )?);
+                    }
+                    placement.account_workspace(actual_peak);
+                    on_device = true;
+                } else if tiled
+                    && self.matmul_tiling
+                    && let Node::MatMul { lhs, rhs } = *node
+                    && let Some(tiles) = super::tiles::Tiles::plan(
+                        device,
+                        &op,
+                        placement.remaining(),
+                        self.costs.as_deref(),
+                    )
+                    && (!host_step(id, &reads)
+                        || tiles
+                            .ns
+                            .zip(self.costs.as_ref().and_then(|m| m.cpu_ns(&op)))
+                            .is_some_and(|(ns, cpu)| ns < u128::from(cpu)))
+                {
+                    let w = host.operand(rhs, plan, rows)?;
+                    // Only a whole shared graph input has a stable identity.
+                    let key = match *ir.node(rhs) {
+                        Node::Input { index } => weight_key(rhs).map(|key| (index, key)),
+                        _ => None,
+                    };
+                    let _in_flight = self.costs.as_ref().and_then(|m| {
+                        m.enter_tiles((tiles.shape(), placement.remaining(), self.tile_pipeline))
+                    });
+                    let tiles = self
+                        .costs
+                        .as_deref()
+                        .and_then(|model| {
+                            tiles.split(
+                                device,
+                                &op,
+                                placement.remaining(),
+                                model,
+                                self.tile_pipeline,
+                                self.worker.readiness(key, &w.descriptor.shape),
+                            )
+                        })
+                        .unwrap_or(tiles);
+                    shared_cpu_rows = op.rows - tiles.shape().0;
+                    let x = host.operand(lhs, plan, rows)?;
+                    let bytes = plan.byte_len[id.index()];
+                    let run = |out: &mut [u8]| {
+                        uploaded += tiles.run(
+                            device,
+                            &op,
+                            x.data,
+                            w.data,
+                            out,
+                            self.tile_pipeline,
+                            &mut self.worker,
+                            key,
+                        )?;
+                        Ok(())
+                    };
+                    if let Some(index) = plan.direct_output[id.index()] {
+                        let mut run = run;
+                        run(outputs[index].data.overwrite_bytes()?)?;
+                    } else {
+                        let result = Scratch::download(&mut pool, bytes, run)?;
+                        host.results[id.index()] = Some(result);
+                    }
+                    placement.account_workspace(tiles.peak);
+                    downloaded += tiles.shape().0 * tiles.shape().2 * 4;
+                    on_device = true;
+                } else {
+                    let kernel_start = start.map(|_| Instant::now());
+                    host.compute_host(id, plan, &mut pool, outputs)?;
+                    compute_elapsed = kernel_start.map(|t| t.elapsed());
+                }
             }
+            if let Some(query) = &self.query
+                && !transfer.as_ref().is_some_and(|t| t.consumer[id.index()])
+            {
+                query.submitted();
+            }
+            placement.stats.uploaded_bytes += uploaded;
+            placement.stats.downloaded_bytes += downloaded;
             for owner in reads {
-                placement.consumed(owner, id);
-                if plan.last_use[owner.index()] == id.index() {
+                if placement.consumed(owner, position) && plan.last_use[owner.index()] != usize::MAX
+                {
                     // A finished weight has no next reader. Placement discards
                     // it first under pressure, before spilling live results.
                     if weight_key(owner).is_some() {
                         continue;
                     }
                     placement.remove(owner);
-                    host.release(owner, &mut pool);
+                    if !transfer.as_ref().is_some_and(|t| t.boundary[owner.index()]) {
+                        host.release(owner, &mut pool);
+                    }
                 }
             }
             if let (Some(start), Some(profile)) = (start, &mut self.profile) {
                 profile.push(OpProfile {
+                    compute_elapsed,
                     id,
                     selected: selection.is_some(),
                     kernel: if on_device && fused.is_none() {
@@ -562,27 +1747,34 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     },
                     fused: fused.map(|f| f.name),
                     on_device,
+                    shared_cpu_rows,
                     elapsed: start.elapsed(),
                     uploaded,
                     downloaded,
                 });
             }
         }
+        let mut copies = hold(Space::Device, 0);
         if let Some(resident) = resident {
             for &id in ir.outputs() {
                 let owner = plan.storage[id.index()];
-                let whole = host.descriptor(id)?.byte_size(1)? == plan.byte_len[owner.index()];
+                let whole = host.descriptor(id)?.byte_size(rows)? == plan.byte_len[owner.index()];
                 let buffer = match placement.get(owner) {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {
-                        host.ensure(owner, &plan, &mut pool, device, &placement)?;
-                        Arc::new(device.upload(host.operand(id, &plan, 1)?.data)?)
+                        host.ensure(owner, plan, &mut pool, device, &placement)?;
+                        let data = host.operand(id, plan, rows)?.data;
+                        copies.resize(copies.bytes() + data.byte_len());
+                        Arc::new(device.upload(data)?)
                     }
                 };
                 resident.outputs.push(buffer);
             }
         }
         for &id in ir.outputs().iter().take(outputs.len()) {
+            if let Some(query) = &self.query {
+                query.check()?;
+            }
             let owner = plan.storage[id.index()];
             let Some(buffer) = placement.get(owner) else {
                 continue;
@@ -594,14 +1786,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 && !host.available(owner)
                 && plan.byte_len[owner.index()] == outputs[position].data.byte_len()
             {
-                // A device can leave bytes unwritten, so initialize them.
-                device.download(buffer, outputs[position].data.zeroed_bytes()?)?;
+                device.download_output(buffer, &mut outputs[position].data)?;
+                placement.stats.downloaded_bytes += plan.byte_len[owner.index()];
             } else {
-                host.ensure(owner, &plan, &mut pool, device, &placement)?;
+                let bytes = host.ensure(owner, plan, &mut pool, device, &placement)?;
+                placement.stats.downloaded_bytes += bytes;
             }
         }
         if !outputs.is_empty() {
-            host.finish(&plan, outputs)?;
+            host.finish(plan, outputs)?;
         }
         for (id, index, key) in weights() {
             if let Some(buffer) = placement.remove(id) {
@@ -609,6 +1802,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 self.cache.weights.insert(
                     index,
                     Weight {
+                        recent: if age.is_some() {
+                            recent.remove(&index).unwrap_or(0) | 1
+                        } else {
+                            0
+                        },
                         key,
                         descriptor: inputs[index].descriptor.clone(),
                         buffer,
@@ -616,8 +1814,142 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 );
             }
         }
+        if let Some(tile) = transfer.take() {
+            tile.results = host.results;
+        }
+        self.resources = placement.stats;
         Ok(())
     }
+}
+
+/// The left operand, the matrices and the indices of a product with selected
+/// matrices, and how the matrices are used.
+fn selection_of<'a>(
+    plan: &'a Plan<'_>,
+    node: &Node,
+) -> Option<([ValueId; 3], Option<&'a TensorDescriptor>)> {
+    match *node {
+        Node::MatMul { lhs, rhs } => plan
+            .selection(rhs)
+            .map(|s| ([lhs, s.matrices, s.indices], s.converted)),
+        _ => None,
+    }
+}
+
+pub(super) fn operands_of<'a>(
+    graph: &'a ResolvedGraph<'_>,
+    plan: &Plan<'_>,
+    inputs: &[TensorBatch<'_>],
+    values: impl Iterator<Item = ValueId>,
+    converted_indices: Option<&'a TensorDescriptor>,
+) -> Vec<Operand<'a>> {
+    let ir = graph.graph();
+    let mut operands: Vec<_> = values
+        .map(|value| {
+            let converted = plan.converted(value);
+            let input = converted.unwrap_or(value);
+            let owner = plan.storage[input.index()];
+            let is_constant = match *ir.node(owner) {
+                Node::Input { index } => inputs[index].is_constant,
+                _ => ir.cardinality(owner) == Cardinality::Shared,
+            };
+            Operand {
+                descriptor: graph.descriptor(input).expect("resolved operand"),
+                offset: plan.start[input.index()].unwrap_or(0),
+                is_constant,
+                is_converted: converted.is_some(),
+            }
+        })
+        .collect();
+    if let (Some(indices), [_, matrices, chosen]) = (converted_indices, &mut operands[..]) {
+        matrices.is_converted = true;
+        chosen.descriptor = indices;
+    }
+    operands
+}
+
+pub(super) fn operation<'a>(
+    graph: &'a ResolvedGraph<'_>,
+    id: ValueId,
+    operands: &'a [Operand<'a>],
+    rows: usize,
+) -> Result<DeviceOp<'a>, TensorError> {
+    let is_shared = graph.graph().cardinality(id) == Cardinality::Shared;
+    Ok(DeviceOp {
+        id,
+        node: graph.node(id),
+        operands,
+        output: graph
+            .descriptor(id)
+            .ok_or_else(|| internal(id, "has no type"))?,
+        rows: if is_shared { 1 } else { rows },
+    })
+}
+
+/// How many of `rows` rows [DeviceSession::execute_batch_resident] can compute
+/// at once, so that all values other than the shared inputs have `bytes` bytes
+/// together. At least one, or None if `device` does not support an operation.
+/// Only the types of `inputs` are used, and whether they are constant.
+pub fn rows_per_batch<D: Device>(
+    device: &D,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    rows: usize,
+    bytes: usize,
+) -> Result<Option<usize>, TensorError> {
+    let ir = graph.graph();
+    let one = Plan::new(graph, 1, inputs, device.converts_matrices())?;
+    let (mut shared, mut per_row) = (0usize, 0usize);
+    for (id, node) in ir.nodes() {
+        // Slices have a place of their own if there are several rows.
+        let size = match ir.is_required(id) {
+            true if one.is_in_place(id) => 0,
+            true => one.byte_len[id.index()],
+            false => 0,
+        };
+        match (ir.cardinality(id), node) {
+            (Cardinality::Shared, Node::Input { .. }) => (),
+            (Cardinality::Shared, _) => shared = shared.saturating_add(size),
+            (Cardinality::PerRow, _) => per_row = per_row.saturating_add(size),
+        }
+    }
+    let mut part = (bytes.saturating_sub(shared) / per_row.max(1)).clamp(1, rows.max(1));
+    // The kernels limit the size of a call.
+    while !supports(device, graph, inputs, part)? {
+        if part == 1 {
+            return Ok(None);
+        }
+        part /= 2;
+    }
+    Ok(Some(part))
+}
+
+fn supports<D: Device>(
+    device: &D,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    rows: usize,
+) -> Result<bool, TensorError> {
+    let ir = graph.graph();
+    let plan = Plan::new(graph, rows, inputs, device.converts_matrices())?;
+    for (id, node) in ir.nodes() {
+        if !ir.is_required(id) || plan.skip[id.index()] {
+            continue;
+        }
+        let (selection, converted) = selection_of(&plan, node).unzip();
+        let values = (selection.into_iter().flatten())
+            .chain(node.operands().filter(|_| selection.is_none()));
+        let operands = operands_of(graph, &plan, inputs, values, converted.flatten());
+        let op = operation(graph, id, &operands, rows)?;
+        let workspace = match selection {
+            Some(_) => device.selected_workspace(&op),
+            None => device.workspace(&op),
+        };
+        if workspace.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl State<'_, '_> {
@@ -648,4 +1980,29 @@ impl State<'_, '_> {
         }
         Ok(0)
     }
+}
+
+// A downstream replacement must not swallow a separately calibrated root.
+// Stop at the actual replacement inputs. Repeated paths in a DAG are common.
+fn crosses_region(
+    ir: &tensor_engine_ir::Graph,
+    id: ValueId,
+    inputs: &[ValueId],
+    roots: &std::collections::BTreeMap<usize, bool>,
+) -> bool {
+    if roots.range(..id.index()).next().is_none() {
+        return false;
+    }
+    let mut stack: Vec<_> = ir.node(id).operands().collect();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(v) = stack.pop() {
+        if inputs.contains(&v) || !seen.insert(v.index()) {
+            continue;
+        }
+        if roots.contains_key(&v.index()) {
+            return true;
+        }
+        stack.extend(ir.node(v).operands());
+    }
+    false
 }

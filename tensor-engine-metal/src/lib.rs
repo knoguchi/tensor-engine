@@ -7,18 +7,26 @@
 //! device, runs the kernels, waits for them to finish and copies the result
 //! back. The same `DeviceMatrix` can serve any number of calls.
 //!
-//! The supported operands are `Float32` times `Float32`, `Int8` or `Q8_0`.
-//! Apple GPUs have no double precision, so `Float64` is not supported. For the
-//! 8-bit operands the left rows are rounded to 8 bits in groups of 32 values,
+//! The supported operands are same-type integers or `Float32` times `Float32`, `Int8` or `Q8_0`.
+//! Apple GPUs have no double precision, so `Float64` is not supported. For Float32 times
+//! 8-bit weights the left rows are rounded to 8 bits in groups of 32 values,
 //! as the CPU does, and products are summed in integers. The GPU may fuse
 //! floating-point operations differently from the CPU, so results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.
 
 #![cfg(target_os = "macos")]
 
+mod bytes;
 mod graph;
-pub use graph::GraphBuffer;
+mod operators;
+mod product;
+mod queue;
 
+pub use queue::GraphBuffer;
+
+use operators::Operators;
+use product::Product;
+use queue::{Pool, Queue};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, size_of_val};
@@ -28,231 +36,38 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLCompileOptions,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCopyAllDevices,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use tensor_engine_core::{
-    DType, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
-    infer_matmul,
+    DType, Encoding, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor,
+    TensorError, infer_matmul,
 };
-
-/// Kernels. Each output element is one thread, except in `quantize`, where
-/// one thread rounds one group of up to 32 values of the left operand.
-///
-/// `lhs_period` is 0 when the left operand has a row for every output row,
-/// and otherwise the number of rows it is stored with, since a constant
-/// operand repeats.
-const SOURCE: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
-
-constant uint GROUP = 32;
-
-struct Params {
-    uint rows;
-    uint n;
-    uint m;
-    uint lhs_period;
-    uint blocks;
-    uint stored_rows;
-};
-
-// Codes match tensor_engine_runtime::dense::Elementwise.
-struct Elementwise {
-    uint op, width, aw, a_stride, bw, b_stride;
-};
-
-kernel void elementwise_f32(
-    device const float *a [[buffer(0)]],
-    device const float *b [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant Elementwise &p [[buffer(3)]],
-    uint i [[thread_position_in_grid]])
-{
-    uint row = i / p.width, col = i % p.width;
-    float x = a[row * p.a_stride + col % p.aw];
-    switch (p.op) {
-        case 0: out[i] = x + b[row * p.b_stride + col % p.bw]; break;
-        case 1: out[i] = x * b[row * p.b_stride + col % p.bw]; break;
-        case 2: out[i] = exp(x); break;
-        case 3: out[i] = sqrt(x); break;
-        case 4: out[i] = 1.0f / x; break;
-    }
-}
-
-kernel void matmul_f32(
-    device const float *lhs [[buffer(0)]],
-    device const float *rhs [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant Params &p [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint col = gid.x;
-    uint row = gid.y;
-    if (row >= p.rows || col >= p.m) {
-        return;
-    }
-    uint lhs_row = p.lhs_period == 0 ? row : row % p.lhs_period;
-    device const float *a = lhs + lhs_row * p.n;
-    float sum = 0.0f;
-    #pragma unroll 8
-    for (uint i = 0; i < p.n; i++) {
-        sum = fma(a[i], rhs[i * p.m + col], sum);
-    }
-    out[row * p.m + col] = sum;
-}
-
-/// Rounds one group of up to 32 values of the left operand to 8 bits, as the
-/// CPU does: the scale is max|x| / 127, and values are rounded to the nearest
-/// integer with ties to even. A group with NaN or infinity gets a NaN scale,
-/// and an all-zero group gets scale 0.
-kernel void quantize(
-    device const float *x [[buffer(0)]],
-    device char *q [[buffer(1)]],
-    device float *scales [[buffer(2)]],
-    constant Params &p [[buffer(3)]],
-    uint idx [[thread_position_in_grid]])
-{
-    if (idx >= p.stored_rows * p.blocks) {
-        return;
-    }
-    uint r = idx / p.blocks;
-    uint b = idx % p.blocks;
-    uint start = b * GROUP;
-    uint end = min(p.n, start + GROUP);
-    device const float *xs = x + r * p.n;
-    device char *qs = q + r * p.n;
-
-    float maxabs = 0.0f;
-    bool finite = true;
-    for (uint i = start; i < end; i++) {
-        float v = xs[i];
-        finite = finite && isfinite(v);
-        maxabs = max(maxabs, fabs(v));
-    }
-    if (!finite) {
-        scales[idx] = as_type<float>(0x7fc00000u);
-        for (uint i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    if (maxabs == 0.0f) {
-        scales[idx] = 0.0f;
-        for (uint i = start; i < end; i++) qs[i] = 0;
-        return;
-    }
-    float s = maxabs / 127.0f;
-    float inv = 1.0f / s;
-    for (uint i = start; i < end; i++) {
-        // A subnormal scale has no finite reciprocal. Dividing by the scale
-        // then saturates the largest values, which is the right result.
-        float v = isfinite(inv) ? rint(xs[i] * inv) : rint(xs[i] / s);
-        qs[i] = char(clamp(v, -127.0f, 127.0f));
-    }
-    scales[idx] = s;
-}
-
-/// Products of quantized rows and `Int8` weights, which are row-major.
-kernel void matmul_i8(
-    device const char *q [[buffer(0)]],
-    device const float *scales [[buffer(1)]],
-    device const char *w [[buffer(2)]],
-    device float *out [[buffer(3)]],
-    constant Params &p [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint col = gid.x;
-    uint row = gid.y;
-    if (row >= p.rows || col >= p.m) {
-        return;
-    }
-    uint lr = p.lhs_period == 0 ? row : row % p.lhs_period;
-    device const char *qr = q + lr * p.n;
-    device const float *sr = scales + lr * p.blocks;
-    float acc = 0.0f;
-    for (uint b = 0; b < p.blocks; b++) {
-        uint start = b * GROUP;
-        uint end = min(p.n, start + GROUP);
-        int isum = 0;
-        if (end - start == GROUP) {
-            // A full group needs no bounds checks, so the loop unrolls.
-            #pragma unroll
-            for (uint k = 0; k < GROUP; k++) {
-                uint i = start + k;
-                isum += int(qr[i]) * int(w[i * p.m + col]);
-            }
-        } else {
-            for (uint i = start; i < end; i++) {
-                isum += int(qr[i]) * int(w[i * p.m + col]);
-            }
-        }
-        acc = fma(float(isum), sr[b], acc);
-    }
-    out[row * p.m + col] = acc;
-}
-
-/// Products of quantized rows and `Q8_0` weights. Each column is a run of
-/// 34-byte blocks: a half-precision scale, then 32 values.
-kernel void matmul_q8(
-    device const char *q [[buffer(0)]],
-    device const float *scales [[buffer(1)]],
-    device const uchar *w [[buffer(2)]],
-    device float *out [[buffer(3)]],
-    constant Params &p [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint col = gid.x;
-    uint row = gid.y;
-    if (row >= p.rows || col >= p.m) {
-        return;
-    }
-    uint lr = p.lhs_period == 0 ? row : row % p.lhs_period;
-    device const char *qr = q + lr * p.n;
-    device const float *sr = scales + lr * p.blocks;
-    float acc = 0.0f;
-    for (uint b = 0; b < p.blocks; b++) {
-        device const uchar *blk = w + (col * p.blocks + b) * 34;
-        ushort bits = ushort(blk[0]) | (ushort(blk[1]) << 8);
-        float wscale = float(as_type<half>(bits));
-        device const char *vals = (device const char *)(blk + 2);
-        uint start = b * GROUP;
-        uint end = min(p.n, start + GROUP);
-        int isum = 0;
-        for (uint i = start; i < end; i++) {
-            isum += int(qr[i]) * int(vals[i - start]);
-        }
-        acc = fma(float(isum) * wscale, sr[b], acc);
-    }
-    out[row * p.m + col] = acc;
-}
-"#;
-
-const GROUP: usize = 32;
-
-/// Arguments of the kernels. The layout matches `Params` in [`SOURCE`].
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Params {
-    rows: u32,
-    n: u32,
-    m: u32,
-    lhs_period: u32,
-    blocks: u32,
-    stored_rows: u32,
-}
+use tensor_engine_runtime::strided::Bytes;
 
 /// A Metal device with a command queue and the compiled kernels.
 pub struct Device {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    matmul_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    quantize: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    matmul_i8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    matmul_q8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    product_elements: Pipeline,
+    operators: Operators,
+    /// Not 0 if `gather` has found an index out of range.
+    invalid_index: SharedBuffer,
+    byte_products: bytes::Pipelines,
     /// Buffers reused by every call, grown when a call needs more room.
     scratch: Scratch,
+    /// Operations of graphs.
+    pending: RefCell<Queue>,
+    pool: Pool,
+    /// When unused memory of the pool was released.
+    trimmed: u64,
 }
+
+type Encoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
+
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -260,8 +75,6 @@ type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 struct Scratch {
     lhs: RefCell<Option<SharedBuffer>>,
     out: RefCell<Option<SharedBuffer>>,
-    quantized: RefCell<Option<SharedBuffer>>,
-    scales: RefCell<Option<SharedBuffer>>,
 }
 
 /// A constant matrix `[n, m]` that stays in device memory.
@@ -288,37 +101,59 @@ impl Device {
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no Metal command queue"))?;
-        let source = NSString::from_str(SOURCE);
-        let library = device
-            .newLibraryWithSource_options_error(&source, None)
-            .map_err(|e| ns_error("compile the kernels", &e))?;
-        let pipeline = |name: &str| {
-            let name = NSString::from_str(name);
+        const STRIDED: &str = include_str!("../kernels/strided.metal");
+        let library = |source: [&str; 3], options: Option<&MTLCompileOptions>| {
+            let source = NSString::from_str(&source.concat());
+            device
+                .newLibraryWithSource_options_error(&source, options)
+                .map_err(|e| ns_error("compile the kernels", &e))
+        };
+        let pipeline = |library: &ProtocolObject<dyn MTLLibrary>, name: &str| {
             let function = library
-                .newFunctionWithName(&name)
-                .ok_or_else(|| error(ErrorCode::Internal, "kernel function not found"))?;
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| error(ErrorCode::Internal, format!("no kernel {name}")))?;
             device
                 .newComputePipelineStateWithFunction_error(&function)
                 .map_err(|e| ns_error("create a pipeline", &e))
         };
+        let exact = MTLCompileOptions::new();
+        // Newer systems replace the option with one that older ones lack.
+        #[allow(deprecated)]
+        exact.setFastMathEnabled(false);
+        let operators = include_str!("../kernels/operators.metal");
+        let bytes = include_str!("../kernels/bytes.metal");
+        let operators = [operators, "\n", tensor_engine_core::WIDE_KERNEL].concat();
+        let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
+        let operators = Operators::new(|name| pipeline(&exact, name))?;
+        let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
+        let products = include_str!("../kernels/product.metal");
+        let elementwise = include_str!("../kernels/elementwise.metal");
+        let library = library([STRIDED, elementwise, products], None)?;
+        let pipeline = |name| pipeline(&library, name);
+        let invalid_index = device
+            .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
             elementwise: pipeline("elementwise_f32")?,
-            matmul_f32: pipeline("matmul_f32")?,
-            quantize: pipeline("quantize")?,
-            matmul_i8: pipeline("matmul_i8")?,
-            matmul_q8: pipeline("matmul_q8")?,
+            product_elements: pipeline("product_elements")?,
+            byte_products,
+            operators,
+            invalid_index,
             device,
+            pending: RefCell::new(Queue::new(queue.clone())),
             queue,
             scratch: Scratch::default(),
+            pool: Pool::default(),
+            trimmed: 0,
         })
     }
 
     /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, `Int8` or `Q8_0`. The row count of `matrix` is not
+    /// type is `Float32`, also encoded as `Q8_0`, or any integer. The row count of `matrix` is not
     /// kept: the matrix is shared by all rows.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
-        if !matches!(descriptor.dtype, DType::Float32 | DType::Int8 | DType::Q8_0) {
+        if descriptor.dtype == DType::Float64 {
             return Err(error(
                 ErrorCode::UnsupportedDType,
                 format!("Metal matmul does not support {:?}", descriptor.dtype),
@@ -338,9 +173,11 @@ impl Device {
         }
         matrix.check("matrix")?;
         let buffer = match descriptor.dtype {
+            _ if descriptor.encoding == Encoding::Q8_0 => {
+                self.buffer_with(matrix.data.as_slice::<Q8Block>()?)?
+            }
             DType::Float32 => self.buffer_with(matrix.data.as_slice::<f32>()?)?,
-            DType::Int8 => self.buffer_with(matrix.data.as_slice::<i8>()?)?,
-            _ => self.buffer_with(matrix.data.as_slice::<Q8Block>()?)?,
+            _ => self.buffer_with(matrix.data.as_slice::<i8>()?)?,
         };
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),
@@ -389,70 +226,67 @@ impl Device {
         if out_elements == 0 {
             return Ok(());
         }
-        let blocks = n.div_ceil(GROUP);
         let stored_rows = if lhs.is_constant { k } else { rows };
         // Every buffer is indexed with 32-bit integers in the kernels.
-        let params = Params {
-            rows: to_u32(rows)?,
-            n: to_u32(n)?,
-            m: to_u32(m)?,
-            lhs_period: if lhs.is_constant { to_u32(k)? } else { 0 },
-            blocks: to_u32(blocks)?,
-            stored_rows: to_u32(stored_rows)?,
-        };
+        let [rows, n, m] = [to_u32(rows)?, to_u32(n)?, to_u32(m)?];
+        let period = if lhs.is_constant { to_u32(k)? } else { 0 };
         to_u32(out_elements)?;
-        to_u32(stored_rows * n)?;
+        to_u32(stored_rows.checked_mul(n as usize).ok_or_else(overflow)?)?;
 
+        if !result.dtype.is_float() {
+            let params = tensor_engine_runtime::strided::Wide::direct(
+                result.dtype,
+                to_u32(stored_rows)?,
+                n,
+                m,
+            );
+            let a = self.staged(&self.scratch.lhs, lhs.data.as_slice::<u8>()?)?;
+            let destination = output.data.overwrite_bytes()?;
+            let out = self.reusable(&self.scratch.out, destination.len())?;
+            let mut queue = Queue::new(self.queue.clone());
+            let encoder = queue.encoder()?;
+            self.step(
+                &encoder,
+                &self.operators.wide,
+                &[&a, &rhs.buffer, &out],
+                &params,
+                [out_elements, 1, 1],
+            );
+            queue.wait()?;
+            // SAFETY: the completed kernel initialized every output byte.
+            destination.copy_from_slice(unsafe {
+                std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), destination.len())
+            });
+            return Ok(());
+        }
         let lhs_values = lhs.data.as_slice::<f32>()?;
         let lhs_buffer = self.staged(&self.scratch.lhs, lhs_values)?;
         let out_buffer = self.reusable(&self.scratch.out, out_elements * size_of::<f32>())?;
 
-        let command = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command buffer"))?;
-        let encoder = command
-            .computeCommandEncoder()
-            .ok_or_else(|| error(ErrorCode::ResourceExhausted, "no command encoder"))?;
+        let mut queue = Queue::new(self.queue.clone());
         // `infer_matmul` has checked that the operand types are supported.
-        match rhs.descriptor.dtype {
-            DType::Float32 => self.step(
-                &encoder,
-                &self.matmul_f32,
-                &[&lhs_buffer, &rhs.buffer, &out_buffer],
-                &params,
-                (m, rows),
-            ),
-            dtype => {
-                // The left rows are rounded to 8 bits first, then multiplied.
-                let quantized = self.reusable(&self.scratch.quantized, stored_rows * n)?;
-                let scales = self.reusable(
-                    &self.scratch.scales,
-                    stored_rows * blocks * size_of::<f32>(),
-                )?;
-                let kernel = if dtype == DType::Int8 {
-                    &self.matmul_i8
-                } else {
-                    &self.matmul_q8
+        match rhs.descriptor.plain() {
+            Some(DType::Float32) => self.product(
+                &mut queue,
+                &Product::new(rows, n, m, period),
+                [&lhs_buffer, &rhs.buffer, &out_buffer],
+            )?,
+            _ => {
+                let call = Bytes {
+                    stored: to_u32(stored_rows)?,
+                    rows,
+                    k: n,
+                    m,
+                    matrices: 0,
+                    repeat: 1,
+                    period,
+                    is_q8: rhs.descriptor.encoding == Encoding::Q8_0,
                 };
-                self.step(
-                    &encoder,
-                    &self.quantize,
-                    &[&lhs_buffer, &quantized, &scales],
-                    &params,
-                    (stored_rows * blocks, 1),
-                );
-                self.step(
-                    &encoder,
-                    kernel,
-                    &[&quantized, &scales, &rhs.buffer, &out_buffer],
-                    &params,
-                    (m, rows),
-                );
+                let encoder = queue.encoder()?;
+                self.bytes(&encoder, &call, &[&lhs_buffer, &rhs.buffer], &out_buffer)?;
             }
         }
-        encoder.endEncoding();
-        Self::complete(&command)?;
+        queue.wait()?;
 
         // SAFETY: the command has completed, so the GPU no longer writes the
         // buffer, and it holds `out_elements` floats as the kernel wrote them.
@@ -468,40 +302,64 @@ impl Device {
         Ok(())
     }
 
-    fn complete(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), TensorError> {
-        command.commit();
-        command.waitUntilCompleted();
-        if command.status() != MTLCommandBufferStatus::Completed {
-            let detail = command
-                .error()
-                .map(|e| ns_error_text(&e))
-                .unwrap_or_default();
-            return Err(error(
-                ErrorCode::Internal,
-                format!("GPU command failed: {detail}"),
-            ));
-        }
-
-        Ok(())
-    }
-
     /// Encodes one kernel with its buffers, then the arguments in `params`
-    /// after them. `grid` is the number of threads in each dimension.
+    /// after them. `threads` is their number in each dimension.
     fn step<P: Copy>(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
-        buffers: &[&ProtocolObject<dyn MTLBuffer>],
+        buffers: &[&SharedBuffer],
         params: &P,
-        grid: (usize, usize),
+        threads: [usize; 3],
+    ) {
+        Self::bind(encoder, pipeline, buffers, params);
+        let size = |[width, height, depth]: [usize; 3]| MTLSize {
+            width,
+            height,
+            depth,
+        };
+        let [width, height, _] = threads;
+        // Wide groups keep enough threads busy when there is only one row.
+        let most = pipeline.maxTotalThreadsPerThreadgroup();
+        let threads_wide = most.min(width.min(256)).max(1);
+        let threads_high = (most / threads_wide).min(height).max(1);
+        encoder.dispatchThreads_threadsPerThreadgroup(
+            size(threads),
+            size([threads_wide, threads_high, 1]),
+        );
+    }
+
+    /// Like `step`, with `groups` threadgroups of 256 threads.
+    fn groups<P: Copy>(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        buffers: &[&SharedBuffer],
+        params: &P,
+        groups: usize,
+    ) {
+        Self::bind(encoder, pipeline, buffers, params);
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(256));
+    }
+
+    fn bind<P: Copy>(
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        buffers: &[&SharedBuffer],
+        params: &P,
     ) {
         encoder.setComputePipelineState(pipeline);
         for (index, buffer) in buffers.iter().enumerate() {
             // SAFETY: the buffer is bound at its index with no offset, and the
-            // kernel reads it with the type declared in `SOURCE`.
+            // kernel reads it with the type that it declares.
             unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), 0, index) };
         }
-        // SAFETY: callers supply Params or six u32 fields matching SOURCE. The
+        // SAFETY: callers supply the struct that the kernel declares. The
         // argument is copied when it is set.
         unsafe {
             encoder.setBytes_length_atIndex(
@@ -510,27 +368,6 @@ impl Device {
                 buffers.len(),
             );
         }
-        let (width, height) = grid;
-        // Wide groups keep enough threads busy when there is only one row.
-        let threads_wide = pipeline
-            .maxTotalThreadsPerThreadgroup()
-            .min(width.min(256))
-            .max(1);
-        let threads_high = (pipeline.maxTotalThreadsPerThreadgroup() / threads_wide)
-            .min(height)
-            .max(1);
-        encoder.dispatchThreads_threadsPerThreadgroup(
-            MTLSize {
-                width,
-                height,
-                depth: 1,
-            },
-            MTLSize {
-                width: threads_wide,
-                height: threads_high,
-                depth: 1,
-            },
-        );
     }
 
     /// Copies `values` to a new buffer. An empty slice still gets a buffer,
@@ -606,6 +443,20 @@ impl Device {
             )
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))
     }
+}
+
+fn check_completed(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), TensorError> {
+    if command.status() == MTLCommandBufferStatus::Completed {
+        return Ok(());
+    }
+    let detail = command
+        .error()
+        .map(|e| ns_error_text(&e))
+        .unwrap_or_default();
+    Err(error(
+        ErrorCode::Internal,
+        format!("GPU command failed: {detail}"),
+    ))
 }
 
 fn to_u32(value: usize) -> Result<u32, TensorError> {

@@ -2,6 +2,8 @@
 
 Choose the execution API first. A device can support more operand types for
 a single matrix product than for a graph.
+See [four-backend measurements](validation.md) for examples where a CPU
+call finishes sooner, even when every step can run on the GPU.
 
 | Task | Entry point | What stays on the GPU |
 | --- | --- | --- |
@@ -10,6 +12,7 @@ a single matrix product than for a graph.
 | Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
 | Accelerate selected matrix products | `execute_with` and CUDA `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
 | Reuse one matrix directly | CUDA or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
+| Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode` or CUDA `Decoder` | The decoded column, in memory of the caller |
 
 ## Direct matrix products
 
@@ -17,9 +20,15 @@ a single matrix product than for a graph.
 |---|---|---|:---:|:---:|:---:|
 | `Float32` | `Float32` | `Float32` | yes | yes | yes |
 | `Float32` | `Int8` | `Float32` | yes | yes | yes |
-| `Float32` | `Q8_0` | `Float32` | yes | yes | yes |
+| `Float32` | `Float32` as `Q8_0` | `Float32` | yes | yes | yes |
 | `Float64` | `Float64` | `Float64` | yes | yes | no |
-| `Int8` | `Int8` | | no | no | no |
+| Any integer | Same integer | Same integer | yes | yes | yes |
+
+The direct API reuses the graph integer kernel with a 192-bit accumulator
+and saturates once at the end. A shared left input repeats across logical
+rows. Both GPUs matched CPU products for all eight integer types with
+shared and per-row left inputs, including saturation. Direct Metal calls
+reject Float64. Use a graph session for automatic CPU fallback.
 
 | Backend | Operating systems | Hardware | Tested on |
 |---|---|---|---|
@@ -29,6 +38,11 @@ a single matrix product than for a graph.
 
 ## Graph execution
 
+CPU, CUDA and Metal graphs support same-type integer `add`, `mul`,
+`reduce_sum` and dense `matmul` with [widened intermediates](../tensor-engine-core/docs/tensor-semantics.md#arithmetic-precision).
+See [verified graph placement](#verified-graph-placement) for the operator
+matrix and the exceptions for Float64 on Metal.
+
 Start with the [Rust classifier](../tensor-engine-runtime/README.md#example).
 Pass a mutable CUDA or Metal device and a byte budget to `execute_on`.
 Both devices accept dense `Float32` scalar constants, vector or matrix
@@ -36,12 +50,10 @@ products with a constant right matrix, and the elementwise operators
 `add`, `mul`, `exp`, `sqrt` and `reciprocal`. An elementwise input may
 repeat a contiguous suffix of the output shape, such as a bias vector.
 
-CUDA has [kernels for the other operators](#any-operator-on-cuda) too.
-
-For example, the classifier can keep the product on the GPU for the bias
-addition. On Metal, the CPU needs the scores for softmax, so the runtime copies
-them back, and empty tensors, nonzero view offsets and other broadcasts also
-use the CPU.
+Both also have kernels for the other operators, on
+[CUDA](#any-operator-on-cuda) and on [Metal](#any-operator-on-metal). For
+example, the classifier keeps the scores on the GPU for the bias addition and
+for softmax.
 
 When memory runs low, the runtime can evict a live tensor and upload it
 again on demand. If an operation cannot fit, the CPU runs it. A failed
@@ -57,6 +69,63 @@ multi-row products. The shape selects the implementation. For example,
 the last-token vocabulary projection uses GEMV even during prefill.
 See the [Granite comparison](../benchmarks/granite/README.md#dense-cuda-products)
 for measured operation counts and throughput.
+
+### UInt8 inputs on CUDA
+
+With CUDA `Expressions` enabled, the following graph can load bytes
+directly into a Float32 product.
+
+```lisp
+(graph (per_row x UInt8) (shared w Float32)
+  (output (matmul (convert x Float32) w)))
+```
+
+Use a vector or matrix on the left and a shared plain K×N matrix on the
+right. The conversion must feed only this product and cannot be an output.
+The runtime can decline fusion for views or insufficient device memory.
+There is no quantization scale. Every byte converts exactly to Float32.
+
+The default uses a vector kernel for up to eight total matrix rows,
+counting all logical rows. For larger inputs, explicit conversion keeps
+the regular dense product available. To minimize tensor storage, request
+`Expressions::new(&cones).with_epilogues(EpilogueMode::Fused)`. This
+enables a tiled product that converts bytes while filling shared memory.
+`EpilogueMode::Separate` keeps the conversion separate. Both overrides
+also apply to bias and activation fusion. See the [measurements](../benchmarks/performance/README.md#uint8-inputs-on-cuda).
+
+### MatMul epilogues on CUDA
+
+CUDA `Expressions` recognizes `z = XW + b` followed by sigmoid, SiLU or
+`z * z` using the existing graph operators. Sigmoid is expressed as
+`reciprocal(1 + exp(-1 * z))` and SiLU as `z * sigmoid(z)`. Use a dense
+Float32 vector or matrix for X, a shared K×N Float32 matrix for W and
+a shared length-N Float32 vector for b. A product or biased value with
+other readers stays available to those readers.
+
+The default `EpilogueMode::Auto` fuses up to eight output rows across
+the batch or an inner dimension K up to 64. Larger products otherwise
+keep the ordinary product and expression kernels. Use
+`Expressions::new(&cones).with_epilogues(EpilogueMode::Separate)` to
+disable only product fusion or `EpilogueMode::Fused` to request it for
+all supported shapes. Budget and host restrictions still apply. See the
+[CUDA measurements](../benchmarks/performance/README.md#cuda-matmul-epilogues).
+
+With [whole-graph calibration](../tensor-engine-runtime/docs/memory-management.md#cost-based-fusion),
+the measured preference takes precedence over the epilogue mode. For a
+projection output, the separate plan keeps bias and activation in a single
+expression after MatMul. For an expression graph the separate plan disables
+expression fusion. See the [comparison](../benchmarks/performance/README.md#cost-based-fusion).
+
+With [per-region prices](../tensor-engine-runtime/docs/memory-management.md#per-region-fusion),
+each projection can select its own epilogue even when another projection
+shares its input. Separate projections retain the bias and activation
+expression. For ordinary expressions a separate decision declines the
+replacement at the specified root.
+
+For repeated calls, use [automatic discovery and preparation](../tensor-engine-runtime/docs/memory-management.md#discover-and-reuse-fusion-candidates).
+CUDA reports eligible expression, reduction and projection roots through
+the installed `Expressions` backend. The prepared session retains their
+compiled expression programs across calls with fresh buffers.
 
 ### Selected matrix products on CUDA
 
@@ -74,23 +143,35 @@ CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selecte
 
 ### Any operator on CUDA
 
-The backend has kernels for every operator on `Float32`, for products with
-`Int8` and Q8_0 matrices, and for `gather` and `dequantize` on `Int8`. They
-accept view offsets, broadcasts and many rows. `Float64`, `gather` and
-`dequantize` on Q8_0, `contains`, and `top_k` with k above 64 use the CPU. A product with
+CUDA runs elementwise arithmetic, matrix products, reductions, cumulative
+operations, softmax and top-k in `Float32` and `Float64`. Double products
+use cuBLAS DGEMM when the layout permits it. Top-k compares the original
+doubles and returns `UInt32` indices. Use `convert` to change precision.
+Movement and conversion also support all integers.
+CUDA and Metal run UInt32 `contains` and Q8_0 `gather` and `dequantize`.
+The gather copies complete encoded columns or matrices. Dequantization
+reads the block scales and writes row-major Float32 values.
+
+Use `Float32` for products with `Int8` or Q8_0 matrices. A product with
 an 8-bit matrix gives the same result as on the CPU up to the order in which
-the CPU adds.
+the CPU adds. `(matmul x (dequantize w))` with an `Int8` matrix has kernels of
+its own, which convert the elements while they multiply. They read matrices that
+`gather` selects from a shared `Int8` bank in place.
 
 ### Expressions on CUDA
 
 Small operations take longer to launch than to compute. `Expressions` finds
-chains of elementwise operators in any graph and computes each result element
-in one launch. It reads through `reshape`, `slice` and `transpose`, writes the
+chains of elementwise `Float32` operators in any graph and computes each result
+element in one launch. It also takes in `convert` from `Int8` and `UInt8`.
+It reads through `reshape`, `slice` and `transpose`, writes the
 parts of nested `concat` in place, and takes in the operand of `reduce_sum`.
 An operator joins a chain only if nothing else reads its result. Results are
-the same as without fusion, except that sums over 64 elements or more are added
-in a different order. It needs a single logical row. The C API uses it for all
-models, and Rust callers register it with `DeviceSession::set_fusion`.
+the same as without fusion, except that sums over 32 elements or more can be
+added in a different order. A single launch can process multiple logical rows,
+including inputs that repeat across the batch. A split concat can require
+one launch per part. The C API registers this optimization automatically.
+Rust callers register it with `DeviceSession::set_fusion`. See the
+[batch measurements](../benchmarks/performance/README.md#multi-row-expression-fusion).
 
 ### Granite CUDA fusion
 
@@ -104,6 +185,65 @@ checks replacement storage and schedules any remaining operations.
 A fully resident Granite session can reuse a
 [CUDA Graph for single-token decode](../tensor-engine-llm/README.md#cuda-graphs-for-decode).
 The portable IR and serialized model stay unchanged.
+
+## Any operator on Metal
+
+Metal moves Float64 elements as 64-bit words, preserving their bits.
+Double arithmetic and conversions between Float64 and other types use
+the CPU in a graph session.
+`(matmul x (dequantize w))` converts the whole matrix first, and expressions
+are not fused.
+
+## Verified graph placement
+
+The [graph language](../tensor-engine-ir/docs/graph-language.md#element-types)
+defines valid operand types. A rejected combination such as integer
+`exp` needs an explicit conversion before execution. The following
+placements apply to materialized dense steps with enough memory.
+
+| Graph operation | Types | CPU | CUDA | Metal |
+| --- | --- | --- | --- | --- |
+| `reshape` | All ten plain types | View | View | View |
+| `slice`, `transpose`, `concat`, `gather` | All ten plain types | CPU | GPU | GPU |
+| `convert` | All 100 ordered pairs | CPU | GPU | GPU for 82 pairs, CPU for 18 involving a change to or from Float64 |
+| `add`, `mul`, `reduce_sum`, `matmul` | Same type, all ten | CPU | GPU | GPU except Float64 |
+| Other arithmetic, comparisons, `keep`, reductions, cumulative operators, softmax, top-k | Float32, Float64 | CPU | GPU | GPU except Float64 |
+| `contains` | UInt32 set and queries | CPU | GPU | GPU |
+| `gather` | Q8_0 with UInt32 indices | CPU | GPU | GPU |
+| `dequantize` | Int8 or Q8_0 to Float32 | CPU | GPU | GPU |
+| `matmul` | Float32 with a shared Int8 or Q8_0 matrix | CPU | GPU | GPU |
+
+**CPU fallback.** Both graph backends use the CPU for top-k when
+`k > 64` **and** the last axis exceeds 2,048. The placement test checks
+values and indices with `k = 65` and a length of 2,049. Metal also uses
+the CPU for the Float64 computations above, even when top-k returns
+UInt32 indices. A byte budget too small for the operation, an unsupported
+stride or offset, or a shape beyond kernel indexing limits can move
+other steps to CPU. For example, `contains` and `gather` require zero
+input offsets. A view has no compute step. ALP and T64 are separate CPU
+and CUDA column APIs outside graph placement.
+
+**Test results.** The [238 cases](../benchmarks/performance/history/operator-coverage/placement.csv)
+use two logical rows and a 16 MiB budget. Each graph runs first with
+`execute`, then with a profiled `DeviceSession` without optional fusion.
+The test requires exactly one recorded step on the expected device and
+zero CPU co-execution rows, or no step for a reshape. It compares copies,
+integers and encoded blocks exactly. The floating error limit is
+`tolerance × (1 + abs(reference))`, with 1e-5 for Float32 and 1e-12 for
+Float64. All cases matched. Results describe these shapes, not a guarantee
+for every layout.
+
+| Host | GPU steps | CPU steps | Views |
+| --- | ---: | ---: | ---: |
+| black, RTX 4070 Ti SUPER | 224 | 4 | 10 |
+| Apple M4 Pro | 184 | 44 | 10 |
+
+Run the corresponding command on each host to print placement per graph.
+
+```sh
+cargo test --release --locked -p tensor-engine-cuda --test types operator_coverage -- --ignored --nocapture
+cargo test --release --locked -p tensor-engine-metal --test types operator_coverage -- --nocapture
+```
 
 ## C and C++ callers
 

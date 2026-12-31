@@ -57,14 +57,29 @@ Keep the `DeviceMatrix` alive to reuse its weights. Each `Device::matmul`
 call uploads the left operand, waits for the GPU and returns the result to
 host memory. Floating-point sums can differ slightly from CPU results.
 
+For integer products, use the same integer type on both sides. All eight
+integer types use the same wide accumulation as graph products.
 Use `Float32` with `Float32`, `Int8` or `Q8_0` weights. Metal does not
 support `Float64` matrix products.
+
+## Matrix products
+
+`Float32` products use `MPSMatrixMultiplication` of Metal Performance
+Shaders, whose kernels Apple tunes for each GPU. Many small matrices, and a
+constant left operand that repeats for many rows, use a kernel of this crate.
+Products with `Int8` and `Q8_0` weights have their own kernels too. For more
+than a few rows, these use the matrix instructions of Apple GPUs (M1 and later).
 
 ## Graph execution
 
 Pass a mutable `Device` to `tensor_engine_runtime::execute_on`. The runtime
 manages separate buffers for each call. See the [backend guide](https://knoguchi.github.io/tensor-engine/docs/backends.html)
 for supported graph operations and hardware tests.
+
+The operations of a graph wait in a queue on the GPU, and the CPU waits only
+when it needs a result. With a profile, it waits for every operation. The
+device keeps released buffers for the next graph, and frees those that it did
+not use.
 
 ## License
 
