@@ -491,6 +491,40 @@ python3 "$driver" compare
 
 The comparison writes `times.csv` and `errors.csv` under `target/simulations`.
 
+## Metal transpose
+
+On the M4 Pro, a strict device graph applied nine successive Float32
+matrix transposes. The odd count leaves a transposed result, checked
+element by element. Times include graph planning, dispatch and GPU
+completion. The input upload and final readback are outside the timer.
+Both variants reported zero host transfers during execution and identical
+planned peak bytes. The plan counts inputs
+through their last graph use. It excludes references held outside the graph
+and Metal allocator overhead.
+
+| Logical rows | Matrix | Strided ms | Tiled ms | Time saved | Planned peak bytes |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 512 × 512 | 0.479 | 0.296 | 38.1% | 2,097,152 |
+| 1 | 2,048 × 2,048 | 2.535 | 1.736 | 31.5% | 33,554,432 |
+| 1 | 1,023 × 2,049 | 1.106 | 0.621 | 43.8% | 16,769,016 |
+| 16 | 128 × 512 | 0.849 | 0.471 | 44.6% | 8,388,608 |
+| 1 | 4,096 × 256 | 0.690 | 0.416 | 39.7% | 8,388,608 |
+| 1 | 256 × 4,096 | 0.693 | 0.423 | 38.9% | 8,388,608 |
+
+The [samples](../benchmarks/performance/cross-platform/metal-transpose.csv)
+store sorted nanoseconds per process after two warmups. Each median
+combines 11 samples from each of four processes, reversing the binary
+order each pair. To repeat on both revisions, also copy the benchmark
+in tensor-engine-metal/tests/types.rs to the f76079d baseline.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test types transpose_benchmark -- --ignored --nocapture
+```
+
+The separate tiled_permutations_preserve_every_bit test compares all ten
+types against CPU results, including 31-, 32- and 33-element boundaries,
+partial tiles, multiple logical rows and a four-axis permutation.
+
 ## Metal fusion on the M4 Pro
 
 The #180 build reused the saved inputs and #179 outputs from the

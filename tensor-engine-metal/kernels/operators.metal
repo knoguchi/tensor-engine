@@ -731,3 +731,48 @@ kernel void large_top_k(
     if (runs > 1) dst[start + pair * cap + rank] = winner;
     else dst[line * k + rank] = indices ? winner : as_type<uint>(x[winner]);
 }
+
+// Move a 32x32 tile between the unit-stride axes. The other axes (including
+// logical rows) select the plane. Padding separates adjacent columns in
+// threadgroup memory. Integer lanes preserve signed zeros and NaN payloads.
+template <typename T>
+kernel void transpose_tile(
+    device const T *src [[buffer(0)]],
+    device T *dst [[buffer(1)]],
+    constant Strided &s [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]])
+{
+    threadgroup T tile[32][33];
+    const uint x = s.axes - 2, y = s.axes - 1;
+    const uint w = s.dims[x], h = s.dims[y];
+    const uint nx = (w + 31) / 32, ny = (h + 31) / 32;
+    const uint x0 = (group % nx) * 32, y0 = (group / nx % ny) * 32;
+    uint plane = group / (nx * ny);
+    ulong a = s.a_start, z = s.out_start;
+    for (uint d = 0; d < x; ++d) {
+        const uint pos = plane % s.dims[d];
+        plane /= s.dims[d];
+        a += ulong(pos) * s.a[d];
+        z += ulong(pos) * s.out[d];
+    }
+    const uint lane = t % 32;
+    for (uint r = t / 32; r < 32; r += 8) {
+        if (x0 + lane < w && y0 + r < h)
+            tile[r][lane] = src[a + ulong(y0 + r) * s.a[y] + x0 + lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = t / 32; r < 32; r += 8) {
+        if (x0 + r < w && y0 + lane < h)
+            dst[z + ulong(x0 + r) * s.out[x] + y0 + lane] = tile[lane][r];
+    }
+}
+
+template [[host_name("transpose_8")]] kernel void transpose_tile<uchar>(
+    device const uchar *, device uchar *, constant Strided &, uint, uint);
+template [[host_name("transpose_16")]] kernel void transpose_tile<ushort>(
+    device const ushort *, device ushort *, constant Strided &, uint, uint);
+template [[host_name("transpose_32")]] kernel void transpose_tile<uint>(
+    device const uint *, device uint *, constant Strided &, uint, uint);
+template [[host_name("transpose_64")]] kernel void transpose_tile<ulong>(
+    device const ulong *, device ulong *, constant Strided &, uint, uint);
