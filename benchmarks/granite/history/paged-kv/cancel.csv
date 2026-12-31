@@ -1,0 +1,7 @@
+phase,active,free,reused,page_bytes
+full,3,0,0,1572864
+cancel_a,1,2,0,1572864
+reuse,3,0,2,1572864
+drop_b,1,2,2,1572864
+reset_a,0,3,2,1572864
+trim,0,0,2,1572864

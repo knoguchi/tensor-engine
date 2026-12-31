@@ -5,6 +5,11 @@ use std::io::Read;
 use tensor_engine_core::ErrorCode;
 use tensor_engine_cuda::{GroupLayout, GroupedQ81};
 
+#[path = "pages.rs"]
+mod pages;
+pub(in crate::granite) use pages::PAGE_TOKENS;
+pub use pages::{KvPagePool, KvPageStats};
+
 const EXPERT_SM80: &str = include_str!(concat!(env!("OUT_DIR"), "/expert_sm80.ptx"));
 
 /// A packed host model. Floating-point routers and normalization weights
@@ -57,6 +62,7 @@ pub(super) struct ActivationKernels {
 }
 
 pub(super) struct Q8Ops {
+    pub paged: bool,
     pub quantize: Option<ActivationKernels>,
     pub vector: CudaFunction,
     pub matrix: CudaFunction,
@@ -68,7 +74,10 @@ pub(super) struct Q8Ops {
 
 /// A single CUDA sequence. The graph is destroyed before its weight bank.
 pub struct Q8Session<'a> {
+    peak: usize,
+    decode_work: usize,
     decoder: Decoder<'a, Device>,
+    pages: Option<pages::Pages>,
     bank: HashMap<&'a str, CudaSlice<u8>>,
     ops: Q8Ops,
     cache: Cache,
@@ -207,6 +216,7 @@ impl GraniteQ8 {
         decoder.kernels.gate_up = product("gate_up")?;
         decoder.kernels.selected = product("selected")?;
         let ops = Q8Ops {
+            paged: false,
             quantize: if let Some(down) = down {
                 let pipelined_glu = if stream.context().compute_capability().map_err(error)?.0 >= 8
                 {
@@ -247,6 +257,9 @@ impl GraniteQ8 {
         }
         stream.synchronize().map_err(error)?;
         Ok(Q8Session {
+            pages: None,
+            peak: self.bytes,
+            decode_work: 0,
             decoder,
             ops,
             bank,
@@ -262,6 +275,10 @@ impl Q8Session<'_> {
     pub fn reset(&mut self) {
         self.decoder.invalidate();
         self.decoder.kernels.kv.reset();
+        if let Some(p) = &mut self.pages {
+            p.release();
+        }
+        self.peak = self.bytes;
         self.cache = Cache::default();
     }
     /// Resident model bytes, excluding KV and scratch.
@@ -284,6 +301,16 @@ impl Q8Session<'_> {
             ));
         }
         if t == 1 && d.ready(self.budget, self.cache.tokens) {
+            if let Some(p) = &mut self.pages {
+                p.ensure(
+                    self.cache.tokens + 1,
+                    self.budget - self.bytes - self.decode_work,
+                    &d.kernels.kv,
+                )?;
+                self.peak = self
+                    .peak
+                    .max(self.bytes + self.decode_work + p.bytes() + d.kernels.kv.bytes());
+            }
             return d.launch(tokens[0], &mut self.cache);
         }
         d.invalidate();
@@ -354,7 +381,21 @@ impl Q8Session<'_> {
         {
             return Err(exhausted());
         }
-        kv.reserve(&mut self.cache, t, available, 0, work, || {})?;
+        if let Some(p) = &mut self.pages {
+            p.ensure(self.cache.tokens + t, available - work, kv)?;
+            self.peak = self.peak.max(self.bytes + work + kv.bytes() + p.bytes());
+        } else {
+            let old = kv.bytes();
+            kv.reserve(&mut self.cache, t, available, 0, work, || {})?;
+            let new = kv.bytes();
+            let overlap = if old != new && old <= available - new {
+                old
+            } else {
+                0
+            };
+            self.peak = self.peak.max(self.bytes + new + work.max(overlap));
+        }
+        self.decode_work = work;
         let bank = self.bank.iter().map(|(&name, v)| (name, v)).collect();
         if t == 1 {
             if !d.capture_bank(&bank, self.budget, &sizes, Some(&self.ops))? {

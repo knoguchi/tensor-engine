@@ -27,7 +27,7 @@ extern "C" __global__ void attention_split(
     const size_t visible = (size_t)__float_as_uint(table[0]) + 1;
     const size_t start = visible*part/gridDim.y;
     const size_t end = visible*(part+1)/gridDim.y;
-    const float *keys = cache + (head/(gridDim.x/groups))*width;
+    const unsigned column = (head/(gridDim.x/groups))*width;
     float *record = partial + ((size_t)head*gridDim.y+part)*(width+2);
     __shared__ float query[256], weights[32], scores[32], adjust;
     if (t < width/2) {
@@ -44,7 +44,7 @@ extern "C" __global__ void attention_split(
         for (unsigned j = warp; j < count; j += 8) {
             float dot = 0.f;
             for (unsigned c = lane; c < width; c += 32)
-                dot = fmaf(query[c], keys[(base+j)*stride+c], dot);
+                dot = fmaf(query[c], kv_row(cache,plane,base+j,stride,false)[column+c], dot);
             dot = warp_sum(dot);
             if (!lane) scores[j] = dot*scale;
         }
@@ -62,7 +62,7 @@ extern "C" __global__ void attention_split(
         __syncthreads();
         numerator *= adjust;
         for (unsigned j = t/width; j < count; j += workers)
-            numerator = fmaf(weights[j], keys[plane+(base+j)*stride+t%width], numerator);
+            numerator = fmaf(weights[j], kv_row(cache,plane,base+j,stride,true)[column+t%width], numerator);
         __syncthreads();
     }
     // Reuse the rotated query storage after the last dot product.

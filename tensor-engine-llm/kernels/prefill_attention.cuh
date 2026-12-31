@@ -13,9 +13,7 @@ extern "C" __global__ void prefill_attention(
     const unsigned group = head / (heads / kv_heads);
     const unsigned valid = min(rows, tokens-first);
     const size_t prefix = (size_t)__float_as_uint(table[0]) + first;
-    const size_t stride = kv_heads * 16;
-    const float4 *keys = reinterpret_cast<const float4 *>(cache) + group*16;
-    const float4 *values = keys + plane/4;
+    const size_t stride = kv_heads * 64;
     const size_t idx = ((size_t)first*heads + head)*16 + lane;
     float4 query[rows], y[rows] = {};
     #pragma unroll
@@ -34,7 +32,7 @@ extern "C" __global__ void prefill_attention(
         #pragma unroll
         for (unsigned j = worker; j < tile; j += workers) {
             float4 k = {};
-            if (base+j < prefix+valid) k = keys[(base+j)*stride + lane];
+            if (base+j < prefix+valid) k = reinterpret_cast<const float4 *>(kv_row(cache,plane,base+j,stride,false))[group*16+lane];
             #pragma unroll
             for (unsigned i = 0; i < rows; ++i) {
                 const float4 a = query[i];
@@ -69,7 +67,7 @@ extern "C" __global__ void prefill_attention(
         #pragma unroll
         for (unsigned j = worker; j < tile; j += workers) {
             if (base+j >= prefix+valid) break;
-            const float4 value = values[(base+j)*stride + lane];
+            const float4 value = reinterpret_cast<const float4 *>(kv_row(cache,plane,base+j,stride,true))[group*16+lane];
             #pragma unroll
             for (unsigned i = 0; i < rows; ++i) {
                 // A masked NaN in a future value must not affect this row.

@@ -2323,3 +2323,72 @@ python3 -B benchmarks/granite/prompt_sweep.py --model "$M" --llama-build "$B" \
   --reuse-llama benchmarks/performance/history/granite-pr63.json.gz \
   --output auto-down.json.gz
 ```
+
+## Paged KV cache
+
+PR #146 compares contiguous and paged KV on black (RTX 4070 Ti SUPER,
+16,376 MiB, Linux, CUDA 13.1) with Granite 3.1 1B A400M Instruct Q8_0.
+Each worker owns a 3 GiB Q8 session with ordered Down, its own weights
+and a private stream. Workers share the page pool. Inputs repeat
+`tokens.txt` for the prompt and 128 teacher-forced decode steps.
+
+Run from the repository root with an empty output directory named `model`
+or use a previously exported Q8 model there.
+
+```sh
+python3 tensor-engine-llm/examples/granite/export.py "$MODEL" model --q8
+cargo build --locked --release -p tensor-engine-llm --features cuda --example paged_kv
+bin=target/release/examples/paged_kv
+$bin --cancel > cancel.csv
+$bin > paged.csv
+$bin --large-paged > large.csv
+python3 benchmarks/granite/paged_kv.py < paged.csv
+python3 benchmarks/granite/paged_kv.py < large.csv
+```
+
+Each cell shows contiguous → paged. Throughput is the median of three
+aggregate rates measured from the first start to the last completion of
+each phase. Workers warm up once and synchronize before both phases.
+Trials alternate execution order and trim idle pages between runs.
+Decode includes the first capture and cache growth. Peak is the sum of
+session high-water marks for device buffers, including weights, workspace
+and simultaneous old and new KV allocations. It bounds concurrent live
+buffer usage and excludes CUDA runtime and allocator overhead. Final KV
+includes the address table. Times varied on the shared GPU, especially
+for short prompts. Small timing differences are inconclusive.
+
+| Queries | Prompt | Prefill tok/s | Decode tok/s | Peak MiB | Final KV MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 128 | 12453.2 → 23164.0 (+86.0%) | 592.2 → 551.8 (-6.8%) | 1390.7 → 1379.0 (-0.8%) | 24.0 → 24.0 (+0.0%) |
+| 1 | 512 | 26407.6 → 26196.6 (-0.8%) | 285.1 → 283.9 (-0.4%) | 1498.7 → 1436.0 (-4.2%) | 96.0 → 60.0 (-37.5%) |
+| 1 | 1024 | 33438.6 → 33433.9 (-0.0%) | 279.4 → 269.8 (-3.4%) | 1642.7 → 1517.0 (-7.7%) | 192.0 → 108.0 (-43.7%) |
+| 1 | 2048 | 39260.7 → 33418.2 (-14.9%) | 265.1 → 248.7 (-6.2%) | 1930.7 → 1679.1 (-13.0%) | 384.0 → 204.0 (-46.9%) |
+| 1 | 4096 | 43449.3 → 35572.0 (-18.1%) | 300.3 → 227.9 (-24.1%) | 2506.7 → 2003.3 (-20.1%) | 768.0 → 396.0 (-48.4%) |
+| 2 | 128 | 13962.1 → 18292.0 (+31.0%) | 384.7 → 363.4 (-5.5%) | 2781.4 → 2757.9 (-0.8%) | 48.0 → 48.0 (+0.0%) |
+| 2 | 512 | 29499.3 → 29465.9 (-0.1%) | 344.8 → 335.3 (-2.8%) | 2997.4 → 2871.9 (-4.2%) | 192.0 → 120.0 (-37.5%) |
+| 2 | 1024 | 47957.4 → 54095.5 (+12.8%) | 525.7 → 453.4 (-13.7%) | 3285.4 → 3034.0 (-7.7%) | 384.0 → 216.0 (-43.7%) |
+| 2 | 2048 | 46096.0 → 55948.6 (+21.4%) | 401.4 → 392.2 (-2.3%) | 3861.4 → 3358.2 (-13.0%) | 768.0 → 408.0 (-46.9%) |
+| 2 | 4096 | 44634.0 → 43988.3 (-1.4%) | 339.4 → 318.4 (-6.2%) | 5013.4 → 4006.6 (-20.1%) | 1536.0 → 792.0 (-48.4%) |
+| 4 | 128 | 27533.1 → 23083.4 (-16.2%) | 675.5 → 607.8 (-10.0%) | 5562.8 → 5515.8 (-0.8%) | 96.0 → 96.0 (+0.0%) |
+| 4 | 512 | 67563.2 → 67517.7 (-0.1%) | 874.4 → 843.8 (-3.5%) | 5994.8 → 5743.8 (-4.2%) | 384.0 → 240.0 (-37.5%) |
+| 4 | 1024 | 79829.7 → 78629.0 (-1.5%) | 785.5 → 765.4 (-2.6%) | 6570.8 → 6068.0 (-7.7%) | 768.0 → 432.0 (-43.7%) |
+| 4 | 2048 | 73309.8 → 73114.9 (-0.3%) | 682.2 → 649.7 (-4.8%) | 7722.8 → 6716.4 (-13.0%) | 1536.0 → 816.0 (-46.9%) |
+| 4 | 4096 | — → 36700.8 | — → 264.9 | — → 8013.2 | — → 1584.0 |
+
+The contiguous four-query run at 4096 tokens failed with
+`CUDA_ERROR_OUT_OF_MEMORY` during decode. Its growth may require 10,027 MiB
+across sessions. The separate paged run started with 9,420 MiB free and
+completed all three trials. Use `--large-both` to compare both modes on
+a GPU with more free memory. Paging reduced peak bytes by up to 20.1%
+in paired cases. Decode throughput fell in all 14 pairs. The contiguous
+path remains the default.
+
+The [paired trials](history/paged-kv/paged.csv) and
+[large paged run](history/paged-kv/large.csv) recorded one capture per
+sequence and no prediction mismatches. The large run used a single
+contiguous session as the reference. The [cancellation check](history/paged-kv/cancel.csv)
+filled three pages, verified that the next allocation failed, cancelled
+a sequence after a decode launch and recovered both its pages. The
+surviving sequence retried successfully and the restarted sequence
+reused the other page. Both matched the contiguous reference. Drop and
+reset returned all three pages and trim released the idle storage.

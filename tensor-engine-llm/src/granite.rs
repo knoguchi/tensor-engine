@@ -787,4 +787,4 @@ fn step(
 }
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
-pub use cuda::{GraniteQ8, Q8Session};
+pub use cuda::{GraniteQ8, KvPagePool, KvPageStats, Q8Session};
