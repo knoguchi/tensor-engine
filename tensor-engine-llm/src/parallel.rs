@@ -65,7 +65,40 @@ struct Rank {
     stats: ExpertRankStats,
 }
 
+/// Experimental synchronous transport. A job has one packed Q8_1 row per
+/// route and returns one Float32 row per route in the same order.
+pub trait ExternalExperts {
+    fn record_for_replay(&self) -> bool {
+        false
+    }
+    fn upload(
+        &mut self,
+        layer: usize,
+        e: usize,
+        h: usize,
+        n: usize,
+        weights: [&[u8]; 3],
+    ) -> std::io::Result<()>;
+    fn compute(
+        &mut self,
+        layer: usize,
+        ids: &[u32],
+        input: &[f32],
+        out: &mut [f32],
+    ) -> std::io::Result<()>;
+}
+
+struct Sample {
+    layer: usize,
+    single: bool,
+    ids: Vec<u32>,
+    input: Vec<f32>,
+    output: Vec<f32>,
+}
+
 pub(in crate::granite) struct Parallel {
+    samples: Vec<Sample>,
+    external: Option<Box<dyn ExternalExperts>>,
     pub(super) primary_bytes: usize,
     ranks: Vec<Rank>,
     e: usize,
@@ -82,8 +115,9 @@ impl Parallel {
         budget: usize,
         peers: &[(usize, usize)],
         rows: usize,
+        mut external: Option<Box<dyn ExternalExperts>>,
     ) -> Result<Self, TensorError> {
-        let count = peers.len() + 1;
+        let count = peers.len() + 1 + usize::from(external.is_some());
         let e = model.granite.model.size("embedding");
         let used = model.granite.model.size("experts_used");
         let h = model.dims.iter().map(|d| d.1 as usize).max().unwrap();
@@ -110,6 +144,26 @@ impl Parallel {
             .filter(|(name, _)| !expert(name))
             .map(|(_, b)| b.len())
             .sum();
+        if let Some(peer) = &mut external {
+            for (layer, &(n, h)) in model.dims.iter().enumerate() {
+                let range = partition(n as usize, 1, 2);
+                let parts = ["gate", "up", "down"].map(|kind| {
+                    shard(
+                        banks[format!("blk.{layer}.ffn_{kind}_exps.weight").as_str()],
+                        e * h as usize,
+                        range.clone(),
+                    )
+                });
+                peer.upload(
+                    layer,
+                    e,
+                    h as usize,
+                    range.len(),
+                    parts.each_ref().map(Vec::as_slice),
+                )
+                .map_err(|err| TensorError::new(ErrorCode::Internal, err.to_string()))?;
+            }
+        }
         let first = (device.graph_stream().context().ordinal(), budget);
         let mut ranks = Vec::new();
         let mut primary_bytes = 0;
@@ -203,6 +257,8 @@ impl Parallel {
             .load_module(cudarc::nvrtc::Ptx::from_src(super::super::super::PTX))
             .map_err(error)?;
         Ok(Self {
+            samples: Vec::new(),
+            external,
             gather: module.load_function("expert_gather").map_err(error)?,
             scatter: module.load_function("expert_scatter").map_err(error)?,
             primary_bytes,
@@ -234,16 +290,17 @@ impl Parallel {
         let choices = primary.clone_dtoh(&ids.slice(..pairs))?;
         primary.synchronize()?;
         self.ranks[0].stats.d2h_bytes += (pairs * 4) as u64;
-        let mut jobs: Vec<_> = self.ranks.iter().map(|_| Job::default()).collect();
+        let count = self.ranks.len() + usize::from(self.external.is_some());
+        let mut jobs: Vec<_> = (0..count).map(|_| Job::default()).collect();
         for (pair, bits) in choices.iter().enumerate() {
             let id = bits.to_bits() as usize;
             if id >= experts {
                 return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE));
             }
-            let owner = id * self.ranks.len() / experts;
+            let owner = id * count / experts;
             let j = &mut jobs[owner];
             j.ids
-                .push((id - self.ranks[owner].layers[layer].range.start) as u32);
+                .push((id - partition(experts, owner, count).start) as u32);
             j.order.push(pair);
         }
         // The primary's route buffer is dead after the router weights
@@ -293,6 +350,33 @@ impl Parallel {
             for (r, j) in self.ranks.iter_mut().zip(&jobs) {
                 if !j.ids.is_empty() {
                     r.launch(layer, j.ids.len() as u32, self.e as u32, rows == 1)?;
+                }
+            }
+            if let Some(peer) = &mut self.external {
+                let remote = &jobs[1].ids;
+                if !remote.is_empty() {
+                    let start = jobs[0].ids.len();
+                    let input = primary.clone_dtoh(&down.slice(start * width..pairs * width))?;
+                    primary.synchronize()?;
+                    let mut output = vec![0f32; remote.len() * self.e];
+                    peer.compute(layer, remote, &input, &mut output)
+                        .map_err(|err| {
+                            eprintln!("external worker failed: {err}");
+                            DriverError(sys::CUresult::CUDA_ERROR_UNKNOWN)
+                        })?;
+                    primary.memcpy_htod(
+                        &output,
+                        &mut packed.slice_mut(start * self.e..pairs * self.e),
+                    )?;
+                    if peer.record_for_replay() {
+                        self.samples.push(Sample {
+                            layer,
+                            single: rows == 1,
+                            ids: remote.clone(),
+                            input,
+                            output,
+                        });
+                    }
                 }
             }
             let mut start = 0;
@@ -440,6 +524,66 @@ impl Rank {
     }
 }
 
+// The experiment drops all live shards before replaying the exact jobs
+// on CUDA. Only host-side samples survive between the two runs.
+impl Parallel {
+    pub(super) fn replay(
+        self,
+        model: &GraniteQ8,
+        device: &Device,
+    ) -> Result<(usize, f64, f64), TensorError> {
+        let samples = self.samples;
+        let rows = samples
+            .iter()
+            .map(|j| j.ids.len().div_ceil(self.used))
+            .max()
+            .ok_or_else(exhausted)?;
+        drop(self.ranks);
+        let mut control = Self::new(
+            model,
+            device,
+            usize::MAX,
+            &[(device.graph_stream().context().ordinal(), usize::MAX)],
+            rows,
+            None,
+        )?;
+        let rank = &mut control.ranks[1];
+        let mut routes = 0;
+        let (mut err, mut norm, mut worst) = (0f64, 0f64, 0f64);
+        for j in samples {
+            let n = j.ids.len();
+            rank.stream
+                .memcpy_htod(&j.input, &mut rank.input)
+                .map_err(error)?;
+            rank.stream
+                .memcpy_htod(&j.ids, &mut rank.ids)
+                .map_err(error)?;
+            rank.launch(j.layer, n as u32, self.e as u32, j.single)
+                .map_err(error)?;
+            let expected = rank
+                .stream
+                .clone_dtoh(&rank.output.slice(..n * self.e))
+                .map_err(error)?;
+            rank.stream.synchronize().map_err(error)?;
+            for (a, b) in expected
+                .chunks_exact(self.e)
+                .zip(j.output.chunks_exact(self.e))
+            {
+                let mut diff = 0.;
+                let mut magnitude = 0.;
+                for (&x, &y) in a.iter().zip(b) {
+                    diff += (x as f64 - y as f64).powi(2);
+                    magnitude += (x as f64).powi(2);
+                }
+                err += diff;
+                norm += magnitude;
+                worst = worst.max((diff / magnitude.max(f64::MIN_POSITIVE)).sqrt());
+                routes += 1;
+            }
+        }
+        Ok((routes, (err / norm).sqrt(), worst))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

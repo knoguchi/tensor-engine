@@ -51,7 +51,33 @@ fn invalid() -> TensorError {
     )
 }
 
+enum Placement<'a> {
+    Local,
+    Cuda(&'a [(usize, usize)]),
+    External(Box<dyn ExternalExperts>),
+}
+
 impl GraniteQ8 {
+    /// Experimental two-way split. The external worker owns the upper half.
+    pub fn external_expert_batch(
+        &self,
+        device: &Device,
+        budget: usize,
+        worker: Box<dyn ExternalExperts>,
+        slots: usize,
+        chunk: usize,
+        max_pages: usize,
+    ) -> Result<ContinuousBatch<'_>, TensorError> {
+        self.build_batch(
+            device,
+            budget,
+            slots,
+            chunk,
+            max_pages,
+            Placement::External(worker),
+        )
+    }
+
     /// Create a batch with a shared Q8_1 ordered-down weight bank. The
     /// budget must cover the full pool, page tables and largest iteration.
     pub fn continuous_batch(
@@ -62,7 +88,7 @@ impl GraniteQ8 {
         chunk: usize,
         max_pages: usize,
     ) -> Result<ContinuousBatch<'_>, TensorError> {
-        self.build_batch(device, budget, slots, chunk, max_pages, &[])
+        self.build_batch(device, budget, slots, chunk, max_pages, Placement::Local)
     }
 
     /// Shard every layer's experts across the primary device and the
@@ -80,7 +106,14 @@ impl GraniteQ8 {
         if peers.is_empty() {
             return Err(invalid());
         }
-        self.build_batch(device, budget, slots, chunk, max_pages, peers)
+        self.build_batch(
+            device,
+            budget,
+            slots,
+            chunk,
+            max_pages,
+            Placement::Cuda(peers),
+        )
     }
 
     fn build_batch(
@@ -90,17 +123,26 @@ impl GraniteQ8 {
         slots: usize,
         chunk: usize,
         max_pages: usize,
-        peers: &[(usize, usize)],
+        placement: Placement<'_>,
     ) -> Result<ContinuousBatch<'_>, TensorError> {
         let rows = slots.checked_mul(chunk).ok_or_else(invalid)?;
         if rows == 0 || rows > 65535 * 32 {
             return Err(invalid());
         }
         let pool = self.kv_page_pool(device, max_pages)?;
-        let workers = if peers.is_empty() {
-            None
-        } else {
-            Some(parallel::Parallel::new(self, device, budget, peers, rows)?)
+        let workers = match placement {
+            Placement::Local => None,
+            Placement::Cuda(peers) => Some(parallel::Parallel::new(
+                self, device, budget, peers, rows, None,
+            )?),
+            Placement::External(worker) => Some(parallel::Parallel::new(
+                self,
+                device,
+                budget,
+                &[],
+                rows,
+                Some(worker),
+            )?),
         };
         let mut session = self.session(device, budget, Some(Down::Ordered), workers)?;
         session.ops.paged = true;
@@ -125,6 +167,27 @@ impl GraniteQ8 {
 }
 
 impl ContinuousBatch<'_> {
+    /// Consume this diagnostic batch and replay recorded jobs on CUDA.
+    /// Returns route count, aggregate relative L2 and worst per-route relative L2.
+    pub fn replay_external(
+        mut self,
+        model: &GraniteQ8,
+        device: &Device,
+    ) -> Result<(usize, f64, f64), TensorError> {
+        if !std::ptr::eq(self.session.decoder.model, &model.granite) {
+            return Err(invalid());
+        }
+        let parallel = self
+            .session
+            .ops
+            .parallel
+            .take()
+            .ok_or_else(invalid)?
+            .into_inner();
+        drop(self);
+        parallel.replay(model, device)
+    }
+
     /// Cumulative dispatch and memory counters, primary first.
     pub fn expert_stats(&self) -> Vec<ExpertRankStats> {
         self.session

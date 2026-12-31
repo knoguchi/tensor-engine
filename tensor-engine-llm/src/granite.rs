@@ -788,5 +788,6 @@ fn step(
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 pub use cuda::{
-    BatchToken, ContinuousBatch, ExpertRankStats, GraniteQ8, KvPagePool, KvPageStats, Q8Session,
+    BatchToken, ContinuousBatch, ExpertRankStats, ExternalExperts, GraniteQ8, KvPagePool,
+    KvPageStats, Q8Session,
 };
