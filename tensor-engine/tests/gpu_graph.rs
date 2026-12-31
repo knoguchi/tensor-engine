@@ -367,3 +367,94 @@ fn stream_quantized_products() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "needs a CUDA GPU")]
+fn inspect_actual_kernel_placement_and_transfers() {
+    use tensor_engine_runtime::{DeviceSession, Fallback};
+    let mut gpu = Gpu::new().unwrap();
+    let mut session = DeviceSession::new(&mut gpu);
+    session.set_profiling(true);
+    let graph:Graph="(graph (per_row x Float64) (let* ((a (transpose x 1 0))) (output (transpose (add a a) 1 0))))".parse().unwrap();
+    let ty = TensorDescriptor::new(DType::Float64, [2, 2]);
+    let g = graph.resolve(std::slice::from_ref(&ty)).unwrap();
+    let values = [1f64, -2., 3., 4.];
+    let x = TensorBatch {
+        descriptor: ty.clone(),
+        rows: 1,
+        is_constant: false,
+        data: BufferView::from_slice(&values),
+    };
+    let mut y = [0f64; 4];
+    let mut outputs = [TensorBatchOutput {
+        descriptor: ty.clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut y),
+    }];
+    let inputs = [x];
+    let mut plan = session.prepare_backend(&g, &inputs, 1, 64).unwrap();
+    let steps = plan.steps().to_vec();
+    let prediction = plan.resources();
+    assert_eq!(steps.len(), 3);
+    let cpu = cfg!(target_os = "macos");
+    assert_eq!(steps[1].fallback, cpu.then_some(Fallback::Unsupported));
+    if cpu {
+        assert!(plan.execute(&inputs, &mut outputs, true).is_err());
+    }
+    plan.execute(&inputs, &mut outputs, !cpu).unwrap();
+    drop(plan);
+    assert_eq!(y, [2., -4., 6., 8.]);
+    assert_eq!(session.resources(), prediction);
+    assert_eq!(session.profile().len(), steps.len());
+    for (actual, expected) in session.profile().iter().zip(&steps) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.on_device, expected.fallback.is_none());
+        assert_eq!(
+            (actual.uploaded, actual.downloaded),
+            (expected.uploaded, expected.downloaded)
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "needs a CUDA GPU")]
+fn reject_late_fallback_without_device_work() {
+    use tensor_engine_runtime::DeviceSession;
+    let mut trace = Trace {
+        gpu: Gpu::new().unwrap(),
+        uploads: 0,
+        downloads: 0,
+        kernels: vec![],
+    };
+    let graph:Graph="(graph (per_row x Float32) (per_row y Float32) (let* ((a (add x x)) (b (add y y)) (c (mul b b)) (d (mul a a))) (output (add c d))))".parse().unwrap();
+    let inputs = [
+        batch(&[1], &[1., 2., 3.], false),
+        batch(&[1], &[4., 5., 6.], false),
+    ];
+    let ty = inputs[0].descriptor.clone();
+    let g = graph.resolve(&[ty.clone(), ty.clone()]).unwrap();
+    for (budget, strict) in [(24, true), (24, false), (36, true)] {
+        let mut data = [-1f32; 3];
+        let mut outputs = [TensorBatchOutput {
+            descriptor: ty.clone(),
+            rows: 3,
+            data: MutableBufferView::from_slice(&mut data),
+        }];
+        let mut session = DeviceSession::new(&mut trace);
+        let mut plan = session.prepare_backend(&g, &inputs, 3, budget).unwrap();
+        let resources = plan.resources();
+        let result = plan.execute(&inputs, &mut outputs, strict);
+        drop(plan);
+        if budget == 24 && strict {
+            assert!(result.unwrap_err().message().contains("Budget"));
+            assert_eq!(data, [-1.; 3]);
+            drop(session);
+            assert!(trace.kernels.is_empty());
+            assert_eq!((trace.uploads, trace.downloads), (0, 0));
+        } else {
+            result.unwrap();
+            assert_eq!(session.resources(), resources);
+            assert_eq!(data, [68., 116., 180.]);
+        }
+    }
+}

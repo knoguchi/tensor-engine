@@ -291,3 +291,18 @@ impl MatmulAccelerator for Gpu {
         self.products.matmul(cache_key, lhs, rhs, output)
     }
 }
+
+impl Gpu {
+    pub fn with_backend<R>(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        _rows: usize,
+        run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
+    ) -> Result<R, TensorError> {
+        let available = LIMIT.saturating_sub(self.constant_bytes());
+        let cones = Cones::new(graph.graph());
+        let mut session = DeviceSession::new(self.products.device_mut());
+        session.set_fusion(Expressions::new(&cones));
+        run(&mut session, available)
+    }
+}

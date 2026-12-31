@@ -172,6 +172,37 @@ copy when its contents are no longer needed.
 The model cache has a 4 GiB limit. Direct products use a separate cache of
 up to 4 GiB. Metal retains the most recent keyed right operand.
 
+### Inspect and require GPU execution
+
+Select Metal or CUDA with `te_gpu_set_device(0, &error)`. The following
+pair of calls opts into whole-graph execution with host buffers, including
+models with no shared weights. It supports non-loop graphs. Each call
+uses a fresh session without cached weights, input lookahead or tiling.
+The existing `te_model_execute` placement heuristic stays unchanged.
+
+1. Call `te_model_preflight(model, inputs, count, rows, budget, &summary,
+   NULL, 0, &error)`. Each input supplies its descriptor, row count and
+   constant flag. Data pointers may be null. The summary reports the
+   number of materialized operations, CPU count, logical bytes copied in
+   both directions and peak device working bytes.
+2. For details, repeat with an array of `summary.steps` records and its
+   capacity. Each `te_backend_step` gives a zero-based graph node, operation,
+   first operand and result types, fusion flag and copies before that step.
+   Views and absorbed nodes have no separate record. The summary includes
+   final downloads. Check `fallback` for `TE_STEP_GPU`, `TE_CPU_UNSUPPORTED`
+   or `TE_CPU_BUDGET`.
+3. Provide the actual buffers to `te_model_execute_checked(model, inputs,
+   count, outputs, output_count, budget, 1, &error)`. With the last flag
+   set to one, a CPU operation returns `TE_RESOURCE_EXHAUSTED` before
+   launching kernels or touching outputs. Zero permits mixed execution.
+   Both modes require a selected device.
+
+The budget is in bytes. Use `UINT64_MAX` for the remaining device allowance.
+The check reserves no storage. Execution repeats the check under the device
+lock so changes between calls cannot silently bypass a strict request.
+The original CUDA pointer API and ABI 3 layouts are unchanged.
+See the [C test](../tests/c/preflight.c) for a complete caller.
+
 ### CUDA streams and device pointers
 
 These entry points require CUDA. On Metal use host batches or opaque

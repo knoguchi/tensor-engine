@@ -2,6 +2,10 @@
 // The names match the C header.
 #![allow(non_camel_case_types)]
 
+mod backend;
+pub use backend::{
+    te_backend_report, te_backend_step, te_model_execute_checked, te_model_preflight,
+};
 mod codec;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 mod gpu;

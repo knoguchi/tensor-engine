@@ -61,6 +61,31 @@ transfer or kernel ends the call. See the [placement rules](../tensor-engine-run
 for budget accounting and eviction order. The [CUDA benchmark](../benchmarks/cuda-budget/README.md)
 measures the transfer cost of evicting a live tensor.
 
+### Check placement before execution
+
+Use a fresh `DeviceSession` with the desired fusion provider. Call
+`prepare_backend(graph, inputs, rows, budget)` with resolved input
+descriptors, constant flags and row counts. Payloads can be empty.
+The returned plan holds the session until dropped. Inspect `steps()`
+for operation names, types, fusion and per-step copies. `resources()`
+includes final output downloads and peak device working bytes.
+
+- `fallback == None` selects a GPU kernel.
+- `Fallback::Unsupported` means the backend lacks a kernel for the
+  resolved types, shape or layout.
+- `Fallback::Budget` means the operation cannot fit even after eviction.
+
+`require_device()` identifies the first CPU operation. Pass `true` to
+`plan.execute(inputs, outputs, true)` to enforce this check before any
+work. The plan accepts new data with matching metadata. Host I/O, spills
+and views are allowed. A successful check cannot guarantee a future
+allocation or validate data-dependent indices.
+
+This path uses serial, unkeyed host batches with capacity-based placement.
+A cached, calibrated, tiled or reordered session can make different
+decisions. See the [C interface](../tensor-engine/docs/c-api.md#inspect-and-require-gpu-execution)
+and [hardware results](validation.md#backend-preflight).
+
 ### Dense matrix products on CUDA
 
 The [CUDA backend](../tensor-engine-cuda/README.md#dense-f32-products)
