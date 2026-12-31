@@ -14,7 +14,8 @@ use tensor_engine_runtime::{Device as Backend, DeviceSession};
 mod q8;
 use q8::Q8Ops;
 pub use q8::{
-    BatchToken, ContinuousBatch, ExpertRankStats, GraniteQ8, KvPagePool, KvPageStats, Q8Session,
+    BatchToken, ContinuousBatch, ExpertRankStats, ExternalExperts, GraniteQ8, KvPagePool,
+    KvPageStats, Q8Session,
 };
 
 // One contiguous range of packed rows. Captured single-sequence launches

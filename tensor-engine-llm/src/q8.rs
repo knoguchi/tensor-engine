@@ -9,7 +9,7 @@ use tensor_engine_cuda::{GroupLayout, GroupedQ81};
 mod batch;
 #[path = "parallel.rs"]
 mod parallel;
-pub use parallel::ExpertRankStats;
+pub use parallel::{ExpertRankStats, ExternalExperts};
 #[path = "pages.rs"]
 mod pages;
 pub use batch::{BatchToken, ContinuousBatch};

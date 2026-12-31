@@ -1,0 +1,10 @@
+split=false elapsed=37.712836ms tokens=[91, 33, 6800, 31, 461, 3483, 322, 33, 3500, 23829, 42665, 33, 322, 4246, 933, 33, 32, 7150, 508, 32] stats=[]
+Metal loaded 6 layers in 2.949118584s
+Metal loaded 12 layers in 5.012793125s
+Metal loaded 18 layers in 7.026367625s
+Metal loaded 24 layers in 9.15789225s
+split=true elapsed=5.348332611s tokens=[91, 33, 6800, 31, 461, 3483, 322, 33, 3500, 23829, 438, 33, 322, 4246, 933, 33, 32, 7150, 508, 32] stats=[ExpertRankStats { ordinal: 0, expert_bytes: 641728512, shared_bytes: 137043136, workspace_bytes: 6022272, routes: 10778, h2d_bytes: 130152, d2h_bytes: 87040, input_bytes: 12237696, output_bytes: 44146688 }]
+matches 19/20
+difference BatchToken { id: 1, token: 42665, finished: false } vs BatchToken { id: 1, token: 438, finished: false }
+CUDA routes=10778 Metal routes=10982 relative_l2=0.000001140471674214541 worst_route_l2=0.0010949105774306907
+Metal weights=641728512 batches=288 routes=10982 input_bytes=12698648 output_bytes=44982272 total=14.805739334s
