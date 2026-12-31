@@ -1,7 +1,13 @@
-//! Language model operations and Granite MoE inference.
+//! Language model operations for portable computation graphs.
 //!
 //! [Op] lowers model-specific operations into an ordinary Tensor Engine graph.
-//! [Granite] owns the weights and graph. Each sequence has a separate [Session].
+//! Applications can use these operations independently. The built-in [Granite]
+//! implementation owns the weights and graph and creates a [Session] per sequence.
+//! The optional `qwen4` feature provides `qwen4::Session` for CPU or device inference
+//! with a bounded weight cache and on-demand reads from safetensors.
+
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
 
 mod granite;
 mod ir;

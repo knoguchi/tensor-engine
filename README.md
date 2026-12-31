@@ -5,14 +5,15 @@
 > **ROCm support is experimental.** We have tested this backend only in
 > PantheonSim. We have never tested it on a physical AMD GPU.
 
-Tensor Engine evaluates dense tensors in batches. Multiply rows by a shared
-matrix or describe a computation as a typed graph. The caller supplies input
-and output buffers and schedules synchronous calls. A graph can use the CPU and
-one GPU together. Both Rust and C support CUDA and ROCm on Linux and Metal on macOS.
+Tensor Engine is a standalone, general-purpose library for dense tensor
+computation. Use it from Rust, C or C++ to multiply a batch of vectors by
+a shared matrix or run a typed computation graph. A graph can run on the
+CPU alone or split work between the CPU and one GPU. GPU backends include
+CUDA and ROCm on Linux and Metal on macOS.
 
-It is designed for ClickHouse. A call takes a block of rows, constant weights
-stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
-`T64` are decoded on CUDA or ROCm as they are stored in a table.
+Your application allocates the input and output buffers and decides when
+to run each batch. This lets you reuse existing storage across calls.
+You can also keep shared weights on the GPU between calls.
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
 
@@ -22,13 +23,27 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 
 - [Build and test the workspace](docs/getting-started.md) with Rust 1.92 or later.
 - [Multiply two rows](tensor-engine-cpu/README.md#example) or [run a classifier](tensor-engine-runtime/README.md#example) in Rust.
-- [Link the C library](tensor-engine/README.md) or [call it from ClickHouse](docs/clickhouse-integration.md).
+- [Link the library from C or C++](tensor-engine/README.md).
 - [Choose a backend](docs/backends.md) for your data types and memory budget.
 
 ## Examples
 
-- [Standalone Tensor Engine](examples/README.md) — watch a Kármán vortex street, compare three wing angles or simulate rainfall.
-- [ClickHouse integration](examples/clickhouse.md) — step the same graphs from SQL and inspect intermediate results.
+[Run the standalone examples](examples/README.md) to watch a Kármán vortex
+street, compare three wing angles or simulate rainfall.
+
+For language models, [stream Qwen4 experts from disk](tensor-engine-llm/examples/qwen4/README.md)
+or [run a complete Granite graph in Rust](tensor-engine-llm/README.md#run-granite).
+
+## ClickHouse integration
+
+[ClickHouse](docs/clickhouse-integration.md) is Tensor Engine’s primary
+integration target. Its column-based execution model helped shape the
+batch API. Because callers own the buffers, ClickHouse can pass its columns
+directly to Tensor Engine. The library also supports decoding a subset of
+ClickHouse’s native column codecs, including `ALP` and `T64`.
+
+The [SQL examples](examples/clickhouse.md) run the same
+graphs as the standalone examples.
 
 ## Crates
 
@@ -41,13 +56,12 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 | [`tensor-engine-rocm`](tensor-engine-rocm/README.md) | AMD GPU backend for products, graphs and column decoding (Linux) |
 | [`tensor-engine-metal`](tensor-engine-metal/README.md) | Metal GPU backend for matrix products and graphs (macOS) |
 | [`tensor-engine-runtime`](tensor-engine-runtime/README.md) | Graph execution |
-| [`tensor-engine-llm`](tensor-engine-llm/README.md) | Optional language model operations and Granite inference |
+| [`tensor-engine-llm`](tensor-engine-llm/README.md) | Reusable language model operations and inference examples |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 
 The API is under development. See the [architecture](docs/architecture.md)
 for crate boundaries and the [roadmap](docs/roadmap.md) for experiments.
-The optional [Granite benchmark](benchmarks/granite/README.md) compares
-inference with llama.cpp.
+See the [inference benchmarks](benchmarks/granite/README.md) for a comparison with llama.cpp.
 
 ## License
 

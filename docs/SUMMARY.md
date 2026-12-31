@@ -58,7 +58,8 @@
 
 # Language models
 
-- [Granite inference](../tensor-engine-llm/README.md)
+- [Language model operations and inference](../tensor-engine-llm/README.md)
+- [Stream Qwen4 experts from disk](../tensor-engine-llm/examples/qwen4/README.md)
 - [Benchmark against llama.cpp](../benchmarks/granite/README.md)
   - [Granite on Apple M4 Pro](../benchmarks/granite/metal-189.md)
   - [Metal operation profiles](../benchmarks/granite/metal-profile/README.md)

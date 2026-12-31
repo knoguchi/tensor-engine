@@ -1,11 +1,21 @@
 # tensor-engine-llm
 
-Build a Granite mixture-of-experts graph and manage a separate key-value
-(KV) cache for each sequence. The crate depends on the core types, IR
-and runtime. The generic crates do not depend on this crate.
+Use `Op::lower` to add RMS normalization, SiLU gating, rotary position
+embeddings or grouped-query attention to a portable Float32 graph. These
+operations use the same graph builder and runtime as other Tensor Engine
+applications. They work independently of any model loader or tokenizer.
 
-`Op::lower` expands RMS normalization, SiLU times up, rotary position
-embeddings and grouped-query attention into the existing F32 graph language.
+The examples show two ways to integrate a model.
+
+- [Qwen4](examples/qwen4/README.md) uses `qwen4::Session` for text
+  generation with portable CPU and GPU graphs. It reads weights and selected experts on demand
+  so the checkpoint can be larger than physical memory.
+- [Granite](#run-granite) builds a complete mixture-of-experts graph in
+  Rust. The crate provides model-specific weight loading, inference
+  sessions and a separate key-value (KV) cache for each sequence.
+
+## Granite graphs and sessions
+
 The output of `Granite::graph` can be serialized and loaded through the C ABI.
 That graph retains the original full-cache input and output for C callers.
 

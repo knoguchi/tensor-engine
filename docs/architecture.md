@@ -1,9 +1,9 @@
 # Architecture
 
-Tensor Engine runs dense tensor computations over batches of rows. A host such as
-ClickHouse decides which rows to read, how to schedule the work, and where to store
-the result. Calls are synchronous. CPU kernels use one thread per call. Operations
-can also [run on a GPU](backends.md).
+Tensor Engine runs dense tensor computations over batches of rows. The calling
+application chooses the batch size, allocates the input and output buffers,
+and schedules each synchronous call. CPU kernels use one thread per call.
+Operations can also [run on a GPU](backends.md).
 
 ## Choose an entry point
 
@@ -69,7 +69,7 @@ the probabilities.
 | [runtime](../tensor-engine-runtime/docs/memory-management.md) | Input binding, storage planning, operator execution | core, ir, cpu |
 | [cuda](../tensor-engine-cuda/README.md) | NVIDIA kernels, matrix cache and column decoder | core, ir, runtime on Linux |
 | [metal](../tensor-engine-metal/README.md) | Apple GPU kernels | core, runtime on macOS |
-| [llm](../tensor-engine-llm/README.md) | Model operations, Granite graphs and sequence state | core, ir, runtime, optional cuda on Linux |
+| [llm](../tensor-engine-llm/README.md) | Language model operations, graph construction and sequence state | core, ir, runtime, optional cuda on Linux |
 | [C ABI](../tensor-engine/docs/c-api.md) | Host pointers, model handles and status codes | core, ir, cpu, runtime, optional cuda on Linux or metal on macOS |
 
 The IR has no dependency on a device or a database. The runtime calls CPU
