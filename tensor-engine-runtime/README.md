@@ -76,7 +76,7 @@ fn main() -> Result<(), TensorError> {
 
 Resolve the graph with the descriptors of all inputs, including unused ones. Reuse the
 resolved graph for batches with those same descriptors. For each output descriptor,
-allocate `descriptor.byte_size(rows)?` bytes with the alignment required by its dtype.
+allocate `descriptor.byte_size(rows)?` bytes with the alignment `descriptor.align()`.
 
 All batches have the same logical row count. A shared input must be constant. A per-row
 input may also be constant if the column repeats one value. A constant input stores one

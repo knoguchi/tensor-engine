@@ -88,7 +88,8 @@ Make `libcublas.so` discoverable by the dynamic loader before opening
 the device. Check `Device::has_cublas()` to confirm initialization.
 A graph profile reports the implementation in `OpProfile::kernel`.
 The logical device budget excludes CUDA context and library overhead.
-Selected matrix banks, quantized weights and F64 keep separate paths.
+Selected matrix banks and quantized weights keep separate paths. Graphs use
+cuBLAS DGEMM for F64 products, and `Device::matmul` a kernel of the crate.
 
 ## Dense Int8 products
 

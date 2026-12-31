@@ -97,8 +97,8 @@ between calls. A failed step preserves sequence state but may clear
 the device cache.
 
 CUDA handles supported dense operations and selected expert products.
-Budget for the full bank of weights for each expert projection. Standalone reductions,
-softmax and other unsupported steps run on the CPU.
+Budget for the full bank of weights for each expert projection. Reductions and
+softmax run on the device too. Steps that do not fit run on the CPU.
 Multi-token steps can stream banks through the cache. Single-token steps
 prioritize dense weights, then assign complete gate, up and down groups in
 layer order. Excess groups stay on the CPU. The runtime checks available
@@ -473,10 +473,6 @@ prompt row has updated the last layer's KV cache, the last FFN only needs
 that row. It uses the single-token router and expert kernels, leaving
 the complete KV history available for subsequent steps.
 
-## License
-
-[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)
-
 ## Paged KV cache
 
 Granite CUDA Q8 sessions default to contiguous storage. To bound physical
@@ -591,3 +587,7 @@ expert buffers sized for worst-case routing. The primary also budgets
 for ordinary batch scratch, page tables and the KV pool. The counters
 exclude allocator overhead, initial uploads and transfers outside expert
 dispatch. See the [validation results](../benchmarks/granite/README.md#expert-parallelism).
+
+## License
+
+[Apache License 2.0](https://github.com/knoguchi/tensor-engine/blob/develop/LICENSE)
