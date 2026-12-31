@@ -36,6 +36,7 @@
 - [Graph IR](../tensor-engine-ir/README.md)
 - [CPU](../tensor-engine-cpu/README.md)
 - [CUDA](../tensor-engine-cuda/README.md)
+- [ROCm](../tensor-engine-rocm/README.md)
 - [Metal](../tensor-engine-metal/README.md)
 
 # Examples
