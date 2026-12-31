@@ -221,3 +221,10 @@ mod wide;
 fn widened_arithmetic() {
     wide::check(&mut Device::new().unwrap(), false);
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/tile_sum.rs"]
+mod tile_sum;
+#[test]
+fn tiled_sum_precision() {
+    tile_sum::check(&mut Device::new().unwrap(), true, false);
+}

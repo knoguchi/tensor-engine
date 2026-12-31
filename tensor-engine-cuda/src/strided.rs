@@ -29,6 +29,7 @@ pub(super) struct Functions {
     softmax_f64: CudaFunction,
     cumulative_f64: CudaFunction,
     top_k_f64: CudaFunction,
+    sum_partial: CudaFunction,
     wide: CudaFunction,
     map: CudaFunction,
     matmul: CudaFunction,
@@ -75,6 +76,7 @@ impl Functions {
             softmax_f64: function("softmax_f64")?,
             cumulative_f64: function("cumulative_f64")?,
             top_k_f64: function("top_k_f64")?,
+            sum_partial: function("sum_partial")?,
             wide: function("wide_arithmetic")?,
             map: function("strided_map")?,
             matmul: function("strided_matmul")?,
@@ -458,6 +460,17 @@ impl Device {
         };
         let double = op.operands[0].descriptor.dtype == DType::Float64;
         match call {
+            Call::SumPartial { dtype, len, inner } => {
+                let mut call = stream.launch_builder(&functions.sum_partial);
+                call.arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&dtype)
+                    .arg(&len)
+                    .arg(&inner);
+                // SAFETY: one block per lane writes two words within the
+                // checked output. The leading-axis stride is inner.
+                launched(unsafe { call.launch(blocks(count / 2)) })?;
+            }
             Call::Wide(params) => {
                 let params = Wide(params);
                 let mut launch = stream.launch_builder(&functions.wide);

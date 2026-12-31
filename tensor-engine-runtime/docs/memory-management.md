@@ -1169,11 +1169,28 @@ never has to allocate the full input as a fallback. See the
 
 ### Reductions across tile boundaries
 
-For Float32 and Float64 outputs, the planner can merge a final sum,
-minimum, maximum or product along the leading axis. Each tile writes
-one partial per output element. The host combines these in Float64,
-independently for each logical row and output. Changing the order of
-floating-point operations can change rounding, overflow and underflow.
+Both streaming entry points can split a leading-axis `reduce_sum`
+for all ten plain types. They use the same merge for terminal outputs
+and interior summaries. Each logical row and output lane has its own
+accumulator. The original output type is restored before any consumer
+reads a completed sum.
+
+* Integer tiles export a two-word signed partial. The host adds these in
+  Int128 and saturates once. Even UInt64 sums fit because addressable
+  buffers contain fewer than 2⁶¹ eight-byte elements.
+* Float32 tiles export a Float64 sum from CPU and CUDA, or a compensated
+  Float32 pair and a power-of-two scale from Metal. The host merges in
+  Float64 and rounds once to Float32. The internal buffer uses two UInt64
+  planes, 16 bytes per lane on every backend. Its second plane holds zero
+  for a Float64 partial or the scale bits for a compensated pair.
+* Float64 sums retain Float64 partials. Metal runs these on CPU.
+  Minimum, maximum and product keep their previous floating-point merge.
+  Floating-point order can still affect results, including overflow and
+  underflow. Widening does not guarantee bitwise equality across all splits.
+
+The planner charges partials and accumulators to the host budget.
+[Measurements](../../benchmarks/performance/README.md#precision-across-sum-tiles)
+compare identical budgets and identical split points.
 
 A final vector softmax writes shifted exponentials to the caller's
 output. The planner also exports a maximum and shifted sum for each

@@ -3620,3 +3620,59 @@ fn host_stream_reuses_shared_input_and_releases_buffers_on_sink_error() {
     assert_eq!((stats.read_bytes, stats.written_bytes), (128, 112));
     assert_eq!(stats.device.tiles, 4);
 }
+
+#[path = "common/tile_sum.rs"]
+mod tile_sum;
+#[test]
+fn tiled_sum_precision() {
+    tile_sum::check(&mut Mock::default(), false, false);
+}
+
+#[test]
+fn bounded_sum_rounds_once_before_downstream_consumers() {
+    use tensor_engine_runtime::{DeviceSession, TileIo};
+    struct Ranges(Vec<u8>, Vec<u8>);
+    impl TileIo for Ranges {
+        fn read(&mut self, _: usize, offset: usize, dst: &mut [u8]) -> Result<(), TensorError> {
+            dst.copy_from_slice(&self.0[offset..offset + dst.len()]);
+            Ok(())
+        }
+        fn write(&mut self, _: usize, offset: usize, src: &[u8]) -> Result<(), TensorError> {
+            assert_eq!(offset, self.1.len());
+            self.1.extend_from_slice(src);
+            Ok(())
+        }
+    }
+    let mut mock = Mock::default();
+    let mut s = DeviceSession::new(&mut mock);
+    for ty in [DType::Float32, DType::Int8] {
+        let ir: Graph =
+            format!("(graph (per_row x {ty:?}) (let* ((a (reduce_sum x 0))) (output (add a a))))")
+                .parse()
+                .unwrap();
+        let g = ir.resolve(&[TensorDescriptor::new(ty, [1024])]).unwrap();
+        for budget in [256, 512, 16384] {
+            let width = (budget - 64) / ty.width();
+            for pos in [1, width - 1, width].map(|p| p.min(1022)) {
+                let mut io = Ranges(vec![0; ty.width() * 1024], Vec::new());
+                let expected = if ty == DType::Float32 {
+                    for (i, x) in [(0, 16777216f32), (pos, 1.), (1023, -16777216.)] {
+                        io.0[i * 4..][..4].copy_from_slice(&x.to_ne_bytes());
+                    }
+                    2f32.to_ne_bytes().to_vec()
+                } else {
+                    io.0[0] = 100;
+                    io.0[pos] = 100;
+                    io.0[1023] = (-100i8) as u8;
+                    vec![127]
+                };
+                let stats = s.execute_host_stream(&g, 1, budget, 0, &mut io).unwrap();
+                assert_eq!(io.1, expected);
+                assert!(stats.host_reserved_peak <= budget);
+                if budget < 1024 {
+                    assert_eq!(stats.device.summary_passes, 1);
+                }
+            }
+        }
+    }
+}

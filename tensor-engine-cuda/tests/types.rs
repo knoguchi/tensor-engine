@@ -407,3 +407,11 @@ fn u8_product() {
         );
     }
 }
+
+#[path = "../../tensor-engine-runtime/tests/common/tile_sum.rs"]
+mod tile_sum;
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tiled_sum_precision() {
+    tile_sum::check(&mut Device::new().unwrap(), true, true);
+}

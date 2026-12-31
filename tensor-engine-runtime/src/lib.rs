@@ -327,6 +327,7 @@ impl<'a, 'd> State<'a, 'd> {
                     _ => Err(internal(id, "has an unknown operator")),
                 }
             }
+            Node::SumPartial { input } => tensor_engine_cpu::sum_partial(&get(input)?, output),
             Node::ReduceSum { input, axis } => ops::reduce_sum(&get(input)?, axis, output),
             Node::Reduce { op, input, axis } => {
                 let input = get(input)?;
