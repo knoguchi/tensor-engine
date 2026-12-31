@@ -505,8 +505,23 @@ fn contraction_keeps_partial_results_on_device() {
         is_constant: i == 1,
         data: BufferView::from_slice(&values[i]),
     });
-    for (budget, pipeline) in [(1024, false), (1024, true), (96, true), (1024, true)] {
-        session.set_k_pipeline(pipeline);
+    let mut model = tensor_engine_runtime::CostModel::default();
+    model.k_panel_compute(1, 100, 2);
+    model.k_panel_staging(1024, 1, 1, 1);
+    model.k_panel_upload(1024, 100);
+    session.set_cost_model(Some(std::sync::Arc::new(model)));
+    for (budget, preference) in [
+        (1024, Some(false)),
+        (1024, None),
+        (96, Some(true)),
+        (1024, Some(true)),
+    ] {
+        if let Some(enabled) = preference {
+            session.set_k_pipeline(enabled);
+        } else {
+            session.set_k_pipeline_auto();
+        }
+        let pipeline = preference.unwrap_or(true);
         let mut result = vec![0f32; m * n];
         let s = session
             .execute_streaming(
@@ -524,6 +539,7 @@ fn contraction_keeps_partial_results_on_device() {
         assert!(s.peak_bytes <= budget);
         assert_eq!(s.downloaded_bytes, m * n * 4);
         if budget == 1024 {
+            assert_eq!(session.resources().k_pipelines, usize::from(pipeline));
             assert_eq!(
                 s.peak_bytes,
                 4 * (m * n + (m + n) * if pipeline { 8 } else { 9 })

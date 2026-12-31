@@ -16,7 +16,7 @@ def samples(path, mode, trials):
     with path.open() as data:
         for raw in csv.DictReader(data):
             row = {key: int(value) for key, value in raw.items()}
-            if row["mode"] != mode:
+            if mode is not None and row["mode"] != mode:
                 continue
             key = tuple(row[name] for name in ("m", "k", "n", "budget"))
             m, k, n, budget = key

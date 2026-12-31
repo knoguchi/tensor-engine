@@ -85,6 +85,9 @@ impl Contraction {
         best
     }
 
+    pub(crate) fn pipeline(&self, model: &CostModel) -> bool {
+        model.k_schedule(self.shape, self.tile)
+    }
     pub(crate) fn run<D: Device>(
         &self,
         device: &mut D,
@@ -93,7 +96,7 @@ impl Contraction {
         w: &[f32],
         out: &mut [u8],
         pipeline: bool,
-    ) -> Result<(usize, usize, usize), TensorError> {
+    ) -> Result<(usize, usize, usize, bool), TensorError> {
         let [m, k, n] = self.shape;
         let [height, depth, width] = self.tile;
         let _device = hold(Space::Device, self.peak);
@@ -104,7 +107,7 @@ impl Contraction {
                 device.pipeline_contraction(self.shape, self.tile, x, w, out)?
         {
             debug_assert!(peak <= self.peak);
-            return Ok((up, 4 * m * n, peak));
+            return Ok((up, 4 * m * n, peak, true));
         }
         let mut left = Vec::new();
         let mut right = Vec::new();
@@ -189,7 +192,7 @@ impl Contraction {
                 flush(device, acc.as_ref().unwrap())?;
             }
         }
-        Ok((up, down, self.peak))
+        Ok((up, down, self.peak, false))
     }
 }
 

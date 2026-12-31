@@ -216,7 +216,7 @@ Splitting the output across rows or columns can repeat input transfers.
 CUDA uses cuBLAS with beta = 1 after the first partial. Only the final
 tile returns to the host. Backends declining `Device::accumulate_matmul`
 download each partial for host accumulation. The addition order can
-change Float32 rounding. K tiling uses synchronous transfers by default and has no
+change Float32 rounding. Without calibration K tiling uses synchronous transfers and has no
 calibrated CPU row split. It leaves enough space for other live buffers
 and falls back when no supported tile fits.
 
@@ -241,6 +241,37 @@ budget again in pinned host RAM, in addition to caller inputs. Column
 tiles also stage the output. Allow for these allocations separately.
 The [measurement report](../../benchmarks/performance/README.md#overlapping-k-panel-transfers)
 shows when staging costs outweighed overlap on black.
+
+### Automatic K panel selection
+
+Enable `session.set_k_tiling(true)` and attach a calibrated model with
+`session.set_cost_model(Some(Arc::new(model)))`. The default policy
+compares both schedules after tile selection. Explicit
+`set_k_pipeline(true)` and `set_k_pipeline(false)` override this policy.
+Call `set_k_pipeline_auto()` to restore it. Incomplete calibration, a
+tie or a backend declining the pipeline retains synchronous execution.
+`session.resources().k_pipelines` counts products that used both slots.
+
+Supply machine-specific nanoseconds from the
+[calibration example](../../benchmarks/performance/README.md#automatic-k-panel-scheduling).
+
+- `CostModel::k_panel_upload` records pageable upload including allocation
+  and release. Use the lower quartile.
+- `k_panel_staging` records the upper quartiles for packing into pinned
+  memory, uploading from it and doing both concurrently. The concurrent
+  probe captures memory bandwidth contention.
+- `k_panel_compute` accepts a tiny completed GEMM cost as a launch
+  estimate and derives time per multiply-add from a larger resident GEMM.
+
+Both estimates charge every launch, including the shorter last panel.
+Synchronous execution adds packing when operands are strided. Double
+buffering charges initial staging and final compute separately. The
+middle steps take the longest of concurrent staging and DMA, individual
+stage times and the previous GEMM. Equal-depth panels are counted in
+bulk, with separate prices for ragged edges. Both paths export the
+same result. The comparison omits this shared cost and assumes reusable
+pinned memory. First-use allocation, contention between sessions and
+shape-specific kernel efficiency can change the outcome.
 
 ### Overlapping tile transfers
 

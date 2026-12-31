@@ -24,6 +24,8 @@ struct Resident<B> {
 /// overhead and buffers outside the runtime budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceResources {
+    /// K-tiled products actually executed using double buffering.
+    pub k_pipelines: usize,
     /// High water mark including retained inputs, outputs and operation workspace.
     pub peak_bytes: usize,
     /// Logical device-to-host bytes queued ahead of CPU readers.

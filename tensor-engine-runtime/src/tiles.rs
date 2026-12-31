@@ -60,7 +60,7 @@ fn halves(size: usize) -> impl Iterator<Item = usize> {
 }
 
 // At most two distinct shapes per axis, independent of the number of tiles.
-fn parts(len: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
+pub(crate) fn parts(len: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
     [(step, len / step), (len % step, 1)]
         .into_iter()
         .filter(|&(size, _)| size != 0)
