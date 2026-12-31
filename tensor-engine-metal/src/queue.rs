@@ -91,7 +91,9 @@ impl Queue {
         }
         let mut result = Ok(());
         for command in self.committed.drain(..) {
+            let start = crate::timeline::start();
             command.waitUntilCompleted();
+            crate::timeline::copied(start, "wait", 0);
             crate::timeline::gpu(&command);
             result = result.and(check_completed(&command));
         }

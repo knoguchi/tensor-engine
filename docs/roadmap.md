@@ -28,6 +28,7 @@ separately. Use [v0.4.0](validation.md) as the cross-platform baseline.
 | A | [Implemented in #181](validation.md#metal-plan-reuse-and-resident-weather-fields) | Reuse Metal execution plans and keep Runge–Kutta state resident | Replay new inputs, rebuild on shape, budget or output mode changes and compare trajectories, copies and live bytes with #180. |
 | A | [Implemented in #182](validation.md#metal-transfer-overlap) | Overlap Metal transfers and computation | Check input lookahead at different budgets, readback fences and lifetimes, then measure overlap and peak bytes for wind and weather. |
 | B | [Implemented in #188](validation.md#resident-granite-on-metal) | Resident packed Granite inference on Metal | Exercise Q8_0 prefill and decode, paged KV reuse, continuous batching and cancellation. Compare with CPU and record actual placement. |
+| A | [Implemented in #204](../benchmarks/performance/README.md#resident-graph-chains-on-metal) | Queue dependent resident graphs and reuse structural plans | Check delayed errors, plan invalidation, wait time and fixed-continuation predictions on Metal. |
 
 ### Validation work
 

@@ -55,10 +55,14 @@ def measure(path, wind):
     assert commands
     for direction in ("up", "down", "both"):
         copies = [
-            (a, b) for k, a, b, _ in events if k != "gpu" and direction in (k, "both")
+            (a, b)
+            for k, a, b, _ in events
+            if k in ("up", "down") and direction in (k, "both")
         ]
         volume = sum(
-            n for k, _, _, n in events if k != "gpu" and direction in (k, "both")
+            n
+            for k, _, _, n in events
+            if k in ("up", "down") and direction in (k, "both")
         )
         duration = sum(b - a for a, b in union(copies))
         overlap = intersection(copies, commands)

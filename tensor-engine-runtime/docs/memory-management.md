@@ -981,6 +981,29 @@ the outputs and clears cached weights. A zero budget skips the queue.
 Profiling uses synchronous `compute` so one node cannot inherit the
 execution time of earlier submissions.
 
+### Chaining resident graphs
+
+Use `ResidentPipeline::new(device, budget, policy, capacity)` for a series
+of strict device-only graphs. Submit a graph with a stable numeric ID,
+input batches, optional device buffers, immutable content keys, row count
+and working set. Pass a returned buffer directly to a later submission
+on the same pipeline. Subtract caller-owned live outputs from the budget
+with `set_budget` before the next submission.
+
+On Metal, submissions stay ordered on the device. Call `finish()` at a
+logical boundary such as the end of a token. `download_output` also drains
+the queue before host access. On any error, discard outputs since the
+last successful boundary. A failed submission or deferred execution
+error invalidates retained weights. Drop drains pending work but cannot
+report errors. Other backends retain per-graph synchronization by default.
+
+The pipeline keeps one structural plan per ID and evicts the least
+recently used entry at capacity. Zero disables reuse. Rebuilding the same
+graph can hit the cache. Nodes, scalar bits, output order, input descriptors,
+constant flags and row count must still match. Shape resolution, resource
+checks and placement run on every submission. The unfused storage plan
+does not depend on the remaining budget. Use `plan_hits()` to measure reuse.
+
 ### Independent branches
 
 Enable `session.set_branch_overlap(true)` for host-output calls with

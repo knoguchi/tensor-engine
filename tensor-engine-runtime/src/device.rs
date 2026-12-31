@@ -2,6 +2,8 @@
 mod admission;
 mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
+mod pipeline;
+pub use pipeline::{ResidentOutputs, ResidentPipeline};
 mod replay;
 pub use replay::PlanCache;
 pub(crate) mod inputs;
@@ -231,6 +233,13 @@ pub trait Device {
         _out: &mut [u8],
     ) -> Result<Option<usize>, TensorError> {
         Ok(None)
+    }
+
+    /// Opt in to ordered submission across resident graphs. The device must
+    /// retain queued resources, protect pending reads against host overwrites
+    /// and report errors from the whole chain at the next finish.
+    fn supports_resident_queue(&self) -> bool {
+        false
     }
 
     /// Drain queued work and report deferred errors before the session returns.
@@ -539,6 +548,7 @@ pub struct DeviceSession<'d, D: Device> {
     shared_aliases: Option<Vec<(ValueId, ValueId)>>,
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
+    pipeline: bool,
     replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
@@ -572,6 +582,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         Self {
             device,
             fusion: None,
+            pipeline: false,
             replay: None,
             shared_aliases: None,
             query: None,
@@ -1094,7 +1105,10 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let result = run(self);
         // Also drain after a failed submission. Keep the first error and
         // invalidate cached weights on a deferred execution failure.
-        let result = if budget > 0 && self.profile.is_none() {
+        let result = if budget > 0
+            && self.profile.is_none()
+            && !(self.pipeline && self.device.supports_resident_queue())
+        {
             result.and(self.device.finish())
         } else {
             result
@@ -1179,7 +1193,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let mode = replay::Mode {
             graph: ir.identity(),
             rows,
-            budget,
+            // Pipeline sessions have no fusion provider. The structural
+            // plan is independent of free bytes. Reprice placement every call.
+            budget: if self.pipeline { 0 } else { budget },
             resident: resident.is_some(),
             converts: self.device.converts_matrices(),
             fused: self.fusion.is_some(),
