@@ -5,3 +5,8 @@ kessler.f90
 *.bin
 *.sql
 *.npz
+analysis/
+analysis.idx
+forecast.npy
+arkansas.csv
+arkansas.png

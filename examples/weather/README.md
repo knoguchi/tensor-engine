@@ -116,3 +116,50 @@ against an analytic perturbation, residual velocity below 0.001 m/s after
 50 s at rest, and rain production with relative dry mass and water budget
 errors below 1e-4. The two database tests each require exact equality with
 standalone CPU for five snapshots of ten fields on 4,096 cells.
+
+## A one-hour Arkansas hindcast
+
+Run this separate historical case in the same Linux environment after building
+the bridge. [MRMS acquisition](../mrms/fetch.py) prepares the radar file used by
+the earlier [translation experiment](../mrms/README.md). Reuse it if present.
+
+```sh
+python -m pip install eccodes scipy pyproj matplotlib
+(cd ../mrms && { test -f rain.bin || python fetch.py; })
+python hrrr.py
+python arkansas.py ../mrms/rain.bin
+python verify_arkansas.py ../mrms/rain.bin
+python plot_arkansas.py
+```
+
+1. [Download](hrrr.py) the 01 UTC analysis on 1 May 2025 from
+   [NOAA HRRR](https://registry.opendata.aws/noaa-hrrr-pds/). This is an
+   observation-assimilating model analysis. Only zero-lead analysis messages
+   are selected, from 1000 through 250 hPa at 50 hPa intervals.
+2. [Initialize](arkansas.py) on the native Lambert projection with 144 × 128
+   cells at 6 km and ten 1 km layers. Smooth horizontally, interpolate to
+   constant heights with log pressure, convert specific humidity to mixing
+   ratio and approximate vertical velocity from pressure velocity. Where
+   available, the 01 UTC MRMS rate replaces the lowest rain mixing ratio
+   through inversion of the Kessler flux law. The rest comes from HRRR.
+3. Advance 2,400 steps of 1.5 s with RK3 and warm-rain physics. Wind advection
+   uses upstream differences because the centered scheme diverged around
+   minute 38. Apply a constant Coriolis parameter for 34°N and relax the
+   outer 16 cells toward the initial analysis. This is a flat domain with
+   fixed lateral forcing and no ice processes. CUDA on black took 39.48 s
+   in the time loop, excluding setup and verification. Use `--cpu` for CPU.
+4. Save the final instantaneous surface flux in mm/h to forecast.npy.
+   Only [verification](verify_arkansas.py) reads 02 UTC MRMS. It samples
+   the forecast bilinearly at the original 143,360 points and separately
+   averages radar points by nearest 6 km cell, retaining cells with at
+   least 30 points. The motion control uses the saved displacement of
+   60 pixels east and 24 north. [Plot](plot_arkansas.py) the resulting
+   arkansas.npz with one color scale. The generated arkansas.csv can be
+   compared with the [saved scores](arkansas-results.csv). CSI is the
+   intersection divided by the union of cells meeting the threshold.
+
+On the radar grid, mean intensity was 1.14 mm/h versus 2.64 observed.
+TE had lower RMSE than translation (6.61 vs 7.66 mm/h) but higher MAE
+(2.80 vs 2.59 mm/h). At 1 mm/h TE missed 56,372 of 75,356 observed wet
+points. The poor coverage persisted at 6 km. This one case does not establish
+forecast skill or isolate the contributions of the missing physics.
