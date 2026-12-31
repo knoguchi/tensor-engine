@@ -564,7 +564,54 @@ slack, threadgroup memory and MPS private storage are outside this metric.
 Run on macOS with an Apple silicon GPU.
 
 ```sh
-cargo test --release --locked -p tensor-engine-metal --test transpose_product measure -- --ignored --nocapture
+cargo test --release --locked -p tensor-engine-metal --test transpose_product measure -- --exact --ignored --nocapture
+```
+
+### Partial tiles in batched left transposes
+
+The first #206 measurements above use 277ada6. In that revision a
+single partial dimension switched the entire product from 32 × 32 to
+16 × 16 tiles. At 63 × 257 × 129 each batch issued 36 tiles. Even
+the final column required a 16-column product. The revised kernel
+uses eight 32 × 32 tiles and two 32 × 8 strips. It groups batches at
+the same output coordinates and stages both short K panels with one
+SIMD-group barrier. Masked stores keep overlapping tiles from writing
+the same element.
+
+The [GPU command samples](../benchmarks/performance/cross-platform/metal-transpose-product-gpu-edges.csv)
+isolate this switch using LR and 32 rows. At 64 × 256 × 128 the
+original GPU median was 62.2 µs. Reducing M by one raised it to
+105.2 µs. Aligning only K at 63 × 256 × 129 still took 111.0 µs.
+At 63 × 257 × 129 the revision reduced GPU time from 113.7 to
+68.6 µs. These are separate profiling runs. The unchanged full-tile
+control varied from 62.2 to 77.5 µs, so the timings cannot establish
+an exact contribution for each change.
+
+The [follow-up timings](../benchmarks/performance/cross-platform/metal-transpose-product-edges.csv)
+use the same wall-clock protocol for the four affected cases at
+63 × 257 × 129. Changes are relative to the saved fused medians.
+The last column is a paired control measured alongside the revision.
+
+| Rows | Side | Saved separate µs | Saved fused µs | Revised fused µs | Change | Paired separate µs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | L | 215.1 | 193.4 | 170.9 | −11.60% | 207.0 |
+| 8 | LR | 220.5 | 174.2 | 177.7 | +1.99% | 199.4 |
+| 32 | L | 273.7 | 305.3 | 194.4 | −36.33% | 251.7 |
+| 32 | LR | 256.9 | 294.4 | 205.6 | −30.14% | 265.4 |
+
+All four fused results matched both the CPU and separate Metal outputs
+exactly. Each used one TE dispatch and the same peak live tensor bytes
+as before. For LR at 32 rows this preserves the 40.46% saving. On-chip
+scratch per threadgroup grew from 2 KiB to 16 KiB for wide partial
+tiles and 8 KiB for small partial tiles. Complete 32 × 32 tiles with
+aligned K retain their original scratch-free path.
+
+Run the GPU command test on both revisions using the updated test file.
+Discard three warmups in each group of 24 GPU intervals.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test transpose_product -- --exact measure_edges --ignored --nocapture
+TE_METAL_TIMELINE=1 cargo test --release --locked -p tensor-engine-metal --test transpose_product -- --exact profile_edges --ignored --nocapture
 ```
 
 ## Metal fusion on the M4 Pro

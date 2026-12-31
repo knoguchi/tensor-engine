@@ -63,7 +63,7 @@ pub struct Device {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     product_elements: Pipeline,
-    transpose_product: Option<[Pipeline; 2]>,
+    transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
     merge_column: Pipeline,
@@ -181,6 +181,7 @@ impl Device {
         let transpose_product = if simd {
             let tiles = [
                 pipeline(&library, "transpose_product")?,
+                pipeline(&library, "transpose_wide")?,
                 pipeline(&library, "transpose_full")?,
             ];
             tiles

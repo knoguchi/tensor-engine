@@ -177,11 +177,13 @@ impl Device {
             && rows >= 16
             && m >= 16
             && batch.b[..batch.axes as usize].contains(&0)
-            && let Some([edge, full]) = &self.transpose_product
+            && let Some([edge, wide, full]) = &self.transpose_product
         {
             let (pipeline, side) =
                 if rows.is_multiple_of(32) && m.is_multiple_of(32) && k.is_multiple_of(8) {
                     (full, 32)
+                } else if rows >= 32 && m >= 32 {
+                    (wide, 32)
                 } else {
                     (edge, 16)
                 };

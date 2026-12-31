@@ -104,6 +104,10 @@ fn compare(rows: usize, dims: [usize; 3], layout: &str, shared: bool, trials: us
                 break;
             }
         }
+        if std::env::var_os("TE_METAL_TIMELINE").is_some() {
+            eprintln!("case,{pair},{layout},{rows},{m},{k},{n},{fused}");
+            tensor_engine_metal::flush_timeline();
+        }
         let (dispatches, mps, peak) = counts.unwrap();
         let reps = trials as u64 + 3;
         assert_eq!((dispatches % reps, mps % reps), (0, 0));
@@ -230,4 +234,54 @@ fn exposed_transpose_remains_an_output() {
     );
     assert_eq!(y, [1., 4., 2., 5., 3., 6.]);
     assert_eq!(xy, [14., 32., 32., 77.]);
+}
+
+#[test]
+#[ignore = "GPU timestamps for one-axis perturbations around the edge case"]
+fn profile_edges() {
+    for pair in 1..=4 {
+        for dims in [
+            [63, 257, 129],
+            [63, 256, 129],
+            [63, 264, 129],
+            [63, 257, 128],
+            [64, 257, 129],
+            [64, 257, 128],
+            [64, 256, 128],
+            [63, 256, 128],
+            [63, 257, 144],
+            [63, 257, 132],
+        ] {
+            compare(32, dims, "LR", true, 21, pair);
+        }
+    }
+}
+
+#[test]
+fn partial_panels() {
+    for layout in ["L", "LR"] {
+        for dims in [
+            [16, 1, 17],
+            [31, 7, 33],
+            [33, 8, 33],
+            [39, 9, 65],
+            [40, 15, 63],
+            [41, 16, 40],
+            [63, 257, 129],
+        ] {
+            compare(3, dims, layout, true, 1, 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "M4 Pro resident products affected by the edge kernel change"]
+fn measure_edges() {
+    for pair in 1..=4 {
+        for layout in ["L", "LR"] {
+            for rows in [8, 32] {
+                compare(rows, [63, 257, 129], layout, true, 21, pair);
+            }
+        }
+    }
 }
