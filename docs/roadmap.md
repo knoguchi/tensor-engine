@@ -97,7 +97,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Three remain open.
+deliverable and the evidence needed to close it. Two remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
@@ -110,7 +110,7 @@ deliverable and the evidence needed to close it. Three remain open.
 | Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | [Implemented and measured](../benchmarks/granite/README.md#mixed-graph-replay) |
 | Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#ownership-across-devices) |
 | Multiple devices | B | Route experts across physical CUDA devices. Measure peer bytes and throughput against a single GPU. | Open |
-| Multiple devices | B | Trace the differing greedy prediction in #149 to the first divergent operation. | Open |
+| Multiple devices | B | Trace the differing greedy prediction in #149 to the first divergent operation. | [Traced and reproduced](../benchmarks/granite/history/hybrid/README.md#first-divergence) |
 | Multiple devices | B | Compare partitioned attention with a complete KV cache at equal precision, including uneven and fully masked partitions. | Open |
 
 ## Element types
@@ -189,9 +189,10 @@ uses the CPU for `Float64` operations.
 4. **Multiple devices.** In #149 the M4 Pro and RTX 4070 Ti SUPER
    shared 21,760 expert routes. CUDA replay of the 10,982 Metal routes
    measured a relative L2 error of 1.14e-6. The split run matched 19 of
-   20 greedy predictions. Investigate the differing prediction and test
-   #148 on separate CUDA devices to measure peer traffic and scaling.
-   Define allocation ownership and scheduling across a device pool. For distributed attention compare partitioned and complete
+   20 greedy predictions. #162 reproduced the flip by changing a single
+   layer-zero Down output by one ULP. #161 tracks device ownership and
+   budgets. Test #148 on separate CUDA devices to measure peer traffic
+   and scaling. For distributed attention compare partitioned and complete
    KV caches at the same precision. Test uneven and fully masked partitions,
    cancellation and retries. Record communication per token, peak bytes
    per device and latency as context grows.

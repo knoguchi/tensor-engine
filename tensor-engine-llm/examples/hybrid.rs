@@ -74,6 +74,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .take(256)
         .collect();
     let mut reference: Vec<tensor_engine_llm::BatchToken> = Vec::new();
+    #[cfg(feature = "hybrid-trace")]
+    if let Some(dir) = std::env::var_os("TE_SWEEP") {
+        let mut batch = model.continuous_batch(&device, 3usize << 30, 2, 64, 24)?;
+        println!("start,end,first_element,stop_element,token");
+        // Job 48 starts the second request. Row zero belongs to request 0.
+        let mut test = |jobs: std::ops::Range<usize>,
+                        values: std::ops::Range<usize>|
+         -> Result<u32, Box<dyn std::error::Error>> {
+            // Retain full trajectories for the control and the one-ULP witness.
+            let output = if jobs.is_empty() || values.len() == 1 && values.start == 394181 {
+                let path = std::path::Path::new(&dir).with_file_name(if jobs.is_empty() {
+                    "baseline"
+                } else {
+                    "one"
+                });
+                fs::create_dir_all(&path)?;
+                Some(path)
+            } else {
+                None
+            };
+            batch.trace_hybrid((&dir).into(), output, Some((jobs.clone(), values.clone())));
+            let a = batch.submit(&ids[..17], 12, None)?;
+            let mut b = None;
+            for i in 0..=6 {
+                if i == 2 {
+                    b = Some(batch.submit(&ids[11..84], 5, None)?);
+                }
+                let events = batch.step()?;
+                if i == 6 {
+                    let token = events.iter().find(|p| Some(p.id) == b).unwrap().token;
+                    println!(
+                        "{},{},{},{},{}",
+                        jobs.start, jobs.end, values.start, values.end, token
+                    );
+                    assert!(batch.cancel(a) && batch.cancel(b.unwrap()));
+                    return Ok(token);
+                }
+            }
+            unreachable!()
+        };
+        for end in 0..=168 {
+            test(0..end, 0..1024 * 1024)?;
+        }
+        test(48..49, 8 * 1024..520 * 1024)?;
+        for row in 1..65 {
+            let first = row * 8 * 1024;
+            if test(48..49, first..first + 8192)? != 438 {
+                continue;
+            }
+            // Bisect both halves independently. A flip can require a
+            // combination, so do not assume monotonicity.
+            let mut pending = Vec::new();
+            pending.push(first..first + 8192);
+            while let Some(range) = pending.pop() {
+                if range.len() <= 1 {
+                    continue;
+                }
+                let mid = range.start + range.len() / 2;
+                for half in [range.start..mid, mid..range.end] {
+                    if test(48..49, half.clone())? == 438 {
+                        pending.push(half);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     for split in [false, true] {
         let mut batch = if split {
             model.external_expert_batch(
@@ -87,6 +154,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             model.continuous_batch(&device, 3usize << 30, 2, 64, 24)?
         };
+        #[cfg(feature = "hybrid-trace")]
+        if let Some(dir) = std::env::var_os("TE_TRACE") {
+            let root = std::path::PathBuf::from(dir).join(if split { "split" } else { "cuda" });
+            fs::create_dir_all(&root)?;
+            batch.trace_hybrid(root.clone(), Some(root), None);
+        }
         let mut predictions = Vec::new();
         let start = Instant::now();
         batch.submit(&ids[..17], 12, None)?;

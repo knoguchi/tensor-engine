@@ -218,6 +218,19 @@ impl GraniteQ8 {
 }
 
 impl ContinuousBatch<'_> {
+    /// Diagnostic only. Supply job and flat Down element ranges to replay a trusted #149 trace.
+    #[cfg(feature = "hybrid-trace")]
+    pub fn trace_hybrid(
+        &mut self,
+        source: std::path::PathBuf,
+        output: Option<std::path::PathBuf>,
+        replace: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    ) {
+        self.session.ops.trace = Some(super::super::hybrid_trace::Trace::new(
+            source, output, replace,
+        ));
+    }
+
     /// Consume this diagnostic batch and replay recorded jobs on CUDA.
     /// Returns route count, aggregate relative L2 and worst per-route relative L2.
     pub fn replay_external(

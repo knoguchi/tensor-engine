@@ -10,6 +10,9 @@ use std::{collections::HashMap, sync::Arc};
 use tensor_engine_core::TensorError;
 use tensor_engine_runtime::{Device as Backend, DeviceSession};
 
+#[cfg(feature = "hybrid-trace")]
+#[path = "hybrid_trace.rs"]
+mod hybrid_trace;
 #[path = "q8.rs"]
 mod q8;
 use q8::Q8Ops;
@@ -425,6 +428,20 @@ impl<D: Backend> Decoder<'_, D> {
         for layer in 0..m.size("layers") {
             let w = |kind: &str| weights[format!("blk.{layer}.{kind}.weight").as_str()];
             normalize!(attn, &*x, w("attn_norm"), rows);
+            #[cfg(feature = "hybrid-trace")]
+            let trace = q8.and_then(|o| o.trace.as_ref()).map(|t| (t, t.next()));
+            #[cfg(feature = "hybrid-trace")]
+            if let Some((t, job)) = trace
+                && t.output.is_some()
+            {
+                t.save(
+                    &self.stream,
+                    job,
+                    "attn",
+                    attn,
+                    (rows * e / 32 * 9) as usize,
+                )?;
+            }
             if let Some(ops) = quantized.filter(|_| rows == 1) {
                 // Both widths are multiples of 64, so every warp has a column.
                 launch!(
@@ -613,6 +630,20 @@ impl<D: Backend> Decoder<'_, D> {
                     &used
                 );
             }
+
+            #[cfg(feature = "hybrid-trace")]
+            if let Some((t, job)) = trace {
+                if let Some((jobs, _)) = &t.replace
+                    && jobs.contains(&job)
+                {
+                    t.verify(&self.stream, job, ids, ffn, rows)?;
+                }
+                if t.output.is_some() {
+                    t.save(&self.stream, job, "ffn", ffn, (rows * e / 32 * 9) as usize)?;
+                    t.save(&self.stream, job, "ids", ids, (rows * used) as usize)?;
+                    t.save(&self.stream, job, "shares", shares, (rows * used) as usize)?;
+                }
+            }
             if let Some(parallel) = q8.and_then(|ops| ops.parallel.as_ref()) {
                 // Only eager ordered Q8_1 batches can own distributed weights.
                 parallel.borrow_mut().dispatch(
@@ -650,6 +681,38 @@ impl<D: Backend> Decoder<'_, D> {
                         &e,
                         &h
                     );
+                    #[cfg(feature = "hybrid-trace")]
+                    if let Some((t, job)) = trace
+                        && t.output.is_some()
+                        && (job == 0 || job == 48)
+                    {
+                        // Reconstruct the two accumulators before the fused
+                        // SwiGLU epilogue using the same grouped MMQ loop.
+                        for (name, key) in [("gate", "ffn_gate_exps"), ("up", "ffn_up_exps")] {
+                            let mut result =
+                                self.stream.alloc_zeros::<f32>((routes * h) as usize)?;
+                            launch!(
+                                *q.grouped.product(routes),
+                                layout.tiles(h),
+                                ffn,
+                                w(key),
+                                &*ids,
+                                &mut result,
+                                &routes,
+                                &used,
+                                &e,
+                                &h
+                            );
+                            t.save(&self.stream, job, name, &result, (routes * h) as usize)?;
+                        }
+                        t.save(
+                            &self.stream,
+                            job,
+                            "packed",
+                            hidden,
+                            (routes * h / 32 * 9) as usize,
+                        )?;
+                    }
                     if q.down.fuse(rows as usize) {
                         // Fuse the weighted route sum into Down. Each row of
                         // down now accumulates all choices for a single token.
@@ -754,6 +817,17 @@ impl<D: Backend> Decoder<'_, D> {
                     &e
                 );
             }
+            #[cfg(feature = "hybrid-trace")]
+            if let Some((t, job)) = trace {
+                if let Some((jobs, _)) = &t.replace
+                    && jobs.contains(&job)
+                {
+                    t.inject(&self.stream, job, down)?;
+                }
+                if t.output.is_some() {
+                    t.save(&self.stream, job, "down", down, (count * used) as usize)?;
+                }
+            }
             let mut result = x.slice_mut(offset..);
             launch!(
                 f.expert_residual,
@@ -767,6 +841,12 @@ impl<D: Backend> Decoder<'_, D> {
                 &used,
                 &scale
             );
+            #[cfg(feature = "hybrid-trace")]
+            if let Some((t, job)) = trace
+                && t.output.is_some()
+            {
+                t.save(&self.stream, job, "residual", x, offset + count as usize)?;
+            }
         }
         // Gather only the final hidden state of each request for sampling.
         let last = if outputs == 1 {
@@ -785,6 +865,18 @@ impl<D: Backend> Decoder<'_, D> {
         };
         normalize!(last_norm, &last, weights["output_norm.weight"], outputs);
         gemv!(outputs, last_norm, embedding, logits, e, vocab);
+        #[cfg(feature = "hybrid-trace")]
+        if let Some(t) = q8.and_then(|o| o.trace.as_ref())
+            && t.output.is_some()
+        {
+            t.save(
+                &self.stream,
+                t.last(),
+                "logits",
+                logits,
+                (outputs * vocab) as usize,
+            )?;
+        }
         launch!(
             f.token_top1,
             block(outputs, 1, 1024, 1),
