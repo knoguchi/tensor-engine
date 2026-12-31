@@ -43,6 +43,29 @@ jobs:
           CC: clang
           CXX: clang++
 
+  arm64-kernels:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Verify native ARM64 dispatch and exact results
+        run: bash ci/arm64-kernels.sh native
+      - name: Install QEMU user mode
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+      - name: Verify NEON without DotProd
+        run: bash ci/arm64-kernels.sh cortex-a53
+      - name: Verify NEON with DotProd
+        run: bash ci/arm64-kernels.sh max
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm64-kernel-results
+          path: target/arm64/*.log
+          if-no-files-found: error
+
   # The macOS runners have a Metal GPU. The tests compare it with the CPU.
   # Runs only on request: a macOS runner has stalled on pull requests, and the
   # Metal tests were run on Apple hardware before merging.
@@ -98,7 +121,7 @@ jobs:
           grep -F "kernels: $KERNELS" "$RUNNER_TEMP/log"
 
   build:
-    needs: [test, x86-kernels]
+    needs: [test, x86-kernels, arm64-kernels]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

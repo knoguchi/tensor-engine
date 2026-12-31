@@ -7,7 +7,7 @@
 - [Getting started](getting-started.md)
 - [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
-- [v0.4.0 cross-platform validation](validation.md)
+- [Cross-platform validation](validation.md)
 
 # Embedding
 

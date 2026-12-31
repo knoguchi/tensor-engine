@@ -1,5 +1,7 @@
 #![doc = include_str!("../docs/cpu-execution.md")]
 
+#[cfg(all(test, target_arch = "aarch64"))]
+mod arm64;
 mod bytes;
 pub mod codec;
 mod exp;
@@ -301,6 +303,8 @@ fn kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: u
 ///
 /// Scans `b` in memory order, so the inner loop vectorizes.
 fn portable_kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    arm64::portable();
     for (i, out_row) in out.chunks_exact_mut(m).enumerate() {
         // Writing zeros first also gives the defined result for `n == 0`.
         out_row.fill(MaybeUninit::new(T::default()));
