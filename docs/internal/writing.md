@@ -13,8 +13,13 @@ crate examples and reference guides as the source packages.
 
 Write in English. Use sentence case for headings, address the reader
 directly and show the expected result. Mark API names with backticks.
-Link to repository files with relative paths. Add each new chapter to
-[the table of contents](SUMMARY.md).
+Link to repository files with relative paths.
+Keep roadmaps, tuning history and contributor instructions under
+`docs/internal/`. Keep raw measurements and reproduction notes under
+`benchmarks/`. Neither directory may be published or linked from the book.
+For comparable workloads show only the latest result with its hardware,
+inputs and measurement scope. Add each user-facing chapter to
+[the table of contents](../SUMMARY.md).
 
 ## Preview the handbook
 
@@ -22,11 +27,14 @@ Install Python 3.9 or later and mdBook 0.5.4. From the workspace root run
 
 ```bash
 cargo install mdbook --version 0.5.4 --locked
+python3 docs/test_build.py
 python3 docs/build.py
 python3 -m http.server 8000 --directory target/handbook
 ```
 
 Open [the local preview](http://localhost:8000/). Rebuild after editing.
-The build checks the contents list and local links. Run the
-[workspace and C tests](getting-started.md#build-the-workspace) when
-changing examples. GitHub Actions publishes the handbook from `develop`.
+The build checks the contents list and local links. When changing examples,
+run `cargo test --workspace --locked` and
+`CC=clang CXX=clang++ bash tensor-engine/tests/c/run.sh` with Clang and
+the address and undefined behavior sanitizers installed.
+GitHub Actions publishes the handbook from `develop`.

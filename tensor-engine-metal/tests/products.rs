@@ -40,11 +40,19 @@ fn check(device: &mut Device, body: &str, rows: usize, shapes: [&[usize]; 2], sh
         }]
     };
     execute(&resolved, &inputs, &mut output(&mut expected)).unwrap();
+    let cache = tensor_engine_metal::Expressions::new(&resolved, rows);
     let mut session = DeviceSession::new(device);
+    if body.contains("transpose") {
+        session.set_fusion(&cache);
+    }
     session.set_profiling(true);
     session
         .execute(&resolved, &inputs, &[], &mut output(&mut actual), 1 << 30)
         .unwrap();
+    if body.contains("transpose") {
+        assert_eq!(session.profile().len(), 1);
+        assert_eq!(session.profile()[0].fused, Some("TransposeMatMul"));
+    }
     let name = format!("{body} of {shapes:?}, {rows} rows, shared {shared:?}");
     let is_on_device = session.profile().iter().all(|op| op.on_device);
     assert!(is_on_device, "{name}");
@@ -97,5 +105,34 @@ fn products_of_any_shape_match_the_cpu() {
             [false; 2],
         );
         check(&mut device, sliced, rows, shapes, [false; 2]);
+    }
+}
+
+#[test]
+fn fused_matrix_axes_preserve_batch_broadcasting() {
+    let gpu = &mut Device::new().unwrap();
+    // A fused left transpose makes each dot product read a strided column.
+    check(
+        gpu,
+        "(matmul (transpose x 1 0) y)",
+        3,
+        [&[65, 23], &[65, 1]],
+        [false, true],
+    );
+    check(
+        gpu,
+        "(matmul x (transpose y 1 0))",
+        5,
+        [&[37], &[43, 37]],
+        [false, true],
+    );
+    for shared in [[true, false], [false, true], [false, false]] {
+        check(
+            gpu,
+            "(matmul (transpose x 0 1 3 2) (transpose y 0 1 3 2))",
+            3,
+            [&[2, 1, 33, 23], &[1, 3, 17, 33]],
+            shared,
+        );
     }
 }

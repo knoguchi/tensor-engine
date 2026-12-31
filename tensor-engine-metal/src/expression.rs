@@ -1,19 +1,74 @@
 //! Compile the shared expression plan to Metal, once per resolved model shape.
 mod source;
-use super::{Device, GraphBuffer, Pipeline, error, ns_error};
+use super::{Device, GraphBuffer, Pipeline, error, ns_error, product::Product};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLLibrary};
 use std::cell::{OnceCell, RefCell};
-use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
-use tensor_engine_ir::{ResolvedGraph, ValueId};
+use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_ir::{Node, ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
-    DeviceOp, Fusion, Replacement,
+    DeviceOp, Fusion, Operand, Replacement,
     expression::{Cones, EpilogueMode, Kernel, LEAVES},
 };
 
+enum MetalKernel {
+    Generated(Kernel),
+    Product {
+        logical: [TensorDescriptor; 2],
+        transpose: [bool; 2],
+    },
+}
+
+// A transpose may change the physical order within each matrix, never
+// the batch axes. Keep externally visible transposes materialized.
+fn transpose_product(
+    g: &ResolvedGraph<'_>,
+    id: ValueId,
+    rows: usize,
+) -> Option<(Replacement, MetalKernel)> {
+    let Node::MatMul { lhs, rhs } = *g.node(id) else {
+        return None;
+    };
+    let mut inputs = [lhs, rhs];
+    let mut transpose = [false; 2];
+    for (side, v) in inputs.iter_mut().enumerate() {
+        if let Node::Transpose { input, permutation } = g.node(*v)
+            && let [batch @ .., a, b] = permutation.as_slice()
+            && *a == batch.len() + 1
+            && *b == batch.len()
+            && batch.iter().copied().eq(0..batch.len())
+            && !g.graph().outputs().contains(v)
+        {
+            *v = *input;
+            transpose[side] = true;
+        }
+    }
+    if !transpose.contains(&true) {
+        return None;
+    }
+    let logical = [g.descriptor(lhs)?.clone(), g.descriptor(rhs)?.clone()];
+    // Bound every possible row stride before pruning the original nodes.
+    for d in logical.iter().chain([g.descriptor(id)?]) {
+        if d.plain() != Some(DType::Float32)
+            || d.shape.contains(&0)
+            || d.rank() > tensor_engine_runtime::strided::AXES + 1
+            || d.byte_size(rows).ok()? > u32::MAX as usize
+        {
+            return None;
+        }
+    }
+    Some((
+        Replacement {
+            name: "TransposeMatMul",
+            inputs: inputs.to_vec(),
+        },
+        MetalKernel::Product { logical, transpose },
+    ))
+}
+
 struct Selected {
     replacement: Replacement,
-    kernel: Kernel,
+    kernel: MetalKernel,
     input_types: Vec<TensorDescriptor>,
     output: TensorDescriptor,
     pipelines: Vec<Pipeline>,
@@ -56,7 +111,11 @@ impl Expressions {
     }
 
     fn plan(&self, graph: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<Selected> {
-        let (replacement, kernel) = self.cones.select(graph, id, rows, EpilogueMode::Auto)?;
+        let (replacement, kernel) = transpose_product(graph, id, rows).or_else(|| {
+            self.cones
+                .select(graph, id, rows, EpilogueMode::Auto)
+                .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
+        })?;
         let output = graph.descriptor(id)?.clone();
         let input_types = replacement
             .inputs
@@ -159,11 +218,42 @@ impl Fusion<Device> for &Expressions {
             return Err(invalid());
         }
         super::graph::check_lengths(op, inputs)?;
-        if s.pipelines
+        let Selected {
+            kernel, pipelines, ..
+        } = &mut *s;
+        let kernel = match &*kernel {
+            MetalKernel::Generated(kernel) => kernel,
+            MetalKernel::Product { logical, transpose } => {
+                let operands = [0, 1].map(|i| Operand {
+                    descriptor: &logical[i],
+                    offset: 0,
+                    is_constant: op.operands[i].is_constant,
+                    is_converted: false,
+                });
+                let product = Product::strided(
+                    &DeviceOp {
+                        operands: &operands,
+                        ..*op
+                    },
+                    *transpose,
+                )
+                .ok_or_else(invalid)?;
+                let out = device.graph_buffer(op.output.byte_size(op.rows)?)?;
+                device.queued(|d, q| {
+                    d.product(
+                        q,
+                        &product,
+                        [&inputs[0].buffer, &inputs[1].buffer, &out.buffer],
+                    )
+                })?;
+                return Ok(out);
+            }
+        };
+        if pipelines
             .first()
             .is_none_or(|p| p.device() != device.device)
         {
-            s.pipelines = match &s.kernel {
+            *pipelines = match kernel {
                 Kernel::Expression(program) => program
                     .parts
                     .iter()
@@ -177,8 +267,8 @@ impl Fusion<Device> for &Expressions {
         let out = device.graph_buffer(bytes)?;
         let mut buffers = Vec::with_capacity(LEAVES + 1);
         let mut params = [0u32; LEAVES + 1];
-        if let Kernel::Expression(program) = &s.kernel {
-            for (part, pipeline) in program.parts.iter().zip(&s.pipelines) {
+        if let Kernel::Expression(program) = kernel {
+            for (part, pipeline) in program.parts.iter().zip(pipelines.iter()) {
                 buffers.clear();
                 let e = &part.expression;
                 for (slot, leaf) in e.leaf[..e.leaves as usize].iter().enumerate() {
@@ -224,7 +314,7 @@ impl Fusion<Device> for &Expressions {
             device.queued(|d, q| {
                 d.step(
                     &*q.encoder()?,
-                    &s.pipelines[0],
+                    &pipelines[0],
                     &buffers,
                     &[n as u32, k as u32, period as u32],
                     [bytes / 4, 1, 1],

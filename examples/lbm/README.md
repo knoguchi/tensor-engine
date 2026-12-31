@@ -72,14 +72,12 @@ embeds half-width copies. The colors show the out-of-plane velocity curl
 multiplied by length / speed, clipped at ±2 for the cylinder and ±6 for the
 airfoils. Tracers use four substeps per frame with bilinear velocity sampling.
 
-| Case | Grid | Length in cells | Speed | Steps | Sample interval | Elapsed on black |
-|---|---|---:|---:|---:|---:|---:|
-| Cylinder | 448 × 240 | 18 | 0.075 | 28,000 | 40 | 8.28 s |
-| B737B 0° | 768 × 384 | 96 | 0.070 | 32,000 | 50 | 20.55 s |
-| B737B 10° | 768 × 384 | 96 | 0.070 | 32,000 | 50 | 20.28 s |
-| B737B 20° | 768 × 384 | 96 | 0.070 | 32,000 | 50 | 20.24 s |
-
-Single runs include initialization, sampling and field writes. Rendering is separate.
+| Case | Grid | Length in cells | Speed | Steps | Sample interval |
+|---|---|---:|---:|---:|---: |
+| Cylinder | 448 × 240 | 18 | 0.075 | 28,000 | 40 |
+| B737B 0° | 768 × 384 | 96 | 0.070 | 32,000 | 50 |
+| B737B 10° | 768 × 384 | 96 | 0.070 | 32,000 | 50 |
+| B737B 20° | 768 × 384 | 96 | 0.070 | 32,000 | 50 |
 
 ## How one step works
 

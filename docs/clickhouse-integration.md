@@ -36,7 +36,7 @@ cd build
 
 The fork pins a Tensor Engine revision under `contrib/tensor-engine`.
 For a different revision check the C header against the adapter and
-rebuild both together. See the [tested versions](clickhouse/performance.md#reproduce-the-comparison).
+rebuild both together. See [how to measure a query](clickhouse/performance.md#reproduce-the-comparison).
 
 Use one session in an empty scratch database. For a local CPU run, start
 the fork's binary from its build directory with a fresh data path.
@@ -76,8 +76,8 @@ where a table query will run.
 | Compute scores and inspect the plan | [Use array functions](clickhouse/sql.md) |
 | Load a classifier from a table and iterate a state | [Run explicit graphs](clickhouse/graphs.md) |
 | Enable CUDA and check memory use | [Run on a GPU](clickhouse/gpu.md) |
-| Apply a spatial filter to rain data or run Granite | [Applications](clickhouse/applications.md) |
+| Apply a spatial filter to a grid or run Granite | [Applications](clickhouse/applications.md) |
 | Decide when to use a graph | [Performance and limits](clickhouse/performance.md) |
 
 For the hands-on path, keep the settings above and work through storage,
-SQL and explicit graphs in order. The rain example has its own input data.
+SQL and explicit graphs in order. The grid example has its own input data.

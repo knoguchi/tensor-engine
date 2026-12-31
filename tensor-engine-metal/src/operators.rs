@@ -4,7 +4,7 @@ use super::{Device, Encoder, GraphBuffer, Pipeline, SharedBuffer};
 use objc2_metal::MTLComputePipelineState;
 use tensor_engine_core::TensorError;
 use tensor_engine_runtime::DeviceOp;
-use tensor_engine_runtime::strided::{Call, elements};
+use tensor_engine_runtime::strided::{COPY, COPY_8, COPY_16, COPY_64, Call, Strided, elements};
 
 /// Threads of a threadgroup. The kernels of `top_k` rely on it.
 const THREADS: usize = 256;
@@ -15,6 +15,7 @@ pub(super) struct Operators {
     dequantize_q8: Pipeline,
     pub(super) wide: Pipeline,
     map: Pipeline,
+    transpose: [Pipeline; 4],
     gather_32: Pipeline,
     gather_64: Pipeline,
     gather_16: Pipeline,
@@ -49,6 +50,12 @@ impl Operators {
             dequantize_q8: pipeline("dequantize_q8")?,
             wide: pipeline("wide_arithmetic")?,
             map: pipeline("strided_map")?,
+            transpose: [
+                pipeline("transpose_8")?,
+                pipeline("transpose_16")?,
+                pipeline("transpose_32")?,
+                pipeline("transpose_64")?,
+            ],
             gather_32: pipeline("gather_32")?,
             gather_64: pipeline("gather_64")?,
             gather_16: pipeline("gather_16")?,
@@ -72,6 +79,30 @@ impl Operators {
             large_top_k: pipeline("large_top_k")?,
             sort_groups: pipeline("sort_groups")?,
         })
+    }
+
+    // Strided has already merged contiguous axes. Put the input and
+    // output unit strides last so each tile reads and writes whole rows.
+    fn transpose(&self, mut s: Strided) -> Option<(&Pipeline, Strided, usize)> {
+        let pipeline = &self.transpose[match s.op {
+            COPY_8 => 0,
+            COPY_16 => 1,
+            COPY => 2,
+            COPY_64 => 3,
+            _ => return None,
+        }];
+        let y = (s.axes as usize).checked_sub(1)?;
+        let x = s.a[..y].iter().position(|&stride| stride == 1)?;
+        let w = s.dims[x] as usize;
+        let h = s.dims[y] as usize;
+        if s.out[y] != 1 || w < 32 || h < 32 || pipeline.maxTotalThreadsPerThreadgroup() < THREADS {
+            return None;
+        }
+        let planes = s.count as usize / w / h;
+        for steps in [&mut s.dims, &mut s.a, &mut s.out] {
+            steps.swap(x, y - 1);
+        }
+        Some((pipeline, s, planes * w.div_ceil(32) * h.div_ceil(32)))
     }
 
     /// Whether the device can run `call`.
@@ -196,6 +227,13 @@ impl Device {
                 );
             }
             Call::Map(first, second) => {
+                if second.is_none()
+                    && first.count > 0
+                    && let Some((pipeline, params, groups)) = kernels.transpose(first)
+                {
+                    self.groups(encoder, pipeline, &[inputs[0], out], &params, groups);
+                    return Ok(());
+                }
                 let y = inputs.get(1).unwrap_or(&inputs[0]);
                 let second = second.map(|space| (space, *y));
                 for (space, x) in [(first, inputs[0])].into_iter().chain(second) {

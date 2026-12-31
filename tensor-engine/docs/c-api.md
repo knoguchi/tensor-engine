@@ -116,7 +116,6 @@ It completes the copy itself if no further work runs. Metal can defer
 the copy until the next batch of GPU commands is scheduled. Host and
 CUDA and ROCm results complete immediately and return a null fence, which is
 safe to wait on. Existing synchronous readers keep the ABI 3 interface.
-See the [weather bridge](../../examples/weather/bridge.c) for cleanup.
 
 Tensors are immutable and work without a device too. A tensor from a device
 that is no longer selected is copied when a later call uses it. The memory of

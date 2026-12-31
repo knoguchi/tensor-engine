@@ -2,8 +2,7 @@
 
 Choose the execution API first. A device can support more operand types for
 a single matrix product than for a graph.
-See [four-backend measurements](validation.md) for examples where a CPU
-call finishes sooner, even when every step can run on the GPU.
+Compare [latency and working memory](performance.md) for your workload.
 
 | Task | Entry point | What stays on the GPU |
 | --- | --- | --- |
@@ -41,8 +40,7 @@ use the same software multiply-add in direct and graph calls.
 
 [ROCm](../tensor-engine-rocm/README.md#graphs) uses the same graph
 dispatch as CUDA, including strided and quantized operations, expression
-fusion and selected products. The measured CUDA results below apply to
-NVIDIA hardware. See the [ROCm test instructions](../tensor-engine-rocm/README.md#validation)
+fusion and selected products. See the [ROCm test instructions](../tensor-engine-rocm/README.md#validation)
 for the AMD hardware tests.
 
 CPU, CUDA and Metal graphs support same-type integer `add`, `mul`,
@@ -65,8 +63,7 @@ for softmax.
 When memory runs low, the runtime can evict a live tensor and upload it
 again on demand. If an operation cannot fit, the CPU runs it. A failed
 transfer or kernel ends the call. See the [placement rules](../tensor-engine-runtime/docs/memory-management.md#placement-on-one-device)
-for budget accounting and eviction order. The [CUDA benchmark](../benchmarks/cuda-budget/README.md)
-measures the transfer cost of evicting a live tensor.
+for budget accounting and eviction order.
 
 ### Check placement before execution
 
@@ -90,8 +87,7 @@ allocation or validate data-dependent indices.
 
 This path uses serial, unkeyed host batches with capacity-based placement.
 A cached, calibrated, tiled or reordered session can make different
-decisions. See the [C interface](../tensor-engine/docs/c-api.md#inspect-and-require-gpu-execution)
-and [hardware results](validation.md#backend-preflight).
+decisions. See the [C interface](../tensor-engine/docs/c-api.md#inspect-and-require-gpu-execution).
 
 ### Dense matrix products on CUDA
 
@@ -99,8 +95,6 @@ The [CUDA backend](../tensor-engine-cuda/README.md#dense-f32-products)
 uses GEMV for a single F32 output row and cuBLAS SGEMM for eligible
 multi-row products. The shape selects the implementation. For example,
 the last-token vocabulary projection uses GEMV even during prefill.
-See the [Granite comparison](../benchmarks/granite/README.md#dense-cuda-products)
-for measured operation counts and throughput.
 
 ### UInt8 inputs on CUDA
 
@@ -123,7 +117,7 @@ the regular dense product available. To minimize tensor storage, request
 `Expressions::new(&cones).with_epilogues(EpilogueMode::Fused)`. This
 enables a tiled product that converts bytes while filling shared memory.
 `EpilogueMode::Separate` keeps the conversion separate. Both overrides
-also apply to bias and activation fusion. See the [measurements](../benchmarks/performance/README.md#uint8-inputs-on-cuda).
+also apply to bias and activation fusion.
 
 ### MatMul epilogues on CUDA
 
@@ -139,14 +133,13 @@ the batch or an inner dimension K up to 64. Larger products otherwise
 keep the ordinary product and expression kernels. Use
 `Expressions::new(&cones).with_epilogues(EpilogueMode::Separate)` to
 disable only product fusion or `EpilogueMode::Fused` to request it for
-all supported shapes. Budget and host restrictions still apply. See the
-[CUDA measurements](../benchmarks/performance/README.md#cuda-matmul-epilogues).
+all supported shapes. Budget and host restrictions still apply.
 
 With [whole-graph calibration](../tensor-engine-runtime/docs/memory-management.md#cost-based-fusion),
 the measured preference takes precedence over the epilogue mode. For a
 projection output, the separate plan keeps bias and activation in a single
 expression after MatMul. For an expression graph the separate plan disables
-expression fusion. See the [comparison](../benchmarks/performance/README.md#cost-based-fusion).
+expression fusion.
 
 With [per-region prices](../tensor-engine-runtime/docs/memory-management.md#per-region-fusion),
 each projection can select its own epilogue even when another projection
@@ -171,7 +164,7 @@ only feed eligible products.
 The kernel reads the selected weights directly. Budget for the **entire**
 bank, left input, indices, output and a four-byte error flag. Invalid indices
 fail the call. Unsupported layouts, Metal and insufficient budgets use the
-CPU path. See the [Granite measurements](../benchmarks/granite/README.md#selected-expert-products).
+CPU path.
 
 ### Any operator on CUDA
 
@@ -202,8 +195,7 @@ the same as without fusion, except that sums over 32 elements or more can be
 added in a different order. A single launch can process multiple logical rows,
 including inputs that repeat across the batch. A split concat can require
 one launch per part. The C API registers this optimization automatically.
-Rust callers register it with `DeviceSession::set_fusion`. See the
-[batch measurements](../benchmarks/performance/README.md#multi-row-expression-fusion).
+Rust callers register it with `DeviceSession::set_fusion`.
 
 ### Granite CUDA fusion
 
@@ -223,17 +215,37 @@ The portable IR and serialized model stay unchanged.
 Metal moves Float64 elements as 64-bit words, preserving their bits.
 For Float64, Metal implements `add`, `sub`, `mul`, sum, product, minimum
 and maximum reductions, and matrix products using integer arithmetic.
-The [M4 Pro results](validation.md#software-float64-on-metal) show the
-cost of software arithmetic and when it avoids host transfers.
 Other Float64 arithmetic and conversions between Float64 and other
 types run on CPU.
 `(matmul x (dequantize w))` converts the whole matrix first.
 
 On an M4 Pro, `device.automatic_session()` selects CPU or Metal for
 each calibrated Float64 step of a host graph. This can avoid a round
-trip for an isolated operation and keep a long chain on Metal. See
-[measured placements](validation.md#automatic-float64-placement).
+trip for an isolated operation and keep a long chain on Metal.
 `DeviceSession::new` and C backend inspection retain the capacity policy.
+
+### Transpose on Metal
+
+A standalone transpose can use 32 × 32 tiles when the input and output
+have different contiguous axes and both extents reach 32 after merging
+adjacent dimensions. Threads load contiguous input rows into padded
+threadgroup memory and write contiguous output rows. The shader moves
+integer words of the original width, including the exact bits of floating
+values. Other layouts keep the general strided path.
+
+### Transposed products on Metal
+
+With graph fusion enabled, `(matmul x (transpose w 1 0))` reads a
+Float32 weight matrix stored as N × K directly. The same rule applies
+to the left operand and to both operands together. For higher ranks,
+swap only the last two axes. Other axes keep their batch order. A
+transpose requested as a graph output stays materialized. The planner
+also checks storage owners and available device memory.
+
+MPS accepts the original matrices with transpose flags. Small products
+can index the physical layout directly. For a batch of transposed left
+matrices with a broadcast right operand, compatible Apple GPUs can run
+one SIMD-group matrix kernel across the batch.
 
 ### Expressions on Metal
 
@@ -255,7 +267,6 @@ C graph calls with shared inputs enable fusion automatically. Set
 `TE_METAL_TRACE=1` before selecting the device to print per-model call
 and dispatch counts to standard error on model release. Rust users can
 [register the fusion cache](../tensor-engine-metal/README.md#graph-fusion).
-See the [M4 Pro measurements](validation.md#metal-fusion-on-the-m4-pro).
 
 ## Verified graph placement
 
@@ -289,47 +300,20 @@ For a line of length `n`, the two temporary index buffers together cost
 `8 × min(n, ceil(n / 256) × k)` bytes per line. The device session includes
 this space in the placement budget. The separate CUDA GraphPipeline
 capture path only accepts operations with zero workspace.
-See the [boundary tests](validation.md#large-top-k).
 
 **CPU fallback.** Metal uses the CPU for Float64 top-k, including
 UInt32 index outputs. A byte budget too small for the operation, an unsupported
 stride or offset, or a shape beyond kernel indexing limits can move
 other steps to CPU. For example, `contains` and `gather` require zero
 input offsets. A view has no compute step. ALP and T64 have separate column APIs on CPU,
-CUDA and Metal. See [Metal column validation](validation.md#metal-column-codecs)
-for dispatch counts and precision.
-
-**Test results.** The 238 cases on [CUDA](../benchmarks/performance/cross-platform/placement-184.csv)
-and [Metal](../benchmarks/performance/cross-platform/placement-metal-186.csv)
-use two logical rows and a 16 MiB budget. Each graph runs first with
-`execute`, then with a profiled `DeviceSession` without optional fusion.
-The test requires exactly one recorded step on the expected device and
-zero CPU co-execution rows, or no step for a reshape. It compares copies,
-integers, top-k results and encoded blocks exactly. The floating error limit is
-`tolerance × (1 + abs(reference))`, with 1e-5 for Float32 and 1e-12 for
-Float64. All cases matched. Results describe these shapes, not a guarantee
-for every layout.
-
-| Host | GPU steps | CPU steps | Views |
-| --- | ---: | ---: | ---: |
-| black, RTX 4070 Ti SUPER | 228 | 0 | 10 |
-| Apple M4 Pro | 193 | 35 | 10 |
-
-Run the corresponding command on each host to print placement per graph.
-
-```sh
-cargo test --release --locked -p tensor-engine-cuda --test types operator_coverage -- --ignored --nocapture
-cargo test --release --locked -p tensor-engine-metal --test types operator_coverage -- --nocapture
-```
+CUDA and Metal.
 
 ## C and C++ callers
 
 Build `tensor-engine` with `--features metal` on macOS or `--features cuda` on Linux.
 The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) runs whole models on
 the device, and can [keep results there](../tensor-engine/docs/c-api.md#keep-results-between-calls)
-between calls. See the [C simulation results](validation.md#c-simulation-results)
-for time and peak working memory. CUDA streams and raw device pointers
-require the CUDA build.
+between calls. CUDA streams and raw device pointers require the CUDA build.
 
 ## Check a device
 
@@ -343,29 +327,3 @@ cargo test --locked -p tensor-engine --features cuda --test gpu_graph -- --ignor
 # macOS with Metal
 cargo test --locked -p tensor-engine --test gpu_graph
 ```
-
-## Simulated GPU tests
-
-The [GPU correctness workflow](../.github/workflows/pantheonsim.yml) runs
-[PantheonSim v0.2.3](https://github.com/pantheongpu/pantheonsim/releases/tag/v0.2.3)
-on Linux x86-64 CPU runners. Pull requests exercise T4, A100, H100, MI300X
-and RX 6900 XT profiles. Scheduled and manual runs add RTX 3060 and L40S.
-
-To reproduce a profile locally, unpack the Ubuntu 22.04 `cudanone` release.
-It includes both `libcuda.so` and `libamdhip64.so`. Install nvcc for CUDA
-or hipcc for ROCm. The [CI installer](../ci/install-pantheonsim.sh) lists
-the exact toolkits and checksums.
-
-```sh
-bash ci/pantheonsim.sh /path/to/unpacked/simulator a100
-bash ci/pantheonsim.sh /path/to/unpacked/simulator mi300x
-```
-
-The tests compare numerical results and check graph placement, transfers
-and HIP graph replay. CUDA stream capture returns `CUDA_ERROR_NOT_SUPPORTED`
-in this release, so CUDA runs ordinary graphs without capture. The simulator
-runs PTX or HIP code objects on the CPU.
-The AMD jobs disable rocBLAS to exercise our kernels. The RX 7900 XTX
-profile is excluded because this release cannot execute
-`v_cvt_u32_u16_e32`. Use physical hardware for performance, library
-integration and asynchronous behavior.

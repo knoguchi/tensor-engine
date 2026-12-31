@@ -60,10 +60,6 @@ fn predict() -> Result<u32, Box<dyn std::error::Error>> {
 A session borrows the model. Start a new session for each independent
 sequence. An unsuccessful step leaves its previous state intact.
 
-Run `cargo test --locked -p tensor-engine-llm` for the small model tests.
-The [llama.cpp comparison](../benchmarks/granite/README.md) streams weights
-into memory and replays fixed tokens.
-
 ## Run with a device budget
 
 On Linux with CUDA, use the same exported directory and pass a budget
@@ -116,8 +112,6 @@ space for activations and scratch on each operation.
 Call `set_profiling(true)` before a step and `profile()` afterwards for
 per-node times, transfer counts and placement. Look up IDs in
 `session_graph()` and use `OpProfile::fused` for the replacement name.
-The [CUDA comparison](../benchmarks/granite/README.md#granite-fusion-and-kv-updates)
-measures this mixed execution path.
 
 ## CUDA Graphs for decode
 
@@ -143,8 +137,7 @@ path supports embedding and expert hidden widths divisible by 64, up to
 streams, partial placement and per-node profiling use ordinary execution.
 
 `graph_counts()` returns cumulative successful captures and launches
-across resets. The first execution counts as a launch. See the
-[measured reuse and input traffic](../benchmarks/granite/README.md#cuda-graphs-and-device-inputs).
+across resets. The first execution counts as a launch.
 
 ## Resident KV and CUDA attention
 
@@ -169,7 +162,7 @@ If the cache and attention operands cannot fit together, the session
 copies the committed prefix to the host and uses the ordinary session
 graph. A larger budget can move that prefix back on the next step.
 Head widths above 256 use the host cache. `reset()` releases KV storage
-and keeps cached weights. See the [Granite results](../benchmarks/granite/README.md#resident-kv-and-cuda-attention).
+and keeps cached weights.
 
 ## CUDA routing and token selection
 
@@ -185,7 +178,7 @@ At the end of a step, `LastRow` copies the last hidden row on the device.
 the same tie rules. With resident KV and enough space for these operations,
 the session only downloads the four-byte prediction. The planner checks
 each replacement separately and can retain the portable operations under
-memory pressure. See the [routing measurements](../benchmarks/granite/README.md#cuda-routing-and-token-selection).
+memory pressure.
 
 ## Grouped expert products
 
@@ -221,13 +214,8 @@ aligned single-token steps use `ExpertGateUp`. Each block loads the same
 input for both projections, reduces both dot products and applies SiLU
 times up before storing the hidden vector. The down projection still uses
 `SelectedMatMul`. Smaller budgets can fall back to separate projections.
-See the [decode comparison](../benchmarks/granite/README.md#ordered-cuda-execution-and-decode-fusion).
 
 Check `OpProfile::fused` for `GroupedExpertGEMM`, `ExpertGateUp` or `SelectedMatMul`.
-The CSV keeps the same operation names for comparisons with
-[previous runs](../benchmarks/granite/README.md#expert-kernel-optimization).
-The generic selected implementation also appears as `SelectedMatMul`
-in the CSV.
 
 ## Expert weighting and residual addition
 
@@ -244,9 +232,6 @@ resident inputs and CUDA routing, this step needs no host transfers.
 CPU routing or a CPU projection can require uploading probabilities
 or the down output. If the full operation cannot fit, the runtime
 uses the portable graph expansion. The C graph keeps its original nodes.
-
-See the [transfer and timing comparison](../benchmarks/granite/README.md#expert-weighting-and-residual-addition)
-for the effect on a full Granite sequence.
 
 ## Resident Granite on Metal
 
@@ -312,9 +297,6 @@ packed bank directly and accumulate in F32. Only the current tile or
 register values are expanded. The embedding lookup and tied output
 projection share the same allocation.
 
-See the [Granite benchmark](../benchmarks/granite/README.md#resident-q8_0-weights)
-for throughput, weight memory and prediction comparisons.
-
 ### Integer matrix products
 
 Use `GraniteQ8::cuda_session_q81` with the same packed export and budget
@@ -337,7 +319,7 @@ Dense and grouped prefill products use signed INT8 Tensor Core instructions.
 Decode uses DP4A and computes Q, K and V in a single launch. The final
 vocabulary projection also uses DP4A because it only reads the last row.
 Integer partial sums are rescaled and accumulated in F32. Quantization
-may change routing and predictions. See the [fixed-token comparison](../benchmarks/granite/README.md#q8_1-activations).
+may change routing and predictions.
 
 ### Shared activation kernels
 
@@ -529,7 +511,7 @@ The plan reserves the largest required size of each scratch buffer across
 shapes. Preparation fails if the weights, fixed KV and scratch exceed the
 session budget. Use the ordinary session for variable shapes, paged KV or
 expert parallelism. Use `prepare_direct` for the same buffers with separate
-kernel launches. See the [comparison on black](../benchmarks/granite/README.md#mixed-graph-replay).
+kernel launches.
 
 ## Paged KV cache
 
@@ -563,8 +545,7 @@ Check cancellation between synchronous steps. Calling `cancel()` or
 `reset()` clears the sequence and returns its pages to the pool while
 retaining the weights and paging configuration. Dropping a session also
 returns pages. Use `trim()` to free idle pages or `disable_paged_kv()` to
-end the sequence and restore contiguous allocation. See the
-[concurrent measurements](../benchmarks/granite/README.md#paged-kv-cache).
+end the sequence and restore contiguous allocation.
 
 ## Continuous batching
 
@@ -598,7 +579,7 @@ the caller and retry after a slot or pages become available. A prompt
 that exceeds the entire pool needs a larger pool or shorter generation.
 The device budget must cover weights, the full pool, address tables and
 the largest iteration's scratch buffers. The packed path launches eagerly
-and may produce [different greedy choices](../benchmarks/granite/README.md#continuous-batching)
+and may produce different greedy choices
 from a single-session CUDA Graph.
 
 ## Expert parallelism
@@ -644,7 +625,7 @@ Each layer waits for all selected workers.
 expert buffers sized for worst-case routing. The primary also budgets
 for ordinary batch scratch, page tables and the KV pool. The counters
 exclude allocator overhead, initial uploads and transfers outside expert
-dispatch. See the [validation results](../benchmarks/granite/README.md#expert-parallelism).
+dispatch.
 
 ### Device budgets for expert batches
 
@@ -677,7 +658,6 @@ A failed iteration drains submitted work and drops newly allocated
 pages. Existing requests keep their reservations and committed prefixes
 for retry. Cancel requests to release those reservations immediately.
 Dropping the batch also releases its rank and scratch reservations.
-See the [CUDA ownership checks](../benchmarks/granite/README.md#device-ownership-and-retry).
 
 ## Partitioned attention
 
@@ -697,8 +677,7 @@ records to a common maximum and normalizes once. KV stays on its owner.
 `run_cancellable` drains submitted work before returning cancellation.
 Retry with the same resident cache or drop the plan to release it.
 This standalone operator takes a fixed KV snapshot. Granite generation
-continues to use its existing cache. See the
-[comparison and example](../benchmarks/granite/README.md#partitioned-attention).
+continues to use its existing cache.
 
 ## License
 

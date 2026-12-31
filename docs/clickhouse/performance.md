@@ -1,8 +1,9 @@
 # Performance and limits
 
-The [rain filter](applications.md#filter-a-rain-grid) is useful for
+The [grid filter](applications.md#filter-a-grid) is useful for
 checking both the arithmetic and the cost of overlapping windows.
-On black, the same SQL over 128 synthetic grids of 128 × 128 cells
+On Linux with an Intel Core i7-14700KF and an RTX 4070 Ti SUPER,
+this query over 128 synthetic grids of 128 × 128 cells
 returned **283481856** on every CPU and CUDA run. This checksum forces
 the query to consume the filtered values without printing two million
 numbers.
@@ -28,7 +29,7 @@ Set up the data in one client session per run.
 SET allow_experimental_fixed_array_type = 1, fuse_tensor_functions = 1,
     max_threads = 1, log_queries = 1;
 
-CREATE TABLE frames (id UInt64, rain FixedArray(128, 128, Float32))
+CREATE TABLE frames (id UInt64, pixels FixedArray(128, 128, Float32))
 ENGINE = Memory;
 
 INSERT INTO frames
@@ -45,7 +46,7 @@ Run this SELECT ten times. Use a distinct suffix from 0 to 9 for each
 SELECT sum(arraySum(r -> arraySum(r), totals))
 FROM
 (
-    SELECT einsum('ijkl,kl->ij', arraySlidingWindows(rain, [3,3]),
+    SELECT einsum('ijkl,kl->ij', arraySlidingWindows(pixels, [3,3]),
                   [[1,1,1],[1,1,1],[1,1,1]]::FixedArray(3,3,Float32)) AS totals
     FROM frames
 )
@@ -65,14 +66,8 @@ WHERE type = 'QueryFinish' AND current_database = currentDatabase()
 ORDER BY log_comment;
 ```
 
-Measured on Linux, Intel Core i7-14700KF and NVIDIA RTX 4070 Ti SUPER.
-The verification binary linked [Tensor Engine develop at b0d9cbc](https://github.com/knoguchi/tensor-engine/commit/b0d9cbca693f4952f36ee1ddcb8769b82a39eb02)
-with existing GPU-enabled ClickHouse 27.1.1.1 objects from the local
-`fixed-array-gpu` checkout based on `6977c8c87f39`, including local
-adapter changes. The fork's recorded submodule revision differs.
-[Individual observations](../../benchmarks/performance/history/clickhouse-guide/windows.csv)
-include the first query. One machine and one shape do not predict the
-crossover point for other workloads.
+These results use ClickHouse 27.1.1.1 with a custom GPU adapter and
+Tensor Engine at `b0d9cbc`. Measure your own build and block sizes.
 
 ## When a graph can cost more
 

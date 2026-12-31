@@ -17,11 +17,9 @@ You can also keep shared weights on the GPU between calls.
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
 
-[Compare CPU, Metal and CUDA](docs/validation.md) on the same matrix products, wind tunnel and weather graphs.
-
 ## Getting started
 
-- [Build and test the workspace](docs/getting-started.md) with Rust 1.92 or later.
+- [Run your first matrix product](docs/getting-started.md) with Rust 1.92 or later.
 - [Multiply two rows](tensor-engine-cpu/README.md#example) or [run a classifier](tensor-engine-runtime/README.md#example) in Rust.
 - [Link the library from C or C++](tensor-engine/README.md).
 - [Choose a backend](docs/backends.md) for your data types and memory budget.
@@ -29,7 +27,7 @@ You can also keep shared weights on the GPU between calls.
 ## Examples
 
 [Run the standalone examples](examples/README.md) to watch a Kármán vortex
-street, compare three wing angles or simulate rainfall.
+street and compare three wing angles.
 
 For language models, [stream Qwen4 experts from disk](tensor-engine-llm/examples/qwen4/README.md)
 or [run a complete Granite graph in Rust](tensor-engine-llm/README.md#run-granite).
@@ -59,9 +57,8 @@ graphs as the standalone examples.
 | [`tensor-engine-llm`](tensor-engine-llm/README.md) | Reusable language model operations and inference examples |
 | [`tensor-engine`](tensor-engine/README.md) | C ABI, built as the static library `libtensor_engine.a` |
 
-The API is under development. See the [architecture](docs/architecture.md)
-for crate boundaries and the [roadmap](docs/roadmap.md) for experiments.
-See the [inference benchmarks](benchmarks/granite/README.md) for a comparison with llama.cpp.
+See [architecture](docs/architecture.md) for crate boundaries and
+[performance and memory](docs/performance.md) for sizing examples.
 
 ## License
 

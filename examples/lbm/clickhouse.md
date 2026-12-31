@@ -53,7 +53,7 @@ step is saved once. A stride of one retains the original collect syntax.
 
 After 32 steps,
 ClickHouse exports samples.bin in step order. All nine populations matched
-standalone CPU exactly at steps 8, 16, 24 and 32 on black for a 128 × 64
+standalone CPU exactly at steps 8, 16, 24 and 32 for a 128 × 64
 cylinder case and three 256 × 96 wing cases. The smaller wing has a 48-cell
 chord and Re 400. Use --steps and --interval to change the run length and
 checkpoint frequency. Each invocation replaces the three generated files.
@@ -88,32 +88,11 @@ Run the edited file from the directory containing initial.bin with a fresh
 ClickHouse Local database. The Python verifier expects the original binary
 output. Keep the edited version separate.
 
-## Sampling benchmark on black
+## Size the sampled history
 
-[benchmark.py](benchmark.py) compiles [the C harness](bench_loop.c) against
-two CUDA-enabled release builds. Run `python benchmark.py OLD_ROOT NEW_ROOT`
-from this directory. To isolate the effect of sampling in one build, use
-the updated root twice. Each run uses the same 20° wing, 32 steps and four
-checkpoints. The driver overwrites initial.bin and writes one CSV per
-backend and stride. It verifies the four frames byte for byte.
-
-| Backend | Stride | Median ms | Peak host MiB | Peak device MiB |
-|---|---:|---:|---:|---:|
-| CPU | 1 | 33.55 | 54.84 | 0 |
-| CPU | 8 | 18.82 | 8.25 | 0 |
-| CUDA | 1 | 23.48 | 54.00 | 4.31 |
-| CUDA | 8 | 6.43 | 6.75 | 4.31 |
-
-[Ten timed calls](sampling.csv) follow one warm-up. Times cover te_model_run
-including history assembly, excluding caller readback. te_last_call_memory
-measures peak TE working bytes, including temporary storage when the loop
-copies accumulated history into its result. State updates still run 32 times.
-
-[ClickHouse Local trials](sampling-ch.csv) alternate the two SQL files over
-ten pairs. The old query collects every step and indexes four rows. The new
-query collects just four. Median INSERT time fell from 81 to 44 ms.
-Median process peak RSS rose from 208.9 to 227.1 MiB across the two binaries.
-Running both queries with the new binary gave 279.7 and 227.1 MiB respectively
-and median times of 80 and 44.5 ms. The difference in RSS between binaries
-for the same query remains unexplained. Process RSS includes the executable
-and ClickHouse allocations. All outputs matched the original four snapshots.
+With 32 steps and a sampling interval of eight, the 256 × 96 wing
+example stores four frames. The sampled loop used 8.25 MiB of peak TE
+host memory on CPU. CUDA used 6.75 MiB on the host and 4.31 MiB on the
+device. These counts include history assembly and exclude caller
+readback and ClickHouse allocations. Use `te_last_call_memory` to
+check your own grid and sampling interval.
