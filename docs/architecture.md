@@ -92,5 +92,6 @@ to keep it:
 - **Loop in the host.** Make the cache a graph input and the updated cache an
   output. The host decides whether to run another step and which cache to use.
 
-[ClickHouse integration](clickhouse-integration.md#run-a-loop) shows both.
+See the [graph loop](clickhouse/graphs.md#run-a-loop) and the
+[recursive SQL example](clickhouse/applications.md#run-granite).
 [The roadmap](roadmap.md) lists experiments.
