@@ -420,7 +420,7 @@ int32_t te_model_execute(const te_model *model,
  * done.
  *
  * It never computes on the CPU. It fails without a selected device, and with an
- * operation that the device does not support, for example with TE_FLOAT64: see
+ * operation that the device does not support. See
  * te_model_check_on_device. Rows that need too much device memory together are
  * computed in parts.
  */

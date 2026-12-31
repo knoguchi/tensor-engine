@@ -166,3 +166,53 @@ fn duplicate_and_reshaped_outputs() {
     // SAFETY: a null error pointer is allowed.
     assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn double_shared_input_on_device() {
+    let _selection = CUDA_SELECTION.lock().unwrap();
+    // SAFETY: a null error pointer is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let bias = [1e-12f64, -1e-12];
+    let model = load(
+        b"(graph (shared b Float64 (2)) (per_row x Float64) (output (add x b)))",
+        &[te_shared {
+            descriptor: descriptor(2, &[2]),
+            data: bias.as_ptr().cast(),
+            byte_len: 16,
+        }],
+    )
+    .unwrap();
+    let x = stream.clone_htod(&[1f64, 2., 3., 4.]).unwrap();
+    let mut out = stream.alloc_zeros::<f64>(4).unwrap();
+    {
+        let (a, _read) = x.device_ptr(&stream);
+        let (b, _write) = out.device_ptr_mut(&stream);
+        let input = te_batch {
+            descriptor: descriptor(2, &[2]),
+            data: a as *const c_void,
+            byte_len: 32,
+            rows: 2,
+            is_constant: 0,
+            cache_key: null(),
+        };
+        let output = te_batch_output {
+            descriptor: descriptor(2, &[2]),
+            data: b as *mut c_void,
+            byte_len: 32,
+            rows: 2,
+        };
+        // SAFETY: disjoint ranges remain valid through the download.
+        let code = with_error(|e| unsafe {
+            te_model_execute_on_device(model.0, &input, 1, &output, 1, stream.cu_stream().cast(), e)
+        });
+        assert_eq!(code, 0);
+    }
+    assert_eq!(
+        stream.clone_dtoh(&out).unwrap(),
+        [1. + bias[0], 2. + bias[1], 3. + bias[0], 4. + bias[1]]
+    );
+    // SAFETY: a null error pointer is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}

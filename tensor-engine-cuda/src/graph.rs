@@ -329,7 +329,8 @@ impl Device {
     /// # Safety
     /// The device region must be accessible from the graph stream until
     /// the buffer and all work using it are finished. Inputs are initialized,
-    /// outputs are exclusive and must be written before being read.
+    /// outputs are exclusive and must be written before being read. The
+    /// address must also satisfy the tensor type alignment (8 for Float64).
     pub unsafe fn borrow_graph_buffer(
         &self,
         address: sys::CUdeviceptr,
@@ -504,6 +505,22 @@ impl Device {
     }
 }
 
+fn scalar64(op: &DeviceOp<'_>) -> Option<f64> {
+    match op.node {
+        tensor_engine_ir::Node::Scalar {
+            dtype: tensor_engine_core::DType::Float64,
+            value,
+        } if op.rows == 1
+            && op.output.shape.is_empty()
+            && op.operands.is_empty()
+            && op.output.dtype == tensor_engine_core::DType::Float64 =>
+        {
+            Some(*value)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn select(op: &DeviceOp<'_>) -> Option<Kernel> {
     let kernel = Kernel::select(op)?;
     // matmul_f32 uses a two-dimensional grid. CUDA grid Y is limited to 65535.
@@ -548,9 +565,12 @@ impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        if scalar64(op).is_some() {
+            return Some(0);
+        }
         select(op)
             .map(|_| 0)
-            .or_else(|| Call::select(op).map(|call| call.workspace()))
+            .or_else(|| Call::select_with_float64(op).map(|call| call.workspace()))
     }
 
     fn converts_matrices(&self) -> bool {
@@ -564,7 +584,7 @@ impl tensor_engine_runtime::Device for Device {
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         Selected::select(op)
             .map(|_| size_of::<u32>())
-            .or_else(|| Call::select(op).map(|call| call.workspace()))
+            .or_else(|| Call::select_with_float64(op).map(|call| call.workspace()))
     }
 
     fn accumulate_matmul(
@@ -780,6 +800,9 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         self.graph_kernel = None;
+        if let Some(value) = scalar64(op) {
+            return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
+        }
         if op.operands.len() == 3 && Selected::select(op).is_some() {
             return self.selected_product(op, inputs);
         }

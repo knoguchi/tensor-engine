@@ -8,7 +8,7 @@ use cudarc::driver::{
     PushKernelArg,
 };
 use std::sync::Arc;
-use tensor_engine_core::{ErrorCode, TensorError};
+use tensor_engine_core::{DType, ErrorCode, TensorError};
 use tensor_engine_runtime::DeviceOp;
 use tensor_engine_runtime::strided::{Call, MAX_K, Strided, elements};
 
@@ -22,6 +22,13 @@ const PART_LEN: u32 = 4096;
 pub(super) const PARTIAL_KEYS: usize = TOP_PARTS as usize * MAX_K;
 
 pub(super) struct Functions {
+    strided_map_f64: CudaFunction,
+    strided_matmul_f64: CudaFunction,
+    gather_64: CudaFunction,
+    reduce_in_blocks_f64: CudaFunction,
+    softmax_f64: CudaFunction,
+    cumulative_f64: CudaFunction,
+    top_k_f64: CudaFunction,
     map: CudaFunction,
     matmul: CudaFunction,
     matmul_8: CudaFunction,
@@ -56,6 +63,13 @@ impl Functions {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            strided_map_f64: function("strided_map_f64")?,
+            strided_matmul_f64: function("strided_matmul_f64")?,
+            gather_64: function("gather_64")?,
+            reduce_in_blocks_f64: function("reduce_in_blocks_f64")?,
+            softmax_f64: function("softmax_f64")?,
+            cumulative_f64: function("cumulative_f64")?,
+            top_k_f64: function("top_k_f64")?,
             map: function("strided_map")?,
             matmul: function("strided_matmul")?,
             matmul_8: function("strided_matmul_8")?,
@@ -200,6 +214,7 @@ impl Products {
     unsafe fn run(
         &self,
         blas: &CudaBlas,
+        double: bool,
         a: &CudaSlice<f32>,
         b: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
@@ -212,30 +227,40 @@ impl Products {
         for &[a_start, b_start, out_start] in &self.calls {
             // SAFETY: guaranteed by the caller. Row-major A B = Y is
             // column-major Bᵀ Aᵀ = Yᵀ in the same bytes.
-            unsafe {
-                sys::cublasSgemmStridedBatched(
-                    *blas.handle(),
-                    CUBLAS_OP_N,
-                    CUBLAS_OP_N,
-                    m,
-                    rows,
-                    k,
-                    &1.0,
-                    (b + 4 * b_start) as *const f32,
-                    m,
-                    self.steps[1],
-                    (a + 4 * a_start) as *const f32,
-                    k,
-                    self.steps[0],
-                    &0.0,
-                    (out + 4 * out_start) as *mut f32,
-                    m,
-                    self.steps[2],
-                    self.count,
-                )
-                .result()
+            macro_rules! gemm {
+                ($ty:ty,$gemm:ident) => {
+                    // SAFETY: dimensions and element offsets were checked by the caller.
+                    unsafe {
+                        sys::$gemm(
+                            *blas.handle(),
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            m,
+                            rows,
+                            k,
+                            &1.0,
+                            (b + size_of::<$ty>() as u64 * b_start) as *const $ty,
+                            m,
+                            self.steps[1],
+                            (a + size_of::<$ty>() as u64 * a_start) as *const $ty,
+                            k,
+                            self.steps[0],
+                            &0.0,
+                            (out + size_of::<$ty>() as u64 * out_start) as *mut $ty,
+                            m,
+                            self.steps[2],
+                            self.count,
+                        )
+                        .result()
+                    }
+                };
             }
-            .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS SGEMM: {e:?}")))?;
+            if double {
+                gemm!(f64, cublasDgemmStridedBatched)
+            } else {
+                gemm!(f32, cublasSgemmStridedBatched)
+            }
+            .map_err(|e| error(ErrorCode::Internal, format!("cuBLAS GEMM: {e:?}")))?;
         }
         Ok(())
     }
@@ -378,7 +403,7 @@ impl Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
-        let call = Call::select(op)
+        let call = Call::select_with_float64(op)
             .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported CUDA graph operation"))?;
         if inputs.len() != op.operands.len() {
             return Err(error(
@@ -415,6 +440,7 @@ impl Device {
                 .map(|_: Option<_>| ())
                 .map_err(|e| driver_error("launch a graph operation", &e))
         };
+        let double = op.operands[0].descriptor.dtype == DType::Float64;
         match call {
             Call::Map(first, second) => {
                 let last = inputs[inputs.len() - 1];
@@ -423,7 +449,11 @@ impl Device {
                         continue;
                     };
                     let (threads, space) = (threads(space.count), Space(space));
-                    let mut launch = stream.launch_builder(&functions.map);
+                    let mut launch = stream.launch_builder(if double {
+                        &functions.strided_map_f64
+                    } else {
+                        &functions.map
+                    });
                     launch
                         .arg(inputs[index].values())
                         .arg(last.values())
@@ -450,6 +480,7 @@ impl Device {
                     return unsafe {
                         products.run(
                             blas,
+                            double,
                             inputs[0].values(),
                             inputs[1].values(),
                             out.values_mut(),
@@ -466,7 +497,11 @@ impl Device {
                     );
                 }
                 let space = Space(batch);
-                let mut launch = stream.launch_builder(&functions.matmul);
+                let mut launch = stream.launch_builder(if double {
+                    &functions.strided_matmul_f64
+                } else {
+                    &functions.matmul
+                });
                 launch
                     .arg(inputs[0].values())
                     .arg(inputs[1].values())
@@ -504,7 +539,9 @@ impl Device {
                 index_step,
                 bytes,
             } => {
-                let function = if bytes {
+                let function = if double {
+                    &functions.gather_64
+                } else if bytes {
                     &functions.gather_8
                 } else {
                     &functions.gather_32
@@ -525,6 +562,54 @@ impl Device {
                     .arg(&index_step);
                 // SAFETY: as above, and the kernel checks every index.
                 launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::ReduceSum { len, inner } | Call::Reduce { len, inner, .. } if double => {
+                let code = if let Call::Reduce { op, .. } = call {
+                    op
+                } else {
+                    3u32
+                };
+                let mut launch = stream.launch_builder(&functions.reduce_in_blocks_f64);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&len)
+                    .arg(&inner)
+                    .arg(&code);
+                // SAFETY: one block for each output, with the checked reduction stride.
+                launched(unsafe { launch.launch(blocks(count)) })?;
+            }
+            Call::TopK {
+                lines,
+                len,
+                k,
+                indices,
+            }
+            | Call::Sort {
+                lines,
+                len,
+                k,
+                indices,
+            } if double => {
+                let indices = u32::from(indices);
+                let mut launch = stream.launch_builder(&functions.top_k_f64);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&len)
+                    .arg(&k)
+                    .arg(&indices);
+                // SAFETY: each block reads len doubles and writes k values or indices.
+                launched(unsafe { launch.launch(blocks(lines)) })?;
+            }
+            Call::Softmax { lines, len } if double => {
+                let mut launch = stream.launch_builder(&functions.softmax_f64);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&len);
+                // SAFETY: one block for each checked input and output line.
+                launched(unsafe { launch.launch(blocks(lines)) })?;
             }
             Call::ReduceSum { len, inner } => {
                 // Adjacent threads read adjacent elements, which wins for wide steps.
@@ -552,7 +637,11 @@ impl Device {
                 }
             }
             Call::Cumulative { op, lines, len } => {
-                let mut launch = stream.launch_builder(&functions.cumulative);
+                let mut launch = stream.launch_builder(if double {
+                    &functions.cumulative_f64
+                } else {
+                    &functions.cumulative
+                });
                 launch
                     .arg(inputs[0].values())
                     .arg(out.values_mut())

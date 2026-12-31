@@ -10,10 +10,16 @@ use tensor_engine_ir::Graph;
 use tensor_engine_runtime::{DeviceSession, execute};
 
 const BUDGET: usize = 1 << 28;
-const TYPES: [DType; 4] = [DType::Float32, DType::UInt32, DType::Int8, DType::UInt8];
+const TYPES: [DType; 5] = [
+    DType::Float64,
+    DType::Float32,
+    DType::UInt32,
+    DType::Int8,
+    DType::UInt8,
+];
 
-/// 32-bit words for elements of any type.
-fn words(count: usize, dtype: DType) -> Vec<u32> {
+/// Pack into 64-bit words so even Float64 buffers have natural alignment.
+fn words(count: usize, dtype: DType) -> Vec<u64> {
     let special = [
         0.0,
         -0.5,
@@ -33,7 +39,30 @@ fn words(count: usize, dtype: DType) -> Vec<u32> {
         f32::NEG_INFINITY,
         f32::NAN,
     ];
-    match dtype {
+    if dtype == DType::Float64 {
+        let values = [
+            0.,
+            -0.,
+            0.99,
+            -1.5,
+            127.,
+            128.,
+            -129.,
+            255.9,
+            256.,
+            16_777_217.,
+            4_294_967_295.,
+            4_294_967_296.,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        return (0..count)
+            .map(|i| values[i % values.len()].to_bits())
+            .collect();
+    }
+    let words: Vec<u32> = match dtype {
         DType::Float32 => (0..count)
             .map(|i| special[i % special.len()].to_bits())
             .collect(),
@@ -44,7 +73,11 @@ fn words(count: usize, dtype: DType) -> Vec<u32> {
         _ => (0..count.div_ceil(4) as u32)
             .map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x80ff_7f01)
             .collect(),
-    }
+    };
+    words
+        .chunks(2)
+        .map(|pair| u64::from(pair[0]) | (u64::from(*pair.get(1).unwrap_or(&0)) << 32))
+        .collect()
 }
 
 /// Returns the outputs, where each step ran, and the number of steps with
@@ -54,14 +87,14 @@ fn run(
     graph: &Graph,
     inputs: &[TensorBatch<'_>],
     rows: usize,
-) -> (Vec<Vec<u32>>, Vec<bool>, usize) {
+) -> (Vec<Vec<u64>>, Vec<bool>, usize) {
     let types: Vec<_> = inputs.iter().map(|i| i.descriptor.clone()).collect();
     let resolved = graph.resolve(&types).unwrap();
     let descriptors = resolved.output_descriptors();
     // Bytes after the end must stay as they are.
     let mut data: Vec<_> = descriptors
         .iter()
-        .map(|ty| vec![0x5a5a_5a5au32; ty.byte_size(rows).unwrap().div_ceil(4) + 1])
+        .map(|ty| vec![0x5a5a_5a5a_5a5a_5a5au64; ty.byte_size(rows).unwrap().div_ceil(8) + 1])
         .collect();
     let mut outputs: Vec<_> = descriptors
         .iter()
@@ -136,11 +169,27 @@ fn check(device: &mut Device, dtype: DType, body: &str) -> usize {
             on_device.iter().all(|&on_device| on_device),
             "a step ran on the CPU: {body} of {dtype:?}"
         );
-        let is_nan = |x: u32| f32::from_bits(x).is_nan();
-        for (expected, actual) in expected.iter().zip(&actual) {
+
+        let resolved = graph
+            .resolve(&inputs.each_ref().map(|i| i.descriptor.clone()))
+            .unwrap();
+        for ((expected, actual), desc) in expected
+            .iter()
+            .zip(&actual)
+            .zip(resolved.output_descriptors())
+        {
             for (position, (&x, &y)) in expected.iter().zip(actual).enumerate() {
                 assert!(
-                    x == y || is_nan(x) && is_nan(y),
+                    x == y
+                        || match desc.dtype {
+                            DType::Float64 =>
+                                f64::from_bits(x).is_nan() && f64::from_bits(y).is_nan(),
+                            DType::Float32 => [0, 32].into_iter().all(|shift| {
+                                let (a, b) = ((x >> shift) as u32, (y >> shift) as u32);
+                                a == b || f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan()
+                            }),
+                            _ => false,
+                        },
                     "{body} of {dtype:?}, {rows} rows, word {position}: {x:#x} {y:#x}"
                 );
             }
@@ -187,6 +236,72 @@ fn every_type_moves_and_converts_like_on_the_cpu() {
             dtype,
             "(keep (max (mul (convert (slice x 2 1 2) Float32) 0.5) 3.0) (less (convert (slice x 2 0 2) Float32) 90.0))",
         );
-        assert_eq!(steps, 1, "one kernel for {dtype:?}");
+        if dtype != DType::Float64 {
+            assert_eq!(steps, 1, "one kernel for {dtype:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn double_computation_and_stable_topk_stay_on_device() {
+    let mut device = Device::new().unwrap();
+    let rows = 3;
+    // Distinct doubles collapse to one Float32. Include ties across a warp.
+    let mut values: Vec<_> = (0..rows * 4 * 129)
+        .map(|i| 1. + ((i * 13) % 131) as f64 * 1e-10)
+        .collect();
+    values[0] = 1.0001;
+    values[40] = values[0];
+    let input = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float64, [4, 129]),
+        rows,
+        is_constant: false,
+        data: BufferView::from_slice(&values),
+    };
+    let weights: Vec<_> = (0..rows * 129 * 3).map(|i| (i % 17) as f64 / 17.).collect();
+    let matrix = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::Float64, [129, 3]),
+        rows,
+        is_constant: false,
+        data: BufferView::from_slice(&weights),
+    };
+    let inputs = [input, matrix];
+    let graph: Graph = "(graph (per_row x Float64) (per_row w Float64)
+        (output (add x 1.00000000001) (mul x x) (min x 1.0) (max x 1.0)
+        (less x 1.0000000001) (equal x 1.0) (keep x (less x 1.0000000002))
+        (abs (mul x -1.0)) (exp x) (sqrt x) (reciprocal x)
+        (reduce_prod x 0) (reduce_sum x 1) (reduce_min x 0) (reduce_max x 1)
+        (cumulative_sum x) (cumulative_min x) (cumulative_max x) (softmax x)
+        (top_k_indices x 3) (top_k_values x 3) (top_k_values x 65) (top_k_indices x 65)
+        (matmul x w)))"
+        .parse()
+        .unwrap();
+    let resolved = graph
+        .resolve(&inputs.each_ref().map(|v| v.descriptor.clone()))
+        .unwrap();
+    let (cpu, _, _) = run(None, &graph, &inputs, rows);
+    let (cuda, steps, _) = run(Some(&mut device), &graph, &inputs, rows);
+    assert!(
+        !steps.is_empty() && steps.iter().all(|&gpu| gpu),
+        "{steps:?}"
+    );
+    for (index, ((a, b), ty)) in cpu
+        .iter()
+        .zip(&cuda)
+        .zip(resolved.output_descriptors())
+        .enumerate()
+    {
+        if ty.dtype == DType::UInt32 {
+            assert_eq!(a, b);
+            continue;
+        }
+        for (&x, &y) in a.iter().zip(b).take(ty.byte_size(rows).unwrap() / 8) {
+            let (x, y) = (f64::from_bits(x), f64::from_bits(y));
+            assert!(
+                (x - y).abs() <= 1e-12 * (1. + x.abs()),
+                "output {index}: {x} vs {y}"
+            );
+        }
     }
 }

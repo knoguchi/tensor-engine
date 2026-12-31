@@ -240,3 +240,33 @@ fn smaller_slice_reuses_persistent_scratch_across_graphs() {
         assert_eq!((pipe.bytes(), pipe.graph_count()), (192, 3));
     }
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn double_replay_preserves_low_bits_and_uses_byte_budgets() {
+    let _capture = CAPTURE.lock().unwrap();
+    let mut gpu = Device::new().unwrap();
+    let g:tensor_engine_ir::Graph="(graph (per_row x Float64) (shared w Float64) (output (add (matmul x w) 0.0000000000000002220446049250313)))".parse().unwrap();
+    let graph = g
+        .resolve(&[
+            TensorDescriptor::new(DType::Float64, [2]),
+            TensorDescriptor::new(DType::Float64, [2, 2]),
+        ])
+        .unwrap();
+    let weights = [1., 0., 0., 1.];
+    assert!(GraphPipeline::new(&mut gpu, &graph, &[&[0.; 8]], &[1], usize::MAX).is_err());
+    let mut pipeline =
+        GraphPipeline::new_f64(&mut gpu, &graph, &[&weights], &[1, 3], usize::MAX).unwrap();
+    assert_eq!(pipeline.pinned_bytes(), 3 * 2 * 8 * 3);
+    let one = GraphBatch {
+        rows: 1,
+        inputs: &[&[1., -1.]],
+    };
+    let three = GraphBatch {
+        rows: 3,
+        inputs: &[&[1., 2., 3., 4., 5., 6.]],
+    };
+    let out = pipeline.run(&[one, three]).unwrap();
+    assert_eq!(out[0][0], [1. + f64::EPSILON, -1. + f64::EPSILON]);
+    assert_eq!(out[1][0], [1. + f64::EPSILON, 2., 3., 4., 5., 6.]);
+}

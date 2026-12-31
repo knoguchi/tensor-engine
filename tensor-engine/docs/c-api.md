@@ -123,12 +123,12 @@ Pass a function as `is_cancelled` to end a long loop early. The call then return
 
 On Linux, build the library with `--features cuda`. A model with shared inputs
 then runs on the device as a whole. Its shared inputs stay there until the
-model is released, or until other models need the space. Operators on `Float64`,
-and gathers from Q8_0, run on the CPU, and the values that they need move
-between the memories. For one row, chains of elementwise operators are
+model is released, or until other models need the space. This includes models with `Float64` shared
+inputs. Unsupported operations such as gathers from Q8_0 run on the CPU
+and transfer the values they need. For one row, chains of elementwise operators are
 [computed together](../../docs/backends.md).
 
-`te_matmul`, and models without shared inputs or with `Float64` ones, use the
+`te_matmul` and models without shared inputs use the
 device only for products with a constant that has a cache key.
 
 Set `te_batch::cache_key` for a constant input to a 16-byte cache key, with the
@@ -172,6 +172,15 @@ calling threads at the same time. A new selection waits for the running one.
 `te_decode` reads blocks of the ClickHouse codecs `ALP`, for floats, and `T64`,
 for integers, as they are in the files of a table. A block compressed further,
 such as `CODEC(ALP, LZ4)`, has to be decompressed first.
+
+Decoding restores bytes. The caller must use the column schema to choose
+a tensor type, reassemble any partial values across block boundaries and
+check the shape, byte length and alignment before passing the data to a
+model. ALP stores Float32 or Float64. T64 can also restore integer types
+with no matching tensor type, including UInt64. Equal widths do not imply
+compatible types. Convert unsupported columns explicitly and check the
+range if exact values matter. Float64 cannot represent every integer above
+2^53.
 
 `te_decode_on_device` does the same with blocks in device memory, so that only
 the encoded bytes are sent there. The caller gives the scratch memory, of
