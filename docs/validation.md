@@ -21,7 +21,8 @@ python3 -B ci/test_cross_arch.py mac.tsv
 ```
 
 The comparator requires identical inputs, shapes, types, encodings, integers,
-Q8_0 blocks and zero signs. NaNs must occur at the same positions. Infinity
+Q8_0 blocks and zero signs. When +0 and -0 tie, CPU minimum returns -0
+and maximum returns +0, including reductions and cumulative operations. NaNs must occur at the same positions. Infinity
 signs must agree. For finite outputs, the absolute difference must be at most
 `tolerance * (1 + max(abs(a), abs(b)))` with 1e-5 for Float32 and 1e-12 for
 Float64. The report includes the maximum absolute and relative differences.
