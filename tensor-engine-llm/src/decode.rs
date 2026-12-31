@@ -13,7 +13,9 @@ use tensor_engine_runtime::{Device as Backend, DeviceSession};
 #[path = "q8.rs"]
 mod q8;
 use q8::Q8Ops;
-pub use q8::{BatchToken, ContinuousBatch, GraniteQ8, KvPagePool, KvPageStats, Q8Session};
+pub use q8::{
+    BatchToken, ContinuousBatch, ExpertRankStats, GraniteQ8, KvPagePool, KvPageStats, Q8Session,
+};
 
 // One contiguous range of packed rows. Captured single-sequence launches
 // read the position from the input instead of baking it into the graph.
@@ -610,7 +612,17 @@ impl<D: Backend> Decoder<'_, D> {
                     &used
                 );
             }
-            if rows > 1 {
+            if let Some(parallel) = q8.and_then(|ops| ops.parallel.as_ref()) {
+                // Only eager ordered Q8_1 batches can own distributed weights.
+                parallel.borrow_mut().dispatch(
+                    &self.stream,
+                    layer,
+                    rows,
+                    ffn,
+                    ids,
+                    (hidden, down),
+                )?;
+            } else if rows > 1 {
                 let ops = q8.expect("multi-row Q8");
                 let routes = rows * used;
                 if let Some(q) = quantized {

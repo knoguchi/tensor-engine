@@ -465,3 +465,19 @@ extern "C" __global__ void router_select(const float *partial, float *ids,
         sum += __shfl_sync(0xffffffff, e, j);
     if (lane < choices) weights[lane] = e / sum;
 }
+
+// Routes sorted by device. Each original pair occurs exactly once. Use
+// unsigned words so that copying Q8_1 codes preserves every bit.
+extern "C" __global__ void expert_gather(const unsigned *x, const unsigned *order,
+    unsigned *packed, unsigned count, unsigned width, unsigned used) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        packed[i] = x[(order[i / width] / used) * width + i % width];
+}
+
+extern "C" __global__ void expert_scatter(const float *packed, const unsigned *order,
+    float *out, unsigned count, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        out[order[i / width] * width + i % width] = packed[i];
+}
