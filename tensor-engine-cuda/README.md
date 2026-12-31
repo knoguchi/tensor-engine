@@ -213,7 +213,7 @@ Use `enqueue_grouped_q81_chain_sum_fused` to avoid the expanded final
 tensor at any input size. Addition order and
 rounding can vary between launches. For reproducible sums, use
 `enqueue_grouped_q81_chain_sum_ordered` to keep the expanded tensor
-and reduce it in selection order as in PR #62.
+and reduce it in selection order.
 You can pass the sum to another graph operation or download just the
 sum. Check `finish` for deferred ID errors before accepting results.
 For repeated sums on the same stream, create a
@@ -320,7 +320,7 @@ graph resident, set capacity to at least the number of distinct shapes.
   first borrow, uploading fresh values with `prepare`, changing inputs
   or IDs, or calling `launch` discards the reuse opportunity. Use
   `launch` to force a replay. Direct captures also support
-  `launch_or_reuse`. See the [warmup comparison](../benchmarks/performance/README.md#grouped-graph-warmup-reuse).
+  `launch_or_reuse`.
 - Both operations update recency. Each successful `get` adds one use
   to a rolling window of 32 lookups across all shapes in this cache.
   Eviction preserves this history. Uploads and failed lookups add no uses.
@@ -332,7 +332,6 @@ graphs that no longer fit. The estimate counts multiply-accumulates in
 the mandatory warmup across all stages (ID count × K × N per stage).
 It omits fixed capture costs and transfer time. This can favor an
 expensive graph over several small ones and reduce the hit rate.
-See the [eviction measurements](../benchmarks/performance/README.md#grouped-graph-eviction).
 
 Each shape keeps its input, ID slots and exact-size output. All shapes
 share one intermediate F32 product, packed Q8_1 buffer and route table.
@@ -345,8 +344,7 @@ affected cache to avoid replaying stale addresses.
 Use `cache.bytes()` to count shared scratch once plus all resident input,
 ID and output storage. Shared bank weights, status, driver metadata and
 unused pool capacity are excluded. Drop the cache to release the scratch
-and entries or change the plan. See the
-[reservation benchmark](../benchmarks/performance/README.md#preallocated-grouped-graph-scratch).
+and entries or change the plan.
 
 ### Set a grouped cache byte budget
 
@@ -362,8 +360,7 @@ On a miss, `prepare` first checks whether the shape fits alone. If it
 does not, it returns `ResourceExhausted` without eviction.
 When existing scratch alone prevents an otherwise feasible shape from
 fitting, the cache drops all graphs and resets scratch. Callers using
-`get` should be ready to upload evicted inputs again. See the
-[budget measurements](../benchmarks/performance/README.md#grouped-graph-cache-budgets).
+`get` should be ready to upload evicted inputs again.
 
 Custom CUDA graphs can use `device.grouped_q81()` to keep intermediate
 results on device. SM75 uses synchronous loads. SM80 and newer devices
@@ -411,7 +408,7 @@ For unrelated data, call `upload` before each run. A shorter upload
 makes the old tail inaccessible. The output view borrows the cache and
 covers only the requested result. Recreate the cache after a capture
 failure. Use `GroupedGraphCache` for unplanned shapes, dynamic eviction
-or independent per-shape values. See the [memory and timing comparison](../benchmarks/performance/README.md#shared-grouped-graph-io).
+or independent per-shape values.
 
 ### Overlap grouped uploads and computation
 
@@ -454,7 +451,7 @@ capture failure.
 `bytes()` counts planned device buffers. `pinned_bytes()` counts separate
 host staging storage for the maximum input, IDs and output when both
 transfer directions are enabled. Allow additional host memory for all
-returned vectors. See the [three-stage measurements](../benchmarks/performance/README.md#grouped-download-overlap).
+returned vectors.
 
 ## Encoded columns
 
@@ -500,7 +497,7 @@ executables. Construction fails if even one full slot cannot fit. Use
 `DeviceSession` for mixed placement or unsupported graphs. Replay requires
 nonempty tensors of one floating type, per-row inputs and computed per-row
 outputs. Use `DeviceSession` for mixed types such as Float64 with UInt32
-indices. See the [Float64 comparison](../benchmarks/performance/README.md#float64-graphs-on-cuda).
+indices.
 It supports dense CUDA kernels, reshape aliases and strided operations
 requiring no extra workspace, including reductions and softmax.
 

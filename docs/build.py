@@ -1,4 +1,4 @@
-"""Stage repository Markdown for mdBook and check the resulting navigation."""
+"""Stage public handbook chapters for mdBook and check the resulting navigation."""
 
 import os
 import re
@@ -20,19 +20,22 @@ LINK = re.compile(r"\]\(([^)]+)\)")
 def stage(src):
     summary = (ROOT / SUMMARY).read_text()
     chapters = {(DOCS / name).resolve().relative_to(ROOT) for name in LINK.findall(summary)}
-    files = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.md"],
-        cwd=ROOT, text=True,
-    )
-    missing = set(map(Path, files.splitlines())) - chapters - {SUMMARY}
-    if missing:
-        raise SystemExit(f"Missing from {SUMMARY}: {sorted(map(str, missing))}")
+
+    # Only SUMMARY entries become chapters, search entries or print pages.
+    # Keep the source tree intact for GitHub and local development.
+    def require_public(path):
+        if path.is_relative_to("docs/internal") or path.is_relative_to("benchmarks"):
+            raise SystemExit(f"Development material in handbook: {path}")
+
+    for chapter in chapters:
+        require_public(chapter)
 
     def rewrite(match):
         url = urlsplit(match[1])
         if url.scheme or not url.path:
             return match[0]
         dest = (ROOT / source.parent / url.path).resolve().relative_to(ROOT)
+        require_public(dest)
         if not (ROOT / dest).is_file():
             raise SystemExit(f"{source}: missing {dest}")
         if dest == SUMMARY or dest not in chapters:

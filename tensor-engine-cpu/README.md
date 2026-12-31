@@ -55,6 +55,7 @@ fn main() -> Result<(), TensorError> {
 |---|---|---|
 | `Float32` | `Float32`, `Int8` or `Q8_0` | `Float32` |
 | `Float64` | `Float64` | `Float64` |
+| Any integer | Same integer | Same integer |
 
 With an 8-bit matrix, `matmul` rounds the left operand to 8 bits too, with a scale for every 32 elements, and multiplies
 integers. `ops::matmul_converted` multiplies by the elements of an `Int8` matrix as `Float32`, and rounds nothing to 8

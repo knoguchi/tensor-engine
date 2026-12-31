@@ -18,7 +18,7 @@ Each cell gives prefill / decode tokens per second. FA means Flash Attention.
 | 2048 | 20.6 / 10.0 | 455.0 / 28.3 | 3089.6 / 83.2 | 4568.3 / 33.2 |
 | 4096 | 22.3 / 6.8 | 399.6 / 17.9 | 2055.3 / 65.5 | 3274.0 / 26.3 |
 
-To match [#188](../../docs/validation.md#resident-granite-on-metal), each
+To match [#188](../../docs/internal/validation.md#resident-granite-on-metal), each
 measurement uses a single process and a single prompt without a warm-up.
 Timing excludes loading and context construction and includes greedy
 selection. llama.cpp returns logits to the CPU for argmax. TE Metal returns
