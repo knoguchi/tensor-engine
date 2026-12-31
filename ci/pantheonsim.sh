@@ -40,6 +40,7 @@ if [[ $backend == rocm ]]; then
         graph_pipeline:: matmul::grouped_q81_device_feeds_graph_reduction \
         operators::chains_of_operations_are_fused selected:: types::widened_arithmetic
     suite 1 tensor-engine-llm granite rocm_granite
+    cargo run --locked -p tensor-engine-rocm --example rocm-bench -- --smoke
 else
     suite 1 tensor-engine-cuda matmul exact_for_small_integers
     suite 1 tensor-engine-cuda selected selected_vectors_repeated_indices_and_budget_boundary

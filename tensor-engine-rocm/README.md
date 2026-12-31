@@ -32,6 +32,24 @@ runs the corresponding HIP kernels. `Device::has_rocblas()` reports whether
 the device has a BLAS handle. Allow additional space for the HIP context
 and rocBLAS handle outside the runtime's tensor budget.
 
+## Benchmark on an AMD GPU
+
+On Linux with Rust 1.92 or newer, a working ROCm installation including
+`hipcc`, and access to the GPU, run this from the workspace root.
+
+```sh
+cargo run --locked --release -p tensor-engine-rocm --example rocm-bench
+```
+
+The benchmark uses device 0. It checks every output against the CPU before
+timing each case. Inputs are chosen so the results are exactly representable.
+The `q8_1` row uses Q8_0 weights with Q8_1 activations. Timings are medians
+of 11 calls after warmup. GPU times include input upload and result download
+and exclude the initial weight upload. Speedup is CPU time divided by GPU time.
+
+When sharing results, include the terminal output, GPU model and ROCm version.
+For a small correctness check without timing, append `-- --smoke`.
+
 ## Direct products
 
 Use `Device::new()` for device zero or `Device::with_ordinal(1)` for the
