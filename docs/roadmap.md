@@ -18,15 +18,15 @@ separately. Use [v0.4.0](validation.md) as the cross-platform baseline.
 | S | [Implemented in #199](validation.md#arm64-matrix-kernels) | Verify ARM64 matrix kernel dispatch | Compare Float32, Float64, Int8 and Q8_0 with exact references. Exercise NEON, NeonDot and Portable separately, including a CPU without DotProd. |
 | S | [Implemented in #200](validation.md#cpu-operator-comparison) | Compare ARM64 and x86-64 operator results | Replay the same inputs on both architectures. Check output types, shapes, integer saturation, non-finite values and numerical error bounds. |
 | S | [Implemented in #201](validation.md#graph-transformations) | Check graph transformations against CPU references | Vary row counts, tile boundaries, packing, fusion and placement. Verify output order, numerical errors and actual device execution. |
-| S | [Implemented in #179](validation.md#c-simulation-results) | Select Metal through the C interface | Preserve existing CUDA callers. Run the wind tunnel loop with sampled collection and weather graphs from Python on both GPUs. Compare intermediate states and final outputs with CPU. |
+| S | [Implemented in #179](validation.md#c-simulation-results) | Select Metal through the C interface | Preserve existing CUDA callers. Run the wind tunnel loop with sampled collection from Python on both GPUs. Compare intermediate states and final outputs with CPU. |
 | S | [Implemented in #183](validation.md#backend-preflight) | Report backend limits before execution | Identify Float64 arithmetic and conversions on Metal, show the CPU steps and transfers, and allow callers to reject fallback. Preserve Float64 bits in structural operations. |
 | A | [Implemented in #184](validation.md#large-top-k) | Large top-k on CUDA and Metal | Keep Float32 values and indices on the GPU for k = 65 and length 2,049. Compare ties and boundary sizes with CPU. Check Float64 on CUDA. |
 | A | [Implemented in #180](validation.md#metal-fusion-on-the-m4-pro) | Metal expression fusion and matrix epilogues | Compare fused and separate operations across logical rows. Check placement, dispatch count and temporary bytes for bias and activation. |
 | A | [Implemented in #186](validation.md#software-float64-on-metal) | Software Float64 on Metal | Check add, subtract, multiply, reductions and matrix products against CPU, including transfer bytes and latency. |
 | A | [Implemented in #187](validation.md#automatic-float64-placement) | Account for software Float64 and host transfers on Metal | Compare measured CPU, GPU and mixed placements on M4 Pro against #186 and rectangular products. |
 | A | [Implemented in #185](validation.md#metal-column-codecs) | Metal ALP and T64 operations | Compare decoding and direct reductions with CPU on partial blocks and exceptional values. Report any precision restrictions. |
-| A | [Implemented in #181](validation.md#metal-plan-reuse-and-resident-weather-fields) | Reuse Metal execution plans and keep Runge–Kutta state resident | Replay new inputs, rebuild on shape, budget or output mode changes and compare trajectories, copies and live bytes with #180. |
-| A | [Implemented in #182](validation.md#metal-transfer-overlap) | Overlap Metal transfers and computation | Check input lookahead at different budgets, readback fences and lifetimes, then measure overlap and peak bytes for wind and weather. |
+| A | [Implemented in #181](validation.md#metal-plan-reuse) | Reuse Metal execution plans and keep intermediate tensors resident | Replay new inputs, rebuild on shape, budget or output mode changes and compare outputs, copies and live bytes with #180. |
+| A | [Implemented in #182](validation.md#metal-transfer-overlap) | Overlap Metal transfers and computation | Check input lookahead at different budgets, readback fences and lifetimes, then measure overlap and peak bytes for the wind tunnel. |
 | B | [Implemented in #188](validation.md#resident-granite-on-metal) | Resident packed Granite inference on Metal | Exercise Q8_0 prefill and decode, paged KV reuse, continuous batching and cancellation. Compare with CPU and record actual placement. |
 | A | [Implemented in #204](../benchmarks/performance/README.md#resident-graph-chains-on-metal) | Queue dependent resident graphs and reuse structural plans | Check delayed errors, plan invalidation, wait time and fixed-continuation predictions on Metal. |
 
@@ -34,9 +34,7 @@ separately. Use [v0.4.0](validation.md) as the cross-platform baseline.
 
 | Status | Coverage still needed | Acceptance check |
 | --- | --- | --- |
-| [Diagnosed in #203](validation.md#weather-instability) | Locate the first unstable weather operation | Compare stage outputs with independent Float64 calculations and isolate horizontal wind self-advection on a shared restart. |
-| Open | Stabilize the full warm-bubble trajectory | Run from initialization to 1,800 seconds on all four backends. Check positivity, mass and water conservation, numerical diffusion and the 48 field comparisons outside the existing limits in [#202](validation.md#weather-limits). |
-| Recurring | Repeat the four-backend checks for each release candidate | Archive the revision, placement, timings and pairwise errors. [#202 results](validation.md#v050-release-validation) cover 4,096 wind steps and 2,400 weather steps. |
+| Recurring | Repeat the four-backend checks for each release candidate | Archive the revision, placement, timings and pairwise errors. [#202 results](validation.md#v050-release-validation) cover 4,096 wind tunnel steps. |
 | On hold | Physical CUDA peer transfers | Verify expert routing on two GPUs in one host when hardware is available. |
 
 ## v0.4.0 milestones

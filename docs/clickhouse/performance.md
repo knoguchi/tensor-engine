@@ -1,6 +1,6 @@
 # Performance and limits
 
-The [rain filter](applications.md#filter-a-rain-grid) is useful for
+The [grid filter](applications.md#filter-a-grid) is useful for
 checking both the arithmetic and the cost of overlapping windows.
 On black, the same SQL over 128 synthetic grids of 128 × 128 cells
 returned **283481856** on every CPU and CUDA run. This checksum forces
@@ -28,7 +28,7 @@ Set up the data in one client session per run.
 SET allow_experimental_fixed_array_type = 1, fuse_tensor_functions = 1,
     max_threads = 1, log_queries = 1;
 
-CREATE TABLE frames (id UInt64, rain FixedArray(128, 128, Float32))
+CREATE TABLE frames (id UInt64, pixels FixedArray(128, 128, Float32))
 ENGINE = Memory;
 
 INSERT INTO frames
@@ -45,7 +45,7 @@ Run this SELECT ten times. Use a distinct suffix from 0 to 9 for each
 SELECT sum(arraySum(r -> arraySum(r), totals))
 FROM
 (
-    SELECT einsum('ijkl,kl->ij', arraySlidingWindows(rain, [3,3]),
+    SELECT einsum('ijkl,kl->ij', arraySlidingWindows(pixels, [3,3]),
                   [[1,1,1],[1,1,1],[1,1,1]]::FixedArray(3,3,Float32)) AS totals
     FROM frames
 )

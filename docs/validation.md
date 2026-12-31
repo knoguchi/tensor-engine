@@ -2,12 +2,9 @@
 
 ## v0.5.0 release validation
 
-**The extended weather comparison remains open.** On
+On
 [develop at 5df4a24](https://github.com/knoguchi/tensor-engine/commit/5df4a24a4bb408e1dd891d10d140ef97f24069c2)
-all four backends agreed throughout the wind tunnel run and within the
-existing weather limits through 600 simulated seconds. At 900 and 1,200
-seconds, 48 field comparisons exceeded those limits. Extending the run
-towards 1,800 seconds triggered a stability check on all four backends.
+all four backends agreed throughout the wind tunnel run.
 
 ### Time and working memory
 
@@ -15,15 +12,14 @@ Each time is the median of [three release runs](../benchmarks/performance/cross-
 Each memory pair is the peak host / device bytes reported by TE, taking the
 maximum for each space over all calls and trials. The numbers exclude Python
 arrays, caller tensors outside the measured call, cached allocations and
-driver overhead. Metal uses unified memory. Zero host bytes for Metal weather
-means the measured TE calls needed no tracked host scratch space.
+driver overhead. Metal uses unified memory.
 
-| Backend | Wind, ms | Wind host / device bytes | Weather, ms | Weather host / device bytes |
-| --- | ---: | ---: | ---: | ---: |
-| Apple M4 Pro CPU | 3,100.04 | 114,130,944 / 0 | 4,919.05 | 425,992 / 0 |
-| M4 Pro Metal | 932.08 | 113,246,208 / 4,521,984 | 5,672.92 | 0 / 524,288 |
-| Intel Core i7-14700KF CPU | 4,129.38 | 114,130,944 / 0 | 4,583.67 | 425,992 / 0 |
-| RTX 4070 Ti SUPER CUDA | 556.63 | 113,246,208 / 4,521,984 | 6,276.07 | 49,152 / 524,288 |
+| Backend | Wind, ms | Wind host / device bytes |
+| --- | ---: | ---: |
+| Apple M4 Pro CPU | 3,100.04 | 114,130,944 / 0 |
+| M4 Pro Metal | 932.08 | 113,246,208 / 4,521,984 |
+| Intel Core i7-14700KF CPU | 4,129.38 | 114,130,944 / 0 |
+| RTX 4070 Ti SUPER CUDA | 556.63 | 113,246,208 / 4,521,984 |
 
 **Wind tunnel.** The 256 × 96 cylinder at Reynolds number 100 ran for
 4,096 D2Q9 steps. TE collected all nine populations every 64 steps. The
@@ -31,13 +27,6 @@ timer covers the loop and collection after one warm-up, excluding the final
 read into caller memory. The sampled history alone occupies 54 MiB.
 All 384 comparisons (64 samples × six backend pairs) were exact. Metal
 ran 3.33× and CUDA 7.42× as fast as their respective CPUs.
-
-**Weather.** A 16 × 16 × 16 warm bubble ran for 2,400 steps of 0.5 seconds.
-Timing includes Python stepping, safety checks and four checkpoint copies,
-excluding setup and file writes. The default Metal path retains fields
-between stages and overlaps readback. CUDA uses host buffers between calls.
-On this small problem Metal took 15.3% longer than the Mac CPU and CUDA
-took 36.9% longer than the Linux CPU.
 
 ### Execution placement
 
@@ -52,88 +41,6 @@ hardware commands.
 | Stage | Calls per run | CPU-only ops per call | GPU ops per call | Of which fused |
 | --- | ---: | ---: | ---: | ---: |
 | Wind loop body | 4,096 | 193 | 14 | 12 |
-| Each of three Runge–Kutta stages | 2,400 | 571 | 129 | 60 |
-| Warm rain | 2,400 | 321 | 37 | 30 |
-
-### Weather limits
-
-The [six pairwise comparisons](../benchmarks/performance/cross-platform/v0.5.0/errors.csv)
-use the [existing field tolerances](../examples/weather/compare.py) without
-relative allowances. Both CPUs agreed exactly on all ten fields at all four
-checkpoints. The table shows the largest absolute differences over all pairs.
-
-| Simulated seconds | Outside limits / 60 | Eastward wind (m/s) | Vertical wind (m/s) | Accumulated rain (mm) |
-| ---: | ---: | ---: | ---: | ---: |
-| 300 | 0 | 0.000769 | 0.00137 | 0 |
-| 600 | 0 | 0.00707 | 0.00833 | 0.00000111 |
-| 900 | 17 | 0.0632 | 0.0182 | 0.0000503 |
-| 1,200 | 31 | 0.251 | 0.0715 | 0.0000514 |
-| Limit | | 0.02 | 0.02 | 0.00001 |
-
-At 1,200 seconds, the maximum eastward wind difference against the local CPU
-was 0.251 m/s on Metal and 0.117 m/s on CUDA. All four runs kept the absolute
-[relative drift](../benchmarks/performance/cross-platform/v0.5.0/drift.csv)
-below 6.1e-8 for dry mass and 4.3e-7 for total water, including surface rain.
-
-In [separate stability runs](../benchmarks/performance/cross-platform/v0.5.0/stability.csv)
-the sedimentation Courant check failed at steps 3,208–3,217 with a 0.5 s
-step and 6,412–6,425 with a 0.25 s step. Both ranges correspond to roughly
-1,600 simulated seconds. The CSV records the last step before the check failed.
-The check rejects non-finite values as well as a maximum at or above 0.75.
-See the [stage trace](#weather-instability) for the first failure.
-
-### Weather instability
-
-The first non-finite stage output is **Exner pressure** (`pi`). The earlier
-warning is a growing horizontal wind at two opposing faces of the warm
-bubble. A separate NumPy Float64 solver reproduces the failure without
-calling TE. Precision affects the trajectory and the first failing stage.
-
-The [#203 traces](../benchmarks/performance/cross-platform/weather-instability/README.md)
-start from identical Float32 fields on a 16³ grid with 0.5 s steps. The
-first crossing of 40 m/s is a diagnostic marker. The next column reports
-the first loss of positive density or potential temperature, using one-based
-steps and zero-based (z, y, x) indices.
-
-| Execution | First speed marker | First invalid state | Cell |
-| --- | --- | --- | --- |
-| M4 Pro CPU and black CPU | u at 3,079 RK3 | 3,215 RK3, density −0.197 kg/m³ | (6, 7, 7) |
-| M4 Pro Metal | v at 3,070 RK2 | 3,208 RK1, density −0.149 kg/m³ | (6, 7, 7) |
-| black CUDA | v at 3,081 RK2 | 3,217 RK1, potential temperature −200 K | (6, 7, 7) |
-| NumPy Float64 | u and v at 3,084 RK2 | 3,217 RK2, potential temperature −3,135 K | (7, 7, 7) |
-
-At step 3,000 on the Mac CPU, three adjacent u faces are +5.26, +25.95
-and −25.95 m/s. Centered self-advection `−u (right − left) / (2 dx)`
-adds +0.405 m/s² at the middle face, accelerating it into the opposing
-flow. The total acceleration is +0.225 m/s². By step 3,200 the same term
-adds +46.67 m/s². The upwind term at step 3,000 gives −0.537 m/s².
-
-The mass update subtracts the divergence of mass flux times the stage
-interval from the starting density. The heat update divides transported
-heat by the new density. Once either density or potential temperature
-becomes negative here, the gas ratio in the equation of state becomes
-negative. TE starts the fractional power with a square root and produces
-NaN. On paths where temperature fails first, density also turns negative
-in the next stage. The rain fall speed uses `sqrt(surface_density / density)`.
-The resulting NaN triggers the Courant check in all five runs.
-
-Two controls separate arithmetic error from the model's response.
-
-* Recompute each stage in Float64 using its actual TE inputs. Across the
-  sampled steps through 3,201, maximum absolute differences were below
-  6e-8 kg/m³ in density, 6.3e-5 K in potential temperature, 4.2e-5 m/s
-  in velocity and 2.2e-7 in Exner pressure. From the same step 3,214
-  checkpoint all four TE runs and their local references produced
-  non-finite Exner pressure at exactly the same four cells in RK3.
-* Restart all five trajectories at Mac CPU step 3,000. All lose positive
-  density at (6, 7, 7) in step 3,215 RK3. Change only horizontal self-advection
-  of u and v to donor-cell differencing and all reach step 3,600 with
-  peak absolute vertical speed near 15.69 m/s.
-
-This isolates an amplifying stencil in the example. The intervention adds
-numerical diffusion. It does not establish accuracy over a complete run
-or resolve the 48 earlier tolerance misses. The default scheme and release
-limits remain unchanged.
 
 ### Release test coverage
 
@@ -143,44 +50,7 @@ in the Metal-enabled tensor-engine crate and 168 tests across tensor-engine,
 tensor-engine-cuda and tensor-engine-llm with CUDA enabled. The latter used
 an exported Granite Q8_0 model and excluded the AMD-only Granite test. The
 suites overlap. The independent 40-step Float64 wind reference passed on
-all four paths. Weather dynamics passed four tests on Mac and three on Linux,
-where the Metal-only test was skipped.
-
-### Reproduce the long runs
-
-Use the same checkout and a fresh `target/long` on each host. The Mac used
-Rust 1.100.0, Python 3.13.15 and NumPy 2.6.0. Linux used Rust 1.100.0-nightly
-(e7769602a), Python 3.14.4 and NumPy 2.5.2. Generate inputs once. Set
-`REMOTE` to the Linux checkout. The [driver](../benchmarks/performance/cross-platform/simulations.py)
-keeps the short runs separate when `TE_LONG` is unset.
-
-```bash
-export TE_LONG=1
-dir=benchmarks/performance/cross-platform
-cargo build --release --locked -p tensor-engine --features metal
-python3 "$dir/simulations.py" fixtures
-ssh black "cd $REMOTE && mkdir -p target/long && cargo build --release --locked -p tensor-engine --features cuda"
-scp target/long/{initial.bin,initial.npz,sampled.te} "black:$REMOTE/target/long/"
-```
-
-Run on both hosts from the project root, with the same environment variables.
-
-```bash
-export TE_LONG=1
-dir=benchmarks/performance/cross-platform
-python3 "$dir/simulations.py" measure
-python3 "$dir/simulation_placement.py"
-python3 "$dir/simulations.py" stability 0.5
-python3 "$dir/simulations.py" stability 0.25
-```
-
-Collect the Linux snapshots on the Mac. The comparison writes all errors
-before returning a nonzero status for any tolerance violation.
-
-```bash
-scp "black:$REMOTE/target/long/black-*" target/long/
-TE_LONG=1 python3 benchmarks/performance/cross-platform/simulations.py compare
-```
+all four paths.
 
 ## Graph transformations
 
@@ -310,7 +180,7 @@ compiler, feature flags and per-case results. Local logs are in
 
 ## v0.4.0 cross-platform validation
 
-The Mac and Linux CPUs returned identical values for all five graphs.
+The Mac and Linux CPUs returned identical values for all three graphs shown here.
 Metal and CUDA passed the same numerical checks and ran every profiled
 step of these graphs on the GPU. The wider operator suite also exercises
 CPU fallback. See [actual placement](backends.md#verified-graph-placement)
@@ -334,21 +204,17 @@ gives the largest absolute difference across all six backend pairs.
 | 64 × 64 product, bias and ReLU | 11.54 | 434.88 | 7.19 | 39.99 | 4/4 | 1.79e-7 |
 | 512 × 512 product, bias and ReLU | 3482.71 | 851.33 | 1676.22 | 307.46 | 4/4 | 1.91e-6 |
 | D2Q9 cylinder, 448 × 240 | 1880.92 | 1392.29 | 5680.04 | 1545.61 | 193/193 | 0 |
-| Moist dynamics, 16 × 32 × 32 | 1018.29 | 1440.17 | 1019.62 | 2370.15 | 571/571 | 6.10e-5 |
-| Kessler warm rain, 16 × 32 × 32 | 497.50 | 737.50 | 512.07 | 1093.84 | 321/321 | 3.05e-5 |
 
-On both hosts the CPU was faster for the small product and both weather
-graphs. The GPU was faster for the larger product and cylinder. These
+On both hosts the CPU was faster for the small product. The GPU
+was faster for the larger product and cylinder. These
 measurements include moving inputs and outputs for one call. Reusing
 resident data or running a whole trajectory can change that balance.
 
 - Generate inputs once and copy the same bytes to both hosts. Compare
-  all Float32 outputs of the final timed call. All 30 comparisons passed
+  all Float32 outputs of the final timed call. All 18 comparisons passed
   with finite values and `abs(a - b) <= 1e-4 + 1e-5 * abs(b)`.
 - The [wind tunnel](../examples/lbm/README.md) check covers one step
-  and all 967,680 populations. The [weather](../examples/weather/README.md)
-  checks cover the first RK3 stage and a separate physics step with
-  nonzero cloud and rain. Long-term simulation accuracy is outside this test.
+  and all 967,680 populations.
 - Resolve the graph before timing. Use one logical row, one warm-up and
   11 measured calls to CPU `execute` or GPU `DeviceSession::execute`
   with a 256 MiB budget, no weight keys and no optional fusion. Count
@@ -387,8 +253,7 @@ the metadata check. The complete run passed after selecting the packed model.
   fallback device. Only Linux CUDA ran the full packed model tests.
   One physical GPU cannot validate CUDA peer transfers.
 - **Examples.** The Mac CPU also passed the wind tunnel step check
-  and three weather dynamics tests through the C interface. The Python
-  drivers select CUDA for GPU execution. The Metal results here use Rust.
+  through the C interface. The Metal results here use Rust.
 
 ## Reproduce
 
@@ -432,12 +297,12 @@ After v0.4.0, #179 added Metal to the C interface. The tables below use
 the same two hosts as the Rust tests above. Both C99 and C++17 callers
 built with the v0.4.0 header ran the new library on both GPUs.
 
-| Host and backend | Wind tunnel, ms | Peak host / device bytes | Weather, ms | Peak host / device bytes |
-| --- | ---: | ---: | ---: | ---: |
-| Mac CPU | 128.72 | 57,507,840 / 0 | 1,640.25 | 425,992 / 0 |
-| Mac Metal | 149.64 | 56,623,104 / 4,227,076 | 6,137.38 | 49,152 / 507,908 |
-| Linux CPU | 158.77 | 57,507,840 / 0 | 2,150.59 | 425,992 / 0 |
-| Linux CUDA | 55.04 | 56,623,104 / 4,521,984 | 3,169.71 | 49,152 / 524,288 |
+| Host and backend | Wind tunnel, ms | Peak host / device bytes |
+| --- | ---: | ---: |
+| Mac CPU | 128.72 | 57,507,840 / 0 |
+| Mac Metal | 149.64 | 56,623,104 / 4,227,076 |
+| Linux CPU | 158.77 | 57,507,840 / 0 |
+| Linux CUDA | 55.04 | 56,623,104 / 4,521,984 |
 
 **Wind tunnel.** One `te_model_run` advances a 256 × 96 cylinder domain
 at Reynolds number 100 for 256 D2Q9 steps. The loop collects every eighth
@@ -446,21 +311,6 @@ at all 32 checkpoints. CUDA took 35% of the Linux CPU time. Metal took
 16% longer than the Mac CPU. Times are medians of ten calls after one
 warm-up, including collection and excluding the final caller read.
 
-**Weather.** A 16 × 16 × 16 warm bubble evolves for 1,200 half-second
-steps. Each step makes four host-buffer calls to `te_model_execute`
-for three Runge–Kutta stages and warm rain. Times are medians of three
-runs including Python stepping and checkpoint copies, excluding setup
-and file writes. Both CPUs finished faster than their GPUs on this grid.
-Both GPU paths used device memory in every stage.
-
-All six backend pairs passed the [existing field tolerances](../examples/weather/compare.py)
-at steps 600 and 1,200. The largest difference in vertical velocity was
-0.00834 m/s or less. Accumulated rainfall differed by at most 0.00000112 mm.
-Before dense Metal operations used the same floating-point settings as
-strided operations, the final Metal versus Mac CPU differences reached
-0.02567 m/s for vertical velocity and 1.87e-6 kg/kg for rainwater.
-Both exceeded the original limits of 0.02 m/s and 1e-6 kg/kg.
-
 Peaks are the largest [TE working memory](../tensor-engine/docs/c-api.md#measure-memory)
 values per space across calls. They exclude application arrays, cached
 weights, unused pooled allocations and driver overhead. On Apple silicon
@@ -468,7 +318,7 @@ the two columns describe logical uses of unified memory. Collected wind
 states alone account for about 27 MiB before copying into the final tensor.
 
 See [individual trials](../benchmarks/performance/cross-platform/simulation-times.csv)
-and [312 comparisons](../benchmarks/performance/cross-platform/simulation-errors.csv).
+and [pairwise comparisons](../benchmarks/performance/cross-platform/simulation-errors.csv).
 
 ### Reproduce the C simulations
 
@@ -618,23 +468,16 @@ TE_METAL_TIMELINE=1 cargo test --release --locked -p tensor-engine-metal --test 
 
 The #180 build reused the saved inputs and #179 outputs from the
 [C simulations](#c-simulation-results). Only Metal ran again. The absolute
-difference was zero for every wind population at 32 checkpoints and every
-weather field at steps 600 and 1,200. The updated Metal outputs also passed
-the original 312 comparisons against the saved CPU and CUDA runs.
+difference was zero for every wind population at 32 checkpoints.
 
 | Workload | Median ms, #179 → #180 | Time saved | Metal dispatches per run | Peak host bytes | Peak device bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Wind | 149.64 → 58.20 | 61.11% | 36,864 → 5,888 | 56,623,104 | 4,227,076 → 4,521,984 |
-| Weather | 6,137.38 → 2,711.56 | 55.82% | 1,874,400 → 501,600 | 49,152 | 507,908 → 524,288 |
 
-The Mac CPU medians were 128.72 ms and 1,640.25 ms respectively.
-Metal now finishes the wind loop sooner. The CPU remains faster for
-the 16³ weather grid. Wind excludes the warm-up loop. Each weather
-trial loads fresh models and includes lazy shader compilation in the first
-step. The three weather times were 3.057, 2.611 and 2.712 seconds.
+The Mac CPU median was 128.72 ms. Timings exclude the warm-up loop.
 
 Fusion can keep more input tensors live together. Peak device working
-bytes grew by 6.98% for wind and 3.22% for weather. These peaks exclude
+bytes grew by 6.98% for wind. These peaks exclude
 compiled pipelines, driver allocations and pooled memory. A separate
 [three-row test](../tensor-engine-metal/tests/expression.rs) showed this
 trade-off for a 17 × 35 weight matrix. Fusing bias and sigmoid, SiLU or
@@ -645,8 +488,7 @@ to 3,144 bytes.
 The [saved #179 dispatch counts](../benchmarks/performance/cross-platform/metal-179-dispatches.csv)
 and [new trace](../benchmarks/performance/cross-platform/metal-fused-dispatches.txt)
 count calls to the Metal compute dispatch helpers. Wind went from 144
-to 23 per step. Each Runge–Kutta stage went from 432 to 127 and physics
-from 266 to 37. Counts exclude internal Metal Performance Shaders commands.
+to 23 per step. Counts exclude internal Metal Performance Shaders commands.
 See [raw timings](../benchmarks/performance/cross-platform/metal-fused-times.csv)
 and the [comparison](../benchmarks/performance/cross-platform/metal-fusion.csv).
 
@@ -665,103 +507,57 @@ TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/metal-
 python3 "$scripts/metal_fusion.py" target/baseline179 target/simulations target/metal-trace.log
 ```
 
-## Metal plan reuse and resident weather fields
+## Metal plan reuse
 
 On the same M4 Pro, #181 reused the #180 fixtures, saved outputs and
 [timings](../benchmarks/performance/cross-platform/metal-fused-times.csv).
-All 32 wind checkpoints and the ten weather fields at steps 600 and 1,200
-matched bit for bit. The 312 pairwise checks including the saved CPU
-and CUDA trajectories also passed.
+All 32 wind checkpoints matched bit for bit.
 
 | Trajectory | #180 median | #181 median | Time saved | Dispatches in either version |
 | --- | ---: | ---: | ---: | ---: |
 | Wind, 256 steps | 58.20 ms | 55.27 ms | 5.04% | 5,888 |
-| Weather, 1,200 steps | 2,711.56 ms | 2,172.18 ms | 19.89% | 501,600 |
 
 The ten warm wind timings ranged from 56.60–67.08 ms in #180 and
 54.24–61.58 ms in #181. Their overlap makes the small median gain
-less conclusive. The three fresh weather runs took 2.172, 2.235 and
-2.025 seconds. Weather measures plan reuse and residency together.
-The saved Mac CPU median of 1.640 seconds remains faster on this 16³ grid.
+less conclusive.
 
 | Trajectory | Upload bytes | Readback bytes | Peak live Metal graph bytes | Peak TE call host / device bytes |
 | --- | ---: | ---: | ---: | ---: |
 | Wind, both | 884,736 | 28,311,552 | 5,406,756 | 56,623,104 / 4,521,984 |
-| Weather #180 | 1,474,887,680 | 648,806,400 | 851,968 | 49,152 / 524,288 |
-| Weather #181 | 1,196,032 | 21,757,952 | 1,409,024 | 0 / 524,288 |
 
 Metal uses unified memory. Transfers count explicit graph payload copies
 at upload and readback, excluding shader arguments and internal GPU traffic.
-Wind already kept loop state resident. Its warm runs exclude the first
-884,772 bytes of shared inputs. Weather copied 98.92% fewer bytes.
-Live graph storage grew by 544 KiB because all four models keep shared
-inputs and intermediate results can survive a call. The live peak counts
-logical bytes of active Metal buffers, including weights and returned
-tensors. The call peak comes from `te_last_call_memory` and excludes
-caller-owned tensors. Neither includes unused pool capacity, compiled
-pipelines, driver allocations or Python arrays. Zero host scratch does
-not imply zero host memory use.
 
 The Metal C adapter caches one plan per model. The runtime rebinds
 fusion, storage and last-use tables to the current resolved graph and
 validates new inputs. It checks graph identity, descriptors, row count,
 constant flags, output residency, conversion support and budget. Device
-buffers and weight validity are checked on each call. Changing the
-available budget as other models load weights accounts for the early
-rebuilds. Wind reused 2,815 of 2,816 plans including warm-up. Weather
-reused 4,793 of 4,800 per trajectory. Calls still wait for completion.
-
-### Reproduce the residency comparison
-
-The [#180 memory trace](../benchmarks/performance/cross-platform/metal-180-memory.txt)
-adds the missing copy and live-byte counters to revision `99631fe`.
-It uses the same Metal pool instrumentation as #181 and verifies the
-trajectory against the saved outputs. The [#181 trace](../benchmarks/performance/cross-platform/metal-resident-trace.txt)
-reports per-model dispatches and plan hits. The device counters are
-cumulative across models, so take one snapshot per trajectory.
-See the [raw times](../benchmarks/performance/cross-platform/metal-resident-times.csv)
-and [comparison](../benchmarks/performance/cross-platform/metal-residency.csv).
-
-Preserve the #180 `mac-metal.bin` and `mac-metal.npz` in
-`target/baseline180` before measuring with the same fixtures.
-
-```sh
-cargo build --release --locked -p tensor-engine --features metal
-scripts=benchmarks/performance/cross-platform
-TE_METAL_TRACE=1 python3 "$scripts/simulations.py" measure metal 2>target/trace181.log
-python3 "$scripts/metal_residency.py" target/baseline180 target/simulations target/trace181.log
-```
+buffers and weight validity are checked on each call. The wind tunnel
+reused 2,815 of 2,816 plans including warm-up.
 
 ## Metal transfer overlap
 
-On the M4 Pro, #182 matched #181 bit for bit at all 32 wind checkpoints
-and for all 20 weather arrays. The other backends' saved results passed
-the same 312 pairwise checks. The tables use the [saved #181 timings](../benchmarks/performance/cross-platform/metal-resident-times.csv)
+On the M4 Pro, #182 matched #181 bit for bit at all 32 wind checkpoints.
+The tables use the [saved #181 timings](../benchmarks/performance/cross-platform/metal-resident-times.csv)
 and [new #182 timings](../benchmarks/performance/cross-platform/metal-overlap-times.csv).
 
 | Trajectory | #181 median | #182 median | Time saved | #181 overlap | #182 overlap |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Wind, 256 steps | 55.266 ms | 51.274 ms | 7.22% | 0.00% | 22.81% |
-| Weather, 1,200 steps | 2,172.18 ms | 2,068.85 ms | 4.76% | 4.99% | 82.23% |
 
 Both revisions copied the same bytes per trajectory and reached the
-same peaks. As in [the previous measurement](#metal-plan-reuse-and-resident-weather-fields),
+same peaks. As in [the previous measurement](#metal-plan-reuse),
 live storage counts the logical sizes of active Metal graph buffers.
 Call peaks exclude the caller, pooled capacity and returned tensors.
 
 | Trajectory | Upload bytes | Readback bytes | Peak live graph bytes | Peak call host / device bytes | Dispatches |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Wind | 884,736 | 28,311,552 | 5,406,756 | 56,623,104 / 4,521,984 | 5,888 |
-| Weather | 1,196,032 | 21,757,952 | 1,409,024 | 0 / 524,288 | 501,600 |
 
 Wind queues a checkpoint copy every eight steps. The following step
 submits GPU work before the CPU copies the previous immutable result.
 A fence protects the destination before a resize, cancellation or export.
-The final checkpoint completes at export. Weather overlaps the Courant
-field read with the next independent first Runge–Kutta stage. Its result
-stays private until the preceding step passes validation. The last step
-has no successor. Both paths retain synchronous completion at the API
-boundary for existing callers.
+The final checkpoint completes at export.
 
 ### Interpreting the trace
 
@@ -776,16 +572,13 @@ command buffer. The percentage measures how much transfer time coincides
 with GPU work. It does not measure GPU utilization.
 
 The [interval summary](../benchmarks/performance/cross-platform/metal-overlap.csv)
-covers ten warm wind runs and one weather trajectory per revision. #181
-had no saved intervals, so a separate diagnostic build of bbc53b0 added
-only the timing probes. Its weather uploads already overlapped some GPU
-work. Wind readback overlap increased from zero to 23.66% and weather
-readback overlap from zero to 91.19%. Wind's initial upload precedes all
-computation. Weather upload overlap fell from 35.42% to 27.91%.
+covers ten warm wind runs per revision. A diagnostic build of bbc53b0
+added timing probes to #181. Readback overlap increased from zero to
+23.66%. The initial upload precedes all computation.
 
-Only 0.109 ms of copying per wind run and 2.872 ms per weather run
-coincided with GPU computation in #182. These amounts cannot explain
-the entire difference in median times. Both timing ranges overlap across
+Only 0.109 ms of copying per run coincided with GPU computation in #182.
+This accounts for only part of the difference in median times. The timing
+ranges overlap across
 revisions. Treat the time differences as observations across separate
 runs. The [device counters](../benchmarks/performance/cross-platform/metal-overlap-trace.txt)
 come from timing runs with interval tracing disabled.
@@ -798,11 +591,8 @@ scripts=benchmarks/performance/cross-platform
 python3 "$scripts/metal_overlap.py" "$scripts/metal-intervals" 181 182
 ```
 
-For fresh timings, use the same fixtures and measurement command as
-#181. In a separate run, set `TE_METAL_TIMELINE=1` to collect intervals
-on stderr. Save the wind process output as `wind182.trace` and one
-weather trajectory as `weather182.trace`. The analyzer accepts plain
-text or gzip. Model release flushes the trace on the calling thread.
+Set `TE_METAL_TIMELINE=1` to collect intervals on stderr. Model release
+flushes the trace on the calling thread.
 
 ## Backend preflight
 

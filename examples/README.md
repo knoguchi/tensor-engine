@@ -10,6 +10,5 @@ or [individual Rust graph calls](../docs/validation.md#reproduce).
 | Experiment | What to look for |
 |---|---|
 | [Wind tunnel](lbm/README.md) | Watch the two videos, measure vortex shedding and compare the B737B section at three angles. |
-| [Moist convection](weather/README.md) | Check the warm-rain graph against Fortran and run a historical Arkansas hindcast. |
 
 For SQL execution and snapshot tables, see [ClickHouse integration examples](clickhouse.md).

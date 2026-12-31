@@ -16,7 +16,7 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 
 [Read the handbook](https://knoguchi.github.io/tensor-engine/) · [Browse the source guides](docs/SUMMARY.md)
 
-[Compare CPU, Metal and CUDA](docs/validation.md) on the same matrix products, wind tunnel and weather graphs.
+[Compare CPU, Metal and CUDA](docs/validation.md) on the same matrix products and wind tunnel graphs.
 
 ## Getting started
 
@@ -27,7 +27,7 @@ stay on the GPU for the next queries, and column blocks in the codecs `ALP` and
 
 ## Examples
 
-- [Standalone Tensor Engine](examples/README.md) — watch a Kármán vortex street, compare three wing angles or simulate rainfall.
+- [Standalone Tensor Engine](examples/README.md) — watch a Kármán vortex street and compare three wing angles.
 - [ClickHouse integration](examples/clickhouse.md) — step the same graphs from SQL and inspect intermediate results.
 
 ## Crates
