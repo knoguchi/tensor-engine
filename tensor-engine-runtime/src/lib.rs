@@ -22,8 +22,8 @@ pub use worker::WorkerStats;
 
 pub use buffer::{Allocation, BufferPlan};
 pub use cost::{
-    CostModel, FusionChoice, FusionCosts, JointCosts, JointSearch, JointStats, MatmulSharing,
-    MatmulWorkload, Operation,
+    CostModel, Float64Op, FusionChoice, FusionCosts, JointCosts, JointSearch, JointStats,
+    MatmulSharing, MatmulWorkload, Operation,
 };
 pub use device::{
     Admission, BackendPlan, BackendStep, Device, DeviceCache, DeviceOp, DeviceSession, Fallback,

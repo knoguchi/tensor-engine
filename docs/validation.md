@@ -517,3 +517,68 @@ still require CPU fallback on Metal.
 ```sh
 cargo test --release --locked -p tensor-engine-metal --test double -- --include-ignored --nocapture --test-threads=1
 ```
+
+## Automatic Float64 placement
+
+The [51 cases](../benchmarks/performance/cross-platform/metal-f64-placement.csv)
+record actual CPU (C) and Metal (G) steps in execution order. The first
+36 reuse [#186](../benchmarks/performance/cross-platform/metal-f64.csv)
+as the baseline. We measured the other 15 with both capacity-based and
+automatic sessions because #186 has no matching graph or shape.
+
+All 36 matched cases selected CPU and ran faster than the saved Metal
+calls. Logical transfers fell from 49,729,792 bytes across one call per
+case to zero. The median ratio of saved Metal time to automatic time was
+22.28. This compares against forced GPU placement. The model uses the
+saved CPU times for matching individual operations, so these shapes
+are part of its calibration set.
+
+| Graph | Baseline ms | Automatic ms | Automatic steps | Upload / download |
+| --- | ---: | ---: | --- | --- |
+| MatMul 128 × 128 × 128 | 2.031 | 0.177 | C | 0 / 0 |
+| MatMul 256 × 256 × 256 | 4.318 | 1.567 | C | 0 / 0 |
+| MatMul 512 × 512 × 512 | 19.286 | 10.325 | C | 0 / 0 |
+| MatMul 96 × 384 × 192 | 1.614 | 0.594 | C | 0 / 0 |
+| MatMul 768 × 128 × 256 | 3.748 | 1.947 | C | 0 / 0 |
+| Branch and row sum, 512² | 0.549 | 0.242 | CCCC | 0 / 0 |
+| Branch and row sum, 1024² | 1.270 | 1.066 | GGGC | 16 MiB / 8 MiB |
+| Branch and row sum, 2048² | 3.628 | 3.625 | GGGG | 64 MiB / 16 KiB |
+
+All six rectangular products moved to CPU. The two rectangular shapes
+in the table were withheld from calibration. The branching graph computes
+`(reduce_sum (mul (add x y) (sub x y)) 1)`. At 1024², downloading an
+8 MiB intermediate instead of an 8 KiB result let the CPU perform the
+row sum. The call took 16.1% less time. At 2048² the intermediate would
+occupy 32 MiB, so all steps stayed on Metal.
+
+Two of the nine additional compound graphs slowed down. Both retained
+their original GPU placement. The 2048² three-step branch rose from
+3.934 to 4.070 ms (+3.44%) and the 1024² five-step chain rose from
+1.139 to 1.141 ms (+0.16%). These wall times include planning and
+run-to-run variation. They do not isolate the cost of planning.
+
+### Measure and reproduce
+
+The [M4 Pro profile](../tensor-engine-metal/src/m4-pro-f64.csv) contains
+82 operation samples, 11 directional copy pairs and one wait estimate.
+Resident cost is the median time for eight queued dispatches followed by
+completion, divided by eight. The additional synchronous wait is estimated
+from a single scalar add minus its amortized time. Copies use idle shared
+buffers. Transfers are logical bytes on unified memory.
+
+The comparison uses a 512 MiB budget, one profiled call to inspect
+placement and 11 timed calls after warm-up. Each median includes planning
+and final host export. Unprofiled transfer totals must agree with the
+profile. All outputs passed the CPU comparison within
+`1e-12 × (1 + abs(reference))`.
+
+```sh
+cargo test --release --locked -p tensor-engine-metal --test placement compare -- --ignored --nocapture
+cargo test --release --locked -p tensor-engine-metal --test placement calibrate -- --ignored --nocapture
+```
+
+The calibration command prints candidate rows prefixed with `cal,`.
+It leaves the compiled profile unchanged. To update it, review the
+measurements, remove the prefix and replace the rows below the CSV
+header before rebuilding. Use the [runtime cost API](../tensor-engine-runtime/docs/memory-management.md#cost-based-placement)
+for other machines.

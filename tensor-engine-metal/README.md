@@ -66,6 +66,20 @@ multiply-add. Graphs also support `add`, `sub`, `mul`, `reduce_sum`,
 can keep intermediate results on the GPU. Isolated host calls were slower
 than CPU on the M4 Pro for all tested sizes.
 
+## Automatic Float64 placement
+
+For a host graph on an Apple M4 Pro, create a session with
+`let mut session = device.automatic_session();` and call `session.execute`.
+The runtime considers the costs of the whole graph, including intermediate
+copies and the final download. Use `session.set_profiling(true)` to inspect
+`session.profile()` and `session.resources()` after execution.
+
+Other device names use capacity-based placement. Use `DeviceSession::new`
+for the original policy or strict backend inspection. You can install
+a custom `CostModel` with `session.set_cost_model`. The built-in profile
+is available separately as `tensor_engine_metal::m4_pro_float64_costs()`.
+Direct products and resident-output calls keep their original semantics.
+
 ## Matrix products
 
 `Float32` products use `MPSMatrixMultiplication` of Metal Performance
