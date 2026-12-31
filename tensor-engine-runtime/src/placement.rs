@@ -1,4 +1,7 @@
 //! Placement policy for immutable buffers. All IDs are storage owners, never views.
+mod critical;
+pub(super) use critical::Prices;
+use critical::Timeline;
 use std::collections::{BTreeMap, VecDeque};
 use tensor_engine_core::TensorError;
 use tensor_engine_core::memory::{Held, Space, hold};
@@ -24,6 +27,9 @@ struct Resident<B> {
 /// overhead and buffers outside the runtime budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceResources {
+    /// Estimated makespan in ns (ordinary, selected) at fixed placements.
+    /// None if the branch comparison was unavailable.
+    pub branch_ns: Option<(u128, u128)>,
     /// K-tiled products actually executed using double buffering.
     pub k_pipelines: usize,
     /// Maximum active K products sharing this model at a scheduling decision.
@@ -216,6 +222,7 @@ impl<'a, B> Placement<'a, B> {
         retained: impl Fn(ValueId) -> bool,
         prefetch: &mut [bool],
         consumers: &[bool],
+        prices: Option<Prices>,
         classify: impl Fn(ValueId, &Node, &[ValueId]) -> Result<Option<usize>, TensorError>,
     ) -> Result<Option<Schedule>, TensorError> {
         let ir = plan.graph.graph();
@@ -306,29 +313,36 @@ impl<'a, B> Placement<'a, B> {
                 }
                 order
             };
+        let candidates = prices
+            .as_ref()
+            .map(|prices| prices.orders(self, plan, &ids, &dependencies, &workspace, &pending));
         let compact = pressure.then(|| build(true, pending.clone(), ready.clone()));
         let mut order = build(false, pending, ready);
         if order.len() != count {
             return Ok(None);
         }
-        if let Some(compact) = compact {
-            let original: Vec<_> = ids
-                .into_iter()
+        let estimate = |steps: &[ValueId], model: Option<&Prices>| {
+            self.replay(plan, steps, &dependencies, &workspace, &retained, model)
+        };
+        let original = || {
+            ids.iter()
+                .copied()
                 .filter(|&id| ir.is_required(id) && !plan.skip[id.index()])
-                .collect();
-            if order == original && compact == original {
+                .collect::<Vec<_>>()
+        };
+        if let Some(compact) = compact {
+            let original = original();
+            if order == original && compact == original && candidates.is_none() {
                 return Ok(None);
             }
-            let estimate =
-                |steps: &[ValueId]| self.replay(plan, steps, &dependencies, &workspace, &retained);
-            let baseline = estimate(&original);
+            let baseline = estimate(&original, None);
             let mut best = baseline.score();
             let mut selected = None;
             for candidate in std::iter::once(&order).chain((compact != order).then_some(&compact)) {
                 if candidate == &original {
                     continue;
                 }
-                let cost = estimate(candidate);
+                let cost = estimate(candidate, None);
                 if cost.no_worse_than(&baseline)
                     && (cost.score() < best || (selected.is_none() && cost.score() == best))
                 {
@@ -336,13 +350,33 @@ impl<'a, B> Placement<'a, B> {
                     selected = Some(candidate);
                 }
             }
-            let Some(winner) = selected else {
-                return Ok(None);
+            order = match selected {
+                None => original,
+                Some(winner) if winner == &compact => compact,
+                _ => order,
             };
-            if winner == &compact {
-                order = compact;
+        }
+        if let Some(candidates) = candidates {
+            let baseline = estimate(&order, prices.as_ref());
+            let mut best = baseline.elapsed;
+            let graph_order = original();
+            let mut winner = &order;
+            for (i, candidate) in candidates.iter().chain([&graph_order]).enumerate() {
+                if *candidate == order || candidates[..i].contains(candidate) {
+                    continue;
+                }
+                let cost = estimate(candidate, prices.as_ref());
+                if cost.elapsed < best && cost.no_worse_than(&baseline) {
+                    best = cost.elapsed;
+                    winner = candidate;
+                }
             }
-        } else if order.windows(2).all(|w| w[0].index() < w[1].index()) {
+            if best < baseline.elapsed {
+                order = winner.clone();
+            }
+            self.stats.branch_ns = Some((baseline.elapsed, best));
+        }
+        if order.windows(2).all(|w| w[0].index() < w[1].index()) {
             return Ok(None);
         }
         mark_crossings(&order);
@@ -375,7 +409,9 @@ impl<'a, B> Placement<'a, B> {
         dependencies: &[Vec<ValueId>],
         workspace: &[Option<usize>],
         retained: &impl Fn(ValueId) -> bool,
+        prices: Option<&Prices>,
     ) -> Traffic {
+        let mut time = Timeline::default();
         let mut state = self.snapshot();
         state.reindex(dependencies, order);
         let ir = plan.graph.graph();
@@ -398,14 +434,67 @@ impl<'a, B> Placement<'a, B> {
                     } else {
                         self.sizes[v.index()]
                     };
+                    if spill > 0
+                        && let Some(p) = prices
+                    {
+                        time.copy(p.down[v.index()]);
+                    }
                     down += spill as u128;
                     host[v.index()] = true;
                     state.evict(v, spill);
                 }
                 for &v in reads {
                     if state.get(v).is_none() {
+                        if let Some(p) = prices {
+                            time.copy(p.up[v.index()]);
+                        }
                         up += self.sizes[v.index()] as u128;
                         state.insert(v, ());
+                    }
+                }
+                if let Some(p) = prices {
+                    time.device(p.ops[i].1);
+                    if p.prefetch > 0
+                        && let Some(&next) = order.get(position + 1)
+                        && let Some(workspace) = workspace[next.index()]
+                    {
+                        let next = crate::device::inputs::Next {
+                            reads: dependencies[next.index()].clone(),
+                            output: self.sizes[next.index()],
+                            workspace,
+                        };
+                        let mut free = state.remaining() - self.sizes[i] - w;
+                        let mut staging = p.prefetch;
+                        for &v in &next.reads {
+                            let j = v.index();
+                            let bytes = self.sizes[j];
+                            if !matches!(ir.node(v), Node::Input { .. })
+                                || state.get(v).is_some()
+                                || bytes == 0
+                                || bytes > staging
+                            {
+                                continue;
+                            }
+                            if bytes > free {
+                                free += state.make_input_room(
+                                    &next,
+                                    bytes - free,
+                                    id,
+                                    reads,
+                                    position,
+                                    retained,
+                                    |v| host[v.index()],
+                                    plan,
+                                );
+                            }
+                            if bytes <= free {
+                                free -= bytes;
+                                staging -= bytes;
+                                up += bytes as u128;
+                                time.host += u128::from(p.up[j]);
+                                state.insert(v, ());
+                            }
+                        }
                     }
                 }
                 state.insert(id, ());
@@ -413,9 +502,15 @@ impl<'a, B> Placement<'a, B> {
             } else {
                 for &v in reads {
                     if !host[v.index()] {
+                        if let Some(p) = prices {
+                            time.copy(p.down[v.index()]);
+                        }
                         down += self.sizes[v.index()] as u128;
                         host[v.index()] = true;
                     }
+                }
+                if let Some(p) = prices {
+                    time.host += u128::from(p.ops[i].0);
                 }
                 host[i] = true;
             }
@@ -431,6 +526,9 @@ impl<'a, B> Placement<'a, B> {
         for output in ir.outputs() {
             let i = plan.storage[output.index()].index();
             if !host[i] {
+                if let Some(p) = prices {
+                    time.copy(p.down[i]);
+                }
                 down += self.sizes[i] as u128;
                 host[i] = true;
             }
@@ -441,6 +539,7 @@ impl<'a, B> Placement<'a, B> {
             .map(|&v| retained(v) && state.get(v).is_some())
             .collect();
         Traffic {
+            elapsed: time.elapsed(),
             up,
             down,
             kept,
@@ -511,6 +610,7 @@ impl<'a, B> Placement<'a, B> {
 }
 
 struct Traffic {
+    elapsed: u128,
     up: u128,
     down: u128,
     kept: Vec<bool>,

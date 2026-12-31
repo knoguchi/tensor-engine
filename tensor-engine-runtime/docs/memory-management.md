@@ -863,6 +863,36 @@ Resident calls and per-operation profiling keep graph order. The scheduler
 does not split an operation or predict concurrent elapsed time. Planning
 runs on each enabled call, so compare both modes on representative inputs.
 
+### Critical paths at fixed placements
+
+Enable `set_branch_overlap(true)` and supply a calibrated
+`set_branch_cost_model(Some(model))` to compare branch orders.
+This table only prices scheduling. `set_cost_model` independently controls
+placement. Passing `None` restores the ordinary branch scheduler.
+
+The scheduler works backwards from exports. Each materialized operation
+gets its execution cost plus the largest remaining cost among its readers.
+Changing devices adds a transfer edge. Uncached graph inputs also contribute
+upload time. Repeated reads and views use the same storage owner.
+
+The runtime considers longest-path order, device-first order with ranked
+siblings, shorter uploads before a long chain, and ready CPU work before
+a blocking upload. It compares these and graph order with the ordinary
+scheduler. A replay tracks a host clock and a device queue. A demand copy
+waits for both. An early input copy can overlap queued kernels. Readbacks
+are priced conservatively as blocking, even when readback prefetch is on.
+The replay charges actual missing owners, spills, reloads and exports.
+Each candidate must fit the budget, preserve retained weights and avoid
+increasing transfers or evictions. Peak device storage may rise within
+the budget. Only a strictly shorter predicted time changes the order.
+
+`resources().branch_ns` reports the estimated ordinary and selected
+times in nanoseconds. These exclude planning overhead. The estimates use
+exact Float32 operation samples and interpolated transfer costs. Missing
+samples, fused plans, MatMul tiling and the separate row-tile consumer
+retain the ordinary policy. The [CUDA comparison](../../benchmarks/performance/README.md#critical-path-branch-scheduling)
+includes planning and shows both gains and regressions.
+
 ### Prefetching host inputs
 
 Call `session.set_input_prefetch_limit(bytes)` to allow up to that many

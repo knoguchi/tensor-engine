@@ -68,7 +68,7 @@ storage plan as the source of truth for aliases, consumers and exports.
 
 ## Progress against the original review
 
-Of the 19 items in the review, fifteen are implemented and four have a prototype
+Of the 19 items in the review, sixteen are implemented and three have a prototype
 or partial coverage. Counts give every item
 equal weight and do not estimate engineering effort. Numbers below refer
 to actual GitHub pull requests. Future work has no assigned PR or date.
@@ -83,7 +83,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 | Automatic fusion across logical rows | A | Implemented | #94 [CUDA expressions and reductions](../benchmarks/performance/README.md#multi-row-expression-fusion) |
 | General MatMul epilogues | A | Implemented | #106 [Float32 bias with sigmoid, SiLU or square](../benchmarks/performance/README.md#cuda-matmul-epilogues) |
 | Asynchronous transfers and prefetch | S | Implemented | #75–77 overlap batches. Tiled MatMul overlaps transfers. Branch prefetch covers intermediate GPU-to-CPU edges. Host input prefetch uses completion events and planned eviction |
-| Concurrent CPU and GPU scheduling | S | Partial | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). Next, model critical paths |
+| Concurrent CPU and GPU scheduling | S | Implemented | #120 [Independent branches](../benchmarks/performance/README.md#independent-cpu-and-gpu-branches) and #121 [eviction-aware scheduling](../benchmarks/performance/README.md#branch-scheduling-under-memory-pressure). [Critical paths](../benchmarks/performance/README.md#critical-path-branch-scheduling) use transfer dependencies at fixed placements |
 | Products exceeding GPU capacity | S | Implemented | #122 [Runtime MatMul tiling](../benchmarks/performance/README.md#tiled-products-under-a-device-budget). Verified oversized intermediates and [shared Float32 weights](../benchmarks/performance/README.md#streaming-shared-weights-along-k). [Q8_0 and Int8](../benchmarks/performance/README.md#streaming-quantized-weights) also stream. Float64 uses double accumulation |
 | CPU and GPU sharing one MatMul | A | Implemented | [Calibrated row splits](../tensor-engine-runtime/docs/memory-management.md#sharing-rows-with-the-cpu) for tiled Float32 products |
 | Memory budget and resource management | S | Implemented | #85, #90–93 [Pressure simulation](../benchmarks/performance/README.md#placement-under-gpu-memory-pressure) and [idle weight management](../benchmarks/cuda-budget/README.md#weight-frequency) |
@@ -98,7 +98,7 @@ to actual GitHub pull requests. Future work has no assigned PR or date.
 ## Independent work from partial items
 
 The review table above tracks the original scope. Each row here names one
-deliverable and the evidence needed to close it. Seven remain open.
+deliverable and the evidence needed to close it. Six remain open.
 
 | Original area | Priority | Deliverable and acceptance check | Status |
 | --- | :---: | --- | --- |
@@ -106,7 +106,7 @@ deliverable and the evidence needed to close it. Seven remain open.
 | Oversized products | S | Stream Float64 panels with double accumulation. Check against CPU across memory budgets. | [Implemented and tested](../tensor-engine-runtime/docs/memory-management.md#streaming-a-shared-matrix-along-k) |
 | Transfers | S | Give the branch scheduler tile lifetimes. Test eviction during overlapping producer and consumer tiles. | [Implemented and measured](../benchmarks/performance/README.md#overlapping-producer-and-consumer-tiles) |
 | Transfers | S | Prefetch host inputs with completion events and budgeted eviction. Compare traffic and elapsed time with graph order. | [Implemented and measured](../benchmarks/performance/README.md#host-input-prefetch) |
-| Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | Open |
+| Concurrent execution | S | Schedule independent branches by critical path including transfer dependencies. Compare makespan at identical placements. | [Implemented and measured](../benchmarks/performance/README.md#critical-path-branch-scheduling) |
 | Shared weights | A | Deduplicate immutable buffers across model IDs by content key and descriptor. Check cancellation, last-owner release and peak bytes. | Open |
 | Granite | A | Replay a graph containing generic operators and model-specific kernels. Compare prefill and decode with direct execution. | Open |
 | Multiple devices | B | Track per-device allocation ownership and budgets. Check release on cancellation and retry. | Open |
@@ -178,8 +178,11 @@ uses the CPU for `Float64` operations.
    submits ready device work before independent CPU work and delays
    CPU reads of device results. Under pressure it compares live buffers,
    evictions and transfers across topological orders. Input uploads can
-   start one step early. Next, price the critical path including transfer
-   dependencies. Compare against the same placements in graph order.
+   start one step early. The opt-in critical-path scheduler prices CPU
+   work, device work and transfer dependencies at fixed placements.
+   Across 42 cases, the median change versus the existing scheduler
+   was +0.15% in elapsed time. The existing scheduler remains the default
+   when branch overlap is enabled.
 3. **Oversized tensors.** #122 covers dense Float32 products with shared
    weights. At 2048 rows with a 2048×1024 matrix and 4 MiB budget,
    calibrated traversal cut uploads from 88 to 54 MiB. Pipelining overlapped
