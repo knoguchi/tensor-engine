@@ -505,7 +505,8 @@ fn contraction_keeps_partial_results_on_device() {
         is_constant: i == 1,
         data: BufferView::from_slice(&values[i]),
     });
-    for budget in [1024, 96] {
+    for (budget, pipeline) in [(1024, false), (1024, true), (96, true), (1024, true)] {
+        session.set_k_pipeline(pipeline);
         let mut result = vec![0f32; m * n];
         let s = session
             .execute_streaming(
@@ -523,12 +524,43 @@ fn contraction_keeps_partial_results_on_device() {
         assert!(s.peak_bytes <= budget);
         assert_eq!(s.downloaded_bytes, m * n * 4);
         if budget == 1024 {
+            assert_eq!(
+                s.peak_bytes,
+                4 * (m * n + (m + n) * if pipeline { 8 } else { 9 })
+            );
             assert_eq!(s.tiles, 1);
             assert_eq!(s.uploaded_bytes, 4 * (m * k + k * n));
         }
         for (i, v) in result.iter().enumerate() {
             assert_eq!(
                 *v,
+                (0..k)
+                    .map(|p| values[0][i / n * k + p] * values[1][p * n + i % n])
+                    .sum::<f32>()
+            );
+        }
+    }
+
+    // Exercise all three ragged axes and reuse the same pinned slots.
+    use tensor_engine_runtime::Device;
+    let mut result = vec![0u8; 4 * m * n];
+    let mut gpu = tensor_engine_cuda::Device::new().unwrap();
+    for depth in [7, 4, 9] {
+        let (up, peak) = gpu
+            .pipeline_contraction(
+                [m, k, n],
+                [2, depth, 7],
+                &values[0],
+                &values[1],
+                &mut result,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(up, 4 * k * (m * 3 + n * 2));
+        assert_eq!(peak, 4 * (14 + 2 * (depth / 2) * 9));
+        for (i, b) in result.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                f32::from_ne_bytes(*b),
                 (0..k)
                     .map(|p| values[0][i / n * k + p] * values[1][p * n + i % n])
                     .sum::<f32>()

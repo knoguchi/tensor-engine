@@ -216,9 +216,31 @@ Splitting the output across rows or columns can repeat input transfers.
 CUDA uses cuBLAS with beta = 1 after the first partial. Only the final
 tile returns to the host. Backends declining `Device::accumulate_matmul`
 download each partial for host accumulation. The addition order can
-change Float32 rounding. This path uses synchronous transfers and no
+change Float32 rounding. K tiling uses synchronous transfers by default and has no
 calibrated CPU row split. It leaves enough space for other live buffers
 and falls back when no supported tile fits.
+
+### Double buffering K panels
+
+Enable both `session.set_k_tiling(true)` and `session.set_k_pipeline(true)`
+for host-backed CUDA execution with cuBLAS. The M/N pipeline switch
+is independent. A backend can decline before any copies, and a panel
+with depth one or covering the full K uses ordinary execution.
+
+For planned depth D, each of two slots holds floor(D/2) slices of
+both inputs. They share one R × C output. The upload stream waits
+for the previous reader of a slot before overwriting it. The host
+packs the next pinned slot during the current upload, fences the
+upload before consuming it, then queues the next upload alongside
+GEMM. Only the final accumulated tile is downloaded. The caller
+waits for the full result.
+
+Pinned buffers are cached by the CUDA device and grow to the largest
+requested slot lengths. A full-width product can use close to the device
+budget again in pinned host RAM, in addition to caller inputs. Column
+tiles also stage the output. Allow for these allocations separately.
+The [measurement report](../../benchmarks/performance/README.md#overlapping-k-panel-transfers)
+shows when staging costs outweighed overlap on black.
 
 ### Overlapping tile transfers
 

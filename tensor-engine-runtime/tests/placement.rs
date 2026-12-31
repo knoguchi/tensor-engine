@@ -2690,6 +2690,7 @@ fn contraction_streams_batched_rows_and_merges_host_partials() {
             };
             let mut session = DeviceSession::new(&mut mock);
             session.set_k_tiling(true);
+            session.set_k_pipeline(true);
             let mut result = vec![f32::NAN; expected.len()];
             session
                 .execute(

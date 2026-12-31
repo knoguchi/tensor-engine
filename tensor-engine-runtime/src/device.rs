@@ -124,6 +124,20 @@ pub trait Device {
         Ok(false)
     }
 
+    /// Stream dense Float32 (M,K,N) with a single output tile and two
+    /// input slots sharing the planned tile depth. Return actual upload
+    /// and peak device bytes, or None before submission to run synchronously.
+    fn pipeline_contraction(
+        &mut self,
+        _shape: [usize; 3],
+        _tile: [usize; 3],
+        _x: &[f32],
+        _w: &[f32],
+        _out: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, TensorError> {
+        Ok(None)
+    }
+
     /// Optionally execute a host-backed tiled Float32 product. Return the
     /// actual upload bytes after completing all output writes. Decline with
     /// None before submission. Stay within the plan's device peak.
@@ -394,6 +408,7 @@ pub struct DeviceSession<'d, D: Device> {
     matmul_tiling: bool,
     k_tiling: bool,
     tile_pipeline: bool,
+    k_pipeline: bool,
     worker: crate::worker::Worker,
 }
 
@@ -421,6 +436,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             matmul_tiling: false,
             k_tiling: false,
             tile_pipeline: false,
+            k_pipeline: false,
             worker: Default::default(),
         }
     }
@@ -484,6 +500,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// M/N tiling. Off by default. Requires host-backed execution.
     pub fn set_k_tiling(&mut self, enabled: bool) {
         self.k_tiling = enabled;
+    }
+
+    /// Allow K tiling to stage the next panel concurrently with GEMM.
+    /// Requires set_k_tiling(true). Independent of M/N pipelining because
+    /// the extra host staging can dominate short products. Off by default.
+    pub fn set_k_pipeline(&mut self, enabled: bool) {
+        self.k_pipeline = enabled;
     }
 
     /// Allow the backend to overlap transfers and computation for tiled
@@ -1158,14 +1181,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 {
                     let x = host.operand(lhs, plan, rows)?;
                     let w = host.operand(rhs, plan, rows)?;
+                    let mut actual_peak = p.peak;
                     let run = |out: &mut [u8]| {
-                        let (up, down) = p.run(
+                        let (up, down, peak) = p.run(
                             device,
                             &op,
                             x.data.as_slice::<f32>()?,
                             w.data.as_slice::<f32>()?,
                             out,
+                            self.k_pipeline,
                         )?;
+                        actual_peak = peak;
                         uploaded += up;
                         downloaded += down;
                         Ok(())
@@ -1180,7 +1206,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             run,
                         )?);
                     }
-                    placement.account_workspace(p.peak);
+                    placement.account_workspace(actual_peak);
                     on_device = true;
                 } else if tiled
                     && self.matmul_tiling

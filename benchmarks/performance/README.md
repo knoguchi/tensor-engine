@@ -5347,3 +5347,70 @@ bin=target/release/examples/stream_weights
 nice -n 10 "$bin" --large > "$out/large.csv"
 python3 benchmarks/performance/stream_weights.py "$out"
 ```
+
+## Overlapping K panel transfers
+
+Compare opt-in double buffering on black with the [saved synchronous
+K results](history/stream-weights/small.csv) and [oversized
+samples](history/stream-weights/large.csv) from #141. The RTX 4070 Ti
+SUPER has 16,376 MiB of physical memory. The largest weight alone
+occupies 16,384.25 MiB of host RAM. Times include staging, transfers,
+computation and synchronization. Each small median uses six calls after
+one warmup. Both large calls count, including initial pinned allocation.
+Separate runs can differ in system load. All outputs matched the same
+integer oracle.
+
+Traffic, budget and logical device peak are in MiB. Both paths upload
+X and W once and return one output. Peak excludes driver pools, context
+and host staging. W overlap divides concurrent kernel and weight DMA
+time by weight DMA time. Kernel overlap divides the same intersection
+by kernel time. Both were zero on the synchronous path. Each rate uses
+one separate Nsight Systems capture per condition and mode, including
+startup. The earlier CSV files did not record overlap.
+
+| M × K × N | Budget | #141 ms | Pipeline ms | Change | H2D / D2H | Peak sync / pipe | W overlap | Kernel overlap |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 × 65537 × 257 | 4 | 5.614 | 6.215 | +10.69% | 64.501 / 0.001 | 4.000 / 3.999 | 2.99% | 95.10% |
+| 1 × 65537 × 257 | 16 | 4.689 | 6.066 | +29.39% | 64.501 / 0.001 | 15.999 / 15.998 | 1.83% | 97.17% |
+| 8 × 8193 × 1024 | 4 | 2.724 | 2.862 | +5.07% | 32.254 / 0.031 | 4.000 / 4.000 | 3.49% | 90.80% |
+| 8 × 8193 × 1024 | 16 | 2.340 | 3.102 | +32.54% | 32.254 / 0.031 | 15.999 / 15.999 | 2.88% | 93.02% |
+| 128 × 4097 × 2048 | 4 | 3.371 | 3.220 | -4.49% | 34.008 / 1.000 | 3.997 / 3.988 | 7.22% | 91.46% |
+| 128 × 4097 × 2048 | 16 | 2.874 | 3.382 | +17.68% | 34.008 / 1.000 | 16.000 / 15.991 | 4.44% | 86.51% |
+| 4 × 65537 × 65536 | 512 | 1406.554 | 1177.620 | -16.28% | 16385.250 / 1.000 | 511.781 / 511.531 | 2.65% | 98.24% |
+| 4 × 65537 × 65536 | 1024 | 1417.070 | 1261.117 | -11.01% | 16385.250 / 1.000 | 1023.812 / 1023.562 | 2.52% | 96.87% |
+
+The two largest cases improved by 11–16%. Almost all kernel time
+coincided with copies, yet only 2.5–2.7% of weight transfer time
+coincided with kernels. Overlap alone cannot explain the time savings.
+The pipeline also changes host staging, device allocation reuse and
+submission ordering. Five of six smaller cases slowed down. Packing
+into pinned slots and issuing more GEMMs add work even when they
+overlap. Keep synchronous K tiling as the default.
+
+Replay [saved samples and CUDA activity](history/k-panel-pipeline/small.csv)
+with `python3 -B benchmarks/performance/k_pipeline.py`. The compressed
+traces contain start and end nanoseconds, activity kind (0 kernel, 1 H2D,
+2 D2H), bytes and stream ID. The report checks copy totals and identifies
+W copies by submission order for these single-output-tile cases.
+
+To collect fresh data on Linux with cuBLAS, Nsight Systems and at
+least 19 GiB available host memory, run the following from the root.
+
+```bash
+set -e
+out=$(mktemp -d)
+cargo build --release --locked -p tensor-engine-cuda --example stream_weights
+bin=target/release/examples/stream_weights
+for size in small large; do
+    args=()
+    if [[ $size == large ]]; then args+=(--large); fi
+    nice -n 10 "$bin" "${args[@]}" --pipeline > "$out/$size.csv"
+    for mode in sync async; do
+        flags=(--trace)
+        if [[ $mode == async ]]; then flags+=(--pipeline); fi
+        nsys profile -t cuda --sample=none --cpuctxsw=none --export=sqlite \
+            -o "$out/$size-$mode" "$bin" "${args[@]}" "${flags[@]}"
+    done
+done
+python3 -B benchmarks/performance/k_pipeline.py "$out"
+```

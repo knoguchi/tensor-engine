@@ -275,6 +275,156 @@ impl Pipeline {
 }
 
 impl Device {
+    fn take_pipeline(&mut self) -> Result<Option<Pipeline>, TensorError> {
+        if self.tile_pipeline.is_none() {
+            let ctx = CudaContext::new(self.stream.context().ordinal()).map_err(cuda)?;
+            if ctx.cu_ctx() != self.stream.context().cu_ctx() {
+                return Ok(None);
+            }
+            self.tile_pipeline = Some(Pipeline {
+                up: ctx.new_stream().map_err(cuda)?,
+                down: ctx.new_stream().map_err(cuda)?,
+                host: Default::default(),
+            });
+        }
+        Ok(self.tile_pipeline.take())
+    }
+
+    pub(super) fn run_contraction(
+        &mut self,
+        [m, k, n]: [usize; 3],
+        [rows, depth, cols]: [usize; 3],
+        x: &[f32],
+        w: &[f32],
+        out: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, TensorError> {
+        use cudarc::cublas::Gemm;
+        let Some(mut pipe) = self.take_pipeline()? else {
+            return Ok(None);
+        };
+        let Some(blas) = &self.blas else {
+            return Ok(None);
+        };
+        if [rows, depth, cols]
+            .iter()
+            .any(|&v| v == 0 || v > i32::MAX as usize)
+            || rows > m
+            || cols > n
+            || depth < 2
+            || depth >= k
+            || m.checked_mul(k) != Some(x.len())
+            || k.checked_mul(n) != Some(w.len())
+            || m.checked_mul(n).and_then(|v| v.checked_mul(4)) != Some(out.len())
+        {
+            return Ok(None);
+        }
+        let d = depth / 2;
+        let stream = &self.stream;
+        let alloc = |len| {
+            // SAFETY: copies initialize both operands before GEMM, and beta
+            // zero initializes the downloaded prefix of each output tile.
+            unsafe { stream.alloc::<f32>(len) }.map_err(cuda)
+        };
+        for s in 0..2 {
+            pipe.reserve(s, d * cols)?;
+            pipe.reserve(2 + s, rows * d)?;
+        }
+        if cols < n {
+            pipe.reserve(4, rows * cols)?;
+        }
+        let mut inputs = [alloc(rows * d)?, alloc(rows * d)?];
+        let mut weights = [alloc(d * cols)?, alloc(d * cols)?];
+        let mut y = alloc(rows * cols)?;
+        let peak = 4 * (rows * cols + 2 * d * (rows + cols));
+        let run = (|| {
+            let mut up = 0;
+            for row in (0..m).step_by(rows) {
+                let r = rows.min(m - row);
+                for col in (0..n).step_by(cols) {
+                    let c = cols.min(n - col);
+                    let stage =
+                        |pipe: &mut Pipeline, s: usize, p: usize| -> Result<(), TensorError> {
+                            let len = d.min(k - p);
+                            pipe.stage(s, &w[p * n..(p + len) * n], n, col, c)?;
+                            pipe.stage(2 + s, &x[row * k..(row + r) * k], k, p, len)
+                        };
+                    let send = |pipe: &Pipeline,
+                                s: usize,
+                                len: usize,
+                                a: &mut CudaSlice<f32>,
+                                b: &mut CudaSlice<f32>|
+                     -> Result<(), TensorError> {
+                        pipe.send(s, len * c, b)?;
+                        pipe.send(2 + s, r * len, a)
+                    };
+                    pipe.up.join(stream).map_err(cuda)?;
+                    stage(&mut pipe, 0, 0)?;
+                    send(&pipe, 0, d, &mut inputs[0], &mut weights[0])?;
+                    for (i, p) in (0..k).step_by(d).enumerate() {
+                        let s = i % 2;
+                        let next = 1 - s;
+                        let len = d.min(k - p);
+                        let end = p + len;
+                        // Pack the other pinned slot while this DMA runs.
+                        if end < k {
+                            stage(&mut pipe, next, end)?;
+                        }
+                        pipe.up.synchronize().map_err(cuda)?;
+                        if end < k {
+                            // Protect the next device slot from reuse until
+                            // its previous reader finishes. Queue the copy
+                            // independently of this iteration's GEMM.
+                            pipe.up.join(stream).map_err(cuda)?;
+                            send(
+                                &pipe,
+                                next,
+                                d.min(k - end),
+                                &mut inputs[next],
+                                &mut weights[next],
+                            )?;
+                        }
+                        let shape = Shape {
+                            rows: r as u32,
+                            k: len as u32,
+                            n: c as u32,
+                            period: 0,
+                        };
+                        let cfg = shape.dense_config(if i == 0 { 0. } else { 1. }).unwrap();
+                        // SAFETY: initialized dense prefixes r*len, len*c,
+                        // and exclusive r*c output on one compute stream.
+                        unsafe { blas.gemm(cfg, &weights[s], &inputs[s], &mut y) }.map_err(
+                            |e| error(ErrorCode::Internal, format!("K panel GEMM: {e:?}")),
+                        )?;
+                        up += 4 * len * (r + c);
+                    }
+                    pipe.down.join(stream).map_err(cuda)?;
+                    pipe.receive(
+                        Block {
+                            row,
+                            col,
+                            r,
+                            c,
+                            slot: 1,
+                            repeat: false,
+                        },
+                        &y,
+                        out,
+                        n,
+                    )?;
+                }
+            }
+            Ok(Some((up, peak)))
+        })();
+        if run.is_err() {
+            let _ = pipe.up.synchronize();
+            let _ = stream.synchronize();
+            let _ = pipe.down.synchronize();
+        } else {
+            self.tile_pipeline = Some(pipe);
+        }
+        run
+    }
+
     pub(super) fn run_tiles(
         &mut self,
         plan: &MatmulTiles,
@@ -302,18 +452,9 @@ impl Device {
         {
             return Ok(None);
         }
-        if self.tile_pipeline.is_none() {
-            let ctx = CudaContext::new(self.stream.context().ordinal()).map_err(cuda)?;
-            if ctx.cu_ctx() != self.stream.context().cu_ctx() {
-                return Ok(None);
-            }
-            self.tile_pipeline = Some(Pipeline {
-                up: ctx.new_stream().map_err(cuda)?,
-                down: ctx.new_stream().map_err(cuda)?,
-                host: Default::default(),
-            });
-        }
-        let mut pipe = self.tile_pipeline.take().unwrap();
+        let Some(mut pipe) = self.take_pipeline()? else {
+            return Ok(None);
+        };
         let result = pipe.run(self, plan, x, w, out, by_row);
         if result.is_ok() {
             self.tile_pipeline = Some(pipe);

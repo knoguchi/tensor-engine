@@ -6,6 +6,8 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
     };
     use tensor_engine_runtime::DeviceSession;
     let large = std::env::args().any(|a| a == "--large");
+    let pipeline = std::env::args().any(|a| a == "--pipeline");
+    let trace = std::env::args().any(|a| a == "--trace");
     let graph: tensor_engine_ir::Graph =
         "(graph (per_row x Float32) (shared w Float32) (output (matmul x w)))".parse()?;
     let shapes: &[(usize, usize, usize)] = if large {
@@ -54,8 +56,18 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
             let mut session = DeviceSession::new(&mut gpu);
             session.set_matmul_tiling(true);
             session.set_tile_pipeline(true);
-            for trial in 0..if large { 2 } else { 7 } {
+            for trial in 0..if trace {
+                1
+            } else if large {
+                2
+            } else {
+                7
+            } {
                 for mode in [trial % 2, 1 - trial % 2] {
+                    if (pipeline || trace) && mode == 0 {
+                        continue;
+                    }
+                    session.set_k_pipeline(pipeline);
                     session.set_k_tiling(mode == 1);
                     result.fill(f32::NAN);
                     let mut out = [TensorBatchOutput {
@@ -77,8 +89,11 @@ fn main() -> Result<(), tensor_engine_core::TensorError> {
                         assert_eq!(v, expected[i / n][i % n % 7] as f32, "index {i}");
                     }
                     println!(
-                        "{m},{k},{n},{budget},{trial},{mode},{ns},{},{},{},0",
-                        s.uploaded_bytes, s.downloaded_bytes, s.peak_bytes
+                        "{m},{k},{n},{budget},{trial},{},{ns},{},{},{},0",
+                        if pipeline { 2 } else { mode },
+                        s.uploaded_bytes,
+                        s.downloaded_bytes,
+                        s.peak_bytes
                     );
                 }
             }

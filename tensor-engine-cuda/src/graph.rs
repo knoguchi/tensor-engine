@@ -611,6 +611,21 @@ impl tensor_engine_runtime::Device for Device {
         Ok(true)
     }
 
+    fn pipeline_contraction(
+        &mut self,
+        shape: [usize; 3],
+        tile: [usize; 3],
+        x: &[f32],
+        w: &[f32],
+        out: &mut [u8],
+    ) -> Result<Option<(usize, usize)>, TensorError> {
+        if self.recording.is_some() || self.blas.is_none() {
+            return Ok(None);
+        }
+        self.finish_graph_step()?;
+        self.run_contraction(shape, tile, x, w, out)
+    }
+
     fn pipeline_matmul(
         &mut self,
         plan: &tensor_engine_runtime::MatmulTiles,
