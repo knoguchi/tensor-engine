@@ -17,7 +17,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(output.getvalue().encode(), (HERE / 'summary.csv').read_bytes())
 
     def test_te_replay(self):
-        for name in ('grouped', 'flash', 'expert'):
+        for name in ('grouped', 'flash', 'expert', 'dense'):
             with self.subTest(name=name):
                 output = StringIO(newline="")
                 with redirect_stdout(output):
@@ -35,11 +35,21 @@ class Profiles(unittest.TestCase):
             self.assertEqual(ops['0', 'product', 'down'], 1)
             self.assertEqual(sum(v for (_, op, _), v in ops.items() if op == 'expert_glu'), 23)
 
+    def test_dense_dispatches(self):
+        for prompt in (32, 128, 512, 1024, 2048, 4096):
+            with gzip.open(HERE / 'dense' / f'metal-{prompt}.csv.gz', 'rt') as source:
+                ops = Counter((r['step'], r['op']) for r in csv.DictReader(source))
+            for op in ('dense_qkv', 'dense_residual'):
+                self.assertEqual(ops['0', op], 24)
+                self.assertEqual(ops['1', op], 0)
+            self.assertEqual(ops['0', 'rotate_store'], 0)
+            self.assertEqual(ops['1', 'rotate_store'], 24)
+
     def test_predictions(self):
         with (HERE.parent / 'metal-189.csv').open() as source:
             cpu = {int(r['prompt']): r['predictions'] for r in csv.DictReader(source)
                    if r['backend'] == 'cpu'}
-        for name in ('flash', 'expert'):
+        for name in ('flash', 'expert', 'dense'):
             for kind, lengths in [('times', sorted(cpu)), ('rested', [2048, 4096])]:
                 with (HERE / f'{name}-{kind}.csv').open() as source:
                     rows = list(csv.DictReader(source))

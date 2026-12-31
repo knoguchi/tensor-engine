@@ -10,7 +10,6 @@ use std::{
 };
 
 type Handle<T> = Retained<ProtocolObject<T>>;
-type Dispatch<'a> = dyn FnMut(&str, usize, &[&Buffer], &[usize]) + 'a;
 type Buffer = Handle<dyn MTLBuffer>;
 const PAGE: usize = 16;
 const MAX_PARTS: usize = 64;
@@ -80,7 +79,7 @@ fn tile_bound(routes: usize) -> usize {
 
 fn threads(name: &str) -> usize {
     match name {
-        "expert_tiles" | "tiled_mm" | "expert_glu" => 128,
+        "expert_tiles" | "tiled_mm" | "expert_glu" | "dense_qkv" | "dense_residual" => 128,
         "route" => 256,
         _ => 32,
     }
@@ -143,6 +142,8 @@ impl MetalGranite {
             "rms",
             "product",
             "rotate_store",
+            "dense_qkv",
+            "dense_residual",
             "attend",
             "merge_attention",
             "flash_prefill",
@@ -200,8 +201,8 @@ impl MetalGranite {
             x: floats(tokens)?,
             norm: floats(tokens)?,
             q: floats(tokens)?,
-            k: floats(capacity * kv_width)?,
-            v: floats(capacity * kv_width)?,
+            k: floats(kv_width)?,
+            v: floats(kv_width)?,
             mixed: floats(tokens)?,
             partials: floats(count(&[model.size("heads"), pages.min(MAX_PARTS), 66])?)?,
             ids: floats(routes)?,
@@ -320,7 +321,7 @@ impl MetalGranite {
                 // SAFETY: bindings match granite.metal and are retained through completion.
                 unsafe { enc.setBuffer_offset_atIndex(Some(b), 0, i) };
             }
-            let mut words = [0u32; 5];
+            let mut words = [0u32; 6];
             for (dst, &v) in words.iter_mut().zip(params) {
                 *dst = v as u32;
             }
@@ -352,24 +353,6 @@ impl MetalGranite {
             &[embedding, &self.meta, &self.x],
             &[e, e * self.vocab, bits("embedding_scale")],
         );
-        let dense =
-            |dispatch: &mut Dispatch<'_>, x: &Buffer, weight: &Buffer, y: &Buffer, n: usize| {
-                if rows > 1 {
-                    dispatch(
-                        "tiled_mm",
-                        rows.div_ceil(64) * n.div_ceil(64),
-                        &[x, weight, y, &self.order, &self.tiles],
-                        &[e, n, e * n, 0, rows],
-                    );
-                } else {
-                    dispatch(
-                        "product",
-                        n,
-                        &[x, weight, y, &self.ids],
-                        &[e, n, e * n, 0, 1],
-                    );
-                }
-            };
         for layer in 0..m.size("layers") {
             let w = |key: &str| &self.weights[&format!("blk.{layer}.{key}.weight")];
             dispatch(
@@ -378,20 +361,50 @@ impl MetalGranite {
                 &[&self.x, w("attn_norm"), &self.norm, &self.meta],
                 &[e, eps, 0],
             );
-            for (key, n, y) in [
-                ("attn_q", e, &self.q),
-                ("attn_k", kv * 64, &self.k),
-                ("attn_v", kv * 64, &self.v),
-            ] {
-                dense(&mut dispatch, &self.norm, w(key), y, n);
-            }
             let base = layer * self.pages * PAGE;
-            dispatch(
-                "rotate_store",
-                rows * heads,
-                &[&self.q, &self.k, &self.v, &self.kv, &self.meta],
-                &[heads, kv, base, bits("rope_base")],
-            );
+            // Future steps need every key and value. Only the last query
+            // contributes to the final logits of a single request.
+            let first = if batch == 1 && layer + 1 == m.size("layers") {
+                rows - 1
+            } else {
+                0
+            };
+            let query_blocks = (rows - first).div_ceil(64) * heads;
+            if rows > 1 {
+                dispatch(
+                    "dense_qkv",
+                    query_blocks + rows.div_ceil(64) * 2 * kv,
+                    &[
+                        &self.norm,
+                        w("attn_q"),
+                        w("attn_k"),
+                        w("attn_v"),
+                        &self.q,
+                        &self.kv,
+                        &self.meta,
+                    ],
+                    &[e, rows, kv, base, bits("rope_base"), first],
+                );
+            } else {
+                for (key, n, y) in [
+                    ("attn_q", e, &self.q),
+                    ("attn_k", kv * 64, &self.k),
+                    ("attn_v", kv * 64, &self.v),
+                ] {
+                    dispatch(
+                        "product",
+                        n,
+                        &[&self.norm, w(key), y, &self.ids],
+                        &[e, n, e * n, 0, 1],
+                    );
+                }
+                dispatch(
+                    "rotate_store",
+                    heads,
+                    &[&self.q, &self.k, &self.v, &self.kv, &self.meta],
+                    &[heads, kv, base, bits("rope_base")],
+                );
+            }
             // Rows in one Flash Attention tile must share a page table.
             let flash = batch == 1 && rows > 1;
             let parts = if rows == 1 {
@@ -402,7 +415,7 @@ impl MetalGranite {
             dispatch(
                 if flash { "flash_prefill" } else { "attend" },
                 if flash {
-                    rows.div_ceil(8) * heads
+                    (rows - first).div_ceil(8) * heads
                 } else {
                     rows * heads * parts
                 },
@@ -422,6 +435,7 @@ impl MetalGranite {
                     base,
                     bits("attention_scale"),
                     if flash { rows } else { parts },
+                    first,
                 ],
             );
             if parts > 1 {
@@ -432,13 +446,27 @@ impl MetalGranite {
                     &[parts],
                 );
             }
-            dense(&mut dispatch, &self.mixed, w("attn_output"), &self.q, e);
-            dispatch(
-                "residual",
-                rows * e / 32,
-                &[&self.x, &self.q, &self.prob, &self.meta],
-                &[e, 1, scale, 0],
-            );
+            if rows > 1 {
+                dispatch(
+                    "dense_residual",
+                    query_blocks,
+                    &[&self.mixed, w("attn_output"), &self.x],
+                    &[e, rows, kv, 0, scale, first],
+                );
+            } else {
+                dispatch(
+                    "product",
+                    e,
+                    &[&self.mixed, w("attn_output"), &self.q, &self.ids],
+                    &[e, e, e * e, 0, 1],
+                );
+                dispatch(
+                    "residual",
+                    e / 32,
+                    &[&self.x, &self.q, &self.prob, &self.meta],
+                    &[e, 1, scale, 0],
+                );
+            }
             // The last KV writes are complete. No later layer consumes
             // the other FFN rows, so route just the requested logits.
             let last = layer + 1 == m.size("layers") && batch < rows;

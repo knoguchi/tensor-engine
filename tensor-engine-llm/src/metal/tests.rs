@@ -36,13 +36,13 @@ impl Fixture {
         };
         b
     }
-    fn launch(
+    fn launch<const N: usize>(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         name: &str,
         groups: usize,
         buffers: &[&Buffer],
-        words: [u32; 5],
+        words: [u32; N],
     ) {
         let function = self
             .lib
@@ -57,7 +57,7 @@ impl Fixture {
             // SAFETY: buffers match the test kernels and live through completion.
             unsafe { enc.setBuffer_offset_atIndex(Some(b), 0, i) };
         }
-        // SAFETY: the kernel copies these five parameter words during encoding.
+        // SAFETY: the kernel copies these parameter words during encoding.
         unsafe {
             enc.setBytes_length_atIndex(NonNull::from(&words).cast(), size_of_val(&words), 8)
         };
@@ -224,7 +224,7 @@ fn paged_attention_matches_serial_scan() {
         let kv = floats((1 + pages) * PAGE * 2 * 2 * 64);
         let expected = gpu.allocate(len * 4);
         let actual = gpu.allocate(len * 4);
-        let params = |last: usize| [4, 2, PAGE as u32, 0.125f32.to_bits(), last as u32];
+        let params = |last: usize| [4, 2, PAGE as u32, 0.125f32.to_bits(), last as u32, 0];
         let cmd = gpu.queue.commandBuffer().unwrap();
         let enc = cmd.computeCommandEncoder().unwrap();
         gpu.launch(
@@ -272,6 +272,137 @@ fn paged_attention_matches_serial_scan() {
                 (a - b).abs() < 1e-4,
                 "rows={rows} prefix={prefix} index={i} {a} vs {b}"
             );
+        }
+    }
+}
+
+// Compare every Q/K/V and residual element against CPU dot products.
+// Reverse the page table and leave a prefix and a layer untouched.
+#[test]
+fn dense_prefill_matches_cpu() {
+    let gpu = Fixture::new();
+    const E: usize = 128;
+    let matrix = |seed: usize, n: usize| {
+        let codes: Vec<u8> = (0..n * E)
+            .map(|i| (((i * seed + i / 71) % 17) as i8 - 8) as u8)
+            .collect();
+        let mut packed = codes.clone();
+        for b in 0..n * E / 32 {
+            packed.extend(if b % 2 == 0 { 0x3800u16 } else { 0x3400u16 }.to_le_bytes());
+        }
+        (codes, gpu.upload(&packed))
+    };
+    let (q, wq) = matrix(3, E);
+    let (k, wk) = matrix(7, 64);
+    let (v, wv) = matrix(11, 64);
+    for (rows, first) in [
+        (2usize, 0),
+        (7, 0),
+        (8, 0),
+        (63, 0),
+        (64, 0),
+        (65, 0),
+        (65, 64),
+    ] {
+        let prefix = 13;
+        let pages = (rows + prefix).div_ceil(PAGE);
+        let mut table: Vec<u32> = (0..rows)
+            .flat_map(|i| [0, (prefix + i) as u32, (3 * rows) as u32])
+            .collect();
+        table.extend((0..pages as u32).rev());
+        let meta = gpu.upload(
+            &table
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let x: Vec<f32> = (0..rows * E)
+            .map(|i| ((i % 23) as f32 - 11.) / 32.)
+            .collect();
+        let upload =
+            |a: &[f32]| gpu.upload(&a.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+        let input = upload(&x);
+        let mut query = vec![1.; rows * E];
+        let mut cache = vec![1.; (pages + 1) * PAGE * 128];
+        let mut residual = x.clone();
+        let out = upload(&query);
+        let kv = upload(&cache);
+        let y = upload(&residual);
+        let cmd = gpu.queue.commandBuffer().unwrap();
+        let enc = cmd.computeCommandEncoder().unwrap();
+        let blocks = (rows - first).div_ceil(64) * 2;
+        gpu.launch(
+            &enc,
+            "dense_qkv",
+            blocks + rows.div_ceil(64) * 2,
+            &[&input, &wq, &wk, &wv, &out, &kv, &meta],
+            [
+                E as u32,
+                rows as u32,
+                1,
+                16,
+                10000f32.to_bits(),
+                first as u32,
+            ],
+        );
+        gpu.launch(
+            &enc,
+            "dense_residual",
+            blocks,
+            &[&input, &wq, &y],
+            [E as u32, rows as u32, 1, 0, 0.25f32.to_bits(), first as u32],
+        );
+        enc.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        for row in 0..rows {
+            let pos = prefix + row;
+            let page = pages - pos / PAGE;
+            let dst = page * PAGE * 128 + pos % PAGE * 64;
+            let dot = |w: &[u8], col: usize| -> f32 {
+                (0..E)
+                    .map(|i| {
+                        x[row * E + i]
+                            * (w[col * E + i] as i8 as f32)
+                            * if i / 32 % 2 == 0 { 0.5 } else { 0.25 }
+                    })
+                    .sum()
+            };
+            for col in (0..E).step_by(2) {
+                let (sin, cos) = (pos as f32 * 10000f32.powf(-((col % 64) as f32) / 64.)).sin_cos();
+                let rotate = |a: f32, b: f32| [a * cos - b * sin, a * sin + b * cos];
+                if col < 64 {
+                    cache[dst + col..dst + col + 2]
+                        .copy_from_slice(&rotate(dot(&k, col), dot(&k, col + 1)));
+                    for i in col..col + 2 {
+                        cache[dst + PAGE * 64 + i] = dot(&v, i);
+                    }
+                }
+                if row >= first {
+                    let i = row * E + col;
+                    let (a, b) = (dot(&q, col), dot(&q, col + 1));
+                    query[i..i + 2].copy_from_slice(&rotate(a, b));
+                    residual[i] += 0.25 * a;
+                    residual[i + 1] += 0.25 * b;
+                }
+            }
+        }
+        for (label, b, reference) in [
+            ("query", &out, query),
+            ("kv", &kv, cache),
+            ("residual", &y, residual),
+        ] {
+            // SAFETY: all three shared buffers were initialized in full and the GPU has finished.
+            let values = unsafe {
+                std::slice::from_raw_parts(b.contents().cast::<f32>().as_ptr(), reference.len())
+            };
+            for (i, (a, b)) in values.iter().zip(reference).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-4,
+                    "{label} rows={rows} first={first} i={i} {a} vs {b}"
+                );
+            }
         }
     }
 }
