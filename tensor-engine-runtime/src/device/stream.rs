@@ -1,17 +1,28 @@
 //! Execute a complete DAG per tile, without materializing cross-tile intermediates.
+mod merge;
 use super::*;
-use tensor_engine_ir::Graph;
+use merge::Merge;
+use tensor_engine_ir::{Graph, TileMerge};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamStats {
     pub tiles: usize,
     /// Maximum number of logical rows per call.
     pub tile_rows: usize,
-    /// Maximum leading extent when splitting a tensor within a row.
+    /// Maximum extent split within a row or a contiguous line.
     pub tile_extent: Option<usize>,
     pub uploaded_bytes: usize,
     pub downloaded_bytes: usize,
     pub peak_bytes: usize,
+}
+
+impl StreamStats {
+    fn add(&mut self, s: &crate::DeviceResources) {
+        self.tiles += 1;
+        self.uploaded_bytes += s.uploaded_bytes;
+        self.downloaded_bytes += s.downloaded_bytes;
+        self.peak_bytes = self.peak_bytes.max(s.peak_bytes);
+    }
 }
 
 // Count distinct live owners, keeping shared inputs for the next tile.
@@ -139,34 +150,11 @@ impl<D: Device> DeviceSession<'_, D> {
             tile_rows: count.max(1),
             ..Default::default()
         };
-        let mut part = |session: &mut Self,
-                        g: &ResolvedGraph<'_>,
-                        args: &[TensorBatch<'_>],
-                        start: usize,
-                        len: usize,
-                        units: usize|
-         -> Result<(), TensorError> {
-            let mut out = outputs
-                .iter_mut()
-                .zip(g.output_descriptors())
-                .map(|(o, d)| {
-                    let stride = o.data.byte_len() / units;
-                    TensorBatchOutput {
-                        descriptor: d.clone(),
-                        rows: args.first().map_or(len, |arg| arg.rows),
-                        data: o.data.subview(start * stride, len * stride),
-                    }
-                })
-                .collect::<Vec<_>>();
-            session.execute(g, args, keys, &mut out, budget)?;
-            stats.tiles += 1;
-            stats.uploaded_bytes += session.resources.uploaded_bytes;
-            stats.downloaded_bytes += session.resources.downloaded_bytes;
-            stats.peak_bytes = stats.peak_bytes.max(session.resources.peak_bytes);
-            Ok(())
-        };
         if count == 0
-            && let Some((extent, tile_graph)) = graph.leading_tiles()
+            && let Some((extent, tile_graph, merges)) = graph
+                .leading_tiles()
+                .map(|(n, g)| (n, g, vec![TileMerge::Append; outputs.len()]))
+                .or_else(|| graph.reduction_tiles())
         {
             let width = largest(extent, |n| {
                 let Some(g) = narrow(&tile_graph, inputs, n) else {
@@ -189,6 +177,13 @@ impl<D: Device> DeviceSession<'_, D> {
                         TensorError::new(ErrorCode::SizeOverflow, "stream extent overflow")
                     })?;
                     for row in 0..rows {
+                        let mut states = merges
+                            .iter()
+                            .zip(outputs.iter())
+                            .map(|(&kind, o)| {
+                                Merge::new(kind, &o.descriptor, extent.div_ceil(width))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         for start in (0..extent).step_by(width) {
                             let len = width.min(extent - start);
                             let g = if len == width {
@@ -215,12 +210,64 @@ impl<D: Device> DeviceSession<'_, D> {
                                     arg.data = arg.data.subview(base, arg.descriptor.byte_size(1)?);
                                 }
                             }
-                            part(self, g, &args, row * extent + start, len, units)?;
+                            let base = row * extent + start;
+                            let mut targets = Vec::new();
+                            let mut descs = g.output_descriptors().iter();
+                            for (state, o) in states.iter_mut().zip(outputs.iter_mut()) {
+                                state.bind(o, &mut descs, base..base + len, units, &mut targets)?;
+                            }
+                            self.execute(g, &args, keys, &mut targets, budget)?;
+                            stats.add(&self.resources);
+                            for (state, o) in states.iter_mut().zip(outputs.iter()) {
+                                state.collect(&o.descriptor, start == 0)?;
+                            }
+                        }
+                        for (state, o) in states.iter().zip(outputs.iter_mut()) {
+                            state.finish(o, row, width)?;
                         }
                     }
                     return Ok(stats);
                 }
             }
+        }
+        if count == 0
+            && let Some((vectors, lines, len)) = vector_graph(graph)
+        {
+            let ty = TensorDescriptor::new(inputs[0].descriptor.dtype, [len]);
+            let g = vectors.resolve(std::slice::from_ref(&ty))?;
+            let bytes = ty.byte_size(lines)?;
+            for row in 0..rows {
+                let start = if inputs[0].is_constant {
+                    0
+                } else {
+                    row * bytes
+                };
+                let x = TensorBatch {
+                    descriptor: ty.clone(),
+                    rows: lines,
+                    is_constant: false,
+                    data: inputs[0].data.subview(start, bytes),
+                };
+                let mut out = outputs
+                    .iter_mut()
+                    .zip(g.output_descriptors())
+                    .map(|(o, d)| {
+                        let size = o.data.byte_len() / rows;
+                        TensorBatchOutput {
+                            descriptor: d.clone(),
+                            rows: lines,
+                            data: o.data.subview(row * size, size),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let s = self.execute_streaming(&g, &[x], &[], &mut out, budget)?;
+                stats.tiles += s.tiles;
+                stats.tile_extent = s.tile_extent;
+                stats.uploaded_bytes += s.uploaded_bytes;
+                stats.downloaded_bytes += s.downloaded_bytes;
+                stats.peak_bytes = stats.peak_bytes.max(s.peak_bytes);
+            }
+            return Ok(stats);
         }
         for start in (0..rows).step_by(count.max(1)) {
             let len = count.max(1).min(rows - start);
@@ -232,8 +279,62 @@ impl<D: Device> DeviceSession<'_, D> {
                     arg.data = arg.data.subview(start * stride, len * stride);
                 }
             }
-            part(self, graph, &args, start, len, rows)?;
+            let mut out = outputs
+                .iter_mut()
+                .map(|o| {
+                    let stride = o.data.byte_len() / rows;
+                    TensorBatchOutput {
+                        descriptor: o.descriptor.clone(),
+                        rows: len,
+                        data: o.data.subview(start * stride, len * stride),
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.execute(graph, &args, keys, &mut out, budget)?;
+            stats.add(&self.resources);
         }
         Ok(stats)
     }
+}
+
+// A single logical row may itself contain many independent long lines.
+// Rebind contiguous last-axis calls as a batch of vectors, so even a line
+// that cannot fit can use the same cross-tile reduction implementation.
+fn vector_graph(graph: &ResolvedGraph<'_>) -> Option<(Graph, usize, usize)> {
+    use tensor_engine_ir::{GraphBuilder, ShapeConstraint, TensorType};
+    let ir = graph.graph();
+    let &[input] = ir.inputs() else {
+        return None;
+    };
+    let shape = &graph.descriptor(input)?.shape;
+    if ir.cardinality(input) != Cardinality::PerRow || shape.len() < 2 || shape.contains(&0) {
+        return None;
+    }
+    let (&len, outer) = shape.split_last()?;
+    let lines = outer.iter().try_fold(1usize, |x, &n| x.checked_mul(n))?;
+    let mut b = GraphBuilder::new();
+    let x = b.input(
+        TensorType {
+            dtype: graph.descriptor(input)?.dtype,
+            shape: ShapeConstraint::Unknown,
+        },
+        Cardinality::PerRow,
+    );
+    let mut results = Vec::new();
+    for &id in ir.outputs() {
+        results.push(
+            match *ir.node(id) {
+                Node::Softmax { input: v } if v == input => b.softmax(x),
+                Node::ReduceSum { input: v, axis } if v == input && axis == outer.len() => {
+                    b.reduce_sum(x, 0)
+                }
+                Node::Reduce { input: v, axis, op } if v == input && axis == outer.len() => {
+                    b.reduce(op, x, 0)
+                }
+                _ => return None,
+            }
+            .ok()?,
+        );
+    }
+    Some((b.finish(results).ok()?, lines, len))
 }
