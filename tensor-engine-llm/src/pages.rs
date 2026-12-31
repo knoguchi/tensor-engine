@@ -29,6 +29,16 @@ struct Pool {
 pub struct KvPagePool(Arc<Mutex<Pool>>);
 
 impl KvPagePool {
+    pub(super) fn sequence(&self, stream: Arc<CudaStream>, limit: usize) -> Pages {
+        Pages {
+            pool: self.clone(),
+            stream,
+            limit,
+            bytes: self.stats().page_bytes,
+            owned: Vec::new(),
+        }
+    }
+
     pub fn stats(&self) -> KvPageStats {
         self.0.lock().unwrap().stats
     }
@@ -87,7 +97,7 @@ impl Pages {
         &mut self,
         tokens: usize,
         available: usize,
-        kv: &crate::granite::kv::Kv,
+        state: &mut crate::granite::kv::Storage,
     ) -> Result<(), TensorError> {
         let target = tokens.div_ceil(PAGE_TOKENS);
         let entries = self.limit.div_ceil(PAGE_TOKENS);
@@ -98,7 +108,7 @@ impl Pages {
         if target <= start {
             return Ok(());
         }
-        let mut state = kv.state.borrow_mut();
+
         let mut pool = self.pool.0.lock().unwrap();
         let count = target - start;
         if count > pool.limit - pool.stats.active {
@@ -195,13 +205,7 @@ impl Q8Session<'_> {
         drop(p);
         self.reset();
         self.ops.paged = true;
-        self.pages = Some(Pages {
-            pool: pool.clone(),
-            stream: self.decoder.stream.clone(),
-            limit: max_tokens,
-            bytes,
-            owned: Vec::new(),
-        });
+        self.pages = Some(pool.sequence(self.decoder.stream.clone(), max_tokens));
         Ok(())
     }
 
@@ -255,7 +259,7 @@ fn growth_is_transactional_and_recycles_the_same_address() {
     let mut a = new();
     let mut b = new();
     let budget = 2 * bytes + 24;
-    a.ensure(16, budget, &kv).unwrap();
+    a.ensure(16, budget, &mut kv.state.borrow_mut()).unwrap();
     let table = || {
         kv.state
             .borrow()
@@ -267,17 +271,23 @@ fn growth_is_transactional_and_recycles_the_same_address() {
     };
     let address = table();
     let other = Kv::new(&model, stream.clone());
-    b.ensure(1, budget, &other).unwrap();
+    b.ensure(1, budget, &mut other.state.borrow_mut()).unwrap();
     let recycled = b.owned[0].device_ptr(stream).0;
-    assert!(a.ensure(17, budget, &kv).is_err());
+    assert!(a.ensure(17, budget, &mut kv.state.borrow_mut()).is_err());
     assert_eq!(a.bytes(), bytes);
     drop(b);
-    assert!(a.ensure(17, budget - 1, &kv).is_err());
+    assert!(
+        a.ensure(17, budget - 1, &mut kv.state.borrow_mut())
+            .is_err()
+    );
     assert_eq!(pool.stats().free, 1);
-    a.ensure(17, budget, &kv).unwrap();
+    a.ensure(17, budget, &mut kv.state.borrow_mut()).unwrap();
     assert_eq!(address, table());
     assert_eq!(a.owned[1].device_ptr(stream).0, recycled);
-    assert!(a.ensure(34, usize::MAX, &kv).is_err());
+    assert!(
+        a.ensure(34, usize::MAX, &mut kv.state.borrow_mut())
+            .is_err()
+    );
     pool.trim();
     assert_eq!(pool.stats().active, 2);
     drop(a);

@@ -408,6 +408,8 @@ __device__ __forceinline__ void warp_best(float &best, unsigned &index)
 extern "C" __global__ void token_top1(const float *logits, float *out, unsigned vocab)
 {
     const unsigned t = threadIdx.x;
+    logits += (size_t)blockIdx.x * vocab;
+    out += blockIdx.x;
     float best = 0.f;
     unsigned index = ~0u;
     for (size_t i = t; i < vocab; i += blockDim.x) {
