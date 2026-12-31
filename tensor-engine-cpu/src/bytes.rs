@@ -187,6 +187,10 @@ impl Cpu {
             // Miri does not run the assembly that this needs.
             #[cfg(target_arch = "aarch64")]
             Cpu::NeonDot => {
+                #[cfg(test)]
+                if crate::arm64::mask_dotprod() {
+                    return false;
+                }
                 !cfg!(miri)
                     && std::arch::is_aarch64_feature_detected!("neon")
                     && std::arch::is_aarch64_feature_detected!("dotprod")
@@ -275,6 +279,8 @@ impl Cpu {
             // SAFETY: as above.
             Cpu::NeonDot if columns.len() == a.len() * COLUMNS => unsafe { neon::dot(a, columns) },
             _ => {
+                #[cfg(all(test, target_arch = "aarch64"))]
+                crate::arm64::portable();
                 let mut sums = [0.0; COLUMNS];
                 for (column, sum) in columns.chunks_exact(a.len()).zip(&mut sums) {
                     for (a, b) in a.iter().zip(column) {
@@ -370,6 +376,8 @@ pub(crate) fn zeroed(out: &mut [MaybeUninit<f32>]) -> &mut [f32] {
 }
 
 fn portable_panel(panel: &[Panel], rows: &[Block], sums: &mut Sums) {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    crate::arm64::portable();
     for (row, sums) in rows.chunks_exact(panel.len()).zip(sums) {
         for (panel, block) in panel.iter().zip(row) {
             let mut products = [0i32; WIDTH];
@@ -388,6 +396,8 @@ fn portable_panel(panel: &[Panel], rows: &[Block], sums: &mut Sums) {
 }
 
 fn portable_rows(cpu: Cpu, a: &Block, b: &[i8], m: usize, out: &mut [f32]) {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    crate::arm64::portable();
     let mut products = [0i32; ACROSS];
     let products = &mut products[..out.len()];
     for (&a, b) in a.values.iter().zip(b.chunks(m)) {
@@ -1199,6 +1209,8 @@ mod instructions {
                     options(pure, nomem, nostack, preserves_flags)
                 );
             }
+            #[cfg(test)]
+            crate::arm64::neon_dot();
             sums
         }
     }

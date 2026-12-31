@@ -1,4 +1,46 @@
-# v0.4.0 cross-platform validation
+# Cross-platform validation
+
+## ARM64 matrix kernels
+
+For v0.5.0, run the CPU test on Apple silicon or Linux ARM64 from the
+workspace root. The Linux profiles additionally require `qemu-user`.
+
+```sh
+bash ci/arm64-kernels.sh native
+# Linux ARM64 only
+bash ci/arm64-kernels.sh cortex-a53
+bash ci/arm64-kernels.sh max
+```
+
+The [test](../tensor-engine-cpu/src/arm64.rs) calls the public CPU
+`matmul` entry point in three modes. The test-only mask can disable
+features on the current thread. It cannot enable unsupported instructions.
+Probes record the floating-point vector multiply-add, signed dot product
+and portable multiplication paths. Production builds omit the probes
+and masks. Portable identifies the Rust implementation, which the compiler
+may itself vectorize.
+
+| Test mode | Float32 and Float64 | Int8 and Q8_0 |
+| --- | --- | --- |
+| Native with DotProd | NEON | NeonDot with Portable for short column tails |
+| Native without DotProd or DotProd masked | NEON | Portable |
+| Portable only | Portable | Portable |
+
+Use one and 43 logical rows with 17 output columns. This exercises direct
+and packed byte products, including a final partial column group. The inner
+dimension is 64 for Q8_0, 65 for floating point, and both for Int8. Each
+activation block has magnitude 127 at its first element, making quantization
+exact. The Q8_0 weights alternate scales 1 and −0.5. An independent integer
+sum gives the exact answer for all 3,740 outputs per mode. Every case must
+match both the expected execution paths and the reference values.
+
+The Linux ARM64 job runs the native test and reuses the release binary under
+QEMU. Cortex-A53 must report DotProd absent and the max profile must report
+it present. Download the `arm64-kernel-results` artifact for the revision,
+compiler, feature flags and per-case results. Local logs are in
+`target/arm64/`. QEMU validates dispatch and arithmetic only.
+
+## v0.4.0 cross-platform validation
 
 The Mac and Linux CPUs returned identical values for all five graphs.
 Metal and CUDA passed the same numerical checks and ran every profiled
