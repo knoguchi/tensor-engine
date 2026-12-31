@@ -8,6 +8,7 @@
 - [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
 - [Cross-platform validation](validation.md)
+  - [Weather stability traces](../benchmarks/performance/cross-platform/weather-instability/README.md)
 
 # Embedding
 
