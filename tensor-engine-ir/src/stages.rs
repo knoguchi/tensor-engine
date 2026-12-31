@@ -61,6 +61,16 @@ impl ResolvedGraph<'_> {
     /// softmax. Each pass appends its single output as an immutable input
     /// to subsequent passes. The last graph has the original output order.
     pub fn streaming_stages(&self) -> Option<(Vec<Graph>, Graph)> {
+        self.stages(false)
+    }
+
+    /// Like streaming_stages, but allow rereading inputs instead of
+    /// using the complete output as temporary storage for vector softmax.
+    pub fn replay_stages(&self) -> Option<(Vec<Graph>, Graph)> {
+        self.stages(true)
+    }
+
+    fn stages(&self, replay: bool) -> Option<(Vec<Graph>, Graph)> {
         let ir = self.graph();
         let mut users = vec![0usize; ir.nodes().count()];
         for (id, node) in ir.nodes() {
@@ -97,7 +107,13 @@ impl ResolvedGraph<'_> {
             } else {
                 ir.cardinality(id)
             };
-            ids[id.index()] = Some(b.input(ir.value_type(id).clone(), cardinality));
+            let mut ty = ir.value_type(id).clone();
+            // A later pass may consume just a summary. Keep slot numbers
+            // but let it bind a small placeholder for an unused source.
+            if replay {
+                ty.shape = ShapeConstraint::Unknown;
+            }
+            ids[id.index()] = Some(b.input(ty, cardinality));
         }
         let mut stages = Vec::new();
         for (id, node) in ir.nodes() {
@@ -136,7 +152,10 @@ impl ResolvedGraph<'_> {
                         global
                     }
                 }
-                Node::Softmax { input } if interior && desc.rank() == 1 => {
+                Node::Softmax { input }
+                    if (interior || (replay && ir.cardinality(id) == Cardinality::PerRow))
+                        && desc.rank() == 1 =>
+                {
                     let local = b.reduce(ReduceOp::Max, input, 0).ok()?;
                     let max = barrier(&mut b, &mut stages, local, ty(vec![1]))?;
                     let minus = b.scalar(desc.dtype, -1.).ok()?;

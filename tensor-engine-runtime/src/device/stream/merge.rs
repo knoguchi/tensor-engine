@@ -51,6 +51,11 @@ impl Merge {
         })
     }
 
+    pub(super) fn partial(&mut self, bytes: usize) -> MutableBufferView<'_> {
+        debug_assert!(!matches!(self.kind, TileMerge::Append | TileMerge::Softmax));
+        MutableBufferView::from_slice(&mut self.tmp).prefix(bytes)
+    }
+
     pub(super) fn bind<'a>(
         &'a mut self,
         out: &'a mut TensorBatchOutput<'_>,

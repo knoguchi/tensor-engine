@@ -3459,3 +3459,164 @@ fn shared_model_hits_cannot_be_evicted_to_make_phantom_room() {
     call(&mut pool, 2, None);
     assert_eq!(live.get(), 0);
 }
+
+#[test]
+fn host_stream_replays_global_summaries_and_orders_each_output() {
+    use tensor_engine_runtime::{DeviceSession, TileIo};
+    struct Io {
+        x: Vec<u8>,
+        out: Vec<Vec<u8>>,
+        stop: bool,
+    }
+    impl TileIo for Io {
+        fn read(&mut self, i: usize, offset: usize, dst: &mut [u8]) -> Result<(), TensorError> {
+            assert_eq!(i, 0);
+            dst.copy_from_slice(&self.x[offset..offset + dst.len()]);
+            Ok(())
+        }
+        fn write(&mut self, i: usize, offset: usize, src: &[u8]) -> Result<(), TensorError> {
+            assert_eq!(offset, self.out[i].len());
+            self.out[i].extend_from_slice(src);
+            Ok(())
+        }
+        fn cancelled(&self) -> bool {
+            self.stop && !self.out[0].is_empty()
+        }
+    }
+    let x: Vec<_> = (0..3 * 127).map(|i| (i % 13) as f32 - 6.).collect();
+    let input = batch(&x, 3, false);
+    let mut d = Mock::default();
+    let mut s = DeviceSession::new(&mut d);
+    for expr in [
+        "(add x x) (reduce_sum x 0)",
+        "(softmax x)",
+        "(add x (reduce_sum x 0))",
+        "(mul (reduce_sum x 0) (reduce_sum x 0))",
+        "(reduce_max (softmax x) 0)",
+    ] {
+        let graph: Graph = format!("(graph (per_row x Float32) (output {expr}))")
+            .parse()
+            .unwrap();
+        let g = graph
+            .resolve(std::slice::from_ref(&input.descriptor))
+            .unwrap();
+        let mut reference = g
+            .output_descriptors()
+            .iter()
+            .map(|d| vec![0f32; d.byte_size(3).unwrap() / 4])
+            .collect::<Vec<_>>();
+        let mut targets = reference
+            .iter_mut()
+            .zip(g.output_descriptors())
+            .map(|(v, d)| TensorBatchOutput {
+                descriptor: d.clone(),
+                rows: 3,
+                data: MutableBufferView::from_slice(v),
+            })
+            .collect::<Vec<_>>();
+        execute(&g, std::slice::from_ref(&input), &mut targets).unwrap();
+        let mut io = Io {
+            x: input.data.as_slice().unwrap().to_vec(),
+            out: vec![Vec::new(); reference.len()],
+            stop: false,
+        };
+        for budget in [256, 2400, 16384] {
+            let r = s.execute_host_stream(&g, 3, budget, 128, &mut io).unwrap();
+            assert!(r.host_reserved_peak <= budget && r.device.peak_bytes <= 128);
+            if budget == 256 && expr == "(softmax x)" {
+                assert_eq!(r.read_bytes, io.x.len() * 3);
+                assert_eq!(r.device.summary_passes, 6);
+            }
+            for (out, expected) in io.out.iter_mut().zip(&reference) {
+                assert_eq!(out.len(), expected.len() * 4);
+                for (a, b) in out.as_chunks::<4>().0.iter().zip(expected) {
+                    assert!((f32::from_ne_bytes(*a) - b).abs() < 1e-5);
+                }
+                out.clear();
+            }
+        }
+        assert_eq!(
+            s.execute_host_stream(&g, 3, 1, 128, &mut io)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceExhausted
+        );
+        io.stop = true;
+        assert_eq!(
+            s.execute_host_stream(&g, 3, 256, 128, &mut io)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Cancelled
+        );
+    }
+}
+
+#[test]
+fn host_stream_reuses_shared_input_and_releases_buffers_on_sink_error() {
+    use tensor_engine_runtime::{DeviceSession, TileIo};
+    struct Source {
+        shared: usize,
+        position: usize,
+        fail: bool,
+    }
+    impl TileIo for Source {
+        fn read(&mut self, slot: usize, start: usize, dst: &mut [u8]) -> Result<(), TensorError> {
+            if slot == 1 {
+                assert_eq!((start, dst.len()), (0, 16));
+                self.shared += 1;
+            }
+            for (i, word) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let v = if slot == 1 {
+                    10.0
+                } else {
+                    (start / 8 + i) as f64
+                };
+                *word = v.to_ne_bytes();
+            }
+            Ok(())
+        }
+        fn write(&mut self, slot: usize, start: usize, data: &[u8]) -> Result<(), TensorError> {
+            assert_eq!((slot, start), (0, self.position));
+            if self.fail && start > 0 {
+                return Err(TensorError::new(ErrorCode::Internal, "sink failed"));
+            }
+            for (i, b) in data.as_chunks::<8>().0.iter().enumerate() {
+                assert_eq!(f64::from_ne_bytes(*b), (start / 8 + i) as f64 + 10.);
+            }
+            self.position += data.len();
+            Ok(())
+        }
+    }
+    let graph: Graph = "(graph (per_row x Float64) (shared bias Float64) (output (add x bias)))"
+        .parse()
+        .unwrap();
+    let ty = TensorDescriptor::new(DType::Float64, [2]);
+    let g = graph.resolve(&[ty.clone(), ty]).unwrap();
+    let mut source = Source {
+        shared: 0,
+        position: 0,
+        fail: true,
+    };
+    let mut d = Mock::default();
+    let mut session = DeviceSession::new(&mut d);
+    session
+        .execute_host_stream(&g, 0, 0, 0, &mut source)
+        .unwrap();
+    assert_eq!(source.shared, 0);
+    assert_eq!(
+        session
+            .execute_host_stream(&g, 7, 128, 0, &mut source)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Internal
+    );
+    assert_eq!((source.shared, source.position), (1, 32));
+    source.position = 0;
+    source.fail = false;
+    let stats = session
+        .execute_host_stream(&g, 7, 128, 0, &mut source)
+        .unwrap();
+    assert_eq!((source.shared, source.position), (2, 112));
+    assert_eq!((stats.read_bytes, stats.written_bytes), (128, 112));
+    assert_eq!(stats.device.tiles, 4);
+}

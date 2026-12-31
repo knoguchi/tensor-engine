@@ -158,6 +158,14 @@ impl<'a> MutableBufferView<'a> {
         check(name, self.ptr, self.byte_len, expected_len, align)
     }
 
+    /// Keep an initialized or uninitialized prefix without shortening
+    /// the lifetime of the exclusive borrow.
+    pub fn prefix(mut self, byte_len: usize) -> Self {
+        assert!(byte_len <= self.byte_len);
+        self.byte_len = byte_len;
+        self
+    }
+
     /// Exclusively borrow a byte range without reading uninitialized output.
     pub fn subview(&mut self, start: usize, byte_len: usize) -> MutableBufferView<'_> {
         assert!(start <= self.byte_len && byte_len <= self.byte_len - start);

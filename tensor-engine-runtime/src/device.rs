@@ -9,7 +9,7 @@ use super::{
 pub use shared::SharedModelCache;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-pub use stream::StreamStats;
+pub use stream::{HostStreamStats, StreamStats, TileIo};
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
     BufferView, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
