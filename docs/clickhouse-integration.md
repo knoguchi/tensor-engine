@@ -69,7 +69,7 @@ of the fork lists the functions that can be part of a graph.
 
 `tensorGraphEvaluate` runs a graph in the
 [graph language](../tensor-engine-ir/docs/graph-language.md), such as a whole
-model. It is an experimental function. Store the shared tensors in a table with
+model. Store the shared tensors in a table with
 their position in the graph and their elements, row by row. The graph declares
 their shapes. The example uses `inference_data` from above.
 
