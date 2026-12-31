@@ -80,8 +80,60 @@ the sedimentation Courant check failed at steps 3,208–3,217 with a 0.5 s
 step and 6,412–6,425 with a 0.25 s step. Both ranges correspond to roughly
 1,600 simulated seconds. The CSV records the last step before the check failed.
 The check rejects non-finite values as well as a maximum at or above 0.75.
-Its failure does not identify the first unstable operation. Diagnose that
-operation before extending the supported horizon or changing tolerances.
+See the [stage trace](#weather-instability) for the first failure.
+
+### Weather instability
+
+The first non-finite stage output is **Exner pressure** (`pi`). The earlier
+warning is a growing horizontal wind at two opposing faces of the warm
+bubble. A separate NumPy Float64 solver reproduces the failure without
+calling TE. Precision affects the trajectory and the first failing stage.
+
+The [#203 traces](../benchmarks/performance/cross-platform/weather-instability/README.md)
+start from identical Float32 fields on a 16³ grid with 0.5 s steps. The
+first crossing of 40 m/s is a diagnostic marker. The next column reports
+the first loss of positive density or potential temperature, using one-based
+steps and zero-based (z, y, x) indices.
+
+| Execution | First speed marker | First invalid state | Cell |
+| --- | --- | --- | --- |
+| M4 Pro CPU and black CPU | u at 3,079 RK3 | 3,215 RK3, density −0.197 kg/m³ | (6, 7, 7) |
+| M4 Pro Metal | v at 3,070 RK2 | 3,208 RK1, density −0.149 kg/m³ | (6, 7, 7) |
+| black CUDA | v at 3,081 RK2 | 3,217 RK1, potential temperature −200 K | (6, 7, 7) |
+| NumPy Float64 | u and v at 3,084 RK2 | 3,217 RK2, potential temperature −3,135 K | (7, 7, 7) |
+
+At step 3,000 on the Mac CPU, three adjacent u faces are +5.26, +25.95
+and −25.95 m/s. Centered self-advection `−u (right − left) / (2 dx)`
+adds +0.405 m/s² at the middle face, accelerating it into the opposing
+flow. The total acceleration is +0.225 m/s². By step 3,200 the same term
+adds +46.67 m/s². The upwind term at step 3,000 gives −0.537 m/s².
+
+The mass update subtracts the divergence of mass flux times the stage
+interval from the starting density. The heat update divides transported
+heat by the new density. Once either density or potential temperature
+becomes negative here, the gas ratio in the equation of state becomes
+negative. TE starts the fractional power with a square root and produces
+NaN. On paths where temperature fails first, density also turns negative
+in the next stage. The rain fall speed uses `sqrt(surface_density / density)`.
+The resulting NaN triggers the Courant check in all five runs.
+
+Two controls separate arithmetic error from the model's response.
+
+* Recompute each stage in Float64 using its actual TE inputs. Across the
+  sampled steps through 3,201, maximum absolute differences were below
+  6e-8 kg/m³ in density, 6.3e-5 K in potential temperature, 4.2e-5 m/s
+  in velocity and 2.2e-7 in Exner pressure. From the same step 3,214
+  checkpoint all four TE runs and their local references produced
+  non-finite Exner pressure at exactly the same four cells in RK3.
+* Restart all five trajectories at Mac CPU step 3,000. All lose positive
+  density at (6, 7, 7) in step 3,215 RK3. Change only horizontal self-advection
+  of u and v to donor-cell differencing and all reach step 3,600 with
+  peak absolute vertical speed near 15.69 m/s.
+
+This isolates an amplifying stencil in the example. The intervention adds
+numerical diffusion. It does not establish accuracy over a complete run
+or resolve the 48 earlier tolerance misses. The default scheme and release
+limits remain unchanged.
 
 ### Release test coverage
 
