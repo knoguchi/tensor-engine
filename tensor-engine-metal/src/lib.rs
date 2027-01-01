@@ -34,7 +34,9 @@ mod packed;
 mod product;
 mod queue;
 mod scan;
+mod sparse;
 pub use scan::RankOneScan;
+pub use sparse::SparseMatrix;
 mod transfer;
 pub use transfer::Readback;
 mod timeline;
@@ -86,6 +88,7 @@ pub struct Device {
     copy_slice: Pipeline,
     resident_update: Pipeline,
     rank_one_scan: Pipeline,
+    sparse_matmul: Pipeline,
     transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
@@ -225,6 +228,8 @@ impl Device {
             "\n",
             elementwise,
             "\n",
+            include_str!("../kernels/sparse.metal"),
+            "\n",
             include_str!("../kernels/conv2d.metal"),
             "\n",
             include_str!("../kernels/codec.metal"),
@@ -279,6 +284,7 @@ impl Device {
             product_elements: pipeline(&library, "product_elements")?,
             resident_update: pipeline(&library, "resident_update")?,
             rank_one_scan: pipeline(&exact, "rank_one_scan")?,
+            sparse_matmul: pipeline(&exact, "csr_matmul_f32")?,
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
             compact_indices: pipeline(&library, "compact_indices")?,

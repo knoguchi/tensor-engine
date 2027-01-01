@@ -1,5 +1,34 @@
 #define GROUP 32
 
+// One logical warp owns a row and 32 adjacent output columns. Load CSR
+// entries cooperatively and broadcast them in canonical order. Tail lanes
+// must still participate in the shuffles, even for a single output column.
+extern "C" __global__ void csr_product_f32(
+    const unsigned *offsets, const unsigned *indices, const float *values,
+    const float *rhs, float *out, unsigned rows, unsigned width)
+{
+    const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % 32;
+    const size_t end = offsets[row + 1];
+    for (size_t tile = (size_t)blockIdx.y * 32; tile < width; tile += (size_t)gridDim.y * 32) {
+        const size_t col = tile + lane;
+        float sum = 0.0f;
+        for (size_t start = offsets[row]; start < end; start += 32) {
+            const size_t entry = start + lane;
+            const unsigned index = entry < end ? indices[entry] : 0;
+            const float value = entry < end ? values[entry] : 0.0f;
+            const unsigned count = end - start < 32 ? (unsigned)(end - start) : 32;
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned k = __shfl_sync(0xffffffffu, index, i);
+                const float a = __shfl_sync(0xffffffffu, value, i);
+                if (col < width) sum = fmaf(a, rhs[(size_t)k * width + col], sum);
+            }
+        }
+        if (col < width) out[row * width + col] = sum;
+    }
+}
+
 extern "C" __global__ void matmul_f32(
     const float *lhs, const float *rhs, float *out,
     unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)

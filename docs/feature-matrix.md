@@ -28,6 +28,7 @@ establishes physical GPU performance or correctness.**
 | --- | --- | --- | --- | --- | --- |
 | Pascal Float32 kernels | N/A | HW | No | No | MX250 and RTX 4070 Ti SUPER. Equal-shape Add, rank-two MatMul with shared right operand, Slice, Transpose and reductions. The direct API also supports ID compaction and one selected matrix per vector. |
 | Float32 graph execution | HW | HW | HW | Sim | Dense arithmetic, products and reductions |
+| Sparse CSR and COO products | HW | HW | HW | Code | [Direct Rust API](../tensor-engine-core/docs/tensor-semantics.md#sparse-left-operands). Convert COO once to CSR, then multiply by dense Float32. GPU operands and results can stay resident. |
 | Float64 matrix products | HW | HW | HW | Sim | Metal uses software arithmetic |
 | Float64 softmax and top-k | HW | HW | No | Code | Metal host graphs can fall back to CPU |
 | Widened integer arithmetic | HW | HW | HW | Sim | Same-type add, multiply, sum and matrix products |
