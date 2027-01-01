@@ -491,6 +491,70 @@ extern "C" __global__ void gemv_f32(
     vector_product(x, w, out, k, n);
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+// One 128-thread block owns both the sorted request list and its inverse.
+// Process 4096 block IDs per page. A sparse bank can skip empty pages, and
+// even a very large bank needs no scratch proportional to its extent.
+extern "C" __global__ void compact_indices(
+    const unsigned *ids, unsigned *requests, unsigned *ranks,
+    unsigned count, unsigned blocks)
+{
+    __shared__ unsigned bits[128], prefix[128], ends[4], next_page;
+    const unsigned t = threadIdx.x, warp = t / 32, lane = t % 32;
+    unsigned page = 0, total = 0;
+    for (;;) {
+        bits[t] = 0;
+        if (!t) next_page = ~0u;
+        __syncthreads();
+
+        bool invalid = false;
+        unsigned next = ~0u;
+        for (size_t i = t; i < count; i += 128) {
+            const unsigned id = ids[i], p = id >> 12;
+            invalid |= id >= blocks;
+            if (p == page) atomicOr(bits + ((id >> 5) & 127), 1u << (id & 31));
+            if (p > page && p < next) next = p;
+        }
+        if (next != ~0u) atomicMin(&next_page, next);
+        if (__syncthreads_or(invalid)) {
+            // A nonempty valid selection always produces at least one ID.
+            if (!t) requests[0] = 0;
+            return;
+        }
+
+        unsigned mask = bits[t], sum = __popc(mask);
+        for (unsigned d = 1; d < 32; d *= 2) {
+            unsigned prev = __shfl_up_sync(~0u, sum, d);
+            if (lane >= d) sum += prev;
+        }
+        if (lane == 31) ends[warp] = sum;
+        __syncthreads();
+        unsigned rank = total + sum - __popc(mask);
+        for (unsigned w = 0; w < warp; ++w) rank += ends[w];
+        prefix[t] = rank;
+        while (mask) {
+            const unsigned bit = __ffs(mask) - 1;
+            requests[1ull + rank++] = (page << 12) + 32 * t + bit;
+            mask &= mask - 1;
+        }
+        __syncthreads();
+        for (size_t i = t; i < count; i += 128) {
+            const unsigned id = ids[i], word = (id >> 5) & 127;
+            if ((id >> 12) == page) {
+                const unsigned lower = (1u << (id & 31)) - 1;
+                ranks[i] = prefix[word] + __popc(bits[word] & lower);
+            }
+        }
+        total += ends[0] + ends[1] + ends[2] + ends[3];
+        page = next_page;
+        if (page == ~0u) break;
+        // All readers must finish before the next page clears the bitmap.
+        __syncthreads();
+    }
+    if (!t) requests[0] = total;
+}
+#endif
+
 // Each block computes 32 adjacent output columns for one (token, choice).
 // Eight warps split the reduction, keeping consecutive matrix loads coalesced.
 extern "C" __global__ void selected_matmul_f32(

@@ -147,6 +147,23 @@ pub trait Device {
         ))
     }
 
+    /// Compact a dense UInt32 buffer for an immutable axis-zero bank.
+    /// Return ascending distinct IDs on the host and their zero-based ranks
+    /// in original order on device. Validate all IDs before exposing results.
+    /// Implementations use at most count + min(count, blocks) + 1 device words
+    /// beyond the input. No implicit full-buffer host fallback.
+    fn compact_indices(
+        &mut self,
+        _ids: &Self::Buffer,
+        _count: usize,
+        _blocks: usize,
+    ) -> Result<(Vec<u32>, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "resident index compaction unsupported",
+        ))
+    }
+
     /// Additional peak workspace in bytes, or None for an unsupported call.
     /// Check the shapes, types, offsets and constant operands here.
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize>;

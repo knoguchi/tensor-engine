@@ -201,3 +201,104 @@ fn reject_a_packed_block_split_across_axis_zero() {
         .unwrap();
     assert_eq!(err.code(), ErrorCode::ShapeMismatch);
 }
+
+// A device that exposes only the distinct list. Any attempt to download the
+// per-position IDs or upload a host permutation fails this test.
+struct Routes {
+    unique: Vec<u32>,
+    flushes: usize,
+}
+impl tensor_engine_runtime::Device for Routes {
+    type Buffer = Vec<u32>;
+    fn flush_region(&mut self) -> Result<(), TensorError> {
+        self.flushes += 1;
+        Ok(())
+    }
+    fn compact_indices(
+        &mut self,
+        ids: &Self::Buffer,
+        count: usize,
+        blocks: usize,
+    ) -> Result<(Vec<u32>, Self::Buffer), TensorError> {
+        assert!(self.flushes > 0);
+        assert_eq!((ids.len(), count, blocks), (4, 4, 8));
+        Ok((self.unique.clone(), vec![1, 0, 1, 2]))
+    }
+    fn workspace(&self, _: &tensor_engine_runtime::DeviceOp<'_>) -> Option<usize> {
+        None
+    }
+    fn upload(
+        &mut self,
+        _: tensor_engine_core::BufferView<'_>,
+    ) -> Result<Self::Buffer, TensorError> {
+        unreachable!()
+    }
+    fn download(&mut self, _: &Self::Buffer, _: &mut [u8]) -> Result<(), TensorError> {
+        unreachable!()
+    }
+    fn compute(
+        &mut self,
+        _: &tensor_engine_runtime::DeviceOp<'_>,
+        _: &[&Self::Buffer],
+    ) -> Result<Self::Buffer, TensorError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn resident_selection_only_reads_validated_distinct_misses() {
+    let (mut bank, trace) = bank(9);
+    let mut device = Routes {
+        unique: vec![0, 2, 3],
+        flushes: 0,
+    };
+    let ids = vec![2, 0, 2, 3];
+    for (stage, workspace) in [(9, 35), (8, 36)] {
+        assert_eq!(
+            bank.select_resident(&mut device, &ids, 4, stage, workspace)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ResourceExhausted
+        );
+    }
+    assert_eq!(device.flushes, 1);
+    for invalid in [
+        vec![],
+        vec![1, 1],
+        vec![0, 8],
+        vec![2, 0],
+        vec![0, 1, 2, 3, 4],
+    ] {
+        device.unique = invalid;
+        assert_eq!(
+            bank.select_resident(&mut device, &ids, 4, 9, 36)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidBuffer
+        );
+    }
+    assert!(trace.reads.take().is_empty());
+    device.unique = vec![0, 2, 3];
+    trace.cancel_after_read.set(true);
+    assert_eq!(
+        bank.select_resident(&mut device, &ids, 4, 9, 36)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Cancelled
+    );
+    assert_eq!(trace.reads.take(), [(0, 3)]);
+    trace.cancelled.set(false);
+    let batch = bank.select_resident(&mut device, &ids, 4, 9, 36).unwrap();
+    assert_eq!(trace.reads.take(), [(6, 6)]);
+    assert_eq!((batch.hits, batch.read_bytes), (1, 6));
+    assert_eq!(
+        (batch.index_download_bytes, batch.index_device_bytes),
+        (16, 36)
+    );
+    assert_eq!(*batch.indices, [1, 0, 1, 2]);
+    assert_eq!(
+        batch.data().as_slice::<u8>().unwrap(),
+        &[0, 1, 2, 6, 7, 8, 9, 10, 11]
+    );
+    assert_eq!(bank.select(&ids, 9).unwrap().hits, 3);
+}

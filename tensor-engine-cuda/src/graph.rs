@@ -778,6 +778,79 @@ impl tensor_engine_runtime::Device for Device {
         }
     }
 
+    #[cfg(not(te_rocm))]
+    fn compact_indices(
+        &mut self,
+        ids: &GraphBuffer,
+        count: usize,
+        blocks: usize,
+    ) -> Result<(Vec<u32>, GraphBuffer), TensorError> {
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid CUDA weight indices");
+        let n = u32::try_from(count).map_err(|_| invalid())?;
+        let bank = u32::try_from(blocks).map_err(|_| invalid())?;
+        let bytes = count.checked_mul(4).ok_or_else(invalid)?;
+        if n == 0 || bank == 0 || !ids.is_on(self) || ids.byte_len() != bytes {
+            return Err(invalid());
+        }
+        if self.recording.is_some() {
+            return Err(error(
+                ErrorCode::InvalidGraph,
+                "weight index readback during CUDA graph capture",
+            ));
+        }
+        self.flush_region()?;
+        let capacity = count.min(blocks);
+        // SAFETY: the kernel always writes the count. Only the initialized
+        // prefix of the request list is copied after checking the count.
+        let mut requests = unsafe { self.stream.alloc::<u32>(capacity + 1) }
+            .map_err(|e| driver_error("allocate weight requests", &e))?;
+        let mut ranks = GraphBuffer::uninit(&self.stream, bytes)?;
+        let mut launch = self.stream.launch_builder(&self.compact_indices);
+        launch
+            .arg(ids.values())
+            .arg(&mut requests)
+            .arg(ranks.values_mut())
+            .arg(&n)
+            .arg(&bank);
+        // SAFETY: the single block uses one word per input and rank. There
+        // are at most min(count, blocks) distinct valid IDs. On invalid IDs
+        // the count is zero and the incomplete ranks are discarded.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("compact weight indices", &e))?;
+        let mut len = [0u32];
+        self.stream
+            .memcpy_dtoh(&requests.slice(..1), &mut len[..])
+            .map_err(|e| driver_error("read weight request count", &e))?;
+        self.finish_graph_step()?;
+        let len = len[0] as usize;
+        if len == 0 {
+            return Err(error(
+                ErrorCode::IndexOutOfRange,
+                "weight index outside bank",
+            ));
+        }
+        if len > capacity {
+            return Err(invalid());
+        }
+        let mut unique = Vec::new();
+        unique
+            .try_reserve_exact(len)
+            .map_err(|e| error(ErrorCode::ResourceExhausted, e.to_string()))?;
+        unique.resize(len, 0u32);
+        self.stream
+            .memcpy_dtoh(&requests.slice(1..len + 1), &mut unique[..])
+            .and_then(|()| self.stream.synchronize())
+            .map_err(|e| driver_error("read distinct weight IDs", &e))?;
+        self.graph_kernel = Some("compact_indices");
+        Ok((unique, ranks))
+    }
+
     fn resident_fusion(
         &self,
         graph: &tensor_engine_ir::ResolvedGraph<'_>,

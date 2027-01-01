@@ -109,6 +109,8 @@ pub struct Device {
     blas: Option<cudarc::cublas::CudaBlas>,
     selected_f32: CudaFunction,
     grouped_rows: CudaFunction,
+    #[cfg(not(te_rocm))]
+    compact_indices: CudaFunction,
     grouped_rows_enabled: bool,
     grouped_row_dispatches: u64,
     elementwise: CudaFunction,
@@ -519,6 +521,8 @@ impl Device {
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,
             grouped_rows: function("grouped_rows_f32")?,
+            #[cfg(not(te_rocm))]
+            compact_indices: function("compact_indices")?,
             grouped_rows_enabled: true,
             grouped_row_dispatches: 0,
             elementwise: function("elementwise_f32")?,

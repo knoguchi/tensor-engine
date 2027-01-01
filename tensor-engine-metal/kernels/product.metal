@@ -204,3 +204,66 @@ kernel void grouped_rows_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// One group ranks all routes in ascending block order. A bitmap covers
+// 8,192 IDs per pass. Skip unoccupied ranges without a bank-sized table.
+kernel void compact_indices(
+    device const uint *ids [[buffer(0)]], device uint *ranks [[buffer(1)]],
+    device uint *list [[buffer(2)]], device atomic_uint &invalid [[buffer(3)]],
+    constant uint2 &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint bitmap[256], next_id;
+    threadgroup uint prefix[256], total;
+    const uint count = p.x, blocks = p.y;
+    if (tid == 0) total = 0;
+    uint base = 0;
+    do {
+        atomic_store_explicit(&bitmap[tid], 0u, memory_order_relaxed);
+        if (tid == 0) atomic_store_explicit(&next_id, blocks, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint next = blocks;
+        for (ulong i = tid; i < count; i += 256) {
+            const uint id = ids[i];
+            if (id >= blocks) {
+                atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+            } else if (id >= base) {
+                uint slot = id - base;
+                if (slot >= 8192)
+                    next = min(next, id);
+                else
+                    atomic_fetch_or_explicit(&bitmap[slot / 32], 1u << (slot % 32), memory_order_relaxed);
+            }
+        }
+        if (next < blocks) atomic_fetch_min_explicit(&next_id, next, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint words = min(256u, 1u + (blocks - base - 1) / 32);
+        if (tid == 0) {
+            uint offset = total;
+            for (uint w = 0; w < words; ++w) {
+                prefix[w] = offset;
+                offset += popcount(atomic_load_explicit(&bitmap[w], memory_order_relaxed));
+            }
+            total = offset;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < words) {
+            ulong out = ulong(prefix[tid]) + 1;
+            uint bits = atomic_load_explicit(&bitmap[tid], memory_order_relaxed);
+            while (bits) {
+                list[out++] = base + tid * 32 + ctz(bits);
+                bits &= bits - 1;
+            }
+        }
+        for (ulong i = tid; i < count; i += 256) {
+            const uint id = ids[i];
+            if (id < base || id >= blocks || id - base >= 8192) continue;
+            const uint slot = id - base, word = slot / 32;
+            const uint bits = atomic_load_explicit(&bitmap[word], memory_order_relaxed);
+            ranks[i] = prefix[word] + popcount(bits & ((1u << (slot % 32)) - 1));
+        }
+        base = atomic_load_explicit(&next_id, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } while (base < blocks);
+    if (tid == 0) list[0] = total;
+}

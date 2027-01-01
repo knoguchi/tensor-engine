@@ -1,5 +1,13 @@
 # Cross-platform validation
 
+## Resident indices and storage
+
+The [selection benchmark](../../benchmarks/performance/resident-weight-blocks/README.md)
+covers an on-device TopK producer and a selected matrix product on Metal
+and CUDA. Both paths preserve duplicate routes and output order. Check
+selection time separately from complete calls. A smaller ID readback did
+not consistently improve latency. The feature remains opt-in.
+
 ## v0.6.0 release candidate
 
 The [#244 results](../../benchmarks/stress/v0.6.0/README.md) cover the
