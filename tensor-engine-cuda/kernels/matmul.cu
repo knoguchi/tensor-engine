@@ -1708,3 +1708,36 @@ extern "C" __global__ void large_top_k(
     else if (fp64) ((double *)dst)[line * k + rank] = ((const double *)x)[winner];
     else dst[line * k + rank] = ((const unsigned *)x)[winner];
 }
+
+// A private destination only needs patch lanes. For shared inputs,
+// select the final value of each lane without an intermediate copy.
+extern "C" __global__ void resident_update(const unsigned char *base,
+    const unsigned char *patch, unsigned char *out, unsigned count,
+    unsigned pitch, unsigned start, unsigned width, unsigned unit, unsigned inplace)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned dst = i, src = i;
+    const unsigned char *input = patch;
+    // A single contiguous span needs no per-lane division.
+    if (inplace && count == width) {
+        dst = start + i;
+    } else if (!inplace && count == pitch) {
+        if (i >= start && i - start < width)
+            src = i - start;
+        else
+            input = base;
+    } else if (inplace) {
+        dst = (i / width) * pitch + start + i % width;
+    } else {
+        unsigned col = i % pitch;
+        if (col >= start && col - start < width)
+            src = (i / pitch) * width + col - start;
+        else
+            input = base;
+    }
+    if (unit == 4)
+        ((unsigned *)out)[dst] = ((const unsigned *)input)[src];
+    else
+        out[dst] = input[src];
+}

@@ -683,6 +683,61 @@ impl Device {
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn enqueue_update(
+        &mut self,
+        target: &mut Arc<GraphBuffer>,
+        patch: &GraphBuffer,
+        update: tensor_engine_runtime::SliceUpdate,
+        available: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if self.recording.is_some()
+            || !target.is_on(self)
+            || !patch.is_on(self)
+            || target.bytes != update.target_bytes()
+            || patch.bytes != update.patch_bytes()
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA slice update"));
+        }
+        if patch.bytes == 0 {
+            return Ok(None);
+        }
+        let unique = matches!(target.storage, Storage::Owned)
+            && target.pending.is_none()
+            && Arc::get_mut(target).is_some();
+        let [count, pitch, start, width, unit, inplace] = update.dispatch(unique, available)?;
+        let mut replacement = if unique {
+            None
+        } else {
+            Some(GraphBuffer::uninit(&self.stream, target.bytes)?)
+        };
+        let (old, out) = match &mut replacement {
+            Some(new) => (target.values(), new.values_mut()),
+            None => (patch.values(), Arc::get_mut(target).unwrap().values_mut()),
+        };
+        let mut launch = self.stream.launch_builder(&self.strided.resident_update);
+        launch
+            .arg(old)
+            .arg(patch.values())
+            .arg(out)
+            .arg(&count)
+            .arg(&pitch)
+            .arg(&start)
+            .arg(&width)
+            .arg(&unit)
+            .arg(&inplace);
+        // SAFETY: validated geometry and lengths. Only an exclusive, owned
+        // allocation may be reused. Each lane writes a distinct location.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: (count.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("update resident slice", &e))?;
+        Ok(replacement)
+    }
+
     fn resident_slice(
         &mut self,
         source: &Arc<GraphBuffer>,

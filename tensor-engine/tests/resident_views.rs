@@ -10,7 +10,9 @@ use tensor_engine_cuda::Device as Gpu;
 use tensor_engine_ir::Graph;
 #[cfg(target_os = "macos")]
 use tensor_engine_metal::Device as Gpu;
-use tensor_engine_runtime::{Device, DeviceSession};
+use tensor_engine_runtime::{
+    Device, DeviceSession, EvictionPolicy, ModelRequest, ResidentPipeline, SliceUpdate,
+};
 
 const BUDGET: usize = 256 << 20;
 type Buffer = <Gpu as Device>::Buffer;
@@ -103,7 +105,6 @@ fn measure_slices() {
 #[test]
 #[cfg_attr(target_os = "linux", ignore = "requires CUDA hardware")]
 fn nested_and_sibling_outputs_survive_the_producer() {
-    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
     let mut pipe = ResidentPipeline::new(Gpu::new().unwrap(), BUDGET, EvictionPolicy::Lru, 2);
     let x: Vec<f32> = (0..8).map(|i| i as f32).collect();
     let producer = "(graph (per_row x Float32)
@@ -254,4 +255,295 @@ fn unaligned_bytes_stay_on_device() {
     gpu.download_output(&out[0], &mut MutableBufferView::from_slice(&mut dst))
         .unwrap();
     assert_eq!(dst, [8, 9, 10]);
+}
+
+fn pipeline(gpu: Gpu) -> ResidentPipeline<Gpu> {
+    ResidentPipeline::new(gpu, BUDGET, EvictionPolicy::Lru, 4)
+}
+fn read(pipe: &mut ResidentPipeline<Gpu>, b: &Buffer, n: usize) -> Vec<f32> {
+    let mut dst = vec![0f32; n];
+    pipe.download_output(b, &mut MutableBufferView::from_slice(&mut dst))
+        .unwrap();
+    dst
+}
+
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "requires CUDA hardware")]
+fn preserve_views_and_retry_updates() {
+    let mut gpu = Gpu::new().unwrap();
+    let mut x = upload(&mut gpu, &[0., 1., 2., 3., 4., 5., 6., 7.]);
+    let patch = upload(&mut gpu, &[81., 82.]);
+    let mut pipe = pipeline(gpu);
+    let mut views = pipe
+        .submit(
+            1,
+            "(graph (per_row x Float32) (output (slice x 0 2 4)))"
+                .parse()
+                .unwrap(),
+            &[input(&[8], 1)],
+            &[Some(x.clone())],
+            &[],
+            1,
+            BUDGET,
+        )
+        .unwrap();
+    let mut v = views.buffers.pop().unwrap();
+    let plan = |size, start| {
+        SliceUpdate::new(
+            &input(&[size], 1).descriptor,
+            &input(&[2], 1).descriptor,
+            1,
+            0,
+            start,
+        )
+        .unwrap()
+    };
+    pipe.set_budget(31);
+    assert_eq!(
+        pipe.update_slice(&mut x, &patch, plan(8, 3))
+            .unwrap_err()
+            .code(),
+        tensor_engine_core::ErrorCode::ResourceExhausted
+    );
+    assert_eq!(read(&mut pipe, &x, 8), [0., 1., 2., 3., 4., 5., 6., 7.]);
+    pipe.set_budget(32);
+    assert_eq!(
+        pipe.update_slice(&mut x, &patch, plan(8, 3))
+            .unwrap()
+            .peak_bytes,
+        32
+    );
+    assert_eq!(read(&mut pipe, &x, 8), [0., 1., 2., 81., 82., 5., 6., 7.]);
+    assert_eq!(read(&mut pipe, &v, 4), [2., 3., 4., 5.]);
+    // A view is read-only even when it has the last handle to its owner.
+    assert_eq!(
+        pipe.update_slice(&mut v, &patch, plan(4, 0))
+            .unwrap()
+            .peak_bytes,
+        16
+    );
+    assert_eq!(read(&mut pipe, &v, 4), [81., 82., 4., 5.]);
+    let request = ModelRequest::default();
+    assert!(request.cancel());
+    assert_eq!(
+        pipe.update_slice_cancellable(&mut x, &patch, plan(8, 6), &request)
+            .unwrap_err()
+            .code(),
+        tensor_engine_core::ErrorCode::Cancelled
+    );
+    assert_eq!(read(&mut pipe, &x, 8), [0., 1., 2., 81., 82., 5., 6., 7.]);
+    pipe.update_slice_cancellable(&mut x, &patch, plan(8, 6), &ModelRequest::default())
+        .unwrap();
+    assert_eq!(read(&mut pipe, &x, 8), [0., 1., 2., 81., 82., 5., 81., 82.]);
+    pipe.set_budget(0);
+    let identity = Arc::as_ptr(&x);
+    assert_eq!(
+        pipe.update_slice(&mut x, &patch, plan(8, 0))
+            .unwrap()
+            .peak_bytes,
+        0
+    );
+    assert_eq!(identity, Arc::as_ptr(&x));
+    // Consume the pending write without an intervening host fence.
+    pipe.set_budget(BUDGET);
+    let doubled = pipe
+        .submit(
+            3,
+            "(graph (per_row x Float32) (output (add x x)))"
+                .parse()
+                .unwrap(),
+            &[input(&[8], 1)],
+            &[Some(x.clone())],
+            &[],
+            1,
+            BUDGET,
+        )
+        .unwrap();
+    assert_eq!(
+        doubled.resources.downloaded_bytes + doubled.resources.uploaded_bytes,
+        0
+    );
+    assert_eq!(
+        read(&mut pipe, &doubled.buffers[0], 8),
+        [162., 164., 4., 162., 164., 10., 162., 164.]
+    );
+    assert_eq!(
+        read(&mut pipe, &x, 8),
+        [81., 82., 2., 81., 82., 5., 81., 82.]
+    );
+}
+
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "requires CUDA hardware")]
+#[allow(clippy::arc_with_non_send_sync)]
+fn byte_patch_and_overlapping_source() {
+    let mut gpu = Gpu::new().unwrap();
+    let mut x = Arc::new(
+        Device::upload(
+            &mut gpu,
+            BufferView::from_slice(&[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+        )
+        .unwrap(),
+    );
+    let patch =
+        Arc::new(Device::upload(&mut gpu, BufferView::from_slice(&[21u8, 22, 23, 24])).unwrap());
+    let mut a = upload(&mut gpu, &[0., 1., 2., 3., 4., 5.]);
+    let mut pipe = pipeline(gpu);
+    let layout = SliceUpdate::new(
+        &TensorDescriptor::new(DType::UInt8, [2, 5]),
+        &TensorDescriptor::new(DType::UInt8, [2, 2]),
+        1,
+        1,
+        1,
+    )
+    .unwrap();
+    pipe.update_slice(&mut x, &patch, layout).unwrap();
+    let mut bytes = [0u8; 10];
+    pipe.download_output(&x, &mut MutableBufferView::from_slice(&mut bytes))
+        .unwrap();
+    assert_eq!(bytes, [1, 21, 22, 4, 5, 6, 23, 24, 9, 10]);
+    let view = pipe
+        .submit(
+            1,
+            "(graph (per_row a Float32) (output (slice a 0 1 4)))"
+                .parse()
+                .unwrap(),
+            &[input(&[6], 1)],
+            &[Some(a.clone())],
+            &[],
+            1,
+            BUDGET,
+        )
+        .unwrap();
+    let update =
+        SliceUpdate::new(&input(&[6], 1).descriptor, &view.descriptors[0], 1, 0, 2).unwrap();
+    pipe.update_slice(&mut a, &view.buffers[0], update).unwrap();
+    assert_eq!(read(&mut pipe, &a, 6), [0., 1., 1., 2., 3., 4.]);
+    assert_eq!(read(&mut pipe, &view.buffers[0], 4), [1., 2., 3., 4.]);
+}
+
+#[test]
+#[ignore = "resident update benchmark on hardware"]
+fn measure_updates() {
+    for (rows, h, w, axis, start, len) in [
+        (1, 64, 64, 0, 0, 1),
+        (1, 257, 129, 0, 17, 63),
+        (1, 1024, 1024, 0, 512, 256),
+        (1, 4096, 4096, 0, 0, 1),
+        (1, 4096, 4096, 0, 2033, 32),
+        (1, 4096, 4096, 0, 2048, 2048),
+        (1, 1024, 1024, 1, 5, 31),
+        (8, 128, 256, 0, 1, 64),
+    ] {
+        let shape = [h, w];
+        let mut small = shape;
+        small[axis] = len;
+        let args = [input(&shape, rows), input(&small, rows)];
+        let layout =
+            SliceUpdate::new(&args[0].descriptor, &args[1].descriptor, rows, axis, start).unwrap();
+        let mut expr = String::from("p");
+        if start > 0 {
+            expr = format!("(concat (slice x {axis} 0 {start}) p {axis})");
+        }
+        let end = start + len;
+        if end < shape[axis] {
+            expr = format!(
+                "(concat {expr} (slice x {axis} {end} {}) {axis})",
+                shape[axis] - end
+            );
+        }
+        let graph = format!("(graph (per_row x Float32) (per_row p Float32) (output {expr}))");
+        let n = rows * h * w;
+        let m = layout.patch_bytes() / 4;
+        let original: Vec<_> = (0..n).map(|i| (i % 65521) as f32).collect();
+        let patch: Vec<_> = (0..m).map(|i| -1. - (i % 997) as f32).collect();
+        let mut expected = original.clone();
+        let mut values = patch.iter();
+        for (i, x) in expected.iter_mut().enumerate() {
+            if (start..end).contains(&(if axis == 0 { i / w % h } else { i % w })) {
+                *x = *values.next().unwrap();
+            }
+        }
+        assert!(values.next().is_none());
+        let mut modes = ["concat", "exclusive", "concat_view", "view"];
+        let rotation = std::env::var("TE_UPDATE_ROTATION")
+            .unwrap_or_default()
+            .parse::<usize>()
+            .unwrap_or(0);
+        modes.rotate_left(rotation % 4);
+        for mode in modes {
+            let mut gpu = Gpu::new().unwrap();
+            let mut x = upload(&mut gpu, &original);
+            let p = upload(&mut gpu, &patch);
+            let mut pipe = pipeline(gpu);
+            let _inputs = memory::hold(Space::Device, (m + n) * 4);
+            let mut times = vec![];
+            let mut counters = None;
+            for run in 0..24 {
+                // Keep one overlapping row alive across the write.
+                let view = mode.ends_with("view").then(|| {
+                    pipe.submit(
+                        2,
+                        format!(
+                            "(graph (per_row x Float32) (output (slice x 0 {} 1)))",
+                            if axis == 0 { start } else { 0 }
+                        )
+                        .parse()
+                        .unwrap(),
+                        &[input(&[rows * h, w], 1)],
+                        &[Some(x.clone())],
+                        &[],
+                        1,
+                        BUDGET,
+                    )
+                    .unwrap()
+                });
+                pipe.finish().unwrap();
+                let row_start = if axis == 0 { start * w } else { 0 };
+                let old_view = if run == 0 { &original } else { &expected };
+                let g = graph.parse().unwrap();
+                memory::reset_peaks();
+                let begin = Instant::now();
+                let stats = if mode.starts_with("concat") {
+                    let mut result = pipe
+                        .submit(
+                            1,
+                            g,
+                            &args,
+                            &[Some(x.clone()), Some(p.clone())],
+                            &[],
+                            rows,
+                            BUDGET,
+                        )
+                        .unwrap();
+                    x = result.buffers.pop().unwrap();
+                    result.resources
+                } else {
+                    pipe.update_slice(&mut x, &p, layout).unwrap()
+                };
+                pipe.finish().unwrap();
+                let elapsed = begin.elapsed().as_nanos();
+                let peak = memory::peak(Space::Device);
+                let host = memory::peak(Space::Host);
+                if run >= 3 {
+                    times.push(elapsed.to_string());
+                    let sample = (stats.uploaded_bytes, stats.downloaded_bytes, host, peak);
+                    assert_eq!(*counters.get_or_insert(sample), sample);
+                }
+                if let Some(v) = view {
+                    assert!(
+                        read(&mut pipe, &v.buffers[0], w) == old_view[row_start..row_start + w]
+                    );
+                }
+                if run == 0 || run == 23 {
+                    assert!(read(&mut pipe, &x, n) == expected);
+                }
+            }
+            let (up, down, host, peak) = counters.unwrap();
+            println!(
+                "update,{mode},{rows},{h},{w},{axis},{start},{len},{up},{down},{host},{peak},{}",
+                times.join(",")
+            );
+        }
+    }
 }

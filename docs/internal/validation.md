@@ -1,5 +1,60 @@
 # Cross-platform validation
 
+## Resident Slice updates
+
+Compare the existing Slice and Concat graph from #210 (develop
+`dd44936`) with #211 on Apple M4 Pro and black (RTX 4070 Ti SUPER).
+Both paths run in the same release binary with a 256 MiB pipeline budget.
+The baseline joins the nonempty prefix, patch and suffix in order.
+The new kernel writes only changed lanes in exclusive storage and
+assembles a replacement in one pass when an overlapping view is live.
+
+Each timing cell gives **exclusive baseline → update**, then
+**shared baseline → update**, in µs. The peak column gives **baseline
+(either ownership) / exclusive update / shared update**, in MiB.
+These are TE logical device peaks including one input and one patch,
+excluding allocator caches. Views retain the source once. All modes
+recorded zero host staging and zero H2D and D2H bytes during the update.
+
+| Logical rows × shape | Axis [start,end) | Metal (µs) | CUDA (µs) | Device peak (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| 1 × 64×64 | 0 [0,1) | 151.42 → 142.73, 160.94 → 154.88 | 8.45 → 3.89, 8.25 → 5.21 | 0.0315 / 0.0159 / 0.0315 |
+| 1 × 257×129 | 0 [17,80) | 170.90 → 140.15, 200.71 → 144.42 | 12.79 → 3.92, 12.55 → 5.29 | 0.3233 / 0.1575 / 0.2839 |
+| 1 × 1024×1024 | 0 [512,768) | 243.37 → 154.98, 352.12 → 161.38 | 22.87 → 4.85, 22.58 → 8.88 | 12.0000 / 5.0000 / 9.0000 |
+| 1 × 4096×4096 | 0 [0,1) | 953.08 → 139.42, 790.38 → 758.75 | 225.01 → 4.08, 774.93 → 767.04 | 128.0156 / 64.0156 / 128.0156 |
+| 1 × 4096×4096 | 0 [2033,2065) | 1096.35 → 146.85, 1934.19 → 758.27 | 810.33 → 4.54, 801.93 → 763.77 | 160.7656 / 64.5000 / 128.5000 |
+| 1 × 4096×4096 | 0 [2048,4096) | 916.31 → 466.21, 808.71 → 780.21 | 223.61 → 103.75, 760.48 → 752.56 | 160.0000 / 96.0000 / 160.0000 |
+| 1 × 1024×1024 | 1 [5,36) | 282.02 → 135.69, 434.40 → 165.58 | 31.78 → 4.03, 31.64 → 9.51 | 12.1211 / 4.1211 / 8.1211 |
+| 8 × 128×256 | 0 [1,65) | 205.94 → 139.42, 247.31 → 147.88 | 20.81 → 4.50, 20.68 → 6.37 | 3.5000 / 1.5000 / 2.5000 |
+
+The 4096×4096 center update reduced live storage from 160.77 MiB to
+64.50 MiB with exclusive ownership and 128.50 MiB while shared.
+Holding a view changes the lifetime of the original allocation. Compare
+against a baseline that holds the same view. For instance, the CUDA
+first-row baseline took 225.01 µs exclusive and 774.93 µs shared. The
+shared update still has to write 64 MiB, even for a 16 KiB patch.
+Small timing differences in that case may be noise.
+
+[Raw samples](../../benchmarks/performance/cross-platform/resident-updates.csv)
+contain four rotations of the [benchmark](../../tensor-engine/tests/resident_views.rs).
+Set `TE_UPDATE_ROTATION` to 0, 1, 2 and 3 in turn. Add `--features cuda`
+before `--test` on Linux.
+
+```sh
+cargo test --release --locked -p tensor-engine --test resident_views \
+  -- --ignored --exact measure_updates --nocapture
+```
+
+Each median pools 84 samples (four runs of 21 after three warmups).
+Time includes submission and completion. Parsing, initial uploads, view
+creation and verification downloads are outside the timer. Each run
+reuses the same resident Float32 patch. The complete first and last
+outputs matched CPU indexing exactly. Every retained view kept its
+previous values. Separate hardware tests cover overlapping source and
+destination ranges, writes to a view, an unaligned UInt8 patch, a chained
+consumer, insufficient budget, cancellation before submission and retry.
+A runtime test injects cancellation during completion to check publication.
+
 ## Resident Slice outputs
 
 Compare develop `764bef3` with #210 on Apple M4 Pro and black (RTX 4070 Ti

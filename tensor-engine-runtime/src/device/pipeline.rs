@@ -1,9 +1,11 @@
 //! Ordered, device-only graph chains with explicit host boundaries.
+mod update;
 use super::{Device, PlanCache};
 use crate::{DeviceResources, EvictionPolicy, ModelCache};
 use std::{collections::VecDeque, sync::Arc};
 use tensor_engine_core::{MutableBufferView, TensorBatch, TensorDescriptor, TensorError};
 use tensor_engine_ir::{Graph, Node};
+pub use update::SliceUpdate;
 
 struct Slot {
     id: u64,

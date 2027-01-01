@@ -152,6 +152,10 @@ impl<B> ModelCache<B> {
             .saturating_add((before - self.queue.len()) as u64);
     }
 
+    pub(crate) fn available(&self) -> usize {
+        self.budget.saturating_sub(self.bytes)
+    }
+
     /// Reclaim idle caches immediately when the budget decreases.
     pub fn set_budget(&mut self, budget: usize) {
         self.budget = budget;

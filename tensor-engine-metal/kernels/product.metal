@@ -54,3 +54,37 @@ kernel void copy_slice(device const uchar *src [[buffer(0)]],
                        uint i [[thread_position_in_grid]]) {
     dst[i] = src[start + i];
 }
+
+struct SliceUpdate {
+    uint count, pitch, start, width, unit, inplace;
+};
+
+kernel void resident_update(device const uchar *base [[buffer(0)]],
+                            device const uchar *patch [[buffer(1)]],
+                            device uchar *out [[buffer(2)]],
+                            constant SliceUpdate &p [[buffer(3)]],
+                            uint i [[thread_position_in_grid]]) {
+    uint dst = i, src = i;
+    device const uchar *input = patch;
+    // A single contiguous span needs no per-lane division.
+    if (p.inplace && p.count == p.width) {
+        dst = p.start + i;
+    } else if (!p.inplace && p.count == p.pitch) {
+        if (i >= p.start && i - p.start < p.width)
+            src = i - p.start;
+        else
+            input = base;
+    } else if (p.inplace) {
+        dst = (i / p.width) * p.pitch + p.start + i % p.width;
+    } else {
+        uint col = i % p.pitch;
+        if (col >= p.start && col - p.start < p.width)
+            src = (i / p.pitch) * p.width + col - p.start;
+        else
+            input = base;
+    }
+    if (p.unit == 4)
+        ((device uint *)out)[dst] = ((device const uint *)input)[src];
+    else
+        out[dst] = input[src];
+}
