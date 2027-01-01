@@ -44,6 +44,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
 | Cached BF16 matrix products | N/A | HW | HW | Sim | Separate `Device::with_bf16_cache` budget and Float32 accumulation |
+| Group rows by device-resident indices | N/A | HW | HW | Code | Float32 row vectors times a shared matrix bank selected by UInt32 IDs. Preserves choice order and repeated IDs. |
 | Gathered matrix bank times column vectors | N/A | HW | HW | Sim | Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
 | MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |

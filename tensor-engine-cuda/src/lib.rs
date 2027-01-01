@@ -105,6 +105,9 @@ pub struct Device {
     gemv: CudaFunction,
     blas: Option<cudarc::cublas::CudaBlas>,
     selected_f32: CudaFunction,
+    grouped_rows: CudaFunction,
+    grouped_rows_enabled: bool,
+    grouped_row_dispatches: u64,
     elementwise: CudaFunction,
     scan_f32: CudaFunction,
     binary_upload: CudaFunction,
@@ -404,6 +407,18 @@ impl Dims {
 }
 
 impl Device {
+    /// Enable grouped Float32 products for compatible matrix banks (default).
+    /// Disable to compare with the direct one-vector-per-route kernel.
+    pub fn with_grouped_rows(mut self, enabled: bool) -> Self {
+        self.grouped_rows_enabled = enabled;
+        self
+    }
+
+    /// Grouped Float32 row kernels successfully enqueued on this device.
+    pub fn grouped_row_dispatches(&self) -> u64 {
+        self.grouped_row_dispatches
+    }
+
     /// Number of fused reduction consumer programs submitted for execution.
     pub fn reduction_dispatches(&self) -> u64 {
         self.reduction_dispatches
@@ -495,6 +510,9 @@ impl Device {
             bf16: None,
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,
+            grouped_rows: function("grouped_rows_f32")?,
+            grouped_rows_enabled: true,
+            grouped_row_dispatches: 0,
             elementwise: function("elementwise_f32")?,
             scan_f32: function("rank_one_scan_f32")?,
             binary_upload: function("binary_upload_f32")?,

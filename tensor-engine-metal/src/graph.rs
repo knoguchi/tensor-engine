@@ -1,8 +1,8 @@
 use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
-use objc2_metal::{MTLBuffer, MTLResource};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState, MTLResource};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_runtime::{
-    DeviceOp,
+    DeviceOp, GroupedRows,
     dense::{Kernel, binary_upload_code},
     strided::Call,
 };
@@ -201,6 +201,10 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        if let Some(d) = GroupedRows::select(op) {
+            self.row_grid(d)?;
+            return Some(4);
+        }
         self.workspace(op)
     }
 
@@ -296,6 +300,46 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         let buffers: Vec<&SharedBuffer> = inputs.iter().map(|input| &input.buffer).collect();
+        if let Some(d) = GroupedRows::select(op) {
+            check_lengths(op, inputs)?;
+            if inputs.iter().any(|v| !v.pool.same_queue(&self.pool)) {
+                return Err(error(
+                    ErrorCode::InvalidBuffer,
+                    "selected rows belong to another queue",
+                ));
+            }
+            let (groups, grouped) = self
+                .row_grid(d)
+                .ok_or_else(|| error(ErrorCode::ShapeMismatch, "unsupported selected row grid"))?;
+            let out = self.graph_buffer(op.output.byte_size(1)?)?;
+            self.queued(|device, queue| {
+                let pipeline = if grouped {
+                    device
+                        .grouped_rows_simd
+                        .as_ref()
+                        .filter(|_| d.k.is_multiple_of(8) && d.n.is_multiple_of(32))
+                        .unwrap_or(&device.grouped_rows)
+                } else {
+                    &device.selected_rows
+                };
+                device.groups(
+                    &*queue.encoder()?,
+                    pipeline,
+                    &[
+                        buffers[0],
+                        buffers[1],
+                        buffers[2],
+                        &out.buffer,
+                        &device.invalid_index,
+                    ],
+                    &[d.matrices, d.choices, d.k, d.n, d.broadcast, d.pairs],
+                    groups,
+                );
+                Ok(())
+            })?;
+            self.grouped_dispatches += u64::from(grouped);
+            return Ok(out);
+        }
         if let Some(value) = super::double::scalar(op) {
             check_lengths(op, inputs)?;
             return self.graph_buffer_with(&[value]);
@@ -418,6 +462,24 @@ impl tensor_engine_runtime::Device for Device {
 }
 
 impl Device {
+    // Metal kernels flatten (column tile, matrix, route window) into a
+    // single uint threadgroup index. Never wrap the grid on large banks.
+    fn row_grid(&self, d: GroupedRows) -> Option<(usize, bool)> {
+        let tiles = d.n.div_ceil(32);
+        if self.group_rows
+            && d.prefer_grouped()
+            && self.grouped_rows.maxTotalThreadsPerThreadgroup() >= 256
+            && let Some(count) = tiles
+                .checked_mul(d.matrices)
+                .and_then(|v| v.checked_mul(d.pairs.div_ceil(32)))
+        {
+            return Some((count as usize, true));
+        }
+        let count = tiles.checked_mul(d.pairs)?;
+        (self.selected_rows.maxTotalThreadsPerThreadgroup() >= 256)
+            .then_some((count as usize, false))
+    }
+
     /// Waits for the queued operations of graphs.
     fn wait(&mut self) -> Result<(), TensorError> {
         if self.pending.borrow().is_idle() {

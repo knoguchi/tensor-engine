@@ -9,6 +9,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_ir::ValueId;
+use tensor_engine_runtime::GroupedRows;
 use tensor_engine_runtime::strided::Call;
 use tensor_engine_runtime::{
     DeviceOp,
@@ -969,7 +970,7 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        Selected::select(op)
+        GroupedRows::select(op)
             .map(|_| size_of::<u32>())
             .or_else(|| Call::select_with_float64(op).map(|call| call.workspace()))
     }
@@ -1301,7 +1302,7 @@ impl tensor_engine_runtime::Device for Device {
         if let Some(value) = scalar64(op) {
             return self.enqueue_input(BufferView::from_slice(&[value]));
         }
-        if op.operands.len() == 3 && Selected::select(op).is_some() {
+        if op.operands.len() == 3 && GroupedRows::select(op).is_some() {
             return self.selected_product(op, inputs);
         }
         if select(op).is_none() {
@@ -1318,67 +1319,13 @@ impl tensor_engine_runtime::Device for Device {
     }
 }
 
-struct Selected {
-    pairs: u32,
-    matrices: u32,
-    choices: u32,
-    k: u32,
-    n: u32,
-    broadcast: u32,
-}
-
-impl Selected {
-    // A single logical batch contains a vector per token or per choice.
-    pub(super) fn select(op: &DeviceOp<'_>) -> Option<Self> {
-        use tensor_engine_core::DType::{Float32, UInt32};
-        let [x, bank, ids] = op.operands else {
-            return None;
-        };
-        if !matches!(op.node, tensor_engine_ir::Node::MatMul { .. })
-            || op.rows != 1
-            || !bank.is_constant
-            || op.operands.iter().any(|v| v.offset != 0)
-            || [x, bank, ids].map(|v| v.descriptor.plain()) != [Float32, Float32, UInt32].map(Some)
-            || op.output.dtype != Float32
-        {
-            return None;
-        }
-        let &[tokens, choices] = ids.descriptor.shape.as_slice() else {
-            return None;
-        };
-        let &[matrices, k, n] = bank.descriptor.shape.as_slice() else {
-            return None;
-        };
-        let broadcast = x.descriptor.shape == [tokens, 1, 1, k];
-        if (!broadcast && x.descriptor.shape != [tokens, choices, 1, k])
-            || op.output.shape != [tokens, choices, 1, n]
-            || [tokens, choices, matrices, k, n].contains(&0)
-        {
-            return None;
-        }
-        for v in op.operands {
-            v.descriptor.byte_size(1).ok()?;
-        }
-        op.output.byte_size(1).ok()?;
-        let pairs = u16::try_from(tokens.checked_mul(choices)?).ok()?;
-        Some(Self {
-            pairs: pairs.into(),
-            matrices: matrices.try_into().ok()?,
-            choices: choices.try_into().ok()?,
-            k: k.try_into().ok()?,
-            n: n.try_into().ok()?,
-            broadcast: broadcast.into(),
-        })
-    }
-}
-
 impl Device {
     fn selected_product(
         &mut self,
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
-        let dims = Selected::select(op)
+        let dims = GroupedRows::select(op)
             .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported selected product"))?;
         if inputs.len() != 3 {
             return Err(error(
@@ -1387,7 +1334,7 @@ impl Device {
             ));
         }
         for (buffer, operand) in inputs.iter().zip(op.operands) {
-            if buffer.words.len() < operand.descriptor.byte_size(1)? / 4 {
+            if buffer.bytes < operand.descriptor.byte_size(1)? {
                 return Err(error(
                     ErrorCode::InvalidBuffer,
                     "short selected product operand",
@@ -1395,16 +1342,24 @@ impl Device {
             }
         }
         let mut out = self.graph_output(op)?;
-        self.stream
-            .memset_zeros(out.values_mut())
-            .map_err(|e| driver_error("zero selected product", &e))?;
+        let grouped = self.grouped_rows_enabled && dims.prefer_grouped();
+        let tiles = dims.n.div_ceil(32);
+        let (kernel, grid_dim, block_dim) = if grouped {
+            // The grouped kernel initializes invalid routes too.
+            (&self.grouped_rows, (tiles, dims.pairs, 1), (256, 1, 1))
+        } else {
+            self.stream
+                .memset_zeros(out.values_mut())
+                .map_err(|e| driver_error("zero selected product", &e))?;
+            (&self.selected_f32, (tiles, dims.pairs, 1), (32, 8, 1))
+        };
         self.check_status = true;
         let cfg = LaunchConfig {
-            grid_dim: (dims.n.div_ceil(32), dims.pairs, 1),
-            block_dim: (32, 8, 1),
+            grid_dim,
+            block_dim,
             shared_mem_bytes: 0,
         };
-        let mut launch = self.stream.launch_builder(&self.selected_f32);
+        let mut launch = self.stream.launch_builder(kernel);
         launch
             .arg(inputs[0].values())
             .arg(inputs[1].values())
@@ -1416,9 +1371,16 @@ impl Device {
             .arg(&dims.k)
             .arg(&dims.n)
             .arg(&dims.broadcast);
-        // SAFETY: shapes and allocation lengths were checked above. The kernel
-        // checks every UInt32 index before addressing the matrix bank.
+        if grouped {
+            launch.arg(&dims.pairs);
+        }
+        // SAFETY: verified stream, descriptors and byte lengths. Both kernels
+        // bounds-check IDs and write disjoint output tiles on the graph stream.
         unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch selected product", &e))?;
+        if grouped {
+            self.grouped_row_dispatches += 1;
+            self.graph_kernel = Some("GroupedRows");
+        }
         Ok(out)
     }
 }

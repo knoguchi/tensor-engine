@@ -449,6 +449,65 @@ extern "C" __global__ void selected_matmul_f32(
     vector_product(x, w, out + (size_t)pair * n, k, n);
 }
 
+extern "C" __global__ void grouped_rows_f32(
+    const float *x, const float *bank, const unsigned *ids, float *out,
+    unsigned *invalid, unsigned matrices, unsigned choices, unsigned k,
+    unsigned n, unsigned broadcast, unsigned pairs)
+{
+    const unsigned tid = threadIdx.x, tile = blockIdx.x;
+    const unsigned pair = blockIdx.y, first = pair & ~31u;
+    const unsigned lane = tid % 32, stripe = tid / 32, col = tile * 32 + lane;
+    const unsigned group = ids[pair];
+    if (group >= matrices) {
+        if (tid == 0) atomicExch(invalid, 1u);
+        if (stripe == 0 && col < n) out[size_t(pair) * n + col] = 0;
+        return;
+    }
+
+    // A popular matrix can own the entire window. Give every fourth
+    // occurrence its own block instead of serializing them in one block.
+    // All warps in the block see the same 32 route IDs and elect the
+    // same leader. A 64-lane wave repeats the window in its upper half.
+    const bool match = first + lane < pairs && ids[first + lane] == group;
+#ifdef __HIP_PLATFORM_AMD__
+    unsigned mask = unsigned(__ballot(match));
+#else
+    unsigned mask = __ballot_sync(0xffffffffu, match);
+#endif
+    const unsigned before = (1u << (pair % 32)) - 1;
+    if (__popc(mask & before) % 4) return;
+    mask &= ~before;
+    const unsigned rows = min(4u, unsigned(__popc(mask)));
+    unsigned ranks[4];
+    size_t base[4];
+    #pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+        const unsigned rank = mask ? first + __ffs(mask) - 1 : pair;
+        ranks[r] = rank;
+        base[r] = size_t(broadcast ? rank / choices : rank) * k;
+        mask &= mask - 1;
+    }
+    float sums[4] = {};
+    if (col < n) {
+        #pragma unroll 4
+        for (size_t j = stripe; j < k; j += 8) {
+            float weight = bank[(size_t(group)*k+j)*n+col];
+            #pragma unroll
+            for (unsigned r=0; r<4; ++r) sums[r] += x[base[r]+j] * weight;
+        }
+    }
+    __shared__ float partials[4][256];
+    #pragma unroll
+    for (unsigned r=0; r<4; ++r) partials[r][tid] = sums[r];
+    __syncthreads();
+    if (stripe < rows && col < n) {
+        float sum = partials[stripe][lane];
+        #pragma unroll
+        for (unsigned i=1; i<8; ++i) sum += partials[stripe][lane+32*i];
+        out[size_t(ranks[stripe])*n+col] = sum;
+    }
+}
+
 // Kernels for tensors of any layout. The Rust side is in src/strided.rs.
 
 #define AXES 8
