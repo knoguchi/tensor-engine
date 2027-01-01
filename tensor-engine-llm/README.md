@@ -513,6 +513,15 @@ session budget. Use the ordinary session for variable shapes, paged KV or
 expert parallelism. Use `prepare_direct` for the same buffers with separate
 kernel launches.
 
+Use `session.prepare_adaptive(&[128, 512], 640)?` when a prepared shape
+might appear only once. Its first successful step runs directly. The
+second use captures the fixed computation and launches it. The input
+copy and prediction readback stay outside the graph. Later calls reuse
+it even as the token IDs and KV position change. Each prepared shape
+learns independently across resets. `region_stats()` counts captures,
+replays after each graph's first launch, and invalidations. Fixed
+bindings stay valid until the prepared session is dropped.
+
 ## Paged KV cache
 
 Granite CUDA Q8 sessions default to contiguous storage. To bound physical

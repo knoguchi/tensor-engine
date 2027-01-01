@@ -63,6 +63,13 @@ final attention layer use linear attention and twice the checkpoint
 payload fits in half the device budget. The batch size depends on the
 remaining device budget and each stage’s estimated peak storage.
 
+Use `--device cuda --cuda-replay` to let the CUDA backend reuse commands
+for stable regions in the resident pipeline. Inspect
+`Session::device_stats().unwrap().regions` to distinguish captures, replays
+and invalidations from plan hits. `peak_pool_bytes` records the high-water
+mark of the resident graph-buffer pool where supported. It excludes
+driver resources and the optional BF16 cache.
+
 For other layouts and streamed weights, prefix execution remains
 sequential. It queues up to four tokens between waits for resident
 weights and drains after each token for streamed weights. All paths

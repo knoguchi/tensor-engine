@@ -47,8 +47,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         assert_eq!(plan.graph_counts(), (3, 4));
-        drop(reference);
+        // Two launches for each of the two exercised shapes.
+        assert_eq!(plan.region_stats().replays, 2);
         drop(plan);
+        let mut adaptive = session()?.prepare_adaptive(&[128, 32], 160)?;
+        for (run, offset) in [0, 51, 23].into_iter().enumerate() {
+            reference.reset();
+            adaptive.reset();
+            assert!(adaptive.step(&ids[..2]).is_err());
+            assert!(adaptive.step(&[u32::MAX]).is_err());
+            for range in [offset..offset + 32, offset + 32..offset + 160] {
+                assert_eq!(
+                    adaptive.step(&ids[range.clone()])?,
+                    reference.step(&ids[range])?
+                );
+            }
+            let stats = adaptive.region_stats();
+            assert_eq!(stats.captures, if run == 0 { 0 } else { 2 });
+            assert_eq!(stats.replays, if run == 2 { 2 } else { 0 });
+            assert_eq!(stats.invalidations, 0);
+            assert_eq!(adaptive.graph_counts(), (stats.captures as usize, 2 * run));
+            assert_eq!(
+                adaptive.step(&[1]).unwrap_err().code(),
+                ErrorCode::ResourceExhausted
+            );
+        }
+        drop(reference);
+        drop(adaptive);
         assert!(session()?.prepare_replay(&[1], i32::MAX as usize).is_err());
         return Ok(());
     }

@@ -106,6 +106,12 @@ impl<D: Device> Resident for Sequence<D> {
     fn stats(&self) -> DeviceStats {
         DeviceStats {
             plan_hits: self.engine.device.plan_hits(),
+            regions: self.engine.device.region_stats(),
+            peak_pool_bytes: self
+                .engine
+                .device
+                .pool_stats()
+                .map(|s| s.peak_reserved_bytes),
             scan_dispatches: self.engine.device.scan_dispatches(),
             resident_bytes: self.engine.live_bytes(),
             ..self.engine.stats

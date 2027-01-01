@@ -1,6 +1,14 @@
 //! Stable bindings for complete single-sequence Granite steps.
 use super::*;
 use tensor_engine_cuda::RowGraphs;
+use tensor_engine_runtime::RegionStats;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Direct,
+    Eager,
+    Adaptive,
+}
 
 /// A reusable contiguous-KV sequence. Executables drop before their bound
 /// allocations. All shapes share scratch because steps run serially.
@@ -13,6 +21,11 @@ pub struct PreparedQ8<'a> {
     shapes: Vec<usize>,
     limit: usize,
     launches: usize,
+    // Adaptive mode learns one stable region per prepared shape. A plan
+    // owns every binding until drop, so it never invalidates a live region.
+    seen: Vec<bool>,
+    capture: Capture,
+    regions: RegionStats,
     ids: Vec<u32>,
 }
 
@@ -24,7 +37,7 @@ impl<'a> Q8Session<'a> {
         prompts: &[usize],
         limit: usize,
     ) -> Result<PreparedQ8<'a>, TensorError> {
-        self.prepare(prompts, limit, true)
+        self.prepare(prompts, limit, Capture::Eager)
     }
 
     /// Bind the same buffers but submit individual kernels at every step.
@@ -33,14 +46,25 @@ impl<'a> Q8Session<'a> {
         prompts: &[usize],
         limit: usize,
     ) -> Result<PreparedQ8<'a>, TensorError> {
-        self.prepare(prompts, limit, false)
+        self.prepare(prompts, limit, Capture::Direct)
+    }
+
+    /// Submit each prepared shape directly on its first successful use.
+    /// Capture on its second use and reuse across later tokens and resets.
+    /// Token IDs and the KV position are dynamic inputs outside the region.
+    pub fn prepare_adaptive(
+        self,
+        prompts: &[usize],
+        limit: usize,
+    ) -> Result<PreparedQ8<'a>, TensorError> {
+        self.prepare(prompts, limit, Capture::Adaptive)
     }
 
     fn prepare(
         mut self,
         prompts: &[usize],
         limit: usize,
-        replay: bool,
+        capture: Capture,
     ) -> Result<PreparedQ8<'a>, TensorError> {
         if self.pages.is_some()
             || self.ops.parallel.is_some()
@@ -91,6 +115,9 @@ impl<'a> Q8Session<'a> {
         let mut plan = PreparedQ8 {
             graphs: RowGraphs::default(),
             session: self,
+            seen: vec![false; shapes.len()],
+            capture,
+            regions: RegionStats::default(),
             shapes,
             limit,
             input,
@@ -99,13 +126,14 @@ impl<'a> Q8Session<'a> {
             launches: 0,
             ids: Vec::with_capacity(max + 1),
         };
-        if replay {
+        if capture == Capture::Eager {
             let mut graphs = RowGraphs::default();
             let stream = plan.session.decoder.stream.clone();
             for i in 0..plan.shapes.len() {
                 let rows = plan.shapes[i];
                 graphs.capture(rows, &stream, || plan.submit(rows))?;
             }
+            plan.regions.captures = graphs.count() as u64;
             plan.graphs = graphs;
         }
         Ok(plan)
@@ -144,16 +172,21 @@ impl PreparedQ8<'_> {
         (self.graphs.count(), self.launches)
     }
 
+    /// Count successful captures, launches after the first and invalidations.
+    pub fn region_stats(&self) -> RegionStats {
+        self.regions
+    }
+
     /// Append a prepared shape. Rejected inputs leave the prefix intact.
     pub fn step(&mut self, tokens: &[u32]) -> Result<u32, TensorError> {
         let rows = tokens.len();
         let pos = self.session.cache.tokens;
-        if self.shapes.binary_search(&rows).is_err() {
+        let Ok(shape) = self.shapes.binary_search(&rows) else {
             return Err(TensorError::new(
                 ErrorCode::InvalidBuffer,
                 "unprepared row count",
             ));
-        }
+        };
         if rows > self.limit - pos {
             return Err(exhausted());
         }
@@ -170,12 +203,23 @@ impl PreparedQ8<'_> {
         self.ids.extend_from_slice(tokens);
         self.ids.push(pos as u32);
         let stream = self.session.decoder.stream.clone();
+        let capture =
+            self.capture == Capture::Adaptive && self.seen[shape] && !self.graphs.contains(rows);
+        if capture {
+            let mut graphs = std::mem::take(&mut self.graphs);
+            let result = graphs.capture(rows, &stream, || self.submit(rows));
+            self.graphs = graphs;
+            result?;
+            self.regions.captures += 1;
+            // Mark this as the first launch even if the upload needs a retry.
+            self.seen[shape] = false;
+        }
         let mut result = [0f32];
         let run = (|| {
             stream
                 .memcpy_htod(&self.ids[..], &mut self.input)
                 .map_err(error)?;
-            if self.graphs.count() == 0 {
+            if !self.graphs.contains(rows) {
                 self.submit(rows)?;
             } else {
                 // SAFETY: only the token data and position vary. The owned
@@ -184,6 +228,9 @@ impl PreparedQ8<'_> {
                     self.graphs.launch(rows)?;
                 }
                 self.launches += 1;
+                if self.seen[shape] {
+                    self.regions.replays += 1;
+                }
             }
             stream
                 .memcpy_dtoh(&self.output, &mut result[..])
@@ -191,6 +238,7 @@ impl PreparedQ8<'_> {
         })();
         let finish = stream.synchronize().map_err(error);
         run.and(finish)?;
+        self.seen[shape] = true;
         self.session.cache.tokens += rows;
         Ok(result[0].to_bits())
     }

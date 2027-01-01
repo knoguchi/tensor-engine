@@ -21,7 +21,7 @@ const FROM_UINT32: u8 = 14;
 
 /// `Leaf` of the kernels. `data` is filled in at launch.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Leaf {
     pub data: u64,
     pub start: i64,
@@ -33,7 +33,7 @@ pub struct Leaf {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Step {
     pub op: u8,
     pub a: u8,
@@ -43,7 +43,7 @@ pub struct Step {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Expression {
     pub out: u64,
     pub out_start: i64,

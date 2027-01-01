@@ -71,7 +71,7 @@ fn main() -> Result<()> {
             }
         }
         #[cfg(all(target_os = "linux", feature = "cuda"))]
-        "cuda" | "direct" => {
+        "cuda" | "direct" | "adaptive" => {
             let model = tensor_engine_llm::GraniteQ8::read(
                 &meta,
                 std::io::BufReader::new(fs::File::open("model/weights.bin")?),
@@ -81,6 +81,8 @@ fn main() -> Result<()> {
             let start = Instant::now();
             let mut s = if args[1] == "cuda" {
                 session.prepare_replay(&[n], n + 128)?
+            } else if args[1] == "adaptive" {
+                session.prepare_adaptive(&[n], n + 128)?
             } else {
                 session.prepare_direct(&[n], n + 128)?
             };
@@ -88,10 +90,13 @@ fn main() -> Result<()> {
             for run in 0..6 {
                 s.reset();
                 trial(n, run, |t| Ok(s.step(t)?))?;
-                let (captures, replays) = s.graph_counts();
+                let stats = s.region_stats();
                 eprintln!(
-                    "peak_bytes={} captures={captures} replays={replays}",
-                    s.peak_bytes()
+                    "peak_bytes={} captures={} replays={} invalidations={}",
+                    s.peak_bytes(),
+                    stats.captures,
+                    stats.replays,
+                    stats.invalidations
                 );
             }
         }

@@ -1029,6 +1029,28 @@ With the original `ResidentPipeline::new` constructor, continue subtracting
 caller-owned live outputs manually with `set_budget`. In this mode
 `memory()` returns `None`.
 
+To enable automatic CUDA graph regions, call
+`tensor_engine_cuda::Device::new()?.with_region_replay()` before constructing
+a session or pipeline. For fused expressions also call
+`ResidentPipeline::with_fusion()`. Direct submission remains the default.
+Benchmark both on the intended workload. Short runs can spend more time
+preparing and updating nodes than they save on launches.
+
+The runtime groups adjacent dense Float32 elementwise kernels and eligible
+fused expressions, including checked stencil reads. A transfer, eviction,
+incompatible operation or output observation ends the group. A tight
+budget can split it earlier to release pinned intermediates. Single
+launches stay direct. Profiling and branch scheduling use direct submission.
+The first occurrence runs directly, the second builds and launches an
+executable, and later compatible calls reuse it. Keep the same graph or
+pipeline slot across calls. Changing buffer addresses is supported. A new
+region shape or kernel sequence can require rebuilding.
+
+Read `ResidentPipeline::region_stats()` for cumulative captures, replays
+and invalidations. The first launch counts only as a capture. Plan hits
+count a different resource. The CUDA device caches at most 256 region
+entries. Driver memory for graph executables is outside the tensor budget.
+
 On Metal and CUDA, a contiguous `slice` of a resident tensor can share
 its storage with the next graph. For example, with one logical row,
 `(slice x 0 2 4)` on a Float32 tensor of shape `[8, 64]` exposes rows

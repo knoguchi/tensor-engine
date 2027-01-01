@@ -13,10 +13,12 @@ Review all four columns when changing a backend. Follow the
 ## v0.6.0 priorities
 
 Use **Granite, Qwen4, the D2Q9 wind tunnel and the weather simulation**
-as the four standard stress tests. The first runtime priority is to reuse
-physical storage across repeated graph submissions. A cached plan alone
-does not establish that buffers or GPU commands were reused. Start with
-the [four baseline cases](#standard-stress-tests) before changing execution.
+as the four standard stress tests. Plan reuse, physical storage reuse and CUDA executable reuse now have
+separate counters. The [four-workload comparison](../../benchmarks/stress/replay/README.md)
+shows a benefit for prepared Granite steps over direct launches. The
+general regions currently cost more than direct submission. Keep them
+opt-in. Prioritize larger repeated regions with stable bindings over
+launch-level tuning.
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
@@ -27,7 +29,8 @@ the [four baseline cases](#standard-stress-tests) before changing execution.
 | S | [Implemented in #214](validation.md#plans-for-varying-shapes) | Reuse plans across varying shapes | Alternate shapes and budgets. Check cache hits, invalidation, planning time and output order against fresh plans. |
 | S | [Baseline recorded](../../benchmarks/stress/README.md) | Establish comparable traces for all four workloads | Save the [baseline and correctness checks](#validation-protocol) for the current revision. Distinguish selected optimizations from executed work. |
 | S | [Implemented in #227](../../benchmarks/stress/qwen-cuda/README.md) | Reuse physical buffers in resident graph sequences | Start with Qwen4 decode and weather stages. After warm-up, reuse scratch for stable shapes. Account for retained outputs, views and in-flight users under #213. Test cancellation, retry and budget cuts. |
-| S | Open | Replay stable regions around dynamic work | Reuse CUDA Graphs between input, shape and observation boundaries. Test changed indices, bindings and shapes against direct submission. Count captures, replays and invalidations separately from #214 plan hits. Check equivalent Metal plan and buffer reuse. |
+| S | [Implemented for CUDA](../../benchmarks/stress/replay/README.md) | Replay stable regions around dynamic work | Detect compatible runs in DeviceSession and ResidentPipeline. Check changed bindings, indices, shapes, memory pressure and deferred errors. Report executable counters independently of plan hits. |
+| A | Open | Plan persistent bindings across repeated regions | Move argument construction and placement out of steady-state replay where safe. Compare with direct submission and current region replay. Check equivalent Metal plan and buffer reuse and keep snapshots live. |
 | A | Open | Fuse elementwise operations across compatible reductions | Cover normalization, gated sums and field diagnostics. Preserve axes, accumulator type, shared outputs and exceptional values. Compare launches and intermediate bytes with fusion disabled. |
 | A | Open | Carry state through repeated graph regions | Define ordered scan semantics for state, per-step inputs and sampled outputs. Compare sequential updates with a fused rank-one update and a grid loop. Preserve observation order, alias safety and early exits. |
 | A | [Implemented in #216](../../benchmarks/performance/auto-batch/README.md) | Batch independent Float32 vector projections | Compare dependency levels, result order, packing, launches and peak live bytes on Metal and CUDA. |
@@ -61,7 +64,7 @@ or unoptimized control even when a specialized path is faster.
 
 | Pattern | Evidence across applications | Generalization still needed |
 | --- | --- | --- |
-| Stable work with changing data | Granite reuses bound scratch. Qwen4 changes token IDs and routes. Wind changes populations. Weather alternates stage inputs. | Extend [ResidentPipeline](../../tensor-engine-runtime/src/device/pipeline.rs) with lifetime-based scratch reuse, then replay stable regions. Preserve live snapshots and invalidate stale bindings. |
+| Stable work with changing data | Granite reuses bound scratch. Qwen4 changes token IDs and routes. Wind changes populations. Weather alternates stage inputs. | Reuse binding plans across compatible submissions. Preserve live snapshots and account for driver memory separately from scratch. |
 | State passed from step to step | KV appends, DeltaNet rank-one updates, lattice streaming and RK stages depend on previous results. | Represent state and observation boundaries explicitly. A scan must respect sequential dependence. Grid updates must read the old grid until all neighboring reads finish. |
 | Independent work around state | Prompt projections and independent grid sites can run together. Qwen4 constructs a Rust loop while wind uses a TE loop. | #216 and #217 need visible, eligible operations. Report why a region was skipped. Batch only independent work and include packing and temporary storage in the decision. |
 | Reduction and pointwise chains | Attention normalization, Qwen4 channel mixing, D2Q9 moments and weather diagnostics combine many small operations. | Reuse the existing fusion machinery across compatible producer and consumer operations. Test shared intermediates and reductions whose result controls host execution. |
@@ -86,9 +89,9 @@ also runs on all three backends with the same resident input layout.
 [Single-row stencil fusion](../../benchmarks/performance/stencil-fusion/README.md)
 and [wide RMS normalization](../../benchmarks/performance/rms-fusion/README.md)
 use shared matchers across Metal, CUDA and HIP. AMD hardware validation, sampled observations,
-early exits, grid loops, multi-row stencil fusion and replay remain open.
+early exits, grid loops and multi-row stencil fusion remain open.
 
-### First controlled experiment
+### Follow-up on persistent bindings
 
 Use Qwen4 decode and the weather stage sequence to separate three effects.
 Run the same graph and inputs with cached plans alone, then add persistent
