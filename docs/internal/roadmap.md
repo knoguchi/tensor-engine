@@ -15,7 +15,7 @@ Review all four columns when changing a backend. Follow the
 
 | Priority | Status | Work | Verification |
 | --- | --- | --- | --- |
-| S | [Implemented](validation.md#shared-input-matrix-products) | Combine matrix products sharing an input | Compare packing and output traffic with repeated input reads. Reuse adjacent weight slices. Verified both operand orders and budget fallback on Metal and CUDA. Measure throughput separately on idle hosts. |
+| S | [Implemented](validation.md#shared-input-matrix-products) | Combine matrix products sharing an input | Compare packing and output traffic with repeated input reads. Reuse adjacent weight slices. Verified both operand orders and budget fallback on Metal and CUDA. [CUDA measurements](../../benchmarks/performance/shared-input-products/README.md) show a 17.81% slowdown for separate right weights at K=128 and 256 positions. Keep batching opt-in. |
 
 ## v0.7.0 priorities
 

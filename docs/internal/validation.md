@@ -19,8 +19,8 @@ The small integer-valued Float32 inputs allow exact comparison.
 - A second submission with different resident weights reused the plan and
   returned the updated results. Zero workspace and an unprofitable small
   activation retained the original products.
-- Product counts describe the selected graph. Kernel launches and elapsed
-  time have not been measured. The path requires `with_batch_stages()`.
+- Product counts describe the selected graph. The [CUDA comparison](../../benchmarks/performance/shared-input-products/README.md)
+  measures elapsed time. Kernel launches remain unmeasured. The path requires `with_batch_stages()`.
   Existing model pipelines without this option keep their original plans.
 
 ## Resident indices and storage

@@ -254,3 +254,72 @@ fn reordered_slices_and_gaps() {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "cuda", not(feature = "rocm")))]
+#[test]
+#[ignore = "CUDA resident latency comparison"]
+fn compare_shared_products() {
+    use std::{sync::Arc, time::Instant};
+    use tensor_engine_cuda::Device as Gpu;
+    use tensor_engine_runtime::{Device, EvictionPolicy, ResidentPipeline};
+    const LIMIT: usize = 64 << 20;
+    println!(
+        "sample,weights_left,packed,k,positions,round,batched,ns,products_saved,peak_bytes,packed_bytes"
+    );
+    for (k, n) in [(128, 256), (512, 1024)] {
+        for (left, packed) in [(true, true), (true, false), (false, true), (false, false)] {
+            let c = Case::new(left, 1, k, n, packed);
+            let expected = c.cpu(&c.graph, 1);
+            let mut args = c.inputs(1);
+            for a in &mut args {
+                a.data = BufferView::from_bytes(&[]);
+            }
+            let mut gpu = Gpu::new().unwrap();
+            let buffers: Vec<_> = c
+                .data
+                .iter()
+                .map(|v| {
+                    Some(Arc::new(
+                        Device::upload(&mut gpu, BufferView::from_slice(v)).unwrap(),
+                    ))
+                })
+                .collect();
+            let mut pipe =
+                ResidentPipeline::new(gpu, LIMIT, EvictionPolicy::Lru, 4).with_batch_stages();
+            for round in 0..54 {
+                for mode in [round % 2, 1 - round % 2] {
+                    pipe.set_batch_workspace(mode * LIMIT);
+                    let g = Case::new(left, 1, k, n, packed).graph;
+                    let start = Instant::now();
+                    let out = pipe.submit(1, g, &args, &buffers, &[], 1, LIMIT).unwrap();
+                    pipe.finish().unwrap();
+                    let ns = start.elapsed().as_nanos();
+                    let stats = pipe.batch_stats();
+                    assert_eq!(
+                        (out.resources.uploaded_bytes, out.resources.downloaded_bytes),
+                        (0, 0)
+                    );
+                    assert_eq!(stats.products_saved, mode * 2);
+                    if round == 0 || round == 53 {
+                        assert_eq!(out.buffers.len(), expected.len());
+                        for (buf, reference) in out.buffers.iter().zip(&expected) {
+                            let mut data = vec![f32::NAN; reference.len()];
+                            pipe.download_output(
+                                buf,
+                                &mut MutableBufferView::from_slice(&mut data),
+                            )
+                            .unwrap();
+                            assert_eq!(&data, reference);
+                        }
+                    }
+                    if round >= 4 {
+                        println!(
+                            "sample,{left},{packed},{k},{n},{round},{mode},{ns},{},{},{}",
+                            stats.products_saved, out.resources.peak_bytes, stats.packed_bytes
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
