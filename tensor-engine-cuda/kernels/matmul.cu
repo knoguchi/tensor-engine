@@ -733,6 +733,8 @@ __device__ __forceinline__ void gather_positions(
     const unsigned int row = group / outer;
     const unsigned int index = indices[(size_t)row * index_step + position % selected];
     if (index >= len) {
+        // A dependent graph may run before the deferred error is checked.
+        out[i] = 0;
         atomicExch(invalid, 1u);
         return;
     }

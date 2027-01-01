@@ -988,12 +988,52 @@ Unaligned byte ranges may require a compact copy on the GPU. Inner-axis
 slices and slices across multiple logical rows can also require a device
 kernel to pack the result. Host outputs still require a download.
 
-On Metal, submissions stay ordered on the device. Call `finish()` at a
-logical boundary such as the end of a token. `download_output` also drains
-the queue before host access. On any error, discard outputs since the
-last successful boundary. A failed submission or deferred execution
-error invalidates retained weights. Drop drains pending work but cannot
-report errors. Other backends retain per-graph synchronization by default.
+Metal and CUDA with stream-ordered allocation queue dependent graphs
+without waiting at each graph boundary. The GPU runs the producer before
+its consumer on the same queue. Drop intermediate handles after submitting
+their last consumer. CUDA devices without asynchronous allocation retain
+per-graph synchronization. Standalone `DeviceSession` calls still complete
+before returning.
+
+Call `finish()` before publishing any results. `download_output` also
+drains the queue before host access. A failed submission or deferred
+execution error invalidates retained weights. Discard all outputs since
+the last successful boundary. Drop drains pending work but cannot report
+errors. CUDA can also wait when a varying host input exceeds the available
+32 KiB staging area or when uploading an uncached constant. Use resident
+inputs to avoid these waits.
+
+For a cancellable chain, use `run_cancellable` with a fresh `ModelRequest`.
+The closure receives a chain with the same `submit` arguments as the
+pipeline. Keep intermediate handles inside the closure and return the
+desired result. Another thread can call `request.cancel()`. Cancellation
+stops further submission at the next check, drains work already queued
+and discards the returned value. It does not interrupt a running kernel.
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::{TensorBatch, TensorError};
+use tensor_engine_ir::Graph;
+use tensor_engine_runtime::{Device, ModelRequest, ResidentPipeline};
+
+fn twice<D: Device>(
+    pipe: &mut ResidentPipeline<D>,
+    request: &ModelRequest,
+    input: &TensorBatch<'_>,
+    graphs: [Graph; 2],
+    bytes: usize,
+) -> Result<Arc<D::Buffer>, TensorError> {
+    // Both graphs take one input and preserve its shape and type.
+    let [first, second] = graphs;
+    let args = std::slice::from_ref(input);
+    pipe.run_cancellable(request, |chain| {
+        let a = chain.submit(1, first, args, &[None], &[], input.rows, bytes)?;
+        let b = chain.submit(2, second, args, &[Some(a.buffers[0].clone())],
+                             &[], input.rows, bytes)?;
+        Ok(b.buffers[0].clone())
+    })
+}
+```
 
 #### Updating a slice
 
@@ -1023,8 +1063,8 @@ fn replace_rows<D: Device>(
 
 Reuse the checked layout for the same shapes, row count and range. Pass
 the updated handle to the next submission. You can defer `finish()` to
-the end of the chain on Metal. An exclusive allocation needs no extra
-device storage. A shared target or a target that is itself a view needs
+the end of the chain on backends that support ordered submission.
+An exclusive allocation needs no extra device storage. A shared target or a target that is itself a view needs
 space for a full replacement after cached weights. Existing views keep
 their original values, including when a view supplies the patch.
 The returned `peak_bytes` counts additional live device storage. Account

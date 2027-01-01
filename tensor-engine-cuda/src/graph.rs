@@ -27,7 +27,7 @@ pub(super) enum Upload {
     Pageable,
     Pinned {
         host: PinnedHostSlice<i8>,
-        pending: bool,
+        used: usize,
     },
 }
 
@@ -113,8 +113,8 @@ impl Readback {
 
 impl Upload {
     fn completed(&mut self) {
-        if let Self::Pinned { pending, .. } = self {
-            *pending = false;
+        if let Self::Pinned { used, .. } = self {
+            *used = 0;
         }
     }
 }
@@ -683,6 +683,14 @@ impl Device {
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    #[cfg(not(te_rocm))]
+    fn supports_resident_queue(&self) -> bool {
+        // GraphBuffer binds every operand to this stream. Async allocation
+        // orders frees and reuse after the last queued consumer, including
+        // when the last Rust handle is dropped between submissions.
+        self.recording.is_none() && self.stream.context().has_async_alloc()
+    }
+
     fn enqueue_update(
         &mut self,
         target: &mut Arc<GraphBuffer>,
@@ -978,24 +986,32 @@ impl tensor_engine_runtime::Device for Device {
                     host.as_mut_slice()
                         .map_err(|e| driver_error("initialize graph input", &e))?
                         .fill(0);
-                    Upload::Pinned {
-                        host,
-                        pending: false,
-                    }
+                    Upload::Pinned { host, used: 0 }
                 }
                 Err(_) => Upload::Pageable,
             };
         }
-        let Upload::Pinned { host, pending } = &mut self.graph_upload else {
+        let Upload::Pinned { host, used } = &mut self.graph_upload else {
             return self.upload(data);
         };
-        // The pinned slice's own event does not track a subslice copy.
-        // A download or session finish normally drains it first.
-        if *pending {
+        // Keep small varying inputs in disjoint ranges until completion.
+        // The pinned allocation's own event does not track subslices.
+        if bytes.len() > MAX_QUEUED_INPUT - *used {
             self.stream
                 .synchronize()
                 .map_err(|e| driver_error("wait for graph input", &e))?;
+            *used = 0;
         }
+        #[cfg(not(te_rocm))]
+        let staged = {
+            let ptr = host
+                .as_mut_ptr()
+                .map_err(|e| driver_error("stage graph input", &e))?;
+            // SAFETY: only borrow the unused tail. Earlier DMA reads may
+            // still use the prefix. Finish, wrap and device drop fence it.
+            unsafe { std::slice::from_raw_parts_mut(ptr.add(*used), bytes.len()) }
+        };
+        #[cfg(te_rocm)]
         let staged = &mut host
             .as_mut_slice()
             .map_err(|e| driver_error("stage graph input", &e))?[..bytes.len()];
@@ -1004,12 +1020,17 @@ impl tensor_engine_runtime::Device for Device {
         // SAFETY: GraphBuffer rounds up to a whole number of words.
         let mut dst = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
             .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
-        *pending = true;
         #[cfg(te_rocm)]
-        // SAFETY: pending fences this slot before reuse and in Device::drop.
-        let sent = unsafe { self.stream.enqueue_staged(staged, &mut dst) };
+        let sent = {
+            *used = MAX_QUEUED_INPUT;
+            // SAFETY: fence the entire slot before reuse and in Device::drop.
+            unsafe { self.stream.enqueue_staged(staged, &mut dst) }
+        };
         #[cfg(not(te_rocm))]
-        let sent = self.stream.memcpy_htod(staged, &mut dst);
+        let sent = {
+            *used += bytes.len();
+            self.stream.memcpy_htod(staged, &mut dst)
+        };
         sent.map_err(|e| driver_error("queue graph input", &e))?;
         Ok(buffer)
     }
@@ -1096,7 +1117,7 @@ impl tensor_engine_runtime::Device for Device {
         }
         self.graph_kernel = None;
         if let Some(value) = scalar64(op) {
-            return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
+            return self.enqueue_input(BufferView::from_slice(&[value]));
         }
         if op.operands.len() == 3 && Selected::select(op).is_some() {
             return self.selected_product(op, inputs);
@@ -1106,7 +1127,7 @@ impl tensor_engine_runtime::Device for Device {
         }
         let kernel = Kernel::bind(op, inputs.iter().map(|b| b.bytes))?;
         if let Kernel::Scalar(value) = kernel {
-            return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
+            return self.enqueue_input(BufferView::from_slice(&[value]));
         }
         let count = (op.output.byte_size(op.rows)? / 4) as u32;
         let mut out = self.graph_output(op)?;

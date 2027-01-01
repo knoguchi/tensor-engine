@@ -633,6 +633,11 @@ impl Device {
                 matrices,
                 bank,
             } => {
+                // An invalid selection skips writes. A later graph can
+                // consume this buffer before the status reaches the host.
+                stream
+                    .memset_zeros(out.values_mut())
+                    .map_err(|e| driver_error("initialize selected result", &e))?;
                 self.check_status = true;
                 let bank = Bank {
                     chosen: inputs[2].values().device_ptr(&stream).0,
@@ -956,6 +961,11 @@ impl Device {
             return Ok(());
         }
 
+        if call.matrices != 0 && !accumulate {
+            stream
+                .memset_zeros(out.values_mut())
+                .map_err(|e| driver_error("initialize selected byte result", &e))?;
+        }
         self.check_status |= call.matrices != 0;
         let indices = inputs[inputs.len() - 1];
         let function = if call.is_q8 {

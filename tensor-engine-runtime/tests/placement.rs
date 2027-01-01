@@ -4051,3 +4051,36 @@ fn resident_finish_discards_weights_across_slots_on_deferred_failure() {
     assert_eq!(live.get(), 0);
     p.finish().unwrap();
 }
+
+#[test]
+fn cancelled_resident_chain_drops_unpublished_outputs() {
+    use tensor_engine_runtime::{EvictionPolicy, ModelRequest, ResidentPipeline};
+    let device = Mock::default();
+    let live = device.live.clone();
+    let mut p = ResidentPipeline::new(device, 128, EvictionPolicy::Lru, 1);
+    let graph = "(graph (per_row x Float32) (output (add x x)))";
+    for cancel in [true, false] {
+        let request = ModelRequest::default();
+        let result = p.run_cancellable(&request, |chain| {
+            let out = chain.submit(
+                1,
+                graph.parse().unwrap(),
+                &[batch(&[3.], 1, false)],
+                &[None],
+                &[],
+                1,
+                32,
+            )?;
+            if cancel {
+                assert!(request.cancel());
+            }
+            Ok(out)
+        });
+        if cancel {
+            assert_eq!(result.err().unwrap().code(), ErrorCode::Cancelled);
+        } else {
+            assert_eq!(result.unwrap().buffers[0].values, [6.]);
+        }
+        assert_eq!(live.get(), 0);
+    }
+}
