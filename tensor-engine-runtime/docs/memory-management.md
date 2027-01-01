@@ -996,7 +996,7 @@ It excludes allocator padding, free pool buffers and driver overhead.
 External inputs enter accounting on submission. Keep related graphs on
 one pipeline to share the accounting.
 
-On Metal, a finite budget and a nonzero plan capacity also let the
+On CUDA, Metal and ROCm, a finite budget and a nonzero plan capacity let the
 pipeline keep idle graph buffers across changes of shape. Use
 `pipeline.pool_stats()` to compare new allocations and reuses before
 and after a sequence. `reserved_bytes` includes both checked-out and
@@ -1005,8 +1005,18 @@ values overlap the live payloads reported by `memory()`. Counting both
 totals would charge active storage twice. A budget reduction trims idle
 buffers first. Outstanding tensors can keep capacity above the new
 limit until their last use. Backends without these counters return
-`None`. An unlimited budget or zero plan capacity keeps the ordinary
-short-lived recycling policy.
+`None`. An unlimited budget or zero plan capacity keeps the
+backend's default recycling policy.
+
+CUDA and ROCm recycle resident inputs and results on one device stream.
+Buffers are matched by allocation size in whole 32-bit words. Reusing
+storage creates a fresh logical identity. Views retain their original
+allocation until the last reference is released. Pending readbacks must
+complete before reuse. Borrowed addresses, separate input prefetch
+allocations, captured bindings and kernel-private workspace are outside
+these pool counters. A budget limits retained capacity, not the GPU
+driver's own allocation cache. Use `with_shared_budget` for admission
+control over the live working set.
 
 Dropping the last handle releases live bytes. Queued work can keep a
 reservation pending until `finish()` or reuse it for an equal-sized GPU

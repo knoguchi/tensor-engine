@@ -107,7 +107,7 @@ to disable this fusion independently.
 | Partial resident updates | N/A | HW | HW | Code | Preserve live aliases |
 | Deferred waits across graphs | N/A | HW | HW | No | CUDA needs asynchronous allocation outside capture |
 | Prefix completion under pressure | N/A | No | HW | No | Commit and wait only for earlier queued work |
-| Bounded resident buffer pool | N/A | No | HW | No | Runtime-controlled reuse with pool statistics, excluding driver caches |
+| Bounded resident buffer pool | N/A | HW | HW | Sim | Runtime-controlled reuse with pool statistics, excluding driver caches |
 | Binary operation during upload | N/A | HW | HW | Code | Reuse an upload slot with a resident operand |
 | Input prefetch | N/A | HW | Code | Code | Metal can fill shared memory while earlier work runs |
 | Output prefetch | N/A | HW | No | Code | Device-to-host staging before a CPU consumer |
