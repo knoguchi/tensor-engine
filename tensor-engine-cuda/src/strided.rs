@@ -2,7 +2,10 @@
 use super::graph::GraphBuffer;
 use super::{Device, driver_error, error};
 use cudarc::cublas::CudaBlas;
-use cudarc::cublas::sys::{self, cublasOperation_t::CUBLAS_OP_N};
+use cudarc::cublas::sys::{
+    self,
+    cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T},
+};
 use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig,
     PushKernelArg,
@@ -36,6 +39,7 @@ pub(super) struct Functions {
     pub(super) resident_update: CudaFunction,
     map: CudaFunction,
     matmul: CudaFunction,
+    transposed: CudaFunction,
     matmul_8: CudaFunction,
     gemv_8: CudaFunction,
     tiled_matmul_8: CudaFunction,
@@ -87,6 +91,7 @@ impl Functions {
             resident_update: function("resident_update")?,
             map: function("strided_map")?,
             matmul: function("strided_matmul")?,
+            transposed: function("transposed_f32")?,
             matmul_8: function("strided_matmul_8")?,
             gemv_8: function("strided_gemv_8")?,
             tiled_matmul_8: function("tiled_matmul_8")?,
@@ -172,6 +177,7 @@ impl Adders {
 
 /// The products of a `Call::MatMul` as calls of cuBLAS.
 struct Products {
+    transpose: [bool; 2],
     /// Starts of the operands and of the output of each call.
     calls: Vec<[u64; 3]>,
     /// Matrices of each call, and the elements from one to the next.
@@ -185,14 +191,15 @@ struct Products {
 impl Products {
     /// None if `strided_matmul` is faster, as measured, or a size does not fit
     /// cuBLAS.
-    fn new(batch: &Strided, rows: u32, k: u32, m: u32) -> Option<Self> {
+    fn new(batch: &Strided, rows: u32, k: u32, m: u32, transpose: [bool; 2]) -> Option<Self> {
         let mut axes: Vec<_> = (0..batch.axes as usize)
             .map(|axis| (batch.dims[axis], batch.a[axis], batch.b[axis]))
             .collect();
         // Matrices next to each other that are multiplied by the same matrix
         // are one matrix.
         let mut all_rows = rows;
-        if let Some(&(dim, a, 0)) = axes.last()
+        if !transpose[0]
+            && let Some(&(dim, a, 0)) = axes.last()
             && u64::from(a) == u64::from(rows) * u64::from(k)
         {
             all_rows = rows.checked_mul(dim)?;
@@ -224,6 +231,7 @@ impl Products {
             .collect();
         Some(Self {
             calls,
+            transpose,
             count: count.try_into().ok()?,
             steps: [a.into(), b.into(), size.try_into().ok()?],
             rows: all_rows.try_into().ok()?,
@@ -257,17 +265,25 @@ impl Products {
                     unsafe {
                         sys::$gemm(
                             *blas.handle(),
-                            CUBLAS_OP_N,
-                            CUBLAS_OP_N,
+                            if self.transpose[1] {
+                                CUBLAS_OP_T
+                            } else {
+                                CUBLAS_OP_N
+                            },
+                            if self.transpose[0] {
+                                CUBLAS_OP_T
+                            } else {
+                                CUBLAS_OP_N
+                            },
                             m,
                             rows,
                             k,
                             &1.0,
                             (b + size_of::<$ty>() as u64 * b_start) as *const $ty,
-                            m,
+                            if self.transpose[1] { k } else { m },
                             self.steps[1],
                             (a + size_of::<$ty>() as u64 * a_start) as *const $ty,
-                            k,
+                            if self.transpose[0] { rows } else { k },
                             self.steps[0],
                             &0.0,
                             (out + size_of::<$ty>() as u64 * out_start) as *mut $ty,
@@ -461,6 +477,15 @@ impl Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
+        self.strided_product(op, inputs, [false; 2])
+    }
+
+    pub(super) fn strided_product(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        transpose: [bool; 2],
+    ) -> Result<GraphBuffer, TensorError> {
         let call = Call::select_with_float64(op)
             .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported CUDA graph operation"))?;
         if inputs.len() != op.operands.len() {
@@ -479,7 +504,7 @@ impl Device {
             }
         }
         let mut out = self.graph_output(op)?;
-        self.strided_into(call, op, inputs, &mut out)?;
+        self.strided_with_layout(call, op, inputs, &mut out, transpose)?;
         Ok(out)
     }
 
@@ -489,6 +514,17 @@ impl Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
         out: &mut GraphBuffer,
+    ) -> Result<(), TensorError> {
+        self.strided_with_layout(call, op, inputs, out, [false; 2])
+    }
+
+    fn strided_with_layout(
+        &mut self,
+        call: Call,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        out: &mut GraphBuffer,
+        transpose: [bool; 2],
     ) -> Result<(), TensorError> {
         let stream = self.kernel_stream().clone();
         let count = elements(op.output, op.rows) as u32;
@@ -583,9 +619,13 @@ impl Device {
                 m,
                 bytes,
             } => {
+                // A left transpose prevents collapsing the batch into one
+                // tall GEMM. Stage each single-tile matrix in one block.
+                let one_tile = transpose[0] && batch.count > 1 && rows <= 64 && m <= 64;
                 if !bytes
+                    && !one_tile
                     && let Some(blas) = &self.blas
-                    && let Some(products) = Products::new(&batch, rows, k, m)
+                    && let Some(products) = Products::new(&batch, rows, k, m, transpose)
                 {
                     // SAFETY: the space covers the operands, whose sizes are
                     // checked above, and the output, a separate allocation.
@@ -609,7 +649,10 @@ impl Device {
                     );
                 }
                 let space = Space(batch);
-                let mut launch = stream.launch_builder(if double {
+                let flags = u32::from(transpose[0]) | (u32::from(transpose[1]) << 1);
+                let mut launch = stream.launch_builder(if flags != 0 {
+                    &functions.transposed
+                } else if double {
                     &functions.strided_matmul_f64
                 } else {
                     &functions.matmul
@@ -622,8 +665,22 @@ impl Device {
                     .arg(&rows)
                     .arg(&k)
                     .arg(&m);
+                let config = if flags != 0 {
+                    launch.arg(&flags);
+                    LaunchConfig {
+                        grid_dim: (
+                            m.div_ceil(64),
+                            rows.div_ceil(64).min(MAX_GRID),
+                            batch.count.min(MAX_GRID),
+                        ),
+                        block_dim: (16, 16, 1),
+                        shared_mem_bytes: 0,
+                    }
+                } else {
+                    threads(count)
+                };
                 // SAFETY: as above, for the matrices of the space.
-                launched(unsafe { launch.launch(threads(count)) })?;
+                launched(unsafe { launch.launch(config) })?;
             }
             Call::SelectedMatMul {
                 batch,

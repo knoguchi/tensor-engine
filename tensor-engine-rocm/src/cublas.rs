@@ -114,6 +114,7 @@ pub(crate) mod sys {
     use super::*;
     pub mod cublasOperation_t {
         pub const CUBLAS_OP_N: i32 = crate::ffi::NONE;
+        pub const CUBLAS_OP_T: i32 = 112; // rocblas_operation_transpose
     }
     pub struct Status(Result<(), DriverError>);
     impl Status {
