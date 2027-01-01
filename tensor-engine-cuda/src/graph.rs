@@ -1,3 +1,5 @@
+#[cfg(not(te_rocm))]
+mod observation;
 pub(super) mod pool;
 use super::{BLOCK, Device, driver_error, error};
 use cudarc::cublas::Gemm;
@@ -201,16 +203,30 @@ pub(super) struct Prefetch {
 
 impl Prefetch {
     fn submit(&mut self, source: &mut GraphBuffer, limit: usize) -> Result<bool, TensorError> {
-        let size = source.bytes;
-        if size == 0 || size > limit || source.pending.is_some() {
+        if source.pending.is_some() {
             return Ok(false);
+        }
+        source.pending = self.queue(source, limit)?;
+        Ok(source.pending.is_some())
+    }
+
+    fn queue(
+        &mut self,
+        source: &GraphBuffer,
+        limit: usize,
+    ) -> Result<Option<Arc<PinnedHostSlice<u8>>>, TensorError> {
+        let size = source.bytes;
+        if size == 0 || size > limit {
+            return Ok(None);
         }
         let available = |s: &Arc<PinnedHostSlice<u8>>| Arc::strong_count(s) == 1;
         let mut used: usize = self.slots.iter().map(|s| s.len()).sum();
+        // cudarc submits the entire pinned destination length, so a
+        // larger slot would overread a smaller device allocation.
         let reusable = self
             .slots
             .iter()
-            .position(|s| available(s) && s.len() >= size);
+            .position(|s| available(s) && s.len() == size);
         let index = if let Some(i) = reusable.filter(|_| used <= limit) {
             i
         } else {
@@ -218,13 +234,13 @@ impl Prefetch {
                 self.slots.retain(|s| !available(s));
                 used = self.slots.iter().map(|s| s.len()).sum();
                 if used > limit - size {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             let ctx = source.words.stream().context();
             // SAFETY: initialize all staging bytes before the first DMA.
             let Ok(mut slot) = (unsafe { ctx.alloc_pinned_with_flags(size, 0) }) else {
-                return Ok(false);
+                return Ok(None);
             };
             slot.as_mut_slice()
                 .map_err(|e| driver_error("initialize prefetch", &e))?
@@ -252,8 +268,7 @@ impl Prefetch {
         // on its event. A plain slice would lose that dependency.
         copy.memcpy_dtoh(&bytes, Arc::get_mut(slot).unwrap())
             .map_err(|e| driver_error("start graph prefetch", &e))?;
-        source.pending = Some(slot.clone());
-        Ok(true)
+        Ok(Some(slot.clone()))
     }
 }
 

@@ -45,9 +45,9 @@ pub use cost::{
 };
 pub use device::{
     Admission, BackendPlan, BackendStep, BatchDecision, BatchStats, Device, DeviceCache, DeviceOp,
-    DeviceSession, Fallback, Fusion, FusionCandidate, HostStreamStats, OpProfile, Operand,
-    PlanCache, PlanCacheStats, PreparedRegions, RegionStats, RepeatResult, RepeatedRegion,
-    Replacement, ResidentChain, ResidentMemory, ResidentOutputs, ResidentPipeline,
+    DeviceSession, Fallback, Fusion, FusionCandidate, HostStreamStats, ObservationDevice,
+    OpProfile, Operand, PlanCache, PlanCacheStats, PreparedRegions, RegionStats, RepeatResult,
+    RepeatedRegion, Replacement, ResidentChain, ResidentMemory, ResidentOutputs, ResidentPipeline,
     ResidentPoolStats, ResidentSlice, ResidentStorage, SharedDeviceBudget, SharedModelCache,
     SliceUpdate, StepBoundary, StorageIdentity, StreamStats, TileIo, execute_on, rows_per_batch,
 };

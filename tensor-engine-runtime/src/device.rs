@@ -4,8 +4,9 @@ mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod pipeline;
 pub use pipeline::{
-    BatchDecision, BatchStats, RepeatResult, RepeatedRegion, ResidentChain, ResidentMemory,
-    ResidentOutputs, ResidentPipeline, ResidentStorage, SliceUpdate, StepBoundary, StorageIdentity,
+    BatchDecision, BatchStats, ObservationDevice, RepeatResult, RepeatedRegion, ResidentChain,
+    ResidentMemory, ResidentOutputs, ResidentPipeline, ResidentStorage, SliceUpdate, StepBoundary,
+    StorageIdentity,
 };
 mod replay;
 mod scan;
