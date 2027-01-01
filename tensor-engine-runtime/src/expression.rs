@@ -1,4 +1,5 @@
 //! Device-independent recognition and indexing for fused graph kernels.
+pub mod stencil;
 use crate::Replacement;
 use crate::strided::{binary_code, unary_code};
 use std::collections::HashMap;

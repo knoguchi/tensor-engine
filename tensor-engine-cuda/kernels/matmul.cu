@@ -1532,6 +1532,40 @@ extern "C" __global__ void expression_map(Expression e)
         ? ((const float *)e.leaf[0].data)[at[0]] : evaluate(e, at, 0);
 }
 
+struct StencilIndices {
+    const unsigned int *map[LEAVES];
+};
+
+// A single flat part. All indirect leaves cover the full output in order.
+// Issue the independent index reads before evaluating the pointwise program.
+extern "C" __global__ void expression_stencil(Expression e, StencilIndices indices, unsigned int *invalid)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    long long at[LEAVES];
+    bool bad = false;
+    #pragma unroll
+    for (unsigned int l = 0; l < LEAVES; ++l) {
+        if (l < e.leaves) {
+            const unsigned int *map = indices.map[l];
+            if (map) {
+                const unsigned int j = map[i];
+                bad |= j >= e.count;
+                at[l] = j;
+            } else {
+                at[l] = e.leaf[l].start + (long long)i * e.leaf[l].steps[0];
+            }
+        }
+    }
+    const size_t out = e.out_start + (long long)i * e.out_steps[0];
+    if (bad) {
+        ((float *)e.out)[out] = 0.0f;
+        atomicExch(invalid, 1u);
+        return;
+    }
+    ((float *)e.out)[out] = evaluate(e, at, 0);
+}
+
 /// Adds in order, in one thread for each result.
 extern "C" __global__ void expression_sum(Expression e)
 {

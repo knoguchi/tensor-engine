@@ -1,15 +1,14 @@
 //! Compile the shared expression plan to Metal, once per resolved model shape.
 mod source;
-mod stencil;
 use super::{Device, GraphBuffer, Pipeline, error, ns_error, product::Product};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLLibrary};
 use std::cell::{OnceCell, RefCell};
-use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
-use tensor_engine_ir::{Node, ResolvedGraph, ValueId};
+use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_ir::{ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
     DeviceOp, Fusion, Operand, Replacement,
-    expression::{Cones, EpilogueMode, Kernel, LEAVES, transpose_product},
+    expression::{Cones, EpilogueMode, Kernel, LEAVES, stencil, transpose_product},
 };
 
 enum MetalKernel {
@@ -80,8 +79,10 @@ impl Expressions {
                     .select(graph, id, rows, EpilogueMode::Auto)
                     .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
             })?;
-        let lookups = if rows == 1 {
-            stencil::fold(graph, &self.candidates, &mut replacement, &mut kernel)
+        let lookups = if rows == 1
+            && let MetalKernel::Generated(program) = &mut kernel
+        {
+            stencil::fold(graph, &self.candidates, &mut replacement, program)
         } else {
             vec![]
         };

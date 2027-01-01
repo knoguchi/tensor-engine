@@ -1,12 +1,19 @@
 //! Fold flat, single-use neighbor reads into an existing map expression.
-use super::{DType, Kernel, MetalKernel, Node, Replacement, ResolvedGraph, ValueId};
+use super::{DType, Kernel, Node, Replacement, ResolvedGraph, ValueId};
 
-pub(super) struct Lookup {
+/// An indirect Float32 load. The backend must bounds-check the UInt32
+/// index against the expression element count before reading the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lookup {
+    /// Leaf number. Its part input now identifies the original source tensor.
     pub leaf: usize,
+    /// Index of the neighbor map in the replacement's input list.
     pub indices: usize,
 }
 
-pub(super) fn candidates(graph: &ResolvedGraph<'_>) -> Vec<bool> {
+/// Identify single-use axis-zero gathers that are not graph outputs.
+/// Cache this table for the same immutable graph as the expression cones.
+pub fn candidates(graph: &ResolvedGraph<'_>) -> Vec<bool> {
     let g = graph.graph();
     let mut uses = vec![0u8; g.nodes().count()];
     for (_, node) in g.nodes() {
@@ -22,13 +29,19 @@ pub(super) fn candidates(graph: &ResolvedGraph<'_>) -> Vec<bool> {
         .collect()
 }
 
-pub(super) fn fold(
+/// Rewrite a single logical row's map to read through neighbor indices.
+///
+/// Pass the candidate table for this graph, and a replacement and kernel
+/// returned together by [super::Cones::select]. An empty result leaves both
+/// unchanged. Otherwise the backend must bind each extra index map and
+/// propagate invalid indices through its normal gather error mechanism.
+pub fn fold(
     g: &ResolvedGraph<'_>,
     candidates: &[bool],
     spec: &mut Replacement,
-    kernel: &mut MetalKernel,
+    kernel: &mut Kernel,
 ) -> Vec<Lookup> {
-    let MetalKernel::Generated(Kernel::Expression(program)) = kernel else {
+    let Kernel::Expression(program) = kernel else {
         return vec![];
     };
     let [part] = program.parts.as_mut_slice() else {
@@ -51,7 +64,8 @@ pub(super) fn fold(
             inputs.len() - 1
         })
     };
-    for (leaf, slot) in part.inputs[..e.leaves as usize].iter_mut().enumerate() {
+    let mut slots = part.inputs;
+    for (leaf, slot) in slots[..e.leaves as usize].iter_mut().enumerate() {
         let id = old[*slot];
         let access = &e.leaf[leaf];
         // Check every index exactly as the standalone gather would. Sliced
@@ -74,8 +88,9 @@ pub(super) fn fold(
             *slot = bind(id);
         }
     }
-    spec.inputs = inputs;
     if !lookups.is_empty() {
+        part.inputs = slots;
+        spec.inputs = inputs;
         spec.name = "GatherExpression";
     }
     lookups
