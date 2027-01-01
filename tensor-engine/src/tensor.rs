@@ -356,13 +356,14 @@ pub unsafe extern "C" fn te_model_run(
         if outputs.is_null() {
             return Err(null("outputs"));
         }
+        let can_batch = is_cancelled.is_none();
         // SAFETY: guaranteed by the caller.
         let is_cancelled = || is_cancelled.is_some_and(|f| unsafe { f(context) } != 0);
         let results = match &model.repeat {
             None => run(model, &inputs, output_count)?,
             Some(repeat) => {
                 check_output_count(repeat.collect.len(), output_count)?;
-                run_loop(model, repeat, &inputs, is_cancelled)?
+                run_loop(model, repeat, &inputs, can_batch, is_cancelled)?
             }
         };
         for (index, result) in results.into_iter().enumerate() {
@@ -524,6 +525,7 @@ fn run_loop(
     model: &te_model,
     repeat: &Loop,
     inputs: &[&te_tensor],
+    can_batch: bool,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Vec<te_tensor>, TensorError> {
     let expected = model.bound_input_count();
@@ -561,6 +563,41 @@ fn run_loop(
         .map(|&index| Collected::new(&first.output_descriptors()[index]))
         .collect::<Result<Vec<_>, _>>()?;
 
+    if can_batch && repeat.until.is_none() && limit > 1 {
+        let types: Vec<_> = first
+            .graph()
+            .inputs()
+            .iter()
+            .map(|&id| first.descriptor(id).unwrap().clone())
+            .collect();
+        // Keep a single specialization, including a negative decision.
+        // Release the lock before execution and device acquisition.
+        let graph = {
+            let mut cache = model.loop_plan.lock().unwrap_or_else(|p| p.into_inner());
+            if cache
+                .as_ref()
+                .is_none_or(|p| p.limit != limit || p.types != types)
+            {
+                *cache = Some(crate::model::LoopPlan {
+                    types: types.clone(),
+                    limit,
+                    graph: first.batch_loop(repeat, limit).map(std::sync::Arc::new),
+                });
+            }
+            cache.as_ref().and_then(|p| p.graph.clone())
+        };
+        if let Some(graph) = graph {
+            let plan = graph.resolve(&types)?;
+            let step: Vec<_> = values.iter().map(|v| &**v).collect();
+            let results = run_resolved(model, &step, &plan)?;
+            for sample in results.chunks_exact(collected.len()) {
+                for (history, tensor) in collected.iter_mut().zip(sample) {
+                    history.push(tensor)?;
+                }
+            }
+            return collected.into_iter().map(Collected::finish).collect();
+        }
+    }
     for tick in 1..=limit {
         if is_cancelled() {
             return Err(TensorError::new(ErrorCode::Cancelled, "cancelled"));
@@ -634,8 +671,16 @@ fn run(
 ) -> Result<Vec<te_tensor>, TensorError> {
     let types = inputs.iter().map(|input| input.descriptor.clone());
     let resolved = model.resolve(types.collect())?;
+    check_output_count(resolved.output_descriptors().len(), output_count)?;
+    run_resolved(model, inputs, &resolved)
+}
+
+fn run_resolved(
+    model: &te_model,
+    inputs: &[&te_tensor],
+    resolved: &tensor_engine_ir::ResolvedGraph<'_>,
+) -> Result<Vec<te_tensor>, TensorError> {
     let descriptors = resolved.output_descriptors();
-    check_output_count(descriptors.len(), output_count)?;
     let cache_keys = model.bind(
         |index, _| Some(model.cache_keys[index]),
         vec![None; inputs.len()],
@@ -648,7 +693,7 @@ fn run(
     if model.runs_on_device() {
         let mut device = lock_device();
         if let Some(device) = device.as_mut() {
-            let results = run_on_device(device, model, &resolved, inputs, &cache_keys)?;
+            let results = run_on_device(device, model, resolved, inputs, &cache_keys)?;
             return Ok(results
                 .into_iter()
                 .zip(descriptors)
@@ -684,7 +729,7 @@ fn run(
         })
         .collect();
     execute_packed(
-        &resolved,
+        resolved,
         &bound,
         &cache_keys,
         &mut outputs,

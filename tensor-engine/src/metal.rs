@@ -42,7 +42,7 @@ impl ModelPlans {
 
 pub(crate) struct Gpu {
     device: Device,
-    trace: Option<HashMap<u64, (u64, u64)>>,
+    trace: Option<HashMap<u64, (u64, u64, u64)>>,
     weights: ModelCache<GraphBuffer>,
     expressions: HashMap<u64, ModelPlans>,
     // Direct products have no model lifetime. Keep the most recent RHS.
@@ -83,11 +83,13 @@ impl Gpu {
         tensor_engine_metal::flush_timeline();
         self.weights.release(model);
         let entry = self.expressions.remove(&model);
-        if let Some((calls, dispatches)) = self.trace.as_mut().and_then(|t| t.remove(&model)) {
+        if let Some((calls, dispatches, products)) =
+            self.trace.as_mut().and_then(|t| t.remove(&model))
+        {
             let hits = entry.map_or(0, |m| m.hits);
             let (up, down, peak) = self.device.graph_memory();
             eprintln!(
-                "metal,model={model},calls={calls},dispatches={dispatches},plan_hits={hits},device_up={up},device_down={down},device_peak={peak}"
+                "metal,model={model},calls={calls},dispatches={dispatches},plan_hits={hits},device_up={up},device_down={down},device_peak={peak},mps_products={products}"
             );
         }
     }
@@ -133,6 +135,7 @@ impl Gpu {
         let (expressions, plans) = model_plans.select(graph, rows);
         let before = plans.hits();
         let start = self.device.dispatch_count();
+        let products = self.device.mps_product_count();
         let result = self.weights.with_session(
             &mut self.device,
             model,
@@ -148,6 +151,7 @@ impl Gpu {
             let entry = trace.entry(model).or_default();
             entry.0 += 1;
             entry.1 += self.device.dispatch_count() - start;
+            entry.2 += self.device.mps_product_count() - products;
         }
         result
     }

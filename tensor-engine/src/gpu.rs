@@ -29,7 +29,7 @@ pub(crate) struct Gpu {
     /// Runs products of graphs without shared inputs, and `te_matmul`.
     products: CachedDevice,
     weights: ModelCache<GraphBuffer>,
-    cones: HashMap<u64, Cones>,
+    cones: HashMap<u64, (u64, Cones)>,
 }
 
 impl Gpu {
@@ -107,10 +107,16 @@ impl Gpu {
         destinations: Vec<(tensor_engine_ir::ValueId, GraphBuffer)>,
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
-        let cones = self
+        // One model can alternate the step graph and a specialized loop.
+        let identity = graph.graph().identity();
+        let (key, cones) = self
             .cones
             .entry(model)
-            .or_insert_with(|| Cones::new(graph.graph()));
+            .or_insert_with(|| (identity, Cones::new(graph.graph())));
+        if *key != identity {
+            *cones = Cones::new(graph.graph());
+            *key = identity;
+        }
         let working_set = inputs
             .iter()
             .zip(cache_keys)

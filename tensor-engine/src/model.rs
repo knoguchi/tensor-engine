@@ -56,6 +56,7 @@ pub struct te_model {
     pub(crate) graph: Graph,
     /// If set, `graph` is one step of it.
     pub(crate) repeat: Option<Loop>,
+    pub(crate) loop_plan: std::sync::Mutex<Option<LoopPlan>>,
     /// Bound to the shared inputs, in order. The lifetime is really that of
     /// the model: the caller of `te_model_load` keeps the data until then.
     shared_inputs: Vec<TensorBatch<'static>>,
@@ -64,6 +65,13 @@ pub struct te_model {
     pub(crate) cache_keys: Vec<[u8; 16]>,
     /// Copies of the shared inputs for products on the CPU, made on first use.
     pub(crate) packed: PackedInputs,
+}
+
+#[derive(Debug)]
+pub(crate) struct LoopPlan {
+    pub types: Vec<TensorDescriptor>,
+    pub limit: u32,
+    pub graph: Option<std::sync::Arc<Graph>>,
 }
 
 impl Drop for te_model {
@@ -288,6 +296,7 @@ pub unsafe extern "C" fn te_model_load(
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             graph,
             repeat,
+            loop_plan: Default::default(),
             shared_inputs,
             cache_keys,
             packed,

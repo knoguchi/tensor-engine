@@ -3,6 +3,7 @@
 mod batch;
 mod graph;
 mod infer;
+mod loop_batch;
 mod node;
 mod partial;
 mod program;

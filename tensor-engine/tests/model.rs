@@ -1219,3 +1219,148 @@ fn collect_samples_steps_without_skipping_state_updates() {
         assert_eq!(read(&a), (shape, expected));
     }
 }
+
+#[test]
+fn batch_loop_keeps_prefix_order_and_sampling() {
+    let graph = b"(graph (shared w Float32 (2 2)) (per_row x Float32) (per_row limit UInt32)
+        (loop limit ((tail x) (acc (zeros Float32 (1 2))))
+        (let* ((p (matmul (slice tail 0 0 1) w)) (sum (add acc p)))
+        (next (slice tail 0 1 (sub (size tail 0) 1)) sum)
+        (collect (every 2 last) sum p))))";
+    let model = load(graph, &[shared_input(&[2, 2], &[1., 2., 3., 4.])]).unwrap();
+    let x = tensor(&[4, 2], &[1., 0., 0., 1., 2., 0., 0., 2.]);
+    for steps in [4, 3, 3, 1, 0, 4] {
+        let [s, p] = run(&model, &[&x, &indices(&[steps])]).unwrap();
+        let (sums, products) = match steps {
+            4 => (vec![4., 6., 12., 18.], vec![3., 4., 6., 8.]),
+            3 => (vec![4., 6., 6., 10.], vec![3., 4., 2., 4.]),
+            1 => (vec![1., 2.], vec![1., 2.]),
+            _ => (vec![], vec![]),
+        };
+        let shape = vec![sums.len() as u64 / 2, 2];
+        assert_eq!(read(&s), (shape.clone(), sums));
+        assert_eq!(read(&p), (shape, products));
+    }
+}
+
+#[cfg(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+))]
+#[test]
+#[ignore = "requires exclusive GPU selection"]
+fn compare_loop_batch() {
+    unsafe extern "C" fn proceed(_: *mut c_void) -> i32 {
+        0
+    }
+    let _lock = GPU_SELECTION.lock().unwrap();
+    // SAFETY: null error is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    let reps = if std::env::var_os("TE_LOOP_TRACE").is_some() {
+        1
+    } else {
+        14
+    };
+    for (k, n) in [(127, 65), (256, 512), (1024, 1024)] {
+        for steps in [4, 32, 128] {
+            let graph = format!(
+                "(graph (shared w Float32 ({k} {n})) (per_row x Float32)
+                (loop {steps} ((tail x) (acc (zeros Float32 (1 {n}))))
+                (let* ((p (matmul (slice tail 0 0 1) w)) (sum (add acc p)))
+                (next (slice tail 0 1 (sub (size tail 0) 1)) sum)
+                (collect sum))))"
+            );
+            let data = |len, offset| {
+                (0..len)
+                    .map(|i| ((i * 7919 + offset) % 1009) as f32 / 1009. - 0.5)
+                    .collect::<Vec<_>>()
+            };
+            let w = data(k * n, 17usize);
+            let x = tensor(
+                &[(steps + 1) as u64, k as u64],
+                &data((steps + 1) * k, 11usize),
+            );
+            let mut reference = Vec::new();
+            for mode in ["step", "batch"] {
+                let model =
+                    load(graph.as_bytes(), &[shared_input(&[k as u64, n as u64], &w)]).unwrap();
+                let mut times = Vec::new();
+                let mut peak = 0;
+                let mut err = 0f32;
+                for i in 0..reps {
+                    let mut out = null_mut();
+                    let start = std::time::Instant::now();
+                    // SAFETY: live tensor and model, one result, no callback context.
+                    let code = with_error(|e| unsafe {
+                        te_model_run(
+                            model.0,
+                            &x.0.cast_const(),
+                            1,
+                            &mut out,
+                            1,
+                            if mode == "step" { Some(proceed) } else { None },
+                            null_mut(),
+                            e,
+                        )
+                    });
+                    times.push(start.elapsed().as_nanos());
+                    assert_eq!(code, 0);
+                    peak = peak.max(te_last_call_memory().device_bytes);
+                    let out = Tensor(out);
+                    if i + 1 == reps {
+                        let (shape, result) = read(&out);
+                        assert_eq!(shape, [steps as u64, n as u64]);
+                        if mode == "step" {
+                            reference = result
+                        } else {
+                            for (&a, &b) in reference.iter().zip(&result) {
+                                let delta = (a - b).abs();
+                                assert!(delta < 0.0005, "{a} vs {b}");
+                                err = err.max(delta);
+                            }
+                        }
+                    }
+                }
+                assert!(peak > 0);
+                let cold = times[0];
+                let samples = if reps == 1 {
+                    &mut times[..]
+                } else {
+                    &mut times[3..]
+                };
+                samples.sort_unstable();
+                println!(
+                    "loop,{steps},{k},{n},{mode},{cold},{},{peak},{err}",
+                    samples[samples.len() / 2]
+                );
+            }
+        }
+    }
+    // SAFETY: null error is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}
+
+#[cfg(any(
+    all(feature = "cuda", target_os = "linux"),
+    all(feature = "metal", target_os = "macos")
+))]
+#[test]
+#[ignore = "requires exclusive GPU selection"]
+fn loop_batch_variants() {
+    let _lock = GPU_SELECTION.lock().unwrap();
+    // SAFETY: null error is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
+    batch_loop_keeps_prefix_order_and_sampling();
+    let model = load(
+        b"(graph (shared w Float32 (2 2)) (per_row x Float32)
+        (loop 4 ((s x)) (let* ((p (matmul x w)) (sum (add s p)))
+        (next sum) (collect p sum))))",
+        &[shared_input(&[2, 2], &[1., 0., 0., 1.])],
+    )
+    .unwrap();
+    let [p, s] = run(&model, &[&tensor(&[1, 2], &[1., 2.])]).unwrap();
+    assert_eq!(read(&p).1, [1., 2., 1., 2., 1., 2., 1., 2.]);
+    assert_eq!(read(&s).1, [2., 4., 3., 6., 4., 8., 5., 10.]);
+    // SAFETY: null error is allowed.
+    assert_eq!(unsafe { te_gpu_set_device(-1, null_mut()) }, 0);
+}

@@ -22,7 +22,7 @@ each change. Keep tuning experiments separate from feature acceptance.
 | S | [Implemented in #214](validation.md#plans-for-varying-shapes) | Reuse plans across varying shapes | Alternate shapes and budgets. Check cache hits, invalidation, planning time and output order against fresh plans. |
 | A | [Implemented in #216](../../benchmarks/performance/auto-batch/README.md) | Batch independent Float32 vector projections | Compare dependency levels, result order, packing, launches and peak live bytes on Metal and CUDA. |
 | A | Open | Choose batching within a memory budget | Price packing and extra live buffers, reuse matrix results across adjacent projections and test smaller chunks under pressure. |
-| A | Open | Lift independent work out of loops | Separate loop-carried state from projections that can run across iterations. Preserve early termination and sampled outputs. |
+| A | [Implemented in #217](../../benchmarks/performance/loop-batch/README.md) | Lift independent work out of bounded Float32 loops | Separate loop-carried state from projections that can run across iterations. Preserve early termination and sampled outputs. |
 | A | Open | Group rows by device-resident indices | Form groups, run grouped products and restore order without host readback. Check empty groups and repeated indices. |
 | A | Open | Extend views to strided consumers | Propagate strides through permutations and inner slices. Materialize only at incompatible consumers and compare device copy bytes. |
 | A | Open | Float16 and BFloat16 storage | Define conversion, accumulation and fallback rules. Test exceptions and rounding across backends. |
@@ -39,8 +39,10 @@ each change. Keep tuning experiments separate from feature acceptance.
 batching independent work before tuning individual kernels. A recurrent
 update can still have independent projections on either side. Preserve the
 dependency boundary and measure the cost of assembling rows separately.
-The first pass operates within one resolved graph. Loop analysis and
-device-side grouping remain separate tasks.
+The loop pass now specializes bounded Float32 loops and reuses the
+projection pass. Loops with per-step cancellation or early termination
+keep their original execution order. Device-side grouping remains open.
+Qwen4 uses a separate Rust loop and still reads route IDs back to the host.
 
 ## v0.5.0 priorities
 
