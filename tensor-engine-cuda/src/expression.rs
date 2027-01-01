@@ -152,6 +152,13 @@ fn register_program(e: &Expression, sums: bool) -> Option<u32> {
             Input(0), Scalar, Input(1), Scalar, Mul(2, 3), Exp(4), Add(1, 5), Inv(6),
             Mul(0, 7),
         ]) => 10,
+        // Compose the gated map (10) with two scaled additions. All
+        // coefficients and broadcast strides remain launch parameters.
+        (false, [
+            Input(0), Input(1), Input(2), Scalar, Input(3), Scalar, Mul(4, 5),
+            Exp(6), Add(3, 7), Inv(8), Mul(2, 9), Add(1, 10),
+            Input(4), Mul(11, 12), Add(0, 13),
+        ]) => 11,
         (true, [Input(0), Mul(0, 0)]) => 1,
         (true, [Input(0), Input(1), Mul(0, 1)]) => 2,
         (true, [
@@ -880,6 +887,43 @@ mod tests {
         e.step[3].a = 0;
         assert_eq!(register_program(&e, false), None);
         e.steps = 25;
+        assert_eq!(register_program(&e, false), None);
+    }
+
+    #[test]
+    fn composed_gate_checks_operand_order() {
+        let mut e = Expression {
+            leaves: 5,
+            steps: 15,
+            ..Default::default()
+        };
+        for (s, (op, a, b)) in e.step.iter_mut().zip([
+            (5, 0, 0),
+            (5, 1, 0),
+            (5, 2, 0),
+            (6, 0, 0),
+            (5, 3, 0),
+            (6, 0, 0),
+            (1, 4, 5),
+            (2, 6, 0),
+            (0, 3, 7),
+            (4, 8, 0),
+            (1, 2, 9),
+            (0, 1, 10),
+            (5, 4, 0),
+            (1, 11, 12),
+            (0, 0, 13),
+        ]) {
+            *s = Step {
+                op,
+                a,
+                b,
+                ..Default::default()
+            };
+        }
+        assert_eq!(register_program(&e, false), Some(11));
+        assert_eq!(register_program(&e, true), None);
+        e.step[13].a = 10;
         assert_eq!(register_program(&e, false), None);
     }
 

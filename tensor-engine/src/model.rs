@@ -71,6 +71,8 @@ pub struct te_model {
 pub(crate) struct LoopPlan {
     pub types: Vec<TensorDescriptor>,
     pub limit: u32,
+    pub fuse: bool,
+    pub paired: bool,
     pub graph: Option<std::sync::Arc<Graph>>,
 }
 

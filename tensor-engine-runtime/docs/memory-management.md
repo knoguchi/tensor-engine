@@ -1371,6 +1371,42 @@ order. Keep the original executor for `Ok(None)`, for per-step
 cancellation and for host decisions between steps. The planner cannot
 combine separate submissions made by an external loop.
 
+#### Joining graph submissions
+
+Use `Graph::fuse_submissions` before issuing two consecutive graphs when
+the second reads a private output of the first. In this example, bind
+`x` and then `bias`. The backend can compute `x * x + bias` in one kernel.
+
+```rust
+use tensor_engine_ir::Graph;
+
+let square: Graph = "(graph (per_row x Float32) (output (mul x x)))".parse().unwrap();
+let add: Graph = "(graph (per_row a Float32) (per_row bias Float32)
+                  (output (add a bias)))".parse().unwrap();
+let joined = square.fuse_submissions(&add, &[Some(0), None], &[]).unwrap();
+assert_eq!(joined.inputs().len(), 2);
+assert_eq!(joined.outputs().len(), 1);
+```
+
+Each entry in the link list corresponds to an input of the second graph.
+`Some(0)` connects the first result of the producer. `None` adds an external
+input after the producer inputs. To keep the square as a second result,
+pass `&[0]` as the last argument. Retained results follow consumer results.
+Resolve and submit the new graph with the ordinary expression provider.
+Build it once for repeated use. A join can still issue multiple kernels.
+
+Keep submissions separate if the host must read, overwrite or cancel
+between them. A retained output becomes available after both stages.
+The API cannot change work already queued. Input types and shared versus
+per-row bindings must agree. Consumer slices need fixed extents.
+
+Set `TE_SUBMISSION_FUSION=1` to opt in for Qwen4 resident shared-expert
+updates and eligible C API model loops. The loop path can pair steps
+when both the step count and collection interval are even and state
+shapes stay fixed. Conditional termination, cancellation callbacks,
+unsupported bindings and observable intermediate steps keep the ordinary
+path. This option is independent of CUDA PTX specialization.
+
 #### Carrying state through a repeated region
 
 Use `ResidentPipeline::repeat` when each step consumes the previous
