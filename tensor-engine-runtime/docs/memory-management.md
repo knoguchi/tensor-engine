@@ -1885,6 +1885,37 @@ word. Host cache hits avoid disk reads but still require weight uploads.
 If the IDs already exist on the host, use `select` directly. Unsupported
 devices reject resident compaction without copying all IDs to the CPU.
 
+### Cache immutable blocks on device
+
+Use `let mut cache = weights.on_device(&mut gpu, weight_budget)?;` when
+successive products select overlapping blocks. The cache owns the source,
+input identity and layout. Create a separate cache for each GPU and replace
+it if the source changes. Use `select_resident` for one-off requests or
+when reuse is unlikely.
+
+1. Call `cache.select(&ids, count, staging_budget, workspace_budget)?` with
+   resident UInt32 IDs on this device. The cache reserves space for
+   `C = min(block_count, weight_budget / block_bytes)` whole blocks on the
+   first successful fill. At least one slot and all distinct requested
+   blocks must fit. Allow `4 * (count + 4 * C + 2)` device bytes for lookup
+   including ranks, in addition to the bank and original inputs.
+2. Bind the returned `bank` with its returned `descriptor` and `indices`
+   with the original index shape. Execute through `cache.device()`. Only
+   slots addressed by these indices belong to this selection. Repeated IDs
+   share a slot. The physical order can change between selections.
+3. Drop all bank handles when done. Readers can share hits. While any reader
+   holds a handle, a fill or `clear()` returns `ResourceExhausted`. Finish
+   pending work and release those handles before retrying.
+
+Lookup protects requested hits, then assigns misses in circular slot order.
+Only missing blocks need host staging. The source's own host cache budget is
+separate. A directory upload and a count readback can occur even on a full
+hit. Inspect `hits` and `misses` per distinct ID and the separate weight and
+index byte counters. `allocated_bytes()` includes vacant slots and
+`cached_bytes()` counts valid slots. A failed copy invalidates its target
+slots before retry. Cancellation does not publish incomplete updates.
+Use `clear()` to release the bank and retain the host cache.
+
 ### Reductions across tile boundaries
 
 Both streaming entry points can split a `reduce_sum` across the partition

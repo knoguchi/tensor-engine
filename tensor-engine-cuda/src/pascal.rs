@@ -13,6 +13,9 @@ pub struct PascalDevice {
     stream: Arc<CudaStream>,
     add: CudaFunction,
     matmul: CudaFunction,
+    compact: CudaFunction,
+    lookup: CudaFunction,
+    selected: CudaFunction,
     last: Option<&'static str>,
 }
 
@@ -35,8 +38,89 @@ impl PascalDevice {
             stream: context.default_stream(),
             add: kernel("pascal_add")?,
             matmul: kernel("pascal_matmul")?,
+            compact: kernel("pascal_compact")?,
+            lookup: kernel("pascal_lookup")?,
+            selected: kernel("pascal_cached_product")?,
             last: None,
         })
+    }
+
+    fn local(&self, buf: &CudaSlice<u8>, words: usize) -> bool {
+        u32::try_from(words).is_ok()
+            && words.checked_mul(4) == Some(buf.len())
+            && Arc::ptr_eq(buf.stream(), &self.stream)
+    }
+
+    fn read_words(
+        &self,
+        src: &CudaSlice<u32>,
+        start: usize,
+        len: usize,
+    ) -> Result<Vec<u32>, TensorError> {
+        let mut out = vec![0; len];
+        if len != 0 {
+            self.stream
+                .memcpy_dtoh(&src.slice(start..start + len), &mut out[..])
+                .map_err(|e| driver_error("read Pascal metadata", &e))?;
+            self.sync()?;
+        }
+        Ok(out)
+    }
+
+    /// Multiply [rows,k] vectors by a resident [slots,k,n] bank, using
+    /// one resident UInt32 slot per row. Shape order is [rows,slots,k,n].
+    pub fn cached_product(
+        &mut self,
+        x: &CudaSlice<u8>,
+        bank: &CudaSlice<u8>,
+        ids: &CudaSlice<u8>,
+        shape: [usize; 4],
+    ) -> Result<CudaSlice<u8>, TensorError> {
+        self.last = None;
+        let [rows, slots, k, n] = shape;
+        if shape.contains(&0)
+            || !self.local(ids, rows)
+            || !self.local(x, rows.saturating_mul(k))
+            || !self.local(bank, slots.saturating_mul(k).saturating_mul(n))
+        {
+            return Err(invalid());
+        }
+        let count = u32::try_from(rows.saturating_mul(n)).map_err(|_| invalid())?;
+        let (slots, k, n) = (slots as u32, k as u32, n as u32);
+        let mut out = self.weight_bank(count as usize * 4)?;
+        let mut status = self
+            .stream
+            .alloc_zeros::<u32>(1)
+            .map_err(|e| driver_error("allocate Pascal status", &e))?;
+        let mut launch = self.stream.launch_builder(&self.selected);
+        launch
+            .arg(x)
+            .arg(bank)
+            .arg(ids)
+            .arg(&mut out)
+            .arg(&mut status)
+            .arg(&count)
+            .arg(&slots)
+            .arg(&k)
+            .arg(&n);
+        // SAFETY: all dimensions, u32 index products and buffers were checked.
+        // The kernel checks each slot before accessing the matrix.
+        unsafe {
+            launch.launch(LaunchConfig {
+                block_dim: (128, 1, 1),
+                grid_dim: (count.div_ceil(128), 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("launch Pascal selected product", &e))?;
+        if self.read_words(&status, 0, 1)?[0] != 0 {
+            return Err(error(
+                ErrorCode::IndexOutOfRange,
+                "invalid Pascal bank slot",
+            ));
+        }
+        self.last = Some("pascal_cached_product");
+        Ok(out)
     }
 
     fn sync(&self) -> Result<(), TensorError> {
@@ -109,8 +193,149 @@ fn invalid() -> TensorError {
     )
 }
 
+const ONE_GROUP: LaunchConfig = LaunchConfig {
+    grid_dim: (1, 1, 1),
+    block_dim: (128, 1, 1),
+    shared_mem_bytes: 0,
+};
 impl Device for PascalDevice {
     type Buffer = CudaSlice<u8>;
+
+    fn weight_bank(&mut self, bytes: usize) -> Result<Self::Buffer, TensorError> {
+        if bytes == 0 {
+            return Err(invalid());
+        }
+        self.stream
+            .alloc_zeros::<u8>(bytes)
+            .map_err(|e| driver_error("allocate Pascal bank", &e))
+    }
+    fn write_blocks(
+        &mut self,
+        bank: &mut Self::Buffer,
+        offset: usize,
+        src: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        let data = src.as_slice::<u8>()?;
+        let end = offset.checked_add(data.len()).ok_or_else(invalid)?;
+        if !Arc::ptr_eq(bank.stream(), &self.stream) || end > bank.len() {
+            return Err(invalid());
+        }
+        if !data.is_empty() {
+            self.stream
+                .memcpy_htod(data, &mut bank.slice_mut(offset..end))
+                .map_err(|e| driver_error("write Pascal bank", &e))?;
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    fn compact_indices(
+        &mut self,
+        ids: &Self::Buffer,
+        count: usize,
+        blocks: usize,
+    ) -> Result<(Vec<u32>, Self::Buffer), TensorError> {
+        if count == 0 || blocks == 0 || !self.local(ids, count) {
+            return Err(invalid());
+        }
+        let n = count as u32;
+        let limit = u32::try_from(blocks).map_err(|_| invalid())?;
+        let cap = count.min(blocks);
+        let mut list = self
+            .stream
+            .alloc_zeros::<u32>(cap + 1)
+            .map_err(|e| driver_error("allocate Pascal distinct IDs", &e))?;
+        let mut ranks = self.weight_bank(count * 4)?;
+        let mut launch = self.stream.launch_builder(&self.compact);
+        launch
+            .arg(ids)
+            .arg(&mut list)
+            .arg(&mut ranks)
+            .arg(&n)
+            .arg(&limit);
+        // SAFETY: all arrays are on this stream. The distinct valid IDs
+        // fit in min(count,blocks), and there is one rank per input.
+        unsafe { launch.launch(ONE_GROUP) }.map_err(|e| driver_error("compact Pascal IDs", &e))?;
+        let total = self.read_words(&list, 0, 1)?[0] as usize;
+        if total == 0 {
+            return Err(error(
+                ErrorCode::IndexOutOfRange,
+                "Pascal weight index outside bank",
+            ));
+        }
+        if total > cap {
+            return Err(invalid());
+        }
+        Ok((self.read_words(&list, 1, total)?, ranks))
+    }
+
+    fn lookup_blocks(
+        &mut self,
+        ids: &Self::Buffer,
+        count: usize,
+        blocks: usize,
+        slots: &[u32],
+        hand: usize,
+    ) -> Result<(Vec<(u32, u32)>, usize, Self::Buffer), TensorError> {
+        if count == 0 || blocks == 0 || hand >= slots.len() || !self.local(ids, count) {
+            return Err(invalid());
+        }
+        let n = count as u32;
+        let limit = u32::try_from(blocks).map_err(|_| invalid())?;
+        let cap = u32::try_from(slots.len()).map_err(|_| invalid())?;
+        let hand = hand as u32;
+        let keys = self
+            .stream
+            .clone_htod(slots)
+            .map_err(|e| driver_error("upload Pascal slot keys", &e))?;
+        let mut used = self
+            .stream
+            .alloc_zeros::<u32>(slots.len())
+            .map_err(|e| driver_error("allocate Pascal slot flags", &e))?;
+        let mut report = self
+            .stream
+            .alloc_zeros::<u32>(2 + 2 * slots.len())
+            .map_err(|e| driver_error("allocate Pascal miss list", &e))?;
+        let mut ranks = self.weight_bank(count * 4)?;
+        let mut launch = self.stream.launch_builder(&self.lookup);
+        launch
+            .arg(ids)
+            .arg(&keys)
+            .arg(&mut used)
+            .arg(&mut report)
+            .arg(&mut ranks)
+            .arg(&n)
+            .arg(&limit)
+            .arg(&cap)
+            .arg(&hand);
+        // SAFETY: one flag per physical slot, one rank per request. The
+        // serial pass stops before assigning more than cap distinct slots.
+        unsafe { launch.launch(ONE_GROUP) }
+            .map_err(|e| driver_error("lookup Pascal blocks", &e))?;
+        let header = self.read_words(&report, 0, 2)?;
+        let (total, misses) = (header[0] as usize, header[1] as usize);
+        if total == 0 {
+            return Err(if misses == 0 {
+                error(
+                    ErrorCode::IndexOutOfRange,
+                    "Pascal weight index outside bank",
+                )
+            } else {
+                error(ErrorCode::ResourceExhausted, "Pascal weight bank full")
+            });
+        }
+        if misses > total || total > slots.len().min(count) {
+            return Err(invalid());
+        }
+        let list = self.read_words(&report, 2, 2 * misses)?;
+        let pairs = list
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| (p[0], p[1]))
+            .collect();
+        Ok((pairs, total, ranks))
+    }
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         plan(op).map(|_| 0)
     }

@@ -26,7 +26,7 @@ establishes physical GPU performance or correctness.**
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
-| Pascal Float32 kernels | N/A | HW | No | No | MX250 and RTX 4070 Ti SUPER. Equal-shape Add and rank-two MatMul with shared right operand. |
+| Pascal Float32 kernels | N/A | HW | No | No | MX250 and RTX 4070 Ti SUPER. Equal-shape Add and rank-two MatMul with shared right operand. The direct API also supports ID compaction and one selected matrix per vector. |
 | Float32 graph execution | HW | HW | HW | Sim | Dense arithmetic, products and reductions |
 | Float64 matrix products | HW | HW | HW | Sim | Metal uses software arithmetic |
 | Float64 softmax and top-k | HW | HW | No | Code | Metal host graphs can fall back to CPU |
@@ -55,6 +55,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Convolution | HW | HW | HW | Code | Float32 conv2d on contiguous CHW or NCHW inputs with OIHW filters. Supports asymmetric padding, strides, dilation and groups including depthwise filters. |
 | Float16 and BFloat16 storage | HW | HW | HW | Code | Graph MatMul on either side, mixed inputs, Float32 accumulation and output. Use dequantize for other consumers. CUDA standalone DeviceMatrix excludes these encodings. |
 | Cached BF16 matrix products | N/A | HW | HW | Sim | Separate `Device::with_bf16_cache` budget and Float32 accumulation |
+| Immutable weight block cache | N/A | HW | HW | No | [Bounded](../tensor-engine-runtime/docs/memory-management.md#cache-immutable-blocks-on-device) slots per source and device. Only misses upload weights. Includes Pascal on MX250. |
 | Group rows by device-resident indices | N/A | HW | HW | Code | Float32 row vectors times a shared matrix bank selected by UInt32 IDs. Preserves choice order and repeated IDs. |
 | Gathered matrix bank times column vectors | N/A | HW | HW | Sim | Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |

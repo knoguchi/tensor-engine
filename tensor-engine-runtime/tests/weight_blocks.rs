@@ -302,3 +302,94 @@ fn resident_selection_only_reads_validated_distinct_misses() {
     );
     assert_eq!(bank.select(&ids, 9).unwrap().hits, 3);
 }
+
+// Simulate a backend that can fail after writing a prefix into a victim.
+#[derive(Default)]
+struct FaultDevice(bool);
+use tensor_engine_core::BufferView;
+use tensor_engine_runtime::{Device, DeviceOp};
+impl Device for FaultDevice {
+    type Buffer = Vec<u8>;
+    fn workspace(&self, _: &DeviceOp<'_>) -> Option<usize> {
+        None
+    }
+    fn compute(
+        &mut self,
+        _: &DeviceOp<'_>,
+        _: &[&Self::Buffer],
+    ) -> Result<Self::Buffer, TensorError> {
+        unreachable!()
+    }
+    fn download(&mut self, _: &Self::Buffer, _: &mut [u8]) -> Result<(), TensorError> {
+        unreachable!()
+    }
+    fn upload(&mut self, src: BufferView<'_>) -> Result<Self::Buffer, TensorError> {
+        Ok(src.as_slice::<u8>()?.to_vec())
+    }
+    fn compact_indices(
+        &mut self,
+        _: &Self::Buffer,
+        count: usize,
+        _: usize,
+    ) -> Result<(Vec<u32>, Self::Buffer), TensorError> {
+        assert_eq!(count, 2);
+        Ok((vec![0, 1], vec![0, 1]))
+    }
+    fn lookup_blocks(
+        &mut self,
+        ids: &Self::Buffer,
+        _: usize,
+        _: usize,
+        slots: &[u32],
+        hand: usize,
+    ) -> Result<(Vec<(u32, u32)>, usize, Self::Buffer), TensorError> {
+        let id = ids[0] as u32;
+        if let Some(i) = slots.iter().position(|&v| v == id) {
+            Ok((vec![], 1, vec![i as u8]))
+        } else {
+            Ok((vec![(id, hand as u32)], 1, vec![hand as u8]))
+        }
+    }
+    fn write_blocks(
+        &mut self,
+        dst: &mut Self::Buffer,
+        offset: usize,
+        src: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        let bytes = src.as_slice::<u8>()?;
+        if self.0 {
+            dst[offset] = bytes[0];
+            return Err(TensorError::new(ErrorCode::InvalidBuffer, "partial copy"));
+        }
+        dst[offset..offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn partial_copy_invalidates_only_the_victim() {
+    let (weights, trace) = bank(9);
+    let mut gpu = FaultDevice::default();
+    let mut cache = weights.on_device(&mut gpu, 7).unwrap();
+    let initial = vec![0, 1];
+    trace.cancel_after_read.set(true);
+    assert!(cache.select(&initial, 2, 6, 48).is_err());
+    assert_eq!(cache.allocated_bytes(), 0);
+    trace.cancelled.set(false);
+    let reader = cache.select(&initial, 2, 6, 48).unwrap();
+    assert_eq!(cache.allocated_bytes(), 6);
+    assert!(cache.select(&vec![2], 1, 3, 48).is_err());
+    assert!(cache.clear().is_err());
+    drop(reader);
+    cache.device().0 = true;
+    assert!(cache.select(&vec![2], 1, 3, 48).is_err());
+    assert_eq!(cache.cached_bytes(), 3);
+    assert_eq!(cache.select(&vec![1], 1, 0, 48).unwrap().hits, 1);
+    cache.device().0 = false;
+    let retry = cache.select(&vec![0], 1, 3, 48).unwrap();
+    assert_eq!(retry.misses, 1);
+    assert_eq!(retry.bank.as_slice(), [0, 1, 2, 3, 4, 5]);
+    drop(retry);
+    cache.clear().unwrap();
+    assert_eq!(cache.allocated_bytes(), 0);
+}

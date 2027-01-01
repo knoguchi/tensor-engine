@@ -29,7 +29,7 @@ mod tiles;
 mod weight_blocks;
 #[cfg(unix)]
 pub use weight_blocks::WeightFile;
-pub use weight_blocks::{SelectedWeights, WeightBlocks};
+pub use weight_blocks::{DeviceWeightBlocks, ResidentWeights, SelectedWeights, WeightBlocks};
 mod worker;
 pub use tiles::Tiles as MatmulTiles;
 pub use worker::WorkerStats;

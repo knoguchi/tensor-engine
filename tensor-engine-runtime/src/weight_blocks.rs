@@ -1,5 +1,7 @@
 //! Sparse access to immutable banks. Source offsets are relative to one TileIo slot.
+mod device;
 use crate::{Device, Pool, Scratch, TileIo};
+pub use device::{DeviceWeightBlocks, ResidentWeights};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tensor_engine_core::{

@@ -37,8 +37,10 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The next proposed PR is **Cache immutable blocks on device**. Track residency
-by device and keep independent budgets when a process uses several GPUs.
+The next proposed PR is **Pipeline storage, staging and GPU execution**.
+Overlap reads for the next request with the current product. Keep each
+in-flight bank pinned until its consumer finishes and bound all staging
+and resident allocations per local device.
 
 ### Execution foundations
 
@@ -63,7 +65,7 @@ and pin black to a P-core.
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
 | S | [Implemented in #246](../../benchmarks/performance/resident-weight-blocks/README.md) | Select stored weights from resident IDs | Return only distinct IDs to the host. Reuse the device inverse map, coalesce reads and compare cold, warm and failed requests with the host route. |
-| S | Open | Cache immutable blocks on device | Key entries by source, layout and block. Return only device misses to the host. Verify zero warm weight uploads, eviction, overlapping users and release on cancellation. |
+| S | [Implemented](../../benchmarks/performance/device-weight-blocks/README.md) | Cache immutable blocks on device | Key entries by source, layout and block. Return only device misses to the host. Verify zero warm weight uploads, eviction, overlapping users and release on cancellation. |
 | S | Open | Pipeline storage, staging and GPU execution | Overlap bounded reads, transfers and products. Check ordering, backpressure, short reads and safe buffer reuse. |
 | S | Open | Partition oversized selections | Stream subsets smaller than the distinct set, scatter to original positions and preserve repeated IDs. Exercise physical RAM and VRAM limits. |
 | S | Open | Plan traffic across storage, host and GPU | Choose full reads, selected ranges, recomputation or retention using measured costs. Compare with exhaustive small cases and fixed policies. |
