@@ -133,6 +133,37 @@ Partial products are combined in increasing K order. Apply any bias or
 activation once after merging. Floating-point rounding can differ from an
 unsplit product. Publish only the complete merged range to the sink.
 
+## Choose workers and reserve capacity
+
+Create one `resources::Reservations` authority from a resource graph and
+share its clones across sessions. Use `snapshot()` to see remaining
+capacity including active leases. Supply measured costs for each candidate
+fragment shape and each directed transfer link. Include local copies once,
+either in the kernel measurement or as separate transfers.
+
+Call `Partition::place` with a snapshot, a task, workers in logical order,
+a nonzero grid spacing and a capability key function. The planner can skip
+workers and assigns at most one contiguous fragment to each. It minimizes
+the latest predicted completion time on that grid. A fragment's cost is
+its queue delay, measured execution and serial transfers. Unknown costs
+exclude that choice. Use explicit `Partition::plan` for unmeasured workers.
+The grid applies to rows or to K when splitting a contraction. A larger
+spacing reduces search time. Shared pools can increase the number of
+states. The estimate excludes final merging and cross-worker contention.
+
+Use `reserve(&placement.plan, &extra, ttl)` on the same authority.
+Include any additional staging and scratch allocations as resource and
+byte-count pairs. Reservation rechecks all pools under one lock. If it
+fails, obtain a new snapshot and replan. Hold the returned guard until
+all covered work has completed or device teardown is confirmed.
+
+Check the guard before dispatch and before accepting results. On device
+loss call `fail(resource_id)` to remove the endpoint from subsequent
+placements and invalidate the previous generation. Expiry and invalidation
+prevent further use through the guard check. They leave memory charged
+until the guard drops. The host still owns device failure detection,
+transport and conditional publication at the sink.
+
 ## Scheduling concurrent queries
 
 Create a shared `QueryQueue::new(devices, total_bytes, max_waiting)`

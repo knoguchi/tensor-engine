@@ -1,7 +1,9 @@
 //! Immutable topology and availability reported by the host.
 //! IDs are scoped to a worker incarnation. No discovery, reservation or RPC
 //! occurs during construction or queries.
+mod reservations;
 use crate::Operation;
+pub use reservations::{Reservation, Reservations};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
@@ -131,7 +133,7 @@ impl Link {
 
 /// A validated snapshot. A new generation replaces it as a unit.
 /// Iteration and route tie breaks use ascending resource IDs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ResourceGraph<K = Kernel> {
     generation: u64,
     pools: BTreeMap<PoolId, MemoryPool>,

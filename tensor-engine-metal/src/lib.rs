@@ -165,6 +165,14 @@ impl Device {
         self.mps_products.get()
     }
 
+    /// Remaining recommended working set after current Metal allocations.
+    /// This is an advisory limit, not system-wide free physical RAM.
+    pub fn working_set_headroom(&self) -> u64 {
+        self.device
+            .recommendedMaxWorkingSetSize()
+            .saturating_sub(self.device.currentAllocatedSize() as u64)
+    }
+
     /// Whether CPU and GPU allocations draw on the same physical memory.
     pub fn has_unified_memory(&self) -> bool {
         self.device.hasUnifiedMemory()

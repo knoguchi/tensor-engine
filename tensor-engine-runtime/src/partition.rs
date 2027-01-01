@@ -1,9 +1,11 @@
 //! Range dependencies for one bounded output task at a time.
 //! The host supplies placement and transport. A plan never reserves memory.
+mod automatic;
 use crate::{
     resources::{Backend, Link, ResourceGraph, ResourceId},
     streaming::Task,
 };
+pub use automatic::Placement;
 use std::ops::Range;
 use tensor_engine_core::{ErrorCode, TensorError};
 
@@ -103,21 +105,20 @@ fn transfer<K: Eq>(
     })
 }
 
+impl Part {
+    /// Combined input and output payload on the executing worker.
+    pub fn bytes(&self) -> Result<u64, TensorError> {
+        self.inputs.iter().try_fold(self.result.bytes, |n, t| {
+            n.checked_add(t.bytes).ok_or_else(overflow)
+        })
+    }
+}
 impl Partition {
-    /// Give the first workers one extra unit when the extent is uneven.
-    /// The capability key describes the actual fragment, including tails.
-    pub fn plan<K: Eq>(
-        &self,
-        graph: &ResourceGraph<K>,
-        task: Task,
-        workers: &[ResourceId],
-        mut capability: impl FnMut(&Part) -> K,
-    ) -> Result<Plan, TensorError> {
+    fn domain(&self, task: Task) -> Result<(Region, u64, u64), TensorError> {
         if task.start >= task.end
             || task.end > self.rows
             || self.columns == 0
             || self.element_bytes == 0
-            || workers.is_empty()
         {
             return Err(invalid("invalid partition domain"));
         }
@@ -129,7 +130,7 @@ impl Partition {
             .elements()?
             .checked_mul(self.element_bytes)
             .ok_or_else(overflow)?;
-        let (mut pos, len) = match self.split {
+        let (pos, len) = match self.split {
             Split::Rows { width: 0, .. } | Split::MatMul { inner: 0, .. } => {
                 return Err(invalid("empty input width"));
             }
@@ -140,71 +141,95 @@ impl Partition {
             } => (0, inner),
             _ => (task.start, task.end - task.start),
         };
+        Ok((output, pos, len))
+    }
+    fn fragment<K: Eq>(
+        &self,
+        graph: &ResourceGraph<K>,
+        task: Task,
+        output: &Region,
+        worker: ResourceId,
+        range: Range<u64>,
+    ) -> Result<Part, TensorError> {
+        let (pos, end) = (range.start, range.end);
+        let (rows, reduction) = if matches!(self.split, Split::MatMul { split_k: true, .. }) {
+            (output.rows.clone(), Some(pos..end))
+        } else {
+            (pos..end, None)
+        };
+        let input = |from, rows, columns| {
+            transfer(
+                graph,
+                from,
+                worker,
+                Region { rows, columns },
+                self.element_bytes,
+            )
+        };
+        let inputs = match self.split {
+            Split::Rows {
+                width,
+                before,
+                after,
+            } => vec![input(
+                self.source,
+                rows.start.saturating_sub(before)..rows.end.saturating_add(after).min(self.rows),
+                0..width,
+            )?],
+            Split::MatMul { inner, weights, .. } => {
+                let k = reduction.clone().unwrap_or(0..inner);
+                vec![
+                    input(self.source, rows.clone(), k.clone())?,
+                    input(weights, k, 0..self.columns)?,
+                ]
+            }
+        };
+        let key = PartialKey {
+            output: Task {
+                start: rows.start,
+                end: rows.end,
+                ..task
+            },
+            reduction,
+        };
+        let result = transfer(
+            graph,
+            worker,
+            self.sink,
+            Region {
+                rows,
+                columns: 0..self.columns,
+            },
+            self.element_bytes,
+        )?;
+        Ok(Part {
+            key,
+            worker,
+            inputs,
+            result,
+        })
+    }
+
+    /// Give the first workers one extra unit when the extent is uneven.
+    /// The capability key describes the actual fragment, including tails.
+    pub fn plan<K: Eq>(
+        &self,
+        graph: &ResourceGraph<K>,
+        task: Task,
+        workers: &[ResourceId],
+        mut capability: impl FnMut(&Part) -> K,
+    ) -> Result<Plan, TensorError> {
+        if workers.is_empty() {
+            return Err(invalid("no workers"));
+        }
+        let (output, mut pos, len) = self.domain(task)?;
         let count = len.min(workers.len() as u64);
         let mut parts = Vec::new();
         let mut allocations = Vec::new();
         for (i, &worker) in workers.iter().take(count as usize).enumerate() {
             let end = pos + len / count + u64::from((i as u64) < len % count);
-            let (rows, reduction) = if matches!(self.split, Split::MatMul { split_k: true, .. }) {
-                (output.rows.clone(), Some(pos..end))
-            } else {
-                (pos..end, None)
-            };
-            let input = |from, rows, columns| {
-                transfer(
-                    graph,
-                    from,
-                    worker,
-                    Region { rows, columns },
-                    self.element_bytes,
-                )
-            };
-            let inputs = match self.split {
-                Split::Rows {
-                    width,
-                    before,
-                    after,
-                } => vec![input(
-                    self.source,
-                    rows.start.saturating_sub(before)
-                        ..rows.end.saturating_add(after).min(self.rows),
-                    0..width,
-                )?],
-                Split::MatMul { inner, weights, .. } => {
-                    let k = reduction.clone().unwrap_or(0..inner);
-                    vec![
-                        input(self.source, rows.clone(), k.clone())?,
-                        input(weights, k, 0..self.columns)?,
-                    ]
-                }
-            };
-            let key = PartialKey {
-                output: Task {
-                    start: rows.start,
-                    end: rows.end,
-                    ..task
-                },
-                reduction,
-            };
-            let result = transfer(
-                graph,
-                worker,
-                self.sink,
-                Region {
-                    rows,
-                    columns: 0..self.columns,
-                },
-                self.element_bytes,
-            )?;
-            let part = Part {
-                key,
-                worker,
-                inputs,
-                result,
-            };
-            let bytes = part.inputs.iter().try_fold(part.result.bytes, |n, t| {
-                n.checked_add(t.bytes).ok_or_else(overflow)
-            })?;
+            let part = self.fragment(graph, task, &output, worker, pos..end)?;
+            let bytes = part.bytes()?;
             let key = capability(&part);
             let device = graph
                 .resource(worker)
