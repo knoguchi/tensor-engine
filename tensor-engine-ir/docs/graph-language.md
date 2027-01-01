@@ -333,6 +333,40 @@ and infers the shapes needed for the outputs. A change of input shape
 requires resolution again. Values such as gather indices are checked at
 execution. Use the error code for control flow and the message for context.
 
+## Eliminate redundant graph operations
+
+Call `ResolvedGraph::optimized()` after resolving the input shapes. Reuse
+the resulting graph with the same input descriptors. The pass is optional
+and runs before backend selection. It preserves positional inputs, shared
+inputs, output order and repeated outputs. Rebuild any value-ID bindings
+for the new graph.
+
+```rust
+use tensor_engine_core::{DType, TensorDescriptor, TensorError};
+use tensor_engine_ir::Graph;
+
+fn main() -> Result<(), TensorError> {
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32)
+        (output (mul x w) (abs (mul x w)) (mul x w)))".parse()?;
+    let inputs = [
+        TensorDescriptor::new(DType::Float32, [64, 128]),
+        TensorDescriptor::new(DType::Float32, [128]),
+    ];
+    let optimized = graph.resolve(&inputs)?.optimized()?;
+    let plan = optimized.resolve(&inputs)?;
+    assert_eq!(plan.output_descriptors().len(), 3);
+    assert_eq!(optimized.outputs()[0], optimized.outputs()[2]);
+    Ok(())
+}
+```
+
+The three products above share one result. The pass also composes adjacent
+transposes and skips identity permutations, full slices and unchanged
+reshapes. An output that would point directly to an input retains a copy
+operation. Scalar keys preserve the sign of zero and NaN payload bits.
+The pass keeps operand order and expressions such as `x * 0` and `x - x`
+because infinities and NaNs can change their results.
+
 ## Batch independent vector products
 
 Call `auto_batch()` once after resolving shapes to find independent
