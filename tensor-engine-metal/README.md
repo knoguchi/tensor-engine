@@ -143,3 +143,13 @@ The call returns a new final state and all outputs. Use the first buffer
 as the next scan's initial state without a host copy. Finish the queue
 before consuming results on the host. The state supports 1 through 128
 rows on a 32-lane SIMD pipeline. Reduction order can affect rounding.
+
+With one logical row, `ResidentPipeline` also detects this recurrence in
+ordinary Float32 graphs. Export the final state and use the projection
+from each step. For multiple steps, slice each time-major input in order,
+reshape each slice, and concatenate the projections on axis zero. The
+matcher expects a transposed key for prediction and subtraction expressed
+as addition of the prediction multiplied by scalar −1. Exposing intermediate
+states or changing the order of slices keeps the original operations.
+Check `ResidentPipeline::scan_dispatches()` before and after submission
+to see how many scans ran, including cached plans.

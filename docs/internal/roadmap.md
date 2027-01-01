@@ -71,8 +71,11 @@ buffer sizes, fused RMS normalization, neighbor reads and ordered rank-one
 updates. Use short stage probes for the three RK stages, physics and a
 single wind step. Metal reuses idle buffers within a finite budget but
 does not guarantee stable addresses. Prove reuse across production
-sequences before closing the storage item. Recognition of stateful scans
-in the graph, multi-row stencil fusion and replay remain open.
+sequences before closing the storage item. Metal now recognizes [unrolled rank-one
+scans](../../benchmarks/stress/metal/automatic-scan/README.md) in resident
+graphs with a final state and ordered projections. CUDA scan execution,
+sampled observations, early exits, grid loops, multi-row stencil fusion
+and replay remain open.
 
 ### First controlled experiment
 

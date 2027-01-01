@@ -103,6 +103,7 @@ pub struct ResidentPipeline<D: Device> {
     capacity: usize,
     plans: PlanCache,
     pending: bool,
+    scan_dispatches: u64,
     ledger: Option<memory::Ledger<D::Buffer>>,
 }
 
@@ -118,6 +119,7 @@ impl<D: Device> ResidentPipeline<D> {
             capacity,
             plans: PlanCache::with_capacity(capacity),
             pending: false,
+            scan_dispatches: 0,
             ledger: None,
         }
     }
@@ -130,6 +132,11 @@ impl<D: Device> ResidentPipeline<D> {
     /// Physical allocations for graph buffers, when exposed by the backend.
     pub fn pool_stats(&self) -> Option<super::ResidentPoolStats> {
         self.device.resident_pool_stats()
+    }
+
+    /// Number of fused rank-one scans submitted by successful graphs.
+    pub fn scan_dispatches(&self) -> u64 {
+        self.scan_dispatches
     }
 
     pub fn set_budget(&mut self, bytes: usize) {
@@ -329,6 +336,7 @@ impl<D: Device> ResidentPipeline<D> {
                     let buffers = session.execute_batch_resident(
                         &resolved, inputs, resident, keys, rows, available,
                     )?;
+                    self.scan_dispatches += session.scan_dispatches;
                     Ok(ResidentOutputs {
                         buffers,
                         descriptors: resolved.output_descriptors().to_vec(),

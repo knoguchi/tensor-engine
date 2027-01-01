@@ -33,14 +33,33 @@ impl Device {
         &mut self,
         op: RankOneScan<'_>,
     ) -> Result<(GraphBuffer, GraphBuffer), TensorError> {
-        let [t, b, r, c] = op.shape;
-        if op.shape.contains(&0) || r > 128 {
+        self.encode_rank_one_scan(
+            op.shape,
+            [op.initial, op.key, op.target, op.query, op.decay, op.gain],
+            None,
+        )
+    }
+
+    pub(super) fn scan_supported(&self) -> bool {
+        self.rank_one_scan.threadExecutionWidth() == 32
+    }
+
+    // Explicit calls require whole tensors. Graph operands can also be
+    // dense subranges, with offsets relative to the current resident view.
+    pub(super) fn encode_rank_one_scan(
+        &mut self,
+        shape: [usize; 4],
+        inputs: [&GraphBuffer; 6],
+        offsets: Option<[usize; 6]>,
+    ) -> Result<(GraphBuffer, GraphBuffer), TensorError> {
+        let [t, b, r, c] = shape;
+        if shape.contains(&0) || r > 128 {
             return Err(error(
                 ErrorCode::ShapeMismatch,
                 "invalid rank-one scan shape",
             ));
         }
-        if self.rank_one_scan.threadExecutionWidth() != 32 {
+        if !self.scan_supported() {
             return Err(error(
                 ErrorCode::InvalidGraph,
                 "scan requires 32 SIMD lanes",
@@ -58,21 +77,32 @@ impl Device {
         let vectors = bytes(&[t, b, r])?;
         let values = bytes(&[t, b, c])?;
         let factors = bytes(&[t, b])?;
-        for (input, len) in [
-            (op.initial, state_size),
-            (op.key, vectors),
-            (op.target, values),
-            (op.query, vectors),
-            (op.decay, factors),
-            (op.gain, factors),
-        ] {
-            if input.len != len || !self.pool.same_queue(&input.pool) {
+        let sizes = [state_size, vectors, values, vectors, factors, factors];
+        let whole = offsets.is_none();
+        let offsets = offsets.unwrap_or_default();
+        for ((input, len), offset) in inputs.into_iter().zip(sizes).zip(offsets) {
+            if !self.pool.same_queue(&input.pool)
+                || (whole && input.len != len)
+                || !offset.is_multiple_of(size_of::<f32>())
+                || offset.checked_add(len).is_none_or(|end| end > input.len)
+            {
                 return Err(error(
                     ErrorCode::InvalidBuffer,
                     "invalid rank-one scan input",
                 ));
             }
         }
+        // The validated ranges fit within each view's backing allocation.
+        // Retain only bindings that need a different Metal byte offset.
+        let views = std::array::from_fn::<_, 6, _>(|i| {
+            (offsets[i] != 0).then(|| {
+                let mut binding = inputs[i].buffer.clone();
+                binding.offset += offsets[i];
+                binding
+            })
+        });
+        let [initial, key, target, query, decay, gain] =
+            std::array::from_fn(|i| views[i].as_ref().unwrap_or(&inputs[i].buffer));
         let state = self.graph_buffer(state_size)?;
         let output = self.graph_buffer(values)?;
         self.queued(|device, queue| {
@@ -80,20 +110,23 @@ impl Device {
                 &*queue.encoder()?,
                 &device.rank_one_scan,
                 &[
-                    &op.initial.buffer,
-                    &op.key.buffer,
-                    &op.target.buffer,
-                    &op.query.buffer,
-                    &op.decay.buffer,
-                    &op.gain.buffer,
+                    initial,
+                    key,
+                    target,
+                    query,
+                    decay,
+                    gain,
                     &state.buffer,
                     &output.buffer,
                 ],
-                &op.shape.map(|n| n as u32),
+                &shape.map(|n| n as u32),
                 [32, c, b],
             );
             Ok(())
         })?;
+        if crate::timeline::start().is_some() {
+            eprintln!("rank_one_scan,{t},{b},{r},{c}");
+        }
         Ok((state, output))
     }
 }

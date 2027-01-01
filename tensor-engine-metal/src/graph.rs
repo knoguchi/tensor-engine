@@ -10,6 +10,25 @@ use tensor_engine_runtime::{
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn supports_rank_one_scan(&self) -> bool {
+        self.scan_supported()
+    }
+
+    fn enqueue_scan(
+        &mut self,
+        shape: [usize; 4],
+        inputs: &[&Self::Buffer],
+        offsets: [usize; 6],
+    ) -> Result<(Self::Buffer, Self::Buffer), TensorError> {
+        let inputs = inputs.try_into().map_err(|_| {
+            error(
+                ErrorCode::InputMismatch,
+                "expected six rank-one scan inputs",
+            )
+        })?;
+        self.encode_rank_one_scan(shape, inputs, Some(offsets))
+    }
+
     fn enqueue_update(
         &mut self,
         target: &mut std::sync::Arc<GraphBuffer>,
