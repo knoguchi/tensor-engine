@@ -51,8 +51,8 @@ impl Device {
                 ));
             }
         }
-        let mut state = GraphBuffer::uninit(&self.stream, state_size)?;
-        let mut output = GraphBuffer::uninit(&self.stream, values)?;
+        let mut state = self.resident_buffer(state_size)?;
+        let mut output = self.resident_buffer(values)?;
         let dims = shape.map(|n| n as u32);
         let starts = offsets.map(|n| (n / 4) as u64);
         let mut launch = self.stream.launch_builder(&self.scan_f32);

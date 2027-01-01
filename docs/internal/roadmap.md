@@ -73,8 +73,10 @@ or unoptimized control even when a specialized path is faster.
 queue completion, readback registration, vector projections, alternating
 buffer sizes, fused RMS normalization, neighbor reads and ordered rank-one
 updates. Use short stage probes for the three RK stages, physics and a
-single wind step. Metal reuses idle buffers within a finite budget but
-does not guarantee stable addresses. Prove reuse across production
+single wind step. Metal, CUDA and HIP reuse idle buffers
+under a finite budget without guaranteeing stable addresses. The
+[resident pool probe](../../benchmarks/performance/resident-pool/README.md)
+tracks warm allocations and peak capacity across changing shapes. Prove reuse across production
 sequences before closing the storage item. [Metal](../../benchmarks/stress/metal/automatic-scan/README.md)
 and [CUDA and ROCm](../../benchmarks/stress/automatic-scan/README.md)
 recognize unrolled rank-one scans in resident graphs with a final state

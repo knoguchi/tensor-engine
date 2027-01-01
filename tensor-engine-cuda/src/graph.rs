@@ -1,3 +1,4 @@
+pub(super) mod pool;
 use super::{BLOCK, Device, driver_error, error};
 use cudarc::cublas::Gemm;
 use cudarc::driver::{
@@ -176,10 +177,17 @@ impl InputQueue {
 
 enum Storage {
     Owned,
+    Pooled(pool::Lease),
     Borrowed,
     // A pointer into an immutable graph result, on its original stream.
     View(Arc<GraphBuffer>),
     Reusable(Scratch),
+}
+
+impl Storage {
+    fn writable(&self) -> bool {
+        matches!(self, Self::Owned | Self::Pooled(_))
+    }
 }
 
 // The producer and the pool share each slot until the last reader or
@@ -256,7 +264,7 @@ impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
         }
     }
     fn is_view(&self) -> bool {
-        !matches!(self.storage, Storage::Owned) || self.pending.is_some()
+        !self.storage.writable() || self.pending.is_some()
     }
 }
 
@@ -273,15 +281,14 @@ pub struct GraphBuffer {
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
         // Also fence an abandoned read before recycling scratch on error.
-        if let Some(slot) = self.pending.take() {
-            let _ = slot.as_ptr();
-        }
+        let reusable = self.pending.take().is_none_or(|slot| slot.as_ptr().is_ok());
         crate::prepare_to_free(self.words.stream());
         // SAFETY: taken exactly once, only in Drop. leak releases cudarc's
         // stream and events without freeing the caller's allocation.
         let words = unsafe { ManuallyDrop::take(&mut self.words) };
         match &self.storage {
             Storage::Owned => (),
+            Storage::Pooled(lease) => lease.release(words, reusable),
             Storage::Borrowed | Storage::View(_) => {
                 words.leak();
             }
@@ -459,6 +466,27 @@ impl Device {
         run(guard.0)
     }
 
+    pub(super) fn resident_buffer(&self, bytes: usize) -> Result<GraphBuffer, TensorError> {
+        Self::allocate_resident(
+            &self.stream,
+            self.graph_pool.as_ref(),
+            self.recording.is_some(),
+            bytes,
+        )
+    }
+
+    fn allocate_resident(
+        stream: &Arc<CudaStream>,
+        pool: Option<&pool::Pool>,
+        recording: bool,
+        bytes: usize,
+    ) -> Result<GraphBuffer, TensorError> {
+        if let Some(pool) = pool.filter(|_| !recording) {
+            return pool.allocate(stream, bytes);
+        }
+        GraphBuffer::uninit(stream, bytes)
+    }
+
     pub(super) fn graph_output(&mut self, op: &DeviceOp<'_>) -> Result<GraphBuffer, TensorError> {
         let bytes = op.output.byte_size(op.rows)?;
         if let Some(i) = self.graph_outputs.iter().position(|(id, b)| {
@@ -469,8 +497,11 @@ impl Device {
         }) {
             return Ok(self.graph_outputs.swap_remove(i).1);
         }
-        if bytes > MAX_SCRATCH || !self.graph_outputs.iter().any(|(_, b)| b.bytes == bytes) {
-            return GraphBuffer::uninit(&self.stream, bytes);
+        if self.graph_pool.is_some()
+            || bytes > MAX_SCRATCH
+            || !self.graph_outputs.iter().any(|(_, b)| b.bytes == bytes)
+        {
+            return self.resident_buffer(bytes);
         }
         let saved = self
             .graph_scratch
@@ -702,6 +733,16 @@ impl Device {
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn set_resident_pool_limit(&mut self, bytes: Option<usize>) {
+        self.graph_pool
+            .get_or_insert_with(Default::default)
+            .set_limit(bytes);
+    }
+
+    fn resident_pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats> {
+        self.graph_pool.as_ref().map(pool::Pool::stats)
+    }
+
     #[cfg(not(te_rocm))]
     fn supports_resident_queue(&self) -> bool {
         // GraphBuffer binds every operand to this stream. Async allocation
@@ -741,14 +782,13 @@ impl tensor_engine_runtime::Device for Device {
         if patch.bytes == 0 {
             return Ok(None);
         }
-        let unique = matches!(target.storage, Storage::Owned)
-            && target.pending.is_none()
-            && Arc::get_mut(target).is_some();
+        let unique =
+            target.storage.writable() && target.pending.is_none() && Arc::get_mut(target).is_some();
         let [count, pitch, start, width, unit, inplace] = update.dispatch(unique, available)?;
         let mut replacement = if unique {
             None
         } else {
-            Some(GraphBuffer::uninit(&self.stream, target.bytes)?)
+            Some(self.resident_buffer(target.bytes)?)
         };
         let (old, out) = match &mut replacement {
             Some(new) => (target.values(), new.values_mut()),
@@ -806,7 +846,7 @@ impl tensor_engine_runtime::Device for Device {
             return Ok(Some(ResidentSlice::View(view)));
         }
         // A CudaSlice<f32> cannot represent a fragment of a word.
-        let out = GraphBuffer::uninit(&self.stream, bytes)?;
+        let out = self.resident_buffer(bytes)?;
         if bytes != 0 {
             let (dst, _write) = out.values().device_ptr(&self.stream);
             // SAFETY: distinct allocations, checked range and exact byte
@@ -852,9 +892,9 @@ impl tensor_engine_runtime::Device for Device {
     ) -> Result<GraphBuffer, TensorError> {
         let invalid = || error(ErrorCode::InvalidBuffer, "invalid integer panel");
         if inputs.iter().any(|b| !b.is_on(self))
-            || previous.as_ref().is_some_and(|b| {
-                !b.is_on(self) || b.pending.is_some() || !matches!(b.storage, Storage::Owned)
-            })
+            || previous
+                .as_ref()
+                .is_some_and(|b| !b.is_on(self) || b.pending.is_some() || !b.storage.writable())
         {
             return Err(invalid());
         }
@@ -866,7 +906,7 @@ impl tensor_engine_runtime::Device for Device {
         .ok_or_else(invalid)?;
         let mut out = match previous {
             Some(b) => b,
-            None => GraphBuffer::uninit(&self.stream, bytes)?,
+            None => self.resident_buffer(bytes)?,
         };
         self.strided_into(call, op, &inputs, &mut out)?;
         self.finish_graph_step()?;
@@ -1028,13 +1068,10 @@ impl tensor_engine_runtime::Device for Device {
         // UInt32 indices with __float_as_uint.
         let bytes = data.as_slice::<i8>()?;
         let mut buffer = match previous.filter(|b| {
-            b.is_on(self)
-                && b.bytes == bytes.len()
-                && b.pending.is_none()
-                && matches!(b.storage, Storage::Owned)
+            b.is_on(self) && b.bytes == bytes.len() && b.pending.is_none() && b.storage.writable()
         }) {
             Some(buffer) => buffer,
-            None => GraphBuffer::uninit(&self.stream, bytes.len())?,
+            None => self.resident_buffer(bytes.len())?,
         };
         if !bytes.is_empty() {
             // SAFETY: the allocation has at least `bytes.len()` bytes.
@@ -1094,7 +1131,12 @@ impl tensor_engine_runtime::Device for Device {
             .as_mut_slice()
             .map_err(|e| driver_error("stage graph input", &e))?[..bytes.len()];
         staged.copy_from_slice(bytes);
-        let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
+        let mut buffer = Self::allocate_resident(
+            &self.stream,
+            self.graph_pool.as_ref(),
+            self.recording.is_some(),
+            bytes.len(),
+        )?;
         // SAFETY: GraphBuffer rounds up to a whole number of words.
         let mut dst = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
             .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;

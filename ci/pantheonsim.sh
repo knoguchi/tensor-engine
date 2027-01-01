@@ -46,6 +46,7 @@ if [[ $backend == rocm ]]; then
     suite 1 tensor-engine stencil_fusion --skip measure
     suite 2 tensor-engine rms_fusion --skip measure
     suite 2 tensor-engine explicit_scan --skip measure
+    suite 5 tensor-engine resident_pool --skip measure
     cargo run --locked -p tensor-engine-rocm --example rocm-bench -- --smoke
 else
     suite 1 tensor-engine-cuda matmul exact_for_small_integers
