@@ -89,6 +89,43 @@ impl<D: Device> ResidentPipeline<D> {
         rows: usize,
         working_set: usize,
     ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
+        self.submit_inner(None, id, graph, inputs, resident, keys, rows, working_set)
+    }
+
+    /// Execute a series of dependent graphs as one cancellable request.
+    /// Keep intermediate handles private to the closure. Only the returned
+    /// value is published after successful completion of the whole chain.
+    /// Work submitted before this call is completed separately.
+    pub fn run_cancellable<T>(
+        &mut self,
+        request: &crate::ModelRequest,
+        run: impl FnOnce(&mut ResidentChain<'_, D>) -> Result<T, TensorError>,
+    ) -> Result<T, TensorError> {
+        self.finish()?;
+        let result = request.run(|signal| {
+            let mut chain = ResidentChain {
+                pipeline: self,
+                signal,
+            };
+            let value = run(&mut chain);
+            let finished = chain.pipeline.finish();
+            value.and_then(|v| finished.map(|_| v))
+        });
+        result.inspect_err(|_| self.weights.clear())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_inner(
+        &mut self,
+        signal: Option<Arc<crate::query::Signal>>,
+        id: u64,
+        graph: Graph,
+        inputs: &[TensorBatch<'_>],
+        resident: &[Option<Arc<D::Buffer>>],
+        keys: &[Option<[u8; 16]>],
+        rows: usize,
+        working_set: usize,
+    ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
         let mut slot = self
             .slots
             .iter()
@@ -107,6 +144,7 @@ impl<D: Device> ResidentPipeline<D> {
             self.weights
                 .with_session(&mut self.device, id, working_set, |session, available| {
                     session.pipeline = true;
+                    session.query = signal;
                     if self.capacity > 0 {
                         session.set_plan_cache(&mut slot.plan);
                     }
@@ -154,5 +192,48 @@ impl<D: Device> ResidentPipeline<D> {
 impl<D: Device> Drop for ResidentPipeline<D> {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+/// Ordered submissions scoped to a single cancellable request.
+pub struct ResidentChain<'a, D: Device> {
+    pipeline: &'a mut ResidentPipeline<D>,
+    signal: Arc<crate::query::Signal>,
+}
+
+impl<D: Device> ResidentChain<'_, D> {
+    /// Submit as in [ResidentPipeline::submit], checking cancellation before
+    /// admission and between operations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit(
+        &mut self,
+        id: u64,
+        graph: Graph,
+        inputs: &[TensorBatch<'_>],
+        resident: &[Option<Arc<D::Buffer>>],
+        keys: &[Option<[u8; 16]>],
+        rows: usize,
+        working_set: usize,
+    ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
+        self.signal.check()?;
+        self.pipeline.submit_inner(
+            Some(self.signal.clone()),
+            id,
+            graph,
+            inputs,
+            resident,
+            keys,
+            rows,
+            working_set,
+        )
+    }
+}
+
+impl<D: Device> Drop for ResidentChain<'_, D> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.pipeline.finish();
+            self.pipeline.weights.clear();
+        }
     }
 }

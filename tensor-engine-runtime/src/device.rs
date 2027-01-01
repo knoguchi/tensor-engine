@@ -3,7 +3,7 @@ mod admission;
 mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod pipeline;
-pub use pipeline::{ResidentOutputs, ResidentPipeline, SliceUpdate};
+pub use pipeline::{ResidentChain, ResidentOutputs, ResidentPipeline, SliceUpdate};
 mod replay;
 pub use replay::PlanCache;
 pub(crate) mod inputs;

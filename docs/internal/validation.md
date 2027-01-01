@@ -1,5 +1,77 @@
 # Cross-platform validation
 
+## Dependent CUDA graphs
+
+On black (RTX 4070 Ti SUPER), compare the #211 per-graph wait policy
+with #212 using the same release binary. Each step doubles the preceding
+Float32 result with `(add x x)`. Inputs are already resident. Both modes
+use one stream, one cached plan and a 256 MiB budget. A test device
+delegates to CUDA and times each call to `Device::finish`. The baseline
+disables ordered submission to exercise the previous DeviceSession path.
+The new path issues one finish for the whole chain. The kernels remain
+ordered by their dependencies.
+
+[Raw measurements](../../benchmarks/performance/resident-pipeline/cuda-chain.csv)
+include two opposite execution orders and 21 timed samples per mode
+and order after excluding three warmups. Run the [hardware benchmark](../../tensor-engine-cuda/tests/resident_chain.rs)
+once with `TE_QUEUE_FIRST` unset and once with `TE_QUEUE_FIRST=1`.
+
+```sh
+cargo test --release --locked -p tensor-engine-cuda --test resident_chain \
+  -- --ignored --exact measure_chains --nocapture
+```
+
+Medians below cover 42 chains per mode. Wall time includes plan lookup,
+submission and completion, excluding parsing, initial upload and final
+verification. Wait is the summed host time in finish calls, including
+time waiting for kernels. It excludes any blocking inside other driver
+calls. Peak is TE logical device memory, including the retained test
+input, the preceding intermediate and the new result. It excludes driver
+reserves. The two modes had identical peaks and zero H2D and D2H bytes
+during execution. All final elements matched the CPU reference in both
+orders at every shape and depth.
+
+| Shape | Graphs | Wall µs before → after | Change | Wait µs before → after | Peak bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64×64 | 1 | 5.91 → 5.81 | -1.7% | 3.59 → 3.49 | 32,768 |
+| 64×64 | 2 | 11.78 → 7.41 | -37.1% | 6.45 → 2.18 | 49,152 |
+| 64×64 | 4 | 24.39 → 13.16 | -46.0% | 13.82 → 2.77 | 49,152 |
+| 64×64 | 8 | 49.25 → 23.79 | -51.7% | 28.61 → 2.76 | 49,152 |
+| 64×64 | 16 | 98.75 → 44.68 | -54.8% | 57.19 → 2.80 | 49,152 |
+| 64×64 | 32 | 198.64 → 88.13 | -55.6% | 113.09 → 2.87 | 49,152 |
+| 257×129 | 1 | 5.98 → 5.83 | -2.5% | 3.67 → 3.53 | 265,224 |
+| 257×129 | 2 | 11.89 → 7.53 | -36.7% | 6.63 → 2.34 | 397,836 |
+| 257×129 | 4 | 24.74 → 13.38 | -45.9% | 14.10 → 2.90 | 397,836 |
+| 257×129 | 8 | 50.22 → 23.85 | -52.5% | 29.19 → 2.90 | 397,836 |
+| 257×129 | 16 | 101.15 → 45.30 | -55.2% | 59.57 → 3.04 | 397,836 |
+| 257×129 | 32 | 202.43 → 87.46 | -56.8% | 118.50 → 3.05 | 397,836 |
+| 1024×1024 | 1 | 11.45 → 11.13 | -2.7% | 9.22 → 8.87 | 8,388,608 |
+| 1024×1024 | 2 | 22.95 → 18.35 | -20.0% | 17.23 → 13.06 | 12,582,912 |
+| 1024×1024 | 4 | 46.55 → 32.28 | -30.7% | 35.12 → 21.99 | 12,582,912 |
+| 1024×1024 | 8 | 93.33 → 62.90 | -32.6% | 72.92 → 40.15 | 12,582,912 |
+| 1024×1024 | 16 | 184.11 → 122.45 | -33.5% | 142.28 → 77.36 | 12,582,912 |
+| 1024×1024 | 32 | 371.36 → 240.03 | -35.4% | 288.17 → 155.00 | 12,582,912 |
+| 4096×4096 | 1 | 221.34 → 221.24 | 0.0% | 218.99 → 218.85 | 134,217,728 |
+| 4096×4096 | 2 | 1593.04 → 1347.25 | -15.4% | 1021.17 → 779.60 | 201,326,592 |
+| 4096×4096 | 4 | 1997.79 → 1782.40 | -10.8% | 1437.93 → 1209.78 | 201,326,592 |
+| 4096×4096 | 8 | 2886.64 → 2655.65 | -8.0% | 2315.83 → 2072.91 | 201,326,592 |
+| 4096×4096 | 16 | 4663.20 → 4396.23 | -5.7% | 4070.28 → 3793.53 | 201,326,592 |
+| 4096×4096 | 32 | 8213.30 → 7879.98 | -4.1% | 7578.41 → 7241.39 | 201,326,592 |
+
+At depth 32, finish calls fell from 32 to one. For 257×129 most of
+the accumulated wait disappeared. For 4096×4096 the remaining final
+wait includes the large kernels and wall time fell only 4.1%. These
+results describe a chain of additions. Other graphs may have internal
+waits for uploads, staging reuse or host-visible checks.
+
+Hardware tests also changed and immediately reused a host input across
+19 submissions, crossed the staging capacity twice, dropped the queue,
+and read back each result. A failing gather fed a second graph before
+download reported the deferred error without touching the destination.
+A clean retry succeeded. Cancellation between submissions and a separate
+invalid submission both released cached weights. A runtime test checks
+that cancellation before publication releases the result allocation.
+
 ## Resident Slice updates
 
 Compare the existing Slice and Concat graph from #210 (develop
