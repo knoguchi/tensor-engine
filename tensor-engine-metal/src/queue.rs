@@ -5,7 +5,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
 };
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tensor_engine_core::{ErrorCode, TensorError};
 
 type Command = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -23,6 +23,8 @@ pub(super) struct Queue {
     /// Operations in `command`.
     encoded: usize,
     committed: Vec<Command>,
+    observation: Option<Prefix>,
+    spare_flag: Option<SharedBuffer>,
 }
 
 impl Queue {
@@ -33,6 +35,8 @@ impl Queue {
             encoder: None,
             encoded: 0,
             committed: Vec::new(),
+            observation: None,
+            spare_flag: None,
         }
     }
 
@@ -98,7 +102,31 @@ impl Queue {
     }
 
     pub fn wait_committed(&mut self) -> Result<(), TensorError> {
-        let Some(tail) = self.committed.pop() else {
+        // A pressure drain may complete an observation before its reader.
+        // Preserve that exact result on the ticket and still drain the tail.
+        let prefix = self.complete_observation();
+        prefix.and(self.wait_first(self.committed.len()))
+    }
+
+    fn complete_observation(&mut self) -> Result<(), TensorError> {
+        let Some(prefix) = self.observation.take() else {
+            return Ok(());
+        };
+        let result = self.wait_first(prefix.commands);
+        // SAFETY: the prefix is complete and later commands bind a separate flag.
+        let checked = unsafe { check_indices(&prefix.flag) };
+        self.spare_flag = Some(prefix.flag);
+        let result = result.and(checked);
+        prefix
+            .completion
+            .set(result.clone())
+            .expect("single observation completion");
+        result
+    }
+
+    fn wait_first(&mut self, count: usize) -> Result<(), TensorError> {
+        let mut prefix = self.committed.drain(..count);
+        let Some(tail) = prefix.next_back() else {
             return Ok(());
         };
         // Waiting for the tail lets the queue run without waking the CPU
@@ -107,7 +135,7 @@ impl Queue {
         // update must never let us recycle buffers still in use.
         wait_for_completion(&tail);
         let mut result = Ok(());
-        for command in self.committed.drain(..) {
+        for command in prefix {
             if command.status() != MTLCommandBufferStatus::Completed {
                 wait_for_completion(&command);
                 result = result.and(check_completed(&command));
@@ -364,5 +392,107 @@ impl Drop for GraphBuffer {
                 released,
             },
         );
+    }
+}
+
+// Exactly one producer prefix can be outstanding. Its commands remain
+// queue-owned, so abandoning the ticket cannot hide errors at finish().
+type Completion = Arc<OnceLock<Result<(), TensorError>>>;
+
+struct Prefix {
+    commands: usize,
+    flag: SharedBuffer,
+    completion: Completion,
+}
+
+/// A committed prefix and the immutable logical value to read at completion.
+#[must_use]
+pub struct Observation {
+    source: Arc<GraphBuffer>,
+    completion: Completion,
+}
+
+// SAFETY: all commands referencing this flag must have completed.
+pub(super) unsafe fn check_indices(flag: &SharedBuffer) -> Result<(), TensorError> {
+    // SAFETY: a dedicated, aligned u32 in shared storage, now exclusively host-owned.
+    if unsafe { flag.contents().cast::<u32>().replace(0) } != 0 {
+        return Err(error(
+            ErrorCode::IndexOutOfRange,
+            "index is out of range on the device",
+        ));
+    }
+    Ok(())
+}
+
+impl tensor_engine_runtime::ObservationDevice for super::Device {
+    type Observation = Observation;
+
+    fn stage_observation(&mut self, buffer: &Arc<GraphBuffer>) -> Result<Observation, TensorError> {
+        if !self.pool.same_queue(&buffer.pool) {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "observation belongs to another Metal queue",
+            ));
+        }
+        let mut q = self.pending.borrow_mut();
+        if let Some(prefix) = &q.observation {
+            if Arc::strong_count(&prefix.completion) > 1 {
+                return Err(error(ErrorCode::InvalidGraph, "pending Metal observation"));
+            }
+            // A caller dropped a ticket without finishing the queue.
+            q.complete_observation()?;
+        }
+        let ticket = Observation {
+            source: buffer.clone(),
+            completion: Arc::default(),
+        };
+        q.commit();
+        if q.is_idle() {
+            ticket.completion.set(Ok(())).expect("new ticket");
+        } else {
+            let spare = match q.spare_flag.take() {
+                Some(flag) => flag,
+                None => self.empty_buffer(4)?,
+            };
+            q.observation = Some(Prefix {
+                commands: q.committed.len(),
+                flag: std::mem::replace(&mut self.invalid_index, spare),
+                completion: ticket.completion.clone(),
+            });
+        }
+        Ok(ticket)
+    }
+
+    fn read_observation(&mut self, ticket: Observation) -> Result<Vec<u8>, TensorError> {
+        if !self.pool.same_queue(&ticket.source.pool) {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "observation belongs to another Metal queue",
+            ));
+        }
+        let q = self.pending.get_mut();
+        // Run speculative work during the host read and validation. A commit
+        // can also happen automatically every GROUP operations, so the last
+        // committed command is not necessarily the one we must wait for.
+        q.commit();
+        if ticket.completion.get().is_none() {
+            let result = q.complete_observation();
+            if q.is_idle() {
+                self.pool.finished();
+            }
+            result?;
+        }
+        ticket
+            .completion
+            .get()
+            .ok_or_else(|| error(ErrorCode::Internal, "missing Metal observation completion"))?
+            .clone()?;
+        let mut bytes = vec![0; ticket.source.len];
+        // SAFETY: the prefix succeeded. The ticket's Arc pins the allocation
+        // and forces copy-on-write for any updates submitted after staging.
+        unsafe {
+            ticket.source.read_completed(&mut bytes)?;
+        }
+        Ok(bytes)
     }
 }

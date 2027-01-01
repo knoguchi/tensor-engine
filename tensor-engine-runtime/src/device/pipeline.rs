@@ -2,6 +2,8 @@
 mod batches;
 pub use batches::{BatchDecision, BatchStats};
 mod memory;
+mod observation;
+pub use observation::ObservationDevice;
 mod repeat;
 pub use memory::{ResidentMemory, ResidentStorage, StorageIdentity};
 pub use repeat::{RepeatResult, RepeatedRegion, StepBoundary};
@@ -329,9 +331,21 @@ impl<D: Device> ResidentPipeline<D> {
             let mut chain = ResidentChain {
                 pipeline: self,
                 signal,
+                observing: false,
+                failed: None,
             };
             let value = run(&mut chain);
             let finished = chain.pipeline.finish();
+            if let Some(err) = chain.failed.take() {
+                return Err(err);
+            }
+            if chain.observing {
+                // The request closure caught a panic in an observation.
+                return Err(TensorError::new(
+                    tensor_engine_core::ErrorCode::InvalidGraph,
+                    "incomplete observation",
+                ));
+            }
             value.and_then(|v| finished.map(|_| v))
         });
         result.inspect_err(|_| self.weights.clear())
@@ -628,6 +642,8 @@ impl<D: Device> Drop for ResidentPipeline<D> {
 pub struct ResidentChain<'a, D: Device> {
     pipeline: &'a mut ResidentPipeline<D>,
     signal: Arc<crate::query::Signal>,
+    observing: bool,
+    failed: Option<TensorError>,
 }
 
 impl<D: Device> ResidentChain<'_, D> {
@@ -644,8 +660,8 @@ impl<D: Device> ResidentChain<'_, D> {
         rows: usize,
         working_set: usize,
     ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
-        self.signal.check()?;
-        self.pipeline.submit_inner(
+        self.check_request()?;
+        let result = self.pipeline.submit_inner(
             Some(self.signal.clone()),
             id,
             graph,
@@ -654,7 +670,12 @@ impl<D: Device> ResidentChain<'_, D> {
             keys,
             rows,
             working_set,
-        )
+        );
+        if self.observing {
+            self.record_failure(result)
+        } else {
+            result
+        }
     }
 }
 

@@ -1325,6 +1325,66 @@ fn twice<D: Device>(
 }
 ```
 
+#### Asynchronous observation points
+
+Use `ResidentChain::observe` when the host must check a value and the
+next graph can run before that decision. For example, a simulation can
+check a scalar for finiteness while computing the next grid. Select the
+scalar or slice as a separate graph output. Only that buffer is read.
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::{ErrorCode, TensorBatch, TensorError};
+use tensor_engine_ir::Graph;
+use tensor_engine_runtime::{ModelRequest, ObservationDevice, ResidentPipeline, ResidentStorage};
+
+fn checked_step<D: ObservationDevice>(
+    pipe: &mut ResidentPipeline<D>,
+    request: &ModelRequest,
+    initial: &Arc<D::Buffer>,
+    input: &TensorBatch<'_>,
+    graphs: [Graph; 2],
+    bytes: usize,
+) -> Result<Arc<D::Buffer>, TensorError>
+where D::Buffer: ResidentStorage {
+    let [step, next] = graphs;
+    let args = std::slice::from_ref(input);
+    pipe.run_cancellable(request, |chain| {
+        // The first graph returns a same-shape state and one Float32 scalar.
+        let a = chain.submit(1, step, args, &[Some(initial.clone())], &[], 1, bytes)?;
+        let (b, _wait) = chain.observe(
+            &a.buffers[1],
+            |c| c.submit(2, next, args, &[Some(a.buffers[0].clone())], &[], 1, bytes),
+            |data| {
+                let scalar = data.try_into().map_err(|_| {
+                    TensorError::new(ErrorCode::InvalidBuffer, "expected one Float32")
+                })?;
+                if !f32::from_ne_bytes(scalar).is_finite() {
+                    return Err(TensorError::new(ErrorCode::InvalidBuffer, "invalid state"));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(b.buffers[0].clone())
+    })
+}
+```
+
+One observation can be pending on a chain. CUDA orders a pinned readback
+after the producer on a separate copy stream. An outstanding index check
+requires a producer wait before staging. Metal commits the producer and
+waits for its command buffers before reading shared storage. Memory
+pressure and backend operations can still cause earlier waits. Use
+`observe_sync` to finish and validate before submitting costly work that
+is unlikely to be needed.
+
+Return speculative outputs from the closure. External side effects cannot
+be rolled back. A rejected check aborts the request, even when the caller
+catches the error. Queued work drains before the request returns.
+Cancellation can race with a running callback. Publish only after
+`run_cancellable` succeeds. Retry with a new request and the original
+immutable state, keeping the original buffer alive until the decision.
+
 #### Batching projections across alternating shapes
 
 Use `ResidentPipeline::with_batch_stages()` for a graph that multiplies

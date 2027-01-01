@@ -43,7 +43,7 @@ pub use transfer::Readback;
 mod timeline;
 pub use timeline::flush_timeline;
 
-pub use queue::GraphBuffer;
+pub use queue::{GraphBuffer, Observation};
 
 use operators::Operators;
 use product::Product;

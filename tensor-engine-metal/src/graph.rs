@@ -814,17 +814,8 @@ impl Device {
             .borrow_mut()
             .wait_with_transfers(Some(&self.pool));
         self.pool.finished();
-        // SAFETY: the GPU has finished all operations. The buffer has one
-        // number, and only the GPU and this function use it.
-        let is_invalid = unsafe { self.invalid_index.contents().cast::<u32>().replace(0) } != 0;
-        result?;
-        if is_invalid {
-            return Err(error(
-                ErrorCode::IndexOutOfRange,
-                "index is out of range on the device",
-            ));
-        }
-        Ok(())
+        // SAFETY: the GPU has finished all operations using this flag.
+        result.and(unsafe { super::queue::check_indices(&self.invalid_index) })
     }
 
     /// Encodes one operation.
@@ -942,8 +933,8 @@ impl GraphBuffer {
                 "invalid Metal graph download",
             ));
         }
-        // SAFETY: the GPU has finished all operations, so the shared storage
-        // is initialized for this length, and nothing writes to it.
+        // SAFETY: all writes to this buffer are complete, so the logical
+        // range is initialized and no writer races with this read.
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 self.buffer

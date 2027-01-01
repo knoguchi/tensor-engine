@@ -167,6 +167,7 @@ The [ClickHouse CUDA integration](clickhouse/gpu.md) selects local device 0.
 | Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |
 | Partial resident updates | N/A | HW | HW | Code | Preserve live aliases |
 | Deferred waits across graphs | N/A | HW | HW | No | CUDA needs asynchronous allocation outside capture |
+| Asynchronous observation points | N/A | HW | HW | No | [ResidentChain::observe](../tensor-engine-runtime/docs/memory-management.md#asynchronous-observation-points) checks one resident output before publishing speculative results. Full CUDA and Metal only. |
 | Prefix completion under pressure | N/A | No | HW | No | Commit and wait only for earlier queued work |
 | Bounded resident buffer pool | N/A | HW | HW | Sim | Runtime-controlled reuse with pool statistics, excluding driver caches |
 | Binary operation during upload | N/A | HW | HW | Code | Reuse an upload slot with a resident operand |
