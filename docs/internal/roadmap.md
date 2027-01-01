@@ -94,7 +94,7 @@ tracking simulator and physical hardware evidence separately.
 | --- | --- | --- |
 | Four workloads | Verified | [Mac and black results](../../benchmarks/stress/v0.7.0/README.md) cover CPU, Metal and CUDA. GPU simulation stages ran without CPU fallback. All recorded memory and transfer counters match v0.6.0. |
 | Numerical accuracy | Known exceptions | All 312 short checks pass. Keep the strict long check red for 48 unchanged weather discrepancies. Disclose Granite 128 CUDA differences at token positions 11 and 110. |
-| Timing | Monitor | Compare [saved runs](../../benchmarks/stress/v0.7.0/comparison.csv) with [same-host controls](../../benchmarks/stress/v0.7.0/control-summary.csv). [Qwen4 controls](../../benchmarks/stress/v0.7.0/contention.csv) tracked contention on logical CPU 9. Check both siblings and memory pressure before using black as a speed baseline. |
+| Timing | Rechecked | [Lower-load rerun](../../benchmarks/stress/v0.7.0/idle/README.md) on black. CPU long wind and weather within 2.4% of #244. CUDA Qwen4 128 paired elapsed times within 0.2%. Monitor sibling activity and swapping in future releases. |
 | Publication | Pending | Review the exceptions, update package versions, verify packages and ABI compatibility on the versioned tree, then run main PR CI. |
 
 ## v0.6.0 priorities

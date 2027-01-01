@@ -125,7 +125,7 @@ def granite(size):
 
 
 mode = sys.argv[2] if len(sys.argv) > 2 else "standard"
-if mode not in ("standard", "qwen", "granite"):
+if mode not in ("standard", "qwen", "granite", "both-qwen"):
     raise ValueError(mode)
 sequence = (old, root) if mode == "granite" else (old, root, root, old)
 for order, tree in enumerate(sequence, 1):
@@ -134,10 +134,10 @@ for order, tree in enumerate(sequence, 1):
     if mode == "granite":
         device = "cpu"
         granite(128)
-    elif mode == "qwen":
-        device = gpu
-        for size in (32, 128):
-            qwen_control(size)
+    elif mode in ("qwen", "both-qwen"):
+        for device in ((gpu,) if mode == "qwen" else ("cpu", gpu)):
+            for size in (32, 128):
+                qwen_control(size)
     else:
         for device in ("cpu", gpu):
             qwen_control(128)

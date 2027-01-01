@@ -2,6 +2,11 @@
 
 ## v0.7.0 release candidate
 
+The [black rerun](../../benchmarks/stress/v0.7.0/idle/README.md) supersedes
+the original black timings. It reused the Mac data. Run
+`python3 benchmarks/stress/v0.7.0/idle/compare.py` for the three-way
+comparison and matched controls.
+
 The [#263 archive](../../benchmarks/stress/v0.7.0/README.md) covers develop
 at `12233b0`. Run `python3 benchmarks/stress/v0.7.0/review.py` to compare
 the two releases. Reproduce the original absolute checks with the

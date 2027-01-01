@@ -1,5 +1,7 @@
 # v0.7.0 release review
 
+Use the [lower-load black rerun](idle/README.md) for release timing. The original run below documents contention.
+
 The candidate is develop at `12233b0` (#262), before the package version
 change. The reference is the [v0.6.0 archive](../v0.6.0/README.md) from
 #244. Both use Apple M4 Pro CPU and Metal, and black CPU and RTX 4070 Ti
