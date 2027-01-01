@@ -4084,3 +4084,91 @@ fn cancelled_resident_chain_drops_unpublished_outputs() {
         assert_eq!(live.get(), 0);
     }
 }
+
+#[test]
+fn resident_variant_capacity_is_global_and_promotes_hits() {
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let mut p = ResidentPipeline::new(Mock::default(), 128, EvictionPolicy::Lru, 2);
+    for (id, width, hit) in [
+        (1, 1, false),
+        (1, 2, false),
+        (1, 1, true),
+        (2, 2, false),
+        (1, 1, true),
+        (1, 2, false),
+    ] {
+        let before = p.plan_hits();
+        let x = vec![id as f32; width];
+        let result = p
+            .submit(
+                id,
+                "(graph (per_row x Float32) (output (add x x)))"
+                    .parse()
+                    .unwrap(),
+                &[batch(&x, 1, false)],
+                &[None],
+                &[],
+                1,
+                128,
+            )
+            .unwrap();
+        assert_eq!(result.buffers[0].values, vec![2. * id as f32; width]);
+        assert_eq!(p.plan_hits() != before, hit);
+    }
+    let s = p.plan_stats();
+    assert_eq!(
+        (s.entries, s.hits, s.misses, s.evictions, s.invalidations),
+        (2, 2, 4, 2, 0)
+    );
+    assert!(s.planning_time.is_zero());
+}
+
+#[test]
+fn session_variants_distinguish_budget_and_constant_layout() {
+    use tensor_engine_runtime::{DeviceSession, PlanCache};
+    let g: Graph = "(graph (per_row x Float32) (output (add x x)))"
+        .parse()
+        .unwrap();
+    let ty = TensorDescriptor::new(DType::Float32, [2]);
+    let resolved = g.resolve(std::slice::from_ref(&ty)).unwrap();
+    let mut dev = Mock::default();
+    let mut cache = PlanCache::with_capacity(3);
+    for (budget, constant, hits) in [
+        (64, false, 0),
+        (128, false, 0),
+        (64, true, 0),
+        (64, false, 1),
+        (64, true, 2),
+    ] {
+        let x = [1., 2., 3., 4.];
+        let data = if constant { &x[..2] } else { &x[..] };
+        let mut out = [0f32; 4];
+        let mut session = DeviceSession::new(&mut dev);
+        session.set_plan_cache(&mut cache);
+        session
+            .execute(
+                &resolved,
+                &[batch(data, 2, constant)],
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: ty.clone(),
+                    rows: 2,
+                    data: MutableBufferView::from_slice(&mut out),
+                }],
+                budget,
+            )
+            .unwrap();
+        drop(session);
+        assert_eq!(cache.hits(), hits);
+        assert_eq!(
+            out,
+            if constant {
+                [2., 4., 2., 4.]
+            } else {
+                [2., 4., 6., 8.]
+            }
+        );
+    }
+    cache.invalidate();
+    assert_eq!((cache.stats().entries, cache.stats().invalidations), (0, 3));
+}

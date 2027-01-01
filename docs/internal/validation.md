@@ -1,5 +1,51 @@
 # Cross-platform validation
 
+## Plans for varying shapes
+
+[Hardware test](../../tensor-engine/tests/shape_plans.rs) · [Per-call samples](../../benchmarks/performance/resident-pipeline/shape-plans.csv)
+
+Run `cargo test --release --locked -p tensor-engine --features metal --test shape_plans -- --include-ignored --nocapture --test-threads=1`
+on Apple silicon. For black build with `--features cuda --no-run`
+and launch the resulting test executable via `benchmarks/performance/on-black`
+with the same test arguments. The CUDA samples use logical CPU 8.
+
+Each pass alternates (rows, width) through (1, 127), (8, 127), (8, 257)
+and (64, 512) for 32 cycles. The budget alternates between three and
+eight times the input bytes on successive cycles, from 1,524 to
+1,048,576 bytes. Capacities run in order 0, 1, 4, 4, 1, 0. Zero builds
+a fresh plan and one reproduces last-shape retention for this graph.
+Each pass ends by reversing the two outputs under the same graph ID.
+
+The hit column includes the first four calls per pass. Times are medians
+of the remaining 248 calls, excluding the output reversal. Plan time
+covers lookup and binding or structural construction. Wall time includes
+submission, validation, placement, uploads, execution and completion.
+Graph parsing, CPU reference execution and output downloads are outside
+the wall timer. Timing is opt-in and includes timer overhead.
+
+| Device | Capacity | Hits / 256 | LRU evictions | Plan ns | Wall µs |
+|---|---:|---:|---:|---:|---:|
+| M4 Pro Metal | 0 | 0 | 0 | 292 | 119.90 |
+| M4 Pro Metal | 1 | 0 | 254 | 333 | 124.19 |
+| M4 Pro Metal | 4 | 248 | 0 | 125 | 125.17 |
+| black CUDA | 0 | 0 | 0 | 515 | 16.33 |
+| black CUDA | 1 | 0 | 254 | 542.5 | 16.57 |
+| black CUDA | 4 | 248 | 0 | 176.5 | 15.38 |
+
+At capacity four every recurring shape hit, including after budget
+changes. Reordering the outputs invalidated all four entries in each
+pass. Strict resident execution produced both GPU buffers in CPU order
+and matched every Float32 sum and product exactly. Each call uploaded
+one input, stayed within budget and performed no readbacks before
+verification. Compared with fresh plans, wall time increased 4.4% on
+Metal and decreased 5.8% on CUDA. The observed planning savings alone
+do not explain those wall-time differences.
+
+Runtime tests also cover constant flags, budget-sensitive sessions,
+cross-ID LRU promotion, explicit invalidation and failed admission.
+The Metal C adapter test alternates fused shapes, verifies two hits
+and checks provider cleanup at model release.
+
 ## Shared resident memory
 
 ### Reusing a fresh upload for the result
@@ -897,7 +943,7 @@ less conclusive.
 Metal uses unified memory. Transfers count explicit graph payload copies
 at upload and readback, excluding shader arguments and internal GPU traffic.
 
-The Metal C adapter caches one plan per model. The runtime rebinds
+In #181 the Metal C adapter cached one plan per model. The runtime rebinds
 fusion, storage and last-use tables to the current resolved graph and
 validates new inputs. It checks graph identity, descriptors, row count,
 constant flags, output residency, conversion support and budget. Device

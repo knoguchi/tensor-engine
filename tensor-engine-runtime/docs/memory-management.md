@@ -1107,12 +1107,29 @@ For cancellation, call `update_slice_cancellable` with a fresh
 waits for completion before publishing. If cancelled, keep the original
 handle and retry with a new request.
 
-The pipeline keeps one structural plan per ID and evicts the least
-recently used entry at capacity. Zero disables reuse. Rebuilding the same
-graph can hit the cache. Nodes, scalar bits, output order, input descriptors,
-constant flags and row count must still match. Shape resolution, resource
-checks and placement run on every submission. The unfused storage plan
-does not depend on the remaining budget. Use `plan_hits()` to measure reuse.
+### Reusing plans across shapes
+
+`ResidentPipeline` shares its plan capacity across graph IDs and input
+shapes. For a graph alternating between two shapes, choose capacity
+two or more to keep both plans. A new plan evicts the least recently
+used variant at capacity. Zero disables retention.
+
+Rebuilding an equivalent graph under the same ID can hit the cache.
+Changing nodes, scalar bits or output order discards the variants of
+that ID. Different input descriptors, constant flags and logical row
+counts occupy separate entries. Shape resolution, storage ownership,
+weight validity and placement are checked on every call. Changing the
+budget does not invalidate the pipeline’s unfused structural plan.
+
+Use `plan_stats()` to inspect hits, misses, evictions, invalidations and
+current entry count. Call `set_plan_timing(true)` to accumulate lookup
+and construction time. Compare snapshots around a workload.
+
+For a `DeviceSession`, attach a `PlanCache::with_capacity(n)` after setting
+the fusion provider. The default capacity is four. Session plans also
+distinguish budgets, output residency and conversion support. Keep the
+cache on one device and call `invalidate()` when changing fusion policy.
+Calibrated or host-pinned calls bypass the cache.
 
 ### Independent branches
 

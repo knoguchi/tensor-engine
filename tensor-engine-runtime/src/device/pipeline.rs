@@ -64,7 +64,6 @@ fn binary_upload<D: Device>(
 struct Slot {
     id: u64,
     graph: Graph,
-    plan: PlanCache,
 }
 
 // Builders may reconstruct the same program on every invocation. Compare
@@ -102,13 +101,13 @@ pub struct ResidentPipeline<D: Device> {
     weights: ModelCache<D::Buffer>,
     slots: VecDeque<Slot>,
     capacity: usize,
-    hits: u64,
+    plans: PlanCache,
     pending: bool,
     ledger: Option<memory::Ledger<D::Buffer>>,
 }
 
 impl<D: Device> ResidentPipeline<D> {
-    /// Keep the latest shape per graph ID, up to `capacity` graph plans.
+    /// Keep up to `capacity` plans across all graph IDs and shapes.
     /// Zero disables plan caching. Budget excludes caller-owned live tensors.
     pub fn new(device: D, budget: usize, policy: EvictionPolicy, capacity: usize) -> Self {
         Self {
@@ -116,7 +115,7 @@ impl<D: Device> ResidentPipeline<D> {
             weights: ModelCache::new(budget, policy),
             slots: VecDeque::new(),
             capacity,
-            hits: 0,
+            plans: PlanCache::with_capacity(capacity),
             pending: false,
             ledger: None,
         }
@@ -143,7 +142,16 @@ impl<D: Device> ResidentPipeline<D> {
         }
     }
     pub fn plan_hits(&self) -> u64 {
-        self.hits
+        self.plans.hits()
+    }
+
+    pub fn plan_stats(&self) -> super::PlanCacheStats {
+        self.plans.stats()
+    }
+
+    /// Measure plan lookup and construction only when requested.
+    pub fn set_plan_timing(&mut self, enabled: bool) {
+        self.plans.set_timing(enabled);
     }
 
     /// IDs partition the weight cache. Keys must change when immutable
@@ -196,19 +204,21 @@ impl<D: Device> ResidentPipeline<D> {
         rows: usize,
         working_set: usize,
     ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
-        let mut slot = self
+        let previous = self
             .slots
             .iter()
             .position(|s| s.id == id)
-            .and_then(|i| self.slots.remove(i))
-            .filter(|s| equivalent(&s.graph, &graph))
-            .unwrap_or_else(|| Slot {
-                id,
-                graph,
-                plan: PlanCache::default(),
-            });
+            .and_then(|i| self.slots.remove(i));
+        let slot = match previous {
+            Some(slot) if equivalent(&slot.graph, &graph) => slot,
+            old => {
+                if let Some(old) = old {
+                    self.plans.forget(old.graph.identity());
+                }
+                Slot { id, graph }
+            }
+        };
         let types: Vec<_> = inputs.iter().map(|i| i.descriptor.clone()).collect();
-        let before = slot.plan.hits();
         let result = slot.graph.resolve(&types).and_then(|resolved| {
             let queued = self.device.supports_resident_queue();
             let mut base = 0;
@@ -302,9 +312,7 @@ impl<D: Device> ResidentPipeline<D> {
                     session.binary_upload = upload;
                     session.pipeline = true;
                     session.query = signal;
-                    if self.capacity > 0 {
-                        session.set_plan_cache(&mut slot.plan);
-                    }
+                    session.set_plan_cache(&mut self.plans);
                     let buffers = session.execute_batch_resident(
                         &resolved, inputs, resident, keys, rows, available,
                     )?;
@@ -333,12 +341,13 @@ impl<D: Device> ResidentPipeline<D> {
             Ok(out)
         });
         if result.is_err() {
+            self.plans.forget(slot.graph.identity());
             let _ = self.finish();
             self.weights.clear();
         } else if self.capacity > 0 {
-            self.hits += slot.plan.hits() - before;
             if self.slots.len() == self.capacity {
-                self.slots.pop_front();
+                let old = self.slots.pop_front().unwrap();
+                self.plans.forget(old.graph.identity());
             }
             self.slots.push_back(slot);
         }

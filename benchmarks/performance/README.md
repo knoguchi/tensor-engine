@@ -5,6 +5,16 @@ placement for each shape, then compare each placement with its own history.
 Keep the small cases even when they favor the CPU. They show the cost of
 launching work and transferring weights.
 
+## Running on black
+
+Launch timed commands on a P-core with `benchmarks/performance/on-black`.
+Build first, then run the binary through the wrapper. It checks Linux's
+P-core list, pins the process and its children to logical CPU 8 and
+rejects unverified CPUs. Record the CPU number with each result. Set
+`TE_BLACK_CPU` to another verified P-core only when needed. Keep the
+same affinity across comparison runs. For parallel CPU workloads, a
+single pinned core measures contention on that core.
+
 ## Test matrix
 
 | Level | Case | Timed work | Placement |

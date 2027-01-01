@@ -8,7 +8,7 @@ pub use pipeline::{
     StorageIdentity,
 };
 mod replay;
-pub use replay::PlanCache;
+pub use replay::{PlanCache, PlanCacheStats};
 pub(crate) mod inputs;
 mod shared;
 mod stream;
@@ -717,7 +717,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.fusion = Some(Box::new(fusion));
     }
 
-    /// Reuse the most recent plan across sessions with the same device and
+    /// Reuse structural plans across sessions with the same device and
     /// fixed fusion policy. Use a separate cache for each provider and reset
     /// it when changing policy. Calibrated and host-pinned plans bypass it.
     pub fn set_plan_cache(&mut self, cache: &'d mut PlanCache) {
@@ -1292,11 +1292,24 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             && self.shared_aliases.is_none()
             && regions.is_none()
             && choice.is_none();
+        let mut signature = None;
         let mut plan = if cacheable {
-            match self.replay.as_mut().and_then(|c| c.take(mode, inputs)) {
-                Some(tables) => tables.bind(graph),
+            let start = self
+                .replay
+                .as_ref()
+                .filter(|c| c.timing)
+                .map(|_| Instant::now());
+            let plan = match self.replay.as_mut().and_then(|c| c.take(mode, inputs)) {
+                Some((key, tables)) => {
+                    signature = Some(key);
+                    tables.bind(graph)
+                }
                 None => self.build_plan(graph, inputs, rows, budget, mode.resident, None, None)?,
+            };
+            if let Some(start) = start {
+                self.replay.as_mut().unwrap().record_time(start);
             }
+            plan
         } else {
             self.build_plan(graph, inputs, rows, budget, mode.resident, regions, choice)?
         };
@@ -1320,7 +1333,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             && result.is_ok()
             && let Some(cache) = self.replay.as_mut()
         {
-            cache.store(mode, inputs, plan.bind(()));
+            cache.store(mode, inputs, signature, plan.bind(()));
         }
         result
     }
