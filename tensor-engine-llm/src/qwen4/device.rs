@@ -11,6 +11,8 @@ pub struct DeviceStats {
     pub device_graphs: usize,
     /// Resident submissions that reused a cached execution plan.
     pub plan_hits: u64,
+    /// Ordered rank-one updates submitted as a single kernel per sequence chunk.
+    pub scan_dispatches: u64,
     pub uploaded_bytes: usize,
     pub downloaded_bytes: usize,
     pub matched_weight_bytes: usize,

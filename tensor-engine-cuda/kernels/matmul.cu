@@ -1764,3 +1764,65 @@ extern "C" __global__ void pack_rows_f32(RowPointers inputs, float *out, unsigne
     if (i < width)
         out[(unsigned long long)blockIdx.y * width + i] = inputs.row[blockIdx.y][i];
 }
+
+// Each logical warp owns one state column throughout the sequence.
+// wave.h keeps the two halves of a HIP wave64 independent.
+extern "C" __global__ void rank_one_scan_f32(
+    const float *initial, const float *key, const float *target,
+    const float *query, const float *decay, const float *gain,
+    float *state, float *output,
+    unsigned steps, unsigned batch, unsigned rows, unsigned cols,
+    unsigned long long oi, unsigned long long ok, unsigned long long ot,
+    unsigned long long oq, unsigned long long od, unsigned long long og)
+{
+    const unsigned lane = threadIdx.x % 32;
+    initial += oi; key += ok; target += ot;
+    query += oq; decay += od; gain += og;
+    for (size_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+         p < batch * cols; p += gridDim.x * blockDim.x / 32) {
+        const unsigned b = p / cols, col = p % cols;
+        const unsigned first = b * rows * cols + col;
+        float s[4] = {};
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned r = lane + 32*i;
+            if (r < rows) s[i] = initial[first + r*cols];
+        }
+        for (unsigned t = 0; t < steps; ++t) {
+            const unsigned sample = t * batch + b;
+            const unsigned j = sample * cols + col;
+            float pred = 0, k[4] = {};
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned r = lane + 32*i;
+                if (r < rows) {
+                    s[i] *= decay[sample];
+                    k[i] = key[sample * rows + r];
+                    pred = fmaf(k[i], s[i], pred);
+                }
+            }
+            #pragma unroll
+            for (int d = 16; d; d >>= 1)
+                pred += __shfl_xor_sync(0xffffffff, pred, d);
+            const float residual = gain[sample] * (target[j] - pred);
+            float y = 0;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned r = lane + 32*i;
+                if (r < rows) {
+                    s[i] = fmaf(k[i], residual, s[i]);
+                    y = fmaf(query[sample * rows + r], s[i], y);
+                }
+            }
+            #pragma unroll
+            for (int d = 16; d; d >>= 1)
+                y += __shfl_down_sync(0xffffffff, y, d);
+            if (!lane) output[j] = y;
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned r = lane + 32*i;
+            if (r < rows) state[first + r*cols] = s[i];
+        }
+    }
+}
