@@ -13,6 +13,7 @@ pub(super) const THREADS: usize = 256;
 pub(super) struct Operators {
     sum_partial: Pipeline,
     contains: Pipeline,
+    conv2d: Pipeline,
     dequantize_q8: Pipeline,
     decode_half: Pipeline,
     half_elements: Pipeline,
@@ -66,6 +67,7 @@ impl Operators {
         Ok(Self {
             sum_partial: pipeline("sum_partial")?,
             contains: pipeline("set_contains")?,
+            conv2d: pipeline("conv2d_f32")?,
             dequantize_q8: pipeline("dequantize_q8")?,
             decode_half: pipeline("decode_half_storage")?,
             half_vectors: pipeline("half_product_vectors")?,
@@ -141,6 +143,7 @@ impl Operators {
         match call {
             Call::SumPartial { .. } => fits(&[&self.sum_partial]),
             Call::Contains { .. }
+            | Call::Conv2d(_)
             | Call::DequantizeQ8 { .. }
             | Call::HalfDecode { .. }
             | Call::HalfMatMul { .. }
@@ -275,6 +278,19 @@ impl Device {
                     &[inputs[0], out],
                     &[dtype, len, inner],
                     count / 2,
+                );
+            }
+            Call::Conv2d(params) => {
+                // One lane per pixel and pair of filters within each group.
+                let filters = (params[5] / params[16]) as usize;
+                let width = params[9] as usize;
+                let lines = count / width / filters * filters.div_ceil(2);
+                self.step(
+                    encoder,
+                    &kernels.conv2d,
+                    &[inputs[0], inputs[1], out],
+                    &params,
+                    [width, lines, 1],
                 );
             }
             Call::Contains {

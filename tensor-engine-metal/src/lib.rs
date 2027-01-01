@@ -207,6 +207,8 @@ impl Device {
             "\n",
             elementwise,
             "\n",
+            include_str!("../kernels/conv2d.metal"),
+            "\n",
             include_str!("../kernels/codec.metal"),
             "\n",
             include_str!("../kernels/double.metal"),

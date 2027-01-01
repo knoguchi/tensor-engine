@@ -23,6 +23,7 @@ pub use node::{BinaryOp, CumulativeOp, Dim, Extent, Node, ReduceOp, UnaryOp};
 pub use partial::PartialShape;
 pub use program::{Limit, Loop, Program, Source, Start};
 pub use resolve::ResolvedGraph;
+pub use tensor_engine_core::Conv2d;
 pub use tiles::TileMerge;
 pub use types::{Cardinality, ShapeConstraint, TensorType};
 

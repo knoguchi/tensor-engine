@@ -214,6 +214,7 @@ fn infer_unknown(
     match node {
         Node::Input { .. } | Node::Scalar { .. } => Some(Vec::new()),
         Node::MatMul { .. } => matmul(operands[0], operands[1]),
+        Node::Conv2d { params, .. } => conv2d(params, operands[0], operands[1]),
         Node::Unary { .. } | Node::Dequantize { .. } | Node::Convert { .. } => Some(first()),
         Node::Contains { .. } => Some(operands[1].clone()),
         Node::Binary { .. } => broadcast(operands[0], operands[1]),
@@ -326,4 +327,40 @@ fn reshape(shape: &[Option<usize>], dims: &[Dim]) -> Option<PartialShape> {
             Dim::Infer => Some(None),
         })
         .collect()
+}
+
+/// Propagate each spatial dimension independently using the same checked
+/// extent calculation as resolution. The group count was checked at build time.
+pub(crate) fn conv2d(
+    params: &crate::Conv2d,
+    x: &[Option<usize>],
+    w: &[Option<usize>],
+) -> Option<PartialShape> {
+    let [batch @ .., channels, h, width] = x else {
+        return None;
+    };
+    let &[out, group_in, kh, kw] = w else {
+        return None;
+    };
+    if batch.len() > 1
+        || x.contains(&Some(0))
+        || w.contains(&Some(0))
+        || channels.is_some_and(|c| !c.is_multiple_of(params.groups))
+        || out.is_some_and(|c| !c.is_multiple_of(params.groups))
+    {
+        return None;
+    }
+    if let Some(per_group) = group_in {
+        let expected = per_group.checked_mul(params.groups)?;
+        if channels.is_some_and(|c| c != expected) {
+            return None;
+        }
+    }
+    let spatial = |axis, input, kernel| match (input, kernel) {
+        (Some(i), Some(k)) => params.spatial_extent(axis, i, k).ok().map(Some),
+        _ => Some(None),
+    };
+    let mut shape = batch.to_vec();
+    shape.extend([out, spatial(0, *h, kh)?, spatial(1, *width, kw)?]);
+    Some(shape)
 }

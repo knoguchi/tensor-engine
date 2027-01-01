@@ -18,6 +18,66 @@ extern "C" __global__ void matmul_f32(
     out[(size_t)row * m + col] = sum;
 }
 
+// Matches the packed argument of strided::Call::Conv2d. Bottom and right
+// padding extents have already been accounted for in the output shape.
+struct Conv2dParams {
+    unsigned count, images, channels, height, width, outputs, kh, kw, oh, ow;
+    unsigned top, left, sh, sw, dh, dw, groups, x_step, w_step, reserved;
+};
+static_assert(sizeof(Conv2dParams) == 20 * sizeof(unsigned), "Conv2d argument size");
+
+// Neighboring threads read neighboring pixels for unit stride. Reuse each
+// input across a small tile of output channels, without an im2col buffer.
+template<unsigned Tile>
+__device__ __forceinline__ void conv2d_tile(const float *x, const float *w,
+                                           float *out, const Conv2dParams &p)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.count / Tile) return;
+    const unsigned plane = p.oh * p.ow;
+    const unsigned pixel = i % plane, block = i / plane;
+    const unsigned frame = block / (p.outputs / Tile);
+    const unsigned oc = block % (p.outputs / Tile) * Tile;
+    const unsigned row = frame / p.images, image = frame % p.images;
+    const unsigned group = oc / (p.outputs / p.groups);
+    const unsigned channels = p.channels / p.groups;
+    const size_t area = size_t(p.height) * p.width;
+    const size_t kernel = size_t(p.kh) * p.kw;
+    const size_t filter = channels * kernel;
+    x += size_t(row) * p.x_step + (size_t(image) * p.channels + group * channels) * area;
+    w += size_t(row) * p.w_step + oc * filter;
+    const unsigned y0 = pixel / p.ow * p.sh;
+    const unsigned x0 = pixel % p.ow * p.sw;
+    float sums[Tile] = {};
+    for (unsigned c = 0; c < channels; ++c) {
+        for (unsigned r = 0; r < p.kh; ++r) {
+            const unsigned y = y0 + r * p.dh;
+            if (y < p.top || y - p.top >= p.height) continue;
+            for (unsigned s = 0; s < p.kw; ++s) {
+                const unsigned col = x0 + s * p.dw;
+                if (col < p.left || col - p.left >= p.width) continue;
+                const float v = x[c * area + size_t(y - p.top) * p.width + (col - p.left)];
+                const size_t tap = c * kernel + size_t(r) * p.kw + s;
+                #pragma unroll
+                for (unsigned t = 0; t < Tile; ++t)
+                    sums[t] = fmaf(v, w[t * filter + tap], sums[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < Tile; ++t)
+        out[(size_t(block) * Tile + t) * plane + pixel] = sums[t];
+}
+
+extern "C" __global__ void conv2d_f32(const float *x, const float *w,
+                                      float *out, Conv2dParams p)
+{
+    if ((p.outputs / p.groups) % 4 == 0)
+        conv2d_tile<4>(x, w, out, p);
+    else
+        conv2d_tile<1>(x, w, out, p);
+}
+
 extern "C" __global__ void matmul_f64(
     const double *lhs, const double *rhs, double *out,
     unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)

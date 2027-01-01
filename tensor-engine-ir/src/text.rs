@@ -7,8 +7,9 @@ use std::str::FromStr;
 use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::{
-    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK,
-    Node, Program, ReduceOp, ShapeConstraint, Source, Start, TensorType, UnaryOp, ValueId,
+    BinaryOp, Cardinality, Conv2d, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop,
+    MAX_RANK, Node, Program, ReduceOp, ShapeConstraint, Source, Start, TensorType, UnaryOp,
+    ValueId,
 };
 
 /// How deep expressions can be nested. Reading is recursive, so this bounds
@@ -107,6 +108,20 @@ fn write_parameters(
         Node::Transpose { permutation, .. } => {
             permutation.iter().try_for_each(|axis| write!(f, " {axis}"))
         }
+        Node::Conv2d { params, .. } => {
+            if *params != Conv2d::default() {
+                for value in params
+                    .padding
+                    .into_iter()
+                    .chain(params.stride)
+                    .chain(params.dilation)
+                    .chain([params.groups])
+                {
+                    write!(f, " {value}")?;
+                }
+            }
+            Ok(())
+        }
         Node::TopKValues { k, .. } | Node::TopKIndices { k, .. } => write!(f, " {k}"),
         Node::Input { .. }
         | Node::MatMul { .. }
@@ -127,6 +142,7 @@ pub fn name(node: &Node) -> &'static str {
         Node::Input { .. } => "input",
         Node::Scalar { .. } => "scalar",
         Node::MatMul { .. } => "matmul",
+        Node::Conv2d { .. } => "conv2d",
         Node::Unary { op, .. } => match op {
             UnaryOp::Exp => "exp",
             UnaryOp::Sqrt => "sqrt",
@@ -574,6 +590,36 @@ impl<'a> Parser<'a> {
                 dtype: self.dtype()?,
                 value: self.number()?,
             },
+            "conv2d" => {
+                let input = self.value(depth)?;
+                let filter = self.value(depth)?;
+                if self.skip(")") {
+                    return self.build(
+                        Node::Conv2d {
+                            input,
+                            filter,
+                            params: Conv2d::default(),
+                        },
+                        line,
+                    );
+                }
+                let params = Conv2d {
+                    padding: [
+                        self.number()?,
+                        self.number()?,
+                        self.number()?,
+                        self.number()?,
+                    ],
+                    stride: [self.number()?, self.number()?],
+                    dilation: [self.number()?, self.number()?],
+                    groups: self.number()?,
+                };
+                Node::Conv2d {
+                    input,
+                    filter,
+                    params,
+                }
+            }
             "matmul" => Node::MatMul {
                 lhs: self.value(depth)?,
                 rhs: self.value(depth)?,

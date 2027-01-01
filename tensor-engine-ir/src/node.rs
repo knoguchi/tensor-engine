@@ -1,6 +1,6 @@
 use tensor_engine_core::DType;
 
-use crate::ValueId;
+use crate::{Conv2d, ValueId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -121,6 +121,12 @@ pub enum Node {
         dtype: DType,
         value: f64,
     },
+    /// Spatial cross-correlation of CHW or NCHW data with OIHW filters.
+    Conv2d {
+        input: ValueId,
+        filter: ValueId,
+        params: Conv2d,
+    },
     MatMul {
         lhs: ValueId,
         rhs: ValueId,
@@ -227,6 +233,7 @@ impl Node {
             | Node::Binary { lhs, rhs, .. }
             | Node::Concat { lhs, rhs, .. } => (Some(lhs), Some(rhs)),
             Node::Contains { set, input } => (Some(set), Some(input)),
+            Node::Conv2d { input, filter, .. } => (Some(input), Some(filter)),
             Node::Gather { input, indices, .. } => (Some(input), Some(indices)),
             Node::Unary { input, .. }
             | Node::SumPartial { input }

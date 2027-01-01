@@ -92,10 +92,38 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `(gather x indices axis)` | Replace the selected axis with the shape of the `UInt32` indices. Indices must be in range. |
 | `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. With `k` equal to the length, a stable sort. |
 | `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
+| `(conv2d x w)` or `(conv2d x w pt pb pl pr sh sw dh dw groups)` | [Two-dimensional convolution](#two-dimensional-convolution) with optional padding, stride, dilation and channel groups. |
 | `(contains set x)` | For each `UInt32` element of `x`, one if `set` has it and zero otherwise, as `UInt32`. |
 | `(convert x dtype)` | The elements of a plain tensor as numbers of another plain type. See [element types](#element-types). |
 | `(to_uint32 x)` | The same as `(convert x UInt32)`. |
 | `(dequantize x)` | Expand `Float16` or `BFloat16` to plain `Float32`, convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
+
+## Two-dimensional convolution
+
+Each logical row holds a Float32 image `[C,H,W]` or a stack `[N,C,H,W]`.
+The Float32 filter has shape `[O,C/groups,KH,KW]`. Both channel counts
+`C` and `O` must divide evenly into groups. Each group reads its own
+contiguous range of input channels. For depthwise convolution set
+`groups = C`. Shared filters apply to every row.
+
+```text
+(graph
+  (per_row x Float32 (4 32 48))
+  (shared w Float32 (8 2 3 3))
+  (output (conv2d x w 1 1 1 1 2 2 1 1 2)))
+```
+
+This produces `[8,16,24]` per row. Each of the two groups maps two input
+channels to four output channels. The four padding values specify top,
+bottom, left and right. Stride and dilation each use height then width.
+Omit all nine options for zero padding, unit stride and dilation, and
+one group. Rust callers can use `GraphBuilder::conv2d(x, w, Conv2d::default())`.
+
+The operation preserves the optional image axis and computes cross-correlation
+without flipping the filter. It skips taps outside the image. The output height
+is `1 + floor((H + pt + pb - 1 - (KH - 1) * dh) / sh)`. Width follows the
+same rule. The dilated filter must fit the padded input. For bias, add a
+broadcastable tensor of shape `[O,1,1]` to the result.
 
 ## Element types
 
@@ -107,6 +135,7 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `dequantize` |  |  |  | yes |  | yes | yes | yes |
 | `add`, `mul`, `reduce_sum` | yes | yes | yes | yes | yes |  |  |  |
 | Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |  |  |
+| `conv2d` | yes |  |  |  |  |  |  |  |
 | Same-storage `matmul` | yes | yes | yes | yes | yes |  | yes | yes |
 | `matmul`, `Float32` on the left | yes |  |  | yes |  | yes | yes | yes |
 | `matmul`, `Float64` on the left |  | yes |  |  |  |  |  |  |

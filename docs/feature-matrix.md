@@ -43,6 +43,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | --- | --- | --- | --- | --- | --- |
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
+| Convolution | HW | HW | HW | Code | Float32 conv2d on contiguous CHW or NCHW inputs with OIHW filters. Supports asymmetric padding, strides, dilation and groups including depthwise filters. |
 | Float16 and BFloat16 storage | HW | HW | HW | Code | Graph MatMul on either side, mixed inputs, Float32 accumulation and output. Use dequantize for other consumers. CUDA standalone DeviceMatrix excludes these encodings. |
 | Cached BF16 matrix products | N/A | HW | HW | Sim | Separate `Device::with_bf16_cache` budget and Float32 accumulation |
 | Group rows by device-resident indices | N/A | HW | HW | Code | Float32 row vectors times a shared matrix bank selected by UInt32 IDs. Preserves choice order and repeated IDs. |

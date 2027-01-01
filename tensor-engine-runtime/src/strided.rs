@@ -180,6 +180,8 @@ impl Wide {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Call {
+    /// Direct convolution. ABI shared by CUDA and Metal, see conv2d below.
+    Conv2d([u32; 20]),
     /// Stored elements repeat when a shared tensor supplies multiple rows.
     HalfDecode {
         count: u32,
@@ -467,6 +469,66 @@ impl LargeTopK {
     }
 }
 
+/// Both kernels index spatial coordinates in u32 and buffer addresses in
+/// size_t. Check the largest *padded* coordinate, even for tiny outputs.
+fn conv2d(op: &DeviceOp<'_>, p: &tensor_engine_core::Conv2d) -> Option<Call> {
+    let [x, w] = op.operands else { return None };
+    if op.output.plain() != Some(DType::Float32)
+        || op.operands.iter().any(|v| {
+            v.offset != 0 || v.is_converted || v.descriptor.plain() != Some(DType::Float32)
+        })
+    {
+        return None;
+    }
+    let input = &x.descriptor.shape;
+    let filter = &w.descriptor.shape;
+    if p.output_shape(input, filter).ok()? != op.output.shape {
+        return None;
+    }
+    let &[ref images @ .., c, h, width] = input.as_slice() else {
+        return None;
+    };
+    let &[o, _, kh, kw] = filter.as_slice() else {
+        return None;
+    };
+    let &[.., oh, ow] = op.output.shape.as_slice() else {
+        return None;
+    };
+    for (axis, (out, k)) in [(oh, kh), (ow, kw)].into_iter().enumerate() {
+        let last = (out - 1)
+            .checked_mul(p.stride[axis])?
+            .checked_add((k - 1).checked_mul(p.dilation[axis])?)?;
+        u32::try_from(last).ok()?;
+    }
+    let fields = [
+        elements(op.output, op.rows),
+        images.first().copied().unwrap_or(1),
+        c,
+        h,
+        width,
+        o,
+        kh,
+        kw,
+        oh,
+        ow,
+        p.padding[0],
+        p.padding[2],
+        p.stride[0],
+        p.stride[1],
+        p.dilation[0],
+        p.dilation[1],
+        p.groups,
+        row_step(x),
+        row_step(w),
+        0,
+    ];
+    let mut args = [0; 20];
+    for (to, v) in args.iter_mut().zip(fields) {
+        *to = v.try_into().ok()?;
+    }
+    Some(Call::Conv2d(args))
+}
+
 impl Call {
     /// None if the CPU has to compute the operation.
     pub fn select(op: &DeviceOp<'_>) -> Option<Self> {
@@ -749,6 +811,7 @@ impl Call {
             (Node::Unary { op: code, .. }, [a]) if op.output.dtype.is_float() => {
                 map(unary_code(*code)?.into(), batched(a), start(a)?, None)
             }
+            (Node::Conv2d { params, .. }, _) => conv2d(op, params),
             (Node::Contains { .. }, [set, input]) if whole(0) && whole(1) => Some(Self::Contains {
                 len: elements(set.descriptor, 1) as u32,
                 queries: elements(input.descriptor, 1) as u32,

@@ -20,6 +20,10 @@ pub(crate) fn rewrite(mut node: Node, ids: &[Option<ValueId>]) -> Option<Node> {
             remap(lhs)?;
             remap(rhs)?;
         }
+        Node::Conv2d { input, filter, .. } => {
+            remap(input)?;
+            remap(filter)?;
+        }
         Node::Gather { input, indices, .. } => {
             remap(input)?;
             remap(indices)?;
