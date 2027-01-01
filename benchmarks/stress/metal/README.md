@@ -125,3 +125,5 @@ the original kernels. Wall time increased by 0.9% and 10.6% respectively.
 [Separate GPU traces](rms-timeline.csv) showed 18.79 → 18.75 µs and
 38.00 → 37.38 µs, so these wall-time increases did not reproduce in
 GPU execution time.
+
+See the [combined Metal workload measurements](a8c4b42/README.md) for the application-level comparison.
