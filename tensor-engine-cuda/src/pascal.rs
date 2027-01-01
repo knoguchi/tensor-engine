@@ -67,8 +67,8 @@ impl PascalDevice {
         Ok(out)
     }
 
-    /// Multiply [rows,k] vectors by a resident [slots,k,n] bank, using
-    /// one resident UInt32 slot per row. Shape order is [rows,slots,k,n].
+    /// Multiply `[rows,k]` vectors by a resident `[slots,k,n]` bank, using
+    /// one resident UInt32 slot per row. Shape order is `[rows,slots,k,n]`.
     pub fn cached_product(
         &mut self,
         x: &CudaSlice<u8>,
