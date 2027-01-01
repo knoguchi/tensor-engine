@@ -247,7 +247,7 @@ impl Device {
                             MPSMatrix::initWithBuffer_offset_descriptor(
                                 MPSMatrix::alloc(),
                                 buffers[i],
-                                starts[i] * F32,
+                                buffers[i].offset + starts[i] * F32,
                                 &descriptors[i],
                             )
                         }

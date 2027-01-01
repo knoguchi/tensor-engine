@@ -174,6 +174,8 @@ impl InputQueue {
 enum Storage {
     Owned,
     Borrowed,
+    // A pointer into an immutable graph result, on its original stream.
+    View(Arc<GraphBuffer>),
     Reusable(Scratch),
 }
 
@@ -264,7 +266,7 @@ impl Drop for GraphBuffer {
         let words = unsafe { ManuallyDrop::take(&mut self.words) };
         match &self.storage {
             Storage::Owned => (),
-            Storage::Borrowed => {
+            Storage::Borrowed | Storage::View(_) => {
                 words.leak();
             }
             Storage::Reusable(slot) => {
@@ -440,11 +442,12 @@ impl Device {
 
     pub(super) fn graph_output(&mut self, op: &DeviceOp<'_>) -> Result<GraphBuffer, TensorError> {
         let bytes = op.output.byte_size(op.rows)?;
-        if let Some(i) = self
-            .graph_outputs
-            .iter()
-            .position(|(id, b)| *id == op.id && b.bytes == bytes && b.is_on(self))
-        {
+        if let Some(i) = self.graph_outputs.iter().position(|(id, b)| {
+            *id == op.id
+                && b.bytes == bytes
+                && b.is_on(self)
+                && !matches!(b.storage, Storage::View(_))
+        }) {
             return Ok(self.graph_outputs.swap_remove(i).1);
         }
         if bytes > MAX_SCRATCH || !self.graph_outputs.iter().any(|(_, b)| b.bytes == bytes) {
@@ -598,6 +601,7 @@ impl Device {
             return Ok(false);
         };
         if self.recording.is_some()
+            || matches!(out.storage, Storage::View(_))
             || out.pending.is_some()
             || [m, k, n].iter().any(|&v| v == 0 || v > i32::MAX as usize)
         {
@@ -679,6 +683,48 @@ impl Device {
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn resident_slice(
+        &mut self,
+        source: &Arc<GraphBuffer>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Option<tensor_engine_runtime::ResidentSlice<GraphBuffer>>, TensorError> {
+        use tensor_engine_runtime::ResidentSlice;
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid CUDA resident slice");
+        if !source.is_on(self) || range.start > range.end || range.end > source.bytes {
+            return Err(invalid());
+        }
+        let bytes = range.len();
+        let (ptr, _read) = source.values().device_ptr(&self.stream);
+        let address = ptr.checked_add(range.start as u64).ok_or_else(invalid)?;
+        // SAFETY: the range is inside the initialized logical value. Keep
+        // the original allocation alive across nested views. All accesses
+        // are ordered on the same stream. Views cannot be write targets.
+        if let Some(mut view) = unsafe { self.borrow_graph_buffer(address, bytes) } {
+            view.storage = Storage::View(match &source.storage {
+                Storage::View(root) => root.clone(),
+                _ => source.clone(),
+            });
+            return Ok(Some(ResidentSlice::View(view)));
+        }
+        // A CudaSlice<f32> cannot represent a fragment of a word.
+        let out = GraphBuffer::uninit(&self.stream, bytes)?;
+        if bytes != 0 {
+            let (dst, _write) = out.values().device_ptr(&self.stream);
+            // SAFETY: distinct allocations, checked range and exact byte
+            // count. The graph stream orders this copy before consumption.
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    dst,
+                    address,
+                    bytes,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| driver_error("copy resident slice", &e))?;
+        }
+        Ok(Some(ResidentSlice::Copy(out)))
+    }
+
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         if scalar64(op).is_some() {
             return Some(0);
@@ -745,7 +791,11 @@ impl tensor_engine_runtime::Device for Device {
         let Some(Call::Bytes(call)) = Call::select_with_float64(op) else {
             return Ok(false);
         };
-        if call.matrices != 0 || self.recording.is_some() || out.pending.is_some() {
+        if call.matrices != 0
+            || self.recording.is_some()
+            || matches!(out.storage, Storage::View(_))
+            || out.pending.is_some()
+        {
             return Ok(false);
         }
         let [a, b] = op.operands else {

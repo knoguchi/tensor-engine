@@ -6,6 +6,29 @@ session can move live values, schedule independent branches and optionally
 [tile floating-point and integer products](../../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](../backends.md) lists supported operations and types.
 
+## v0.6.0 priorities
+
+Make graph boundaries inexpensive. Start with read-only resident values,
+then handle updates, asynchronous dependencies and memory budgets. Check
+CPU results and actual placement on Apple silicon and Linux CUDA for
+each change. Keep tuning experiments separate from feature acceptance.
+
+| Priority | Status | Deliverable | Acceptance check |
+| --- | --- | --- | --- |
+| S | [Implemented in #210](validation.md#resident-slice-outputs) | Export contiguous resident Slice views | Check nested views, sibling lifetimes, unaligned bytes and a matrix consumer. Measure transfers, wall time and live bytes on Metal and CUDA. |
+| S | Open | Update a resident slice | Reuse exclusive storage, preserve aliases on shared writes and verify cancellation and retry without a host round trip. |
+| S | Open | Queue dependent CUDA graphs | Defer waits to explicit boundaries. Check cross-graph hazards, delayed errors and cancellation against synchronous execution. |
+| S | Open | Account for shared allocations across graphs | Charge each backing allocation once across views, cached weights and in-flight submissions. Verify release at the last use under a tight budget. |
+| S | Open | Reuse plans across varying shapes | Alternate shapes and budgets. Check cache hits, invalidation, planning time and output order against fresh plans. |
+| A | Open | Extend views to strided consumers | Propagate strides through permutations and inner slices. Materialize only at incompatible consumers and compare device copy bytes. |
+| A | Open | Float16 and BFloat16 storage | Define conversion, accumulation and fallback rules. Test exceptions and rounding across backends. |
+| A | Open | Convolution | Check padding, strides, dilation and groups against a direct CPU reference. Bound temporary storage. |
+| A | Open | Scatter and scatter-add | Define repeated-index semantics. Test bounds, collisions and deterministic execution. |
+| A | Open | Eliminate redundant graph operations | Compare optimized and original graphs with shared values, multiple outputs and numerical exceptions. |
+| A | Open | Fetch selected weight blocks from storage | Measure physical reads for sparse requests and bound the cache across retries. |
+| B | Open | Validate ROCm on AMD hardware | Compare results and actual placement against CPU and record unsupported paths. |
+| B | On hold | Physical CUDA peer transfers | Resume when two physical CUDA GPUs are available on one host. |
+
 ## v0.5.0 priorities
 
 ARM64 CPU correctness is the first release priority. Check arithmetic and

@@ -227,10 +227,15 @@ pub struct GraphBuffer {
     /// Bytes of the value. The allocation can be longer.
     pub(super) len: usize,
     pub(super) pool: Pool,
+    // Only the root owns a pool entry. Siblings can outlive one another.
+    pub(super) owner: Option<Arc<GraphBuffer>>,
 }
 
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
+        if self.owner.is_some() {
+            return;
+        }
         let mut memory = self.pool.memory();
         if self.pool.1 {
             memory.live -= self.len;

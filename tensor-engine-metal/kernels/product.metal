@@ -46,3 +46,11 @@ kernel void product_vector(
     sum = simd_sum(sum);
     if (at.x == 0) out[ulong(at.z) * p.rows + at.y] = sum;
 }
+
+// Compact a byte range that cannot be bound at a word-aligned offset.
+kernel void copy_slice(device const uchar *src [[buffer(0)]],
+                       device uchar *dst [[buffer(1)]],
+                       constant ulong &start [[buffer(2)]],
+                       uint i [[thread_position_in_grid]]) {
+    dst[i] = src[start + i];
+}

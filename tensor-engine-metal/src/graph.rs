@@ -6,6 +6,49 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel, strided::Call};
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn resident_slice(
+        &mut self,
+        source: &std::sync::Arc<GraphBuffer>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Option<tensor_engine_runtime::ResidentSlice<GraphBuffer>>, TensorError> {
+        use tensor_engine_runtime::ResidentSlice;
+        if !source.is_on(self) || range.start > range.end || range.end > source.len {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal resident slice",
+            ));
+        }
+        let len = range.len();
+        let offset = source.buffer.offset + range.start;
+        if !offset.is_multiple_of(4) || len == 0 {
+            // Device arguments need aligned binding offsets. Keep narrow
+            // byte slices on the GPU even when they cannot be bound directly.
+            let out = self.graph_buffer(len)?;
+            if len != 0 {
+                self.queued(|device, queue| {
+                    device.step(
+                        &*queue.encoder()?,
+                        &device.copy_slice,
+                        &[&source.buffer, &out.buffer],
+                        &(range.start as u64),
+                        [len, 1, 1],
+                    );
+                    Ok(())
+                })?;
+            }
+            return Ok(Some(ResidentSlice::Copy(out)));
+        }
+        Ok(Some(ResidentSlice::View(GraphBuffer {
+            buffer: SharedBuffer {
+                raw: source.buffer.raw.clone(),
+                offset,
+            },
+            len,
+            pool: source.pool.clone(),
+            owner: Some(source.owner.as_ref().unwrap_or(source).clone()),
+        })))
+    }
+
     fn supports_resident_queue(&self) -> bool {
         true
     }
@@ -47,6 +90,7 @@ impl tensor_engine_runtime::Device for Device {
         )
         .ok_or_else(invalid)?;
         let out = match previous {
+            Some(b) if b.owner.is_some() => return Err(invalid()),
             Some(b) => b,
             None => self.graph_buffer(bytes)?,
         };
@@ -279,6 +323,7 @@ impl Device {
             buffer,
             len,
             pool: self.pool.clone(),
+            owner: None,
         }
     }
 }
@@ -323,7 +368,14 @@ impl GraphBuffer {
         // SAFETY: the GPU has finished all operations, so the shared storage
         // is initialized for this length, and nothing writes to it.
         let bytes = unsafe {
-            std::slice::from_raw_parts(self.buffer.contents().as_ptr().cast::<u8>(), data.len())
+            std::slice::from_raw_parts(
+                self.buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(self.buffer.offset),
+                data.len(),
+            )
         };
         let start = crate::timeline::start();
         data.copy_from_slice(bytes);

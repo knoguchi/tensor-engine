@@ -64,6 +64,7 @@ pub struct Device {
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     product_elements: Pipeline,
     product_vector: Pipeline,
+    copy_slice: Pipeline,
     transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
@@ -87,7 +88,20 @@ type Encoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
-type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+/// The binding offset is relative to the allocation, independent of
+/// operand offsets within this logical buffer.
+#[derive(Clone)]
+struct SharedBuffer {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    offset: usize,
+}
+
+impl std::ops::Deref for SharedBuffer {
+    type Target = ProtocolObject<dyn MTLBuffer>;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
 
 #[derive(Default)]
 struct Scratch {
@@ -98,7 +112,7 @@ struct Scratch {
 /// A constant matrix `[n, m]` that stays in device memory.
 pub struct DeviceMatrix {
     descriptor: TensorDescriptor,
-    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    buffer: SharedBuffer,
 }
 
 impl DeviceMatrix {
@@ -194,6 +208,7 @@ impl Device {
         };
         let invalid_index = device
             .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+            .map(|raw| SharedBuffer { raw, offset: 0 })
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
             elementwise,
@@ -202,6 +217,7 @@ impl Device {
             merge_column: pipeline(&exact, "merge_column")?,
             transpose_product,
             product_elements: pipeline(&library, "product_elements")?,
+            copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
             byte_products,
             operators,
@@ -424,9 +440,9 @@ impl Device {
     ) {
         encoder.setComputePipelineState(pipeline);
         for (index, buffer) in buffers.iter().enumerate() {
-            // SAFETY: the buffer is bound at its index with no offset, and the
+            // SAFETY: the binding starts at a checked, aligned offset. The
             // kernel reads it with the type that it declares.
-            unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), 0, index) };
+            unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), buffer.offset, index) };
         }
         // SAFETY: callers supply the struct that the kernel declares. The
         // argument is copied when it is set.
@@ -441,10 +457,7 @@ impl Device {
 
     /// Copies `values` to a new buffer. An empty slice still gets a buffer,
     /// because Metal does not create zero-length ones.
-    fn buffer_with<T: Copy>(
-        &self,
-        values: &[T],
-    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, TensorError> {
+    fn buffer_with<T: Copy>(&self, values: &[T]) -> Result<SharedBuffer, TensorError> {
         if values.is_empty() {
             return self.empty_buffer(size_of::<f32>());
         }
@@ -460,6 +473,7 @@ impl Device {
                 MTLResourceOptions::StorageModeShared,
             )
         }
+        .map(|raw| SharedBuffer { raw, offset: 0 })
         .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))
     }
 
@@ -501,15 +515,13 @@ impl Device {
         Ok(buffer)
     }
 
-    fn empty_buffer(
-        &self,
-        bytes: usize,
-    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, TensorError> {
+    fn empty_buffer(&self, bytes: usize) -> Result<SharedBuffer, TensorError> {
         self.device
             .newBufferWithLength_options(
                 bytes.max(size_of::<f32>()),
                 MTLResourceOptions::StorageModeShared,
             )
+            .map(|raw| SharedBuffer { raw, offset: 0 })
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))
     }
 }

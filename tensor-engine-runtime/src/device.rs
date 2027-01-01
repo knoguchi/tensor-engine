@@ -51,6 +51,13 @@ pub struct DeviceOp<'a> {
     pub rows: usize,
 }
 
+/// A contiguous resident output either shares its allocation or occupies
+/// a compact device buffer when the backend requires stronger alignment.
+pub enum ResidentSlice<B> {
+    View(B),
+    Copy(B),
+}
+
 /// Backend for [execute_on]. Calls are synchronous except for explicit
 /// queue submission. Buffers own their allocations, including on error.
 /// Treat inputs as immutable.
@@ -99,6 +106,16 @@ pub trait Device {
     }
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
+    /// Export a contiguous byte range in a resident buffer. Views must keep
+    /// the allocation alive and apply the offset on every read. Return None
+    /// for the portable host-staging path. Never expose allocation padding.
+    fn resident_slice(
+        &mut self,
+        _owner: &Arc<Self::Buffer>,
+        _range: std::ops::Range<usize>,
+    ) -> Result<Option<ResidentSlice<Self::Buffer>>, TensorError> {
+        Ok(None)
+    }
     /// Replace a completed panel, reusing its allocation when possible.
     /// Release the previous allocation before growing or replacing it.
     fn upload_panel(
@@ -1803,8 +1820,26 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 let buffer = match placement.get(owner) {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {
-                        // A partial view needs a standalone output buffer.
-                        // Count both the owner readback and the view upload.
+                        if let (Some(source), Some(start)) =
+                            (placement.get(owner), plan.start[id.index()])
+                        {
+                            let len = plan.byte_len[id.index()];
+                            let end = start
+                                .checked_add(len)
+                                .ok_or_else(|| internal(id, "slice range overflow"))?;
+                            if let Some(slice) = device.resident_slice(source, start..end)? {
+                                let value = match slice {
+                                    ResidentSlice::View(buffer) => buffer,
+                                    ResidentSlice::Copy(buffer) => {
+                                        copies.resize(copies.bytes() + len);
+                                        buffer
+                                    }
+                                };
+                                resident.outputs.push(Arc::new(value));
+                                continue;
+                            }
+                        }
+                        // Host-only producers and devices without resident views.
                         let bytes = host.ensure(owner, plan, &mut pool, device, &placement)?;
                         placement.stats.downloaded_bytes += bytes;
                         let data = host.operand(id, plan, rows)?.data;
