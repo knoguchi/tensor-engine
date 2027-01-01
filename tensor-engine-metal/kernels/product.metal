@@ -88,3 +88,76 @@ kernel void resident_update(device const uchar *base [[buffer(0)]],
     else
         out[dst] = input[src];
 }
+
+inline void gather_routes(device const uint *ids, device float *out, device atomic_uint &invalid,
+                          uint first, uint pairs, uint group, uint matrices, uint tile, uint n,
+                          uint tid, threadgroup uint *selected, threadgroup uint *ranks,
+                          threadgroup uint &count) {
+    // Each block handles one matrix and a disjoint window of routes.
+    // Compact matching rows locally and scatter back to the original IDs.
+
+    uint slot = first + tid;
+    if (tid < 32 && slot < pairs) {
+        uint id = ids[slot];
+        selected[tid] = id;
+        if (id >= matrices && group == 0) {
+            atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+            for (ulong c = tile * 32; c < n && c - tile * 32 < 32; ++c)
+                out[ulong(slot) * n + c] = 0;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint used = 0;
+        for (uint i = 0; i < min(32u, pairs - first); ++i)
+            if (selected[i] == group) ranks[used++] = first + i;
+        count = used;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void grouped_rows_f32(
+    device const float *x [[buffer(0)]], device const float *bank [[buffer(1)]],
+    device const uint *ids [[buffer(2)]], device float *out [[buffer(3)]],
+    device atomic_uint &invalid [[buffer(4)]], constant uint *p [[buffer(5)]],
+    uint block [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    const uint matrices = p[0], choices = p[1], k = p[2], n = p[3];
+    const uint broadcast = p[4], pairs = p[5], tiles = (n-1)/32+1;
+    const uint tile = block % tiles, group = (block / tiles) % matrices;
+    const uint first = block / tiles / matrices * 32;
+
+    threadgroup uint selected[32], ranks[32], count;
+    gather_routes(ids, out, invalid, first, pairs, group, matrices, tile, n, tid, selected, ranks, count);
+    threadgroup float partials[4][256];
+    const uint lane = tid % 32, stripe = tid / 32, col = tile * 32 + lane;
+    for (uint start = 0; start < count; start += 4) {
+        uint rows = min(count-start, 4u);
+        ulong base[4];
+        #pragma unroll
+        for (uint r=0; r<4; ++r) {
+            uint rank = ranks[start + min(r, rows-1)];
+            base[r] = ulong(broadcast ? rank / choices : rank) * k;
+        }
+        float sums[4] = {};
+        if (col < n) {
+            // Reuse each weight across four rows. Duplicate the last
+            // valid row in a short tile and suppress its extra stores.
+            #pragma unroll 4
+            for (ulong j = stripe; j < k; j += 8) {
+                float weight = bank[(ulong(group)*k+j)*n+col];
+                #pragma unroll
+                for (uint r=0; r<4; ++r) sums[r] += x[base[r]+j] * weight;
+            }
+        }
+        for (uint r=0; r<4; ++r) partials[r][tid] = sums[r];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (stripe < rows && col < n) {
+            float sum = partials[stripe][lane];
+            #pragma unroll
+            for (uint i=1; i<8; ++i) sum += partials[stripe][lane+32*i];
+            out[ulong(ranks[start+stripe])*n+col] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

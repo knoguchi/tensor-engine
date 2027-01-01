@@ -360,9 +360,13 @@ mod tests {
                 }
                 assert_eq!(
                     session.device_stats().unwrap().downloaded_bytes - stats.downloaded_bytes,
-                    // The first layer routes two experts per prefix token.
-                    // Only the streamed path also reads selectors in decode.
-                    (11 * 2 + 8 * selectors + 8) * 4
+                    // Streaming reads two file selectors per prefix token
+                    // and four per decode token. Resident routing reads none.
+                    (if selectors == 0 {
+                        8
+                    } else {
+                        11 * 2 + 8 * selectors + 8
+                    }) * 4
                 );
                 assert!(session.device_stats().unwrap().plan_hits > stats.plan_hits);
                 session.reset();

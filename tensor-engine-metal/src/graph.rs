@@ -161,6 +161,10 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        if let Some(d) = tensor_engine_runtime::GroupedRows::select(op) {
+            grouped_count(d)?;
+            return Some(4);
+        }
         self.workspace(op)
     }
 
@@ -253,6 +257,35 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         let buffers: Vec<&SharedBuffer> = inputs.iter().map(|input| &input.buffer).collect();
+        if let Some(d) = tensor_engine_runtime::GroupedRows::select(op) {
+            check_lengths(op, inputs)?;
+            let groups = grouped_count(d)
+                .ok_or_else(|| error(ErrorCode::ShapeMismatch, "grouped grid overflow"))?;
+            let out = self.graph_buffer(op.output.byte_size(1)?)?;
+            self.queued(|device, queue| {
+                device.groups(
+                    &*queue.encoder()?,
+                    device
+                        .grouped_rows_simd
+                        .as_ref()
+                        .filter(|_| {
+                            d.k.is_multiple_of(8) && d.n.is_multiple_of(32) && d.pairs > d.choices
+                        })
+                        .unwrap_or(&device.grouped_rows),
+                    &[
+                        buffers[0],
+                        buffers[1],
+                        buffers[2],
+                        &out.buffer,
+                        &device.invalid_index,
+                    ],
+                    &[d.matrices, d.choices, d.k, d.n, d.broadcast, d.pairs],
+                    groups,
+                );
+                Ok(())
+            })?;
+            return Ok(out);
+        }
         if let Some(value) = super::double::scalar(op) {
             check_lengths(op, inputs)?;
             return self.graph_buffer_with(&[value]);
@@ -508,4 +541,12 @@ impl Device {
     pub fn graph_memory(&self) -> (u64, u64, usize) {
         self.pool.stats()
     }
+}
+
+fn grouped_count(d: tensor_engine_runtime::GroupedRows) -> Option<usize> {
+    Some(
+        d.n.div_ceil(32)
+            .checked_mul(d.matrices)?
+            .checked_mul(d.pairs.div_ceil(32))? as usize,
+    )
 }

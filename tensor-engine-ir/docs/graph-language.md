@@ -292,3 +292,28 @@ raise peak memory. On CUDA, `session.set_fusion(tensor_engine_cuda::PackRows)`
 combines compatible concatenations of up to 256 rows for a single logical
 row. This selects the session's fusion provider. Matrix kernels may round
 differently from individual vector products.
+
+## Select a matrix for each row
+
+Use `GraphBuilder::grouped_matmul(rows, bank, ids)` or the equivalent
+graph below. A bank holds E matrices of shape K × N. Each of the T rows
+selects C matrices by zero-based UInt32 ID.
+
+```text
+(graph (per_row rows Float32 (16 1 1 64))
+       (shared bank Float32 (8 64 128))
+       (per_row ids UInt32 (16 2))
+       (output (matmul rows (gather bank ids 0))))
+```
+
+The output shape is `[16,2,1,128]`. Each pair of results follows the
+order of its IDs. Repeated IDs are valid and unused matrices are allowed.
+For separate vectors per choice use `[16,2,1,64]` as the input shape.
+An ID outside the bank produces an index error.
+
+With one logical batch row, a shared Float32 bank and contiguous inputs
+at offset zero, CUDA and Metal can consume resident IDs directly. Keep
+the gather private to the product. The grouped path accepts up to 65,535
+row-choice pairs. The GPU groups matching rows within windows of 32 and
+writes each product back to its original position. Floating-point sums
+can round differently from separate products.

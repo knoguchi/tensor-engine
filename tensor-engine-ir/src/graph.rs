@@ -51,6 +51,20 @@ impl GraphBuilder {
         self.operator(Node::Scalar { dtype, value })
     }
 
+    /// Multiply rows by matrices selected by UInt32 IDs, preserving route order.
+    /// For IDs `[T,C]`, use a shared bank `[E,K,N]` and rows `[T,1,1,K]` or
+    /// `[T,C,1,K]`. The result is `[T,C,1,N]`. Uses ordinary gather and matmul
+    /// semantics so other backends can also execute the graph.
+    pub fn grouped_matmul(
+        &mut self,
+        rows: ValueId,
+        bank: ValueId,
+        ids: ValueId,
+    ) -> Result<ValueId, TensorError> {
+        let weights = self.gather(bank, ids, 0)?;
+        self.matmul(rows, weights)
+    }
+
     pub fn matmul(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, TensorError> {
         self.operator(Node::MatMul { lhs, rhs })
     }
