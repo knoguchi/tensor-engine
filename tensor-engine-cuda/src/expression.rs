@@ -124,6 +124,21 @@ fn register_program(e: &Expression, sums: bool) -> Option<u32> {
             _ => return None,
         };
     }
+    // In a post-sum program only register split-1 survives the reduction.
+    // Match both sides and the exact split before selecting a short sum.
+    if sums && e.step[0].unused != 0 {
+        #[rustfmt::skip]
+        return match (e.step[0].unused, &*pattern) {
+            (3, [Input(0), Input(1), Mul(0, 1), Scalar, Scalar, Mul(2, 4),
+                 Exp(5), Add(3, 6), Inv(7), Mul(2, 8)]) => Some(4),
+            (3, [Input(2), Input(3), Mul(0, 1), Input(0), Input(1), Add(3, 4),
+                 Scalar, Scalar, Mul(2, 7), Exp(8), Add(6, 9), Inv(10),
+                 Mul(2, 11), Add(5, 12)]) => Some(5),
+            (9, [Input(0), Scalar, Input(1), Scalar, Mul(2, 3), Exp(4),
+                 Add(1, 5), Inv(6), Mul(0, 7), Scalar, Mul(8, 9)]) => Some(7),
+            _ => None,
+        };
+    }
     // Inputs index leaves. All other operands are earlier instruction
     // positions. Match exactly, including shared constants (same register).
     #[rustfmt::skip]
@@ -605,15 +620,18 @@ impl Expressions<'_> {
                 }
             };
             let mut register = None;
-            if !post
-                && lookups.is_empty()
+            if lookups.is_empty()
                 && let Some(op) = register_program(&expression, program.sums)
             {
                 if !program.sums {
                     register = Some((&kernels.register_map, op));
                 } else if parts.is_some() && matches!(op, 1 | 2 | 6) {
                     register = Some((&kernels.register_long, op));
-                } else if expression.reduce_len < 32 && matches!(op, 2 | 3) {
+                } else if matches!(
+                    Adders::select(expression.count, expression.reduce_len),
+                    Adders::Thread
+                ) && matches!(op, 2..=5 | 7)
+                {
                     register = Some((&kernels.register_sum, op));
                 }
             }
@@ -882,6 +900,42 @@ fn launch_rms_norm(
 mod tests {
     use super::*;
     use tensor_engine_runtime::expression::Step;
+
+    #[test]
+    fn post_sum_requires_the_exact_split_and_gate() {
+        let mut e = Expression {
+            leaves: 2,
+            steps: 10,
+            ..Default::default()
+        };
+        let ops = [
+            (5, 0, 0),
+            (5, 1, 0),
+            (1, 0, 1),
+            (6, 0, 0),
+            (6, 0, 0),
+            (1, 2, 4),
+            (2, 5, 2),
+            (0, 3, 6),
+            (4, 7, 2),
+            (1, 2, 8),
+        ];
+        for (step, (op, a, b)) in e.step.iter_mut().zip(ops) {
+            *step = Step {
+                op,
+                a,
+                b,
+                ..Default::default()
+            };
+        }
+        e.step[0].unused = 3;
+        assert_eq!(register_program(&e, true), Some(4));
+        e.step[0].unused = 5;
+        assert_eq!(register_program(&e, true), None);
+        e.step[0].unused = 3;
+        e.step[9].a = 4;
+        assert_eq!(register_program(&e, true), None);
+    }
 
     #[test]
     fn register_program_requires_exact_operands_and_layout() {

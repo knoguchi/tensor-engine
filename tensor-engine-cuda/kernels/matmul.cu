@@ -2175,11 +2175,38 @@ __device__ __forceinline__ void expr_short(const Expression &e, unsigned i) {
     ((float *)e.out)[p.out] = sum;
 }
 
+// Short sums followed by a gate, an optional residual pair, or scaling.
+// Preserve the interpreter's rounding boundaries and sequential FP64 sum.
+template<int Op>
+__device__ __forceinline__ void expr_short_post(const Expression &e, unsigned i) {
+    constexpr int first = Op == 5 ? 2 : 0;
+    ExprPosition<first + 2> p(e, i);
+    double sum = 0;
+    for (unsigned j = 0; j < e.reduce_len; ++j) {
+        if constexpr (Op == 7) sum += expr_item<3>(e, p, j);
+        else sum += expr_mul(p.read(e, first, j), p.read(e, first + 1, j));
+    }
+    const float x = (float)sum;
+    float result;
+    if constexpr (Op == 7) {
+        result = expr_mul(x, e.step[9].constant);
+    } else {
+        constexpr int c = Op == 5 ? 6 : 3;
+        const float gate = 1.f / (e.step[c].constant + expf(expr_mul(x, e.step[c+1].constant)));
+        result = expr_mul(x, gate);
+        if constexpr (Op == 5) result = (p.read(e, 0) + p.read(e, 1)) + result;
+    }
+    ((float *)e.out)[p.out] = result;
+}
+
 extern "C" __global__ void expression_register_sum(Expression e, unsigned op) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e.count) return;
     if (op == 2) expr_short<2>(e, i);
-    else expr_short<3>(e, i);
+    else if (op == 3) expr_short<3>(e, i);
+    else if (op == 4) expr_short_post<4>(e, i);
+    else if (op == 5) expr_short_post<5>(e, i);
+    else expr_short_post<7>(e, i);
 }
 
 template<int N>
