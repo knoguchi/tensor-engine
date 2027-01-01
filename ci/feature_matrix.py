@@ -44,6 +44,7 @@ SYMBOLS = {
     "Flat gather and map fusion": ("expression.rs", "stencil::fold("),
     "Elementwise fusion across ReduceSum": ("expression.rs", "reduction_dispatches"),
     "Wide RMS normalization": ("expression.rs", "RmsNorm::select("),
+    "Strided view consumers": ("expression.rs", "ViewMap::select("),
     "Transpose and MatMul fusion": (
         "expression.rs",
         "transpose_product(graph, id, rows)",

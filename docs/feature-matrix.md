@@ -53,6 +53,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Wide RMS normalization | N/A | HW | HW | Sim | Single-dispatch Float32 expression, last axis wider than 256 |
 | Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
 | Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
+| Strided view consumers | N/A | HW | HW | Code | Float32 unary and binary maps can read permutations and fixed-start slices directly, including broadcast operands. |
 | Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
 | Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
 | Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections |

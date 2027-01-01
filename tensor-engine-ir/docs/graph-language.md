@@ -323,3 +323,22 @@ or when the number of matrix slots across windows, E × ceil(T × C / 32),
 is at least T × C. Use `Device::with_grouped_rows(false)` to request
 individual GPU products and `grouped_row_dispatches()` to count launches
 of the grouped path.
+
+## Read a slice or permutation directly
+
+With CUDA or Metal expression fusion enabled, a Float32 elementwise
+operation can read the original storage through a chain of transposes and
+fixed-start slices. For example, this graph selects columns 2 through 5,
+swaps the first two axes and adds a four-element bias.
+
+```text
+(graph (per_row x Float32 (3 8 7))
+       (shared bias Float32 (4))
+       (output (add (transpose (slice x 2 2 4) 1 0 2) bias)))
+```
+
+The result has shape `[8,3,4]`. The `StridedView` profile entry means
+the consumer used the original buffers. Either operand may be a view.
+A graph output or a reader that requires contiguous data can still cause
+a separate copy. For this path, count the logical batch as one extra axis
+when it has more than one row. The limit is eight axes.
