@@ -2,7 +2,7 @@
 use crate::Replacement;
 use crate::strided::{binary_code, unary_code};
 use std::collections::HashMap;
-use tensor_engine_core::DType;
+use tensor_engine_core::{DType, TensorDescriptor};
 use tensor_engine_ir::{
     BinaryOp, Cardinality, Extent, Graph, MAX_RANK, Node, ResolvedGraph, UnaryOp, ValueId,
 };
@@ -114,6 +114,58 @@ fn behind_views(graph: &Graph, mut id: ValueId) -> ValueId {
         id = input;
     }
     id
+}
+
+/// Recognize a Float32 matrix product that can consume transposed storage.
+///
+/// The replacement reads the physical operands. The returned descriptors
+/// describe the logical operands after transposition, in left/right order.
+/// A true flag means the backend must swap the final two axes on read.
+/// Batch axes and externally visible transposes stay materialized.
+pub fn transpose_product(
+    g: &ResolvedGraph<'_>,
+    id: ValueId,
+    rows: usize,
+) -> Option<(Replacement, [TensorDescriptor; 2], [bool; 2])> {
+    let Node::MatMul { lhs, rhs } = *g.node(id) else {
+        return None;
+    };
+    let mut inputs = [lhs, rhs];
+    let mut transpose = [false; 2];
+    for (side, v) in inputs.iter_mut().enumerate() {
+        if let Node::Transpose { input, permutation } = g.node(*v)
+            && let [batch @ .., a, b] = permutation.as_slice()
+            && *a == batch.len() + 1
+            && *b == batch.len()
+            && batch.iter().copied().eq(0..batch.len())
+            && !g.graph().outputs().contains(v)
+        {
+            *v = *input;
+            transpose[side] = true;
+        }
+    }
+    if !transpose.contains(&true) {
+        return None;
+    }
+    let logical = [g.descriptor(lhs)?.clone(), g.descriptor(rhs)?.clone()];
+    // Bound every possible row stride before pruning the original nodes.
+    for d in logical.iter().chain([g.descriptor(id)?]) {
+        if d.plain() != Some(DType::Float32)
+            || d.shape.contains(&0)
+            || d.rank() > crate::strided::AXES + 1
+            || d.byte_size(rows).ok()? > u32::MAX as usize
+        {
+            return None;
+        }
+    }
+    Some((
+        Replacement {
+            name: "TransposeMatMul",
+            inputs: inputs.to_vec(),
+        },
+        logical,
+        transpose,
+    ))
 }
 
 impl Cones {

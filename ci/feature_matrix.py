@@ -33,7 +33,10 @@ SYMBOLS = {
     "Packed row concatenation": ("expression.rs", "pub struct PackRows"),
     "Flat gather and map fusion": ("expression.rs", "stencil::fold("),
     "Wide RMS normalization": ("expression.rs", "RmsNorm::select("),
-    "Transposed right operand in MatMul": ("expression.rs", '"TransposeMatMul"'),
+    "Transpose and MatMul fusion": (
+        "expression.rs",
+        "transpose_product(graph, id, rows)",
+    ),
     "Explicit rank-one scan": ("scan.rs", "pub fn enqueue_rank_one_scan("),
     "Fixed-shape graph capture and replay": (
         "graph_pipeline.rs",

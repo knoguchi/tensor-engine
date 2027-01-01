@@ -42,6 +42,7 @@ if [[ $backend == rocm ]]; then
         operators::chains_of_operations_are_fused selected:: types::widened_arithmetic
     suite 1 tensor-engine-llm granite rocm_granite
     suite 1 tensor-engine-llm lib rocm_budget_and_replay
+    suite 2 tensor-engine transpose_fusion --skip measure
     cargo run --locked -p tensor-engine-rocm --example rocm-bench -- --smoke
 else
     suite 1 tensor-engine-cuda matmul exact_for_small_integers

@@ -34,7 +34,7 @@ the [four baseline cases](#standard-stress-tests) before changing execution.
 | A | Open | Choose batching within a memory budget | Expose independent work in resident submissions to #216 and #217 where legal. Price packing and extra live buffers, reuse matrix results across adjacent projections and test smaller chunks under pressure. |
 | A | [Implemented in #217](../../benchmarks/performance/loop-batch/README.md) | Lift independent work out of bounded Float32 loops | Separate loop-carried state from projections that can run across iterations. Preserve early termination and sampled outputs. |
 | A | Open | Group rows by device-resident indices | #218 remains on hold. Form groups, run grouped products and restore order without host readback. Check empty groups and repeated indices. |
-| A | Open | Extend views to strided consumers | Propagate strides through permutations and inner slices. Materialize only at incompatible consumers and compare device copy bytes. |
+| A | Open | Extend views to strided consumers | The [transpose and MatMul path](../../benchmarks/performance/transpose-fusion/README.md) covers the last two axes on CUDA, Metal and ROCm. Propagate other permutations and inner slices. Materialize only at incompatible consumers and compare device copy bytes. |
 | A | Open | Float16 and BFloat16 storage | Define conversion, accumulation and fallback rules. Test exceptions and rounding across backends. |
 | A | Open | Convolution | Check padding, strides, dilation and groups against a direct CPU reference. Bound temporary storage. |
 | A | Open | Scatter and scatter-add | Define repeated-index semantics. Test bounds, collisions and deterministic execution. |

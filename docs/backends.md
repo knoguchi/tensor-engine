@@ -90,6 +90,24 @@ This path uses serial, unkeyed host batches with capacity-based placement.
 A cached, calibrated, tiled or reordered session can make different
 decisions. See the [C interface](../tensor-engine/docs/c-api.md#inspect-and-require-gpu-execution).
 
+### Transposed products on CUDA and ROCm
+
+Register `Expressions` on a `DeviceSession` to let a Float32 matrix product
+read its operands in the original layout. For example, this accepts a
+shared N × K weight matrix and a per-row M × K input.
+
+```lisp
+(graph (per_row x Float32) (shared w Float32)
+  (output (matmul x (transpose w 1 0))))
+```
+
+The result has shape M × N. Either or both operands can swap their
+last two axes. Batch axes keep their order. A transpose requested as
+a graph output stays materialized. Check for `TransposeMatMul` in the
+session profile. The backend uses BLAS transpose flags or loads
+transposed panels into shared memory. The latter also works without
+a BLAS library.
+
 ### Dense matrix products on CUDA
 
 The [CUDA backend](../tensor-engine-cuda/README.md#dense-f32-products)

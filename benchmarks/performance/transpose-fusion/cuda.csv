@@ -1,0 +1,55 @@
+case,rows,m,k,n,layout,variant,fusion,graph_ops,peak_device_bytes,max_cpu_error,max_separate_error,median_ns,cuda_launches,peak_allocated_bytes,kernel_names
+product,1,64,64,64,L,separate,none,2,49152,0.0000019073486,0,14274,2,65536,strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,1,64,64,64,L,fused,TransposeMatMul,1,49152,0.0000019073486,0,11617,1,49152,ampere_sgemm_32x32_sliced1x4_nt
+product,1,64,64,64,R,separate,none,2,49152,0.0000019073486,0,13921,2,65536,strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,1,64,64,64,R,fused,TransposeMatMul,1,49152,0.0000019073486,0,11182,1,49152,ampere_sgemm_32x32_sliced1x4_tn
+product,1,64,64,64,LR,separate,none,3,49152,0.00000059604645,0,19664,3,81920,strided_map strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,1,64,64,64,LR,fused,TransposeMatMul,1,49152,0.00000059604645,0,11888,1,49152,ampere_sgemm_32x32_sliced1x4_tt
+product,1,33,65,61,L,separate,none,2,33020,0.0000011920929,0,14377,2,41072,strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,1,33,65,61,L,fused,TransposeMatMul,1,32492,0.0000011920929,0,11644,1,32492,ampere_sgemm_32x32_sliced1x4_nt
+product,1,33,65,61,R,separate,none,2,40300,0.0000014305115,0,14045,2,48352,strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,1,33,65,61,R,fused,TransposeMatMul,1,32492,0.0000014305115,0,11438,1,32492,ampere_sgemm_32x32_sliced1x4_tn
+product,1,33,65,61,LR,separate,none,3,40300,0.00000035762787,0,18153,3,56932,strided_map strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,1,33,65,61,LR,fused,TransposeMatMul,1,32492,0.00000035762787,0,12294,1,32492,ampere_sgemm_32x32_sliced1x4_tt
+product,1,256,256,256,L,separate,none,2,786432,0.000017166138,0,17090,2,1048576,strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,1,256,256,256,L,fused,TransposeMatMul,1,786432,0.000017166138,0,13949,1,786432,ampere_sgemm_32x32_sliced1x4_nt
+product,1,256,256,256,R,separate,none,2,786432,0.000017166138,0,16637,2,1048576,strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,1,256,256,256,R,fused,TransposeMatMul,1,786432,0.000017166138,0,14032,1,786432,ampere_sgemm_32x32_sliced1x4_tn
+product,1,256,256,256,LR,separate,none,3,786432,0.0000035762787,0,21387,3,1310720,strided_map strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,1,256,256,256,LR,fused,TransposeMatMul,1,786432,0.0000035762787,0,13632,1,786432,ampere_sgemm_32x32_sliced1x4_tt
+product,8,64,64,64,L,separate,none,2,278528,0.000002861023,0,14138,2,409600,strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,8,64,64,64,L,fused,TransposeMatMul,1,278528,0,0.000002861023,12416,1,278528,transposed_f32
+product,8,64,64,64,R,separate,none,2,278528,0.0000023841858,0,14047,2,294912,strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,8,64,64,64,R,fused,TransposeMatMul,1,278528,0.0000023841858,0,11436,1,278528,ampere_sgemm_32x32_sliced1x4_tn
+product,8,64,64,64,LR,separate,none,3,278528,0.000000834465,0,19368,3,425984,strided_map strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,8,64,64,64,LR,fused,TransposeMatMul,1,278528,0,0.000000834465,13020,1,278528,transposed_f32
+product,8,33,65,61,L,separate,none,2,153140,0.0000014305115,0,14556,2,217556,strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,8,33,65,61,L,fused,TransposeMatMul,1,148916,0,0.0000014305115,13483,1,148916,transposed_f32
+product,8,33,65,61,R,separate,none,2,148916,0.0000023841858,0,14481,2,164776,strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,8,33,65,61,R,fused,TransposeMatMul,1,148916,0.0000023841858,0,11742,1,148916,ampere_sgemm_32x32_sliced1x4_tn
+product,8,33,65,61,LR,separate,none,3,153140,0.00000035762787,0,19169,3,233416,strided_map strided_map ampere_sgemm_32x32_sliced1x4_nn
+product,8,33,65,61,LR,fused,TransposeMatMul,1,148916,0,0.00000035762787,14309,1,148916,transposed_f32
+product,8,256,256,256,L,separate,none,2,4456448,0,0,34713,2,6553600,strided_map ampere_sgemm_32x128_nn
+product,8,256,256,256,L,fused,TransposeMatMul,1,4456448,0,0,30567,1,4456448,ampere_sgemm_128x128_nt
+product,8,256,256,256,R,separate,none,2,4456448,0,0,28554,2,4718592,strided_map ampere_sgemm_32x128_nn
+product,8,256,256,256,R,fused,TransposeMatMul,1,4456448,0,0,26060,1,4456448,ampere_sgemm_32x128_tn
+product,8,256,256,256,LR,separate,none,3,4456448,0,0,37989,3,6815744,strided_map strided_map ampere_sgemm_32x128_nn
+product,8,256,256,256,LR,fused,TransposeMatMul,1,4456448,0,0,31597,1,4456448,ampere_sgemm_128x128_tt
+product,64,64,64,64,L,separate,none,2,2113536,0,0,15782,2,3162112,strided_map ampere_sgemm_32x128_nn
+product,64,64,64,64,L,fused,TransposeMatMul,1,2113536,0,0,13347,1,2113536,transposed_f32
+product,64,64,64,64,R,separate,none,2,2113536,0,0,15993,2,2129920,strided_map ampere_sgemm_32x128_nn
+product,64,64,64,64,R,fused,TransposeMatMul,1,2113536,0,0,12742,1,2113536,ampere_sgemm_32x128_tn
+product,64,64,64,64,LR,separate,none,3,2113536,0,0,21965,3,3178496,strided_map strided_map ampere_sgemm_32x128_nn
+product,64,64,64,64,LR,fused,TransposeMatMul,1,2113536,0,0,13647,1,2113536,transposed_f32
+product,64,33,65,61,L,separate,none,2,1114100,0.0000014305115,0,15003,2,1629428,strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,64,33,65,61,L,fused,TransposeMatMul,1,1080308,0,0.0000014305115,14475,1,1080308,transposed_f32
+product,64,33,65,61,R,separate,none,2,1080308,0.0000023841858,0,15266,2,1096168,strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,64,33,65,61,R,fused,TransposeMatMul,1,1080308,0.0000023841858,0,12595,1,1080308,ampere_sgemm_32x32_sliced1x4_tn
+product,64,33,65,61,LR,separate,none,3,1114100,0.0000004172325,0,20690,3,1645288,strided_map strided_map ampere_sgemm_64x32_sliced1x4_nn
+product,64,33,65,61,LR,fused,TransposeMatMul,1,1080308,0,0.0000004172325,14331,1,1080308,transposed_f32
+product,64,256,256,256,L,separate,none,2,33816576,0,0,179399,2,50593792,strided_map ampere_sgemm_128x128_nn
+product,64,256,256,256,L,fused,TransposeMatMul,1,33816576,0,0,98205,1,33816576,ampere_sgemm_128x128_nt
+product,64,256,256,256,R,separate,none,2,33816576,0,0,105995,2,34078720,strided_map ampere_sgemm_128x128_nn
+product,64,256,256,256,R,fused,TransposeMatMul,1,33816576,0,0,108412,1,33816576,ampere_sgemm_128x64_tn
+product,64,256,256,256,LR,separate,none,3,33816576,0,0,686629,3,50855936,strided_map strided_map ampere_sgemm_128x128_nn
+product,64,256,256,256,LR,fused,TransposeMatMul,1,33816576,0,0,101765,1,33816576,ampere_sgemm_128x128_tt

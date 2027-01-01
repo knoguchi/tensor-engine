@@ -9,7 +9,7 @@ use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
 use tensor_engine_ir::{Node, ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
     DeviceOp, Fusion, Operand, Replacement,
-    expression::{Cones, EpilogueMode, Kernel, LEAVES},
+    expression::{Cones, EpilogueMode, Kernel, LEAVES, transpose_product},
 };
 
 enum MetalKernel {
@@ -19,53 +19,6 @@ enum MetalKernel {
         logical: [TensorDescriptor; 2],
         transpose: [bool; 2],
     },
-}
-
-// A transpose may change the physical order within each matrix, never
-// the batch axes. Keep externally visible transposes materialized.
-fn transpose_product(
-    g: &ResolvedGraph<'_>,
-    id: ValueId,
-    rows: usize,
-) -> Option<(Replacement, MetalKernel)> {
-    let Node::MatMul { lhs, rhs } = *g.node(id) else {
-        return None;
-    };
-    let mut inputs = [lhs, rhs];
-    let mut transpose = [false; 2];
-    for (side, v) in inputs.iter_mut().enumerate() {
-        if let Node::Transpose { input, permutation } = g.node(*v)
-            && let [batch @ .., a, b] = permutation.as_slice()
-            && *a == batch.len() + 1
-            && *b == batch.len()
-            && batch.iter().copied().eq(0..batch.len())
-            && !g.graph().outputs().contains(v)
-        {
-            *v = *input;
-            transpose[side] = true;
-        }
-    }
-    if !transpose.contains(&true) {
-        return None;
-    }
-    let logical = [g.descriptor(lhs)?.clone(), g.descriptor(rhs)?.clone()];
-    // Bound every possible row stride before pruning the original nodes.
-    for d in logical.iter().chain([g.descriptor(id)?]) {
-        if d.plain() != Some(DType::Float32)
-            || d.shape.contains(&0)
-            || d.rank() > tensor_engine_runtime::strided::AXES + 1
-            || d.byte_size(rows).ok()? > u32::MAX as usize
-        {
-            return None;
-        }
-    }
-    Some((
-        Replacement {
-            name: "TransposeMatMul",
-            inputs: inputs.to_vec(),
-        },
-        MetalKernel::Product { logical, transpose },
-    ))
 }
 
 struct Selected {
@@ -117,6 +70,7 @@ impl Expressions {
 
     fn plan(&self, graph: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<Selected> {
         let (mut replacement, mut kernel) = transpose_product(graph, id, rows)
+            .map(|(spec, logical, transpose)| (spec, MetalKernel::Product { logical, transpose }))
             .or_else(|| {
                 super::operators::RmsNorm::select(graph, id)
                     .map(|(r, p)| (r, MetalKernel::RmsNorm(p)))

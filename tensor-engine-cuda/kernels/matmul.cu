@@ -345,21 +345,36 @@ extern "C" __global__ void gemv_bias(
 template<typename X>
 __device__ __forceinline__ void dense_tile(
     const X *x, const float *w, const float *bias, float *out,
-    unsigned m, unsigned k, unsigned n, unsigned period, unsigned activation)
+    unsigned m, unsigned k, unsigned n, unsigned period, unsigned activation,
+    unsigned transpose = 0, unsigned row_offset = 0)
 {
     __shared__ float a[64][17], b[16][64];
     const unsigned tx = threadIdx.x, ty = threadIdx.y;
-    const unsigned row = blockIdx.y * 64, col = blockIdx.x * 64;
+    const unsigned row = row_offset + blockIdx.y * 64, col = blockIdx.x * 64;
     float sums[4][4] = {};
     for (unsigned base = 0; base < k; base += 16) {
         #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
             unsigned r = row + ty + 16*i;
             unsigned c = col + tx + 16*i;
-            a[ty + 16*i][tx] = r < m && base + tx < k
-                ? x[(size_t)(r % period) * k + base + tx] : 0.f;
-            b[ty][tx + 16*i] = c < n && base + ty < k
-                ? w[(size_t)(base + ty) * n + c] : 0.f;
+            // Read consecutive physical columns. Swap axes only when
+            // staging a transposed panel, leaving the inner loop unchanged.
+            if (transpose & 1) {
+                r = row + tx + 16*i;
+                a[tx + 16*i][ty] = r < m && base + ty < k
+                    ? x[(size_t)(base + ty) * m + r] : 0.f;
+            } else {
+                a[ty + 16*i][tx] = r < m && base + tx < k
+                    ? x[(size_t)(r % period) * k + base + tx] : 0.f;
+            }
+            if (transpose & 2) {
+                c = col + ty + 16*i;
+                b[tx][ty + 16*i] = c < n && base + tx < k
+                    ? w[(size_t)c * k + base + tx] : 0.f;
+            } else {
+                b[ty][tx + 16*i] = c < n && base + ty < k
+                    ? w[(size_t)(base + ty) * n + c] : 0.f;
+            }
         }
         __syncthreads();
         #pragma unroll
@@ -658,6 +673,21 @@ extern "C" __global__ void strided_matmul(
     unsigned int rows, unsigned int k, unsigned int m)
 {
     multiply_strided(a, b, out, s, Bank{}, rows, k, m);
+}
+
+// A transpose changes only the two inner strides of a dense matrix.
+// Used for small batches and on devices without a BLAS handle.
+extern "C" __global__ void transposed_f32(
+    const float *a, const float *b, float *out, Strided s,
+    unsigned rows, unsigned k, unsigned m, unsigned flags)
+{
+    for (unsigned batch = blockIdx.z; batch < s.count; batch += gridDim.z) {
+        size_t x, y, z;
+        locate(s, batch, x, y, z);
+        for (unsigned offset = 0; offset < rows; offset += gridDim.y * 64)
+            dense_tile(a + x, b + y, nullptr, out + (size_t)batch * rows * m,
+                       rows, k, m, rows, 0, flags, offset);
+    }
 }
 
 extern "C" __global__ void strided_matmul_f64(

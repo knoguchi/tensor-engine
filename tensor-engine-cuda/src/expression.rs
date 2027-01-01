@@ -17,11 +17,11 @@ use cudarc::driver::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tensor_engine_core::{ErrorCode, TensorError};
+use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
 use tensor_engine_ir::{ResolvedGraph, ValueId};
 pub use tensor_engine_runtime::expression::{Cones, EpilogueMode};
-use tensor_engine_runtime::expression::{Expression, Kernel};
-use tensor_engine_runtime::{DeviceOp, Fusion, Replacement};
+use tensor_engine_runtime::expression::{Expression, Kernel, transpose_product};
+use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
     pack: CudaFunction,
@@ -65,11 +65,20 @@ struct Params(Expression);
 // SAFETY: transparent wrapper over the repr(C) kernel parameters containing only numbers.
 unsafe impl DeviceRepr for Params {}
 
+enum Program {
+    Standard(Kernel),
+    Product {
+        logical: [TensorDescriptor; 2],
+        output: TensorDescriptor,
+        transpose: [bool; 2],
+    },
+}
+
 /// Evaluates chains of elementwise operations in one launch. Make one for each
 /// execution.
 pub struct Expressions<'a> {
     cones: &'a Cones,
-    programs: RefCell<HashMap<ValueId, Kernel>>,
+    programs: RefCell<HashMap<ValueId, Program>>,
     mode: EpilogueMode,
 }
 
@@ -95,7 +104,21 @@ impl<'a> Expressions<'a> {
         rows: usize,
         mode: EpilogueMode,
     ) -> Option<Replacement> {
-        let (replacement, kernel) = self.cones.select(graph, id, rows, mode)?;
+        let (replacement, kernel) = if mode != EpilogueMode::Separate
+            && let Some((spec, logical, transpose)) = transpose_product(graph, id, rows)
+        {
+            (
+                spec,
+                Program::Product {
+                    logical,
+                    transpose,
+                    output: graph.descriptor(id)?.clone(),
+                },
+            )
+        } else {
+            let (spec, kernel) = self.cones.select(graph, id, rows, mode)?;
+            (spec, Program::Standard(kernel))
+        };
         self.programs.borrow_mut().insert(id, kernel);
         Some(replacement)
     }
@@ -174,6 +197,45 @@ impl Fusion<Device> for Expressions<'_> {
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
+            Program::Product {
+                logical,
+                transpose,
+                output,
+            } => {
+                if op.output != output
+                    || !matches!(op.node, tensor_engine_ir::Node::MatMul { .. })
+                    || op.rows == 0
+                    || output.byte_size(op.rows)? > u32::MAX as usize
+                    || op.operands.len() != 2
+                    || op.operands.iter().any(|v| v.offset != 0 || v.is_converted)
+                    || inputs.len() != 2
+                    || inputs.iter().any(|b| !b.is_on(device))
+                {
+                    return Err(error(
+                        ErrorCode::InvalidBuffer,
+                        "invalid transposed product operands",
+                    ));
+                }
+                // Batch strides depend on the matrix area, which is unchanged.
+                // Select the usual product using its logical matrix dimensions.
+                let operands = [0, 1].map(|i| Operand {
+                    descriptor: &logical[i],
+                    offset: op.operands[i].offset,
+                    is_constant: op.operands[i].is_constant,
+                    is_converted: false,
+                });
+                return device.strided_product(
+                    &DeviceOp {
+                        operands: &operands,
+                        ..*op
+                    },
+                    inputs,
+                    *transpose,
+                );
+            }
+            Program::Standard(kernel) => kernel,
+        };
+        let program = match program {
             Kernel::UInt8MatMul => return u8_product::launch(device, op, inputs),
             Kernel::Projection(activation) => {
                 return epilogue::launch(*activation, device, op, inputs);

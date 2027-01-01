@@ -49,7 +49,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Wide RMS normalization | N/A | No | HW | No | Single-dispatch Float32 expression, last axis wider than 256 |
 | Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
 | Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
-| Transposed right operand in MatMul | N/A | No | HW | No | Fuse the explicit graph transpose with the product |
+| Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
 | Flat gather and map fusion | N/A | No | HW | No | Same-size checked Float32 stencil reads |
 | Explicit rank-one scan | N/A | No | HW | No | One device kernel returning state and projections |
 | Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
