@@ -9,6 +9,8 @@
 //!
 //! Products support same-type integers, pairs of Float64 operands and
 //! `Float32` times `Float32`, `Int8` or `Q8_0`.
+//! Either Float32 input may also use Float16 or BFloat16 storage with
+//! a plain or 16-bit Float32 counterpart. Products accumulate in Float32.
 //! Metal implements binary64 arithmetic in software. For Float32 times
 //! 8-bit weights the left rows are rounded to 8 bits in groups of 32 values,
 //! as the CPU does, and products are summed in integers. The GPU may fuse
@@ -57,8 +59,8 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use tensor_engine_core::{
-    DType, Encoding, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor,
-    TensorError, infer_matmul,
+    DType, Encoding, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+    infer_matmul,
 };
 use tensor_engine_runtime::strided::Bytes;
 
@@ -196,6 +198,7 @@ impl Device {
         // Use the same floating-point rules for dense and strided graph
         // operations. Approximate reciprocals drift in long time integrations.
         let elementwise = include_str!("../kernels/elementwise.metal");
+        let simd = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
         let operators = [
             include_str!("../kernels/sum_pair.metal"),
             operators,
@@ -209,14 +212,20 @@ impl Device {
             include_str!("../kernels/double.metal"),
             "\n",
             include_str!("../kernels/scan.metal"),
+            if simd {
+                "\n#define HALF_SIMD 1\n"
+            } else {
+                "\n"
+            },
+            include_str!("../kernels/half_storage.metal"),
+            "\n",
         ]
         .concat();
         let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
-        let operators = Operators::new(|name| pipeline(&exact, name))?;
+        let operators = Operators::new(simd, |name| pipeline(&exact, name))?;
         let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
         let elementwise = pipeline(&exact, "elementwise_f32")?;
         let products = include_str!("../kernels/product.metal");
-        let simd = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
         let tiles = if simd {
             include_str!("../kernels/transpose_product.metal")
         } else {
@@ -280,9 +289,8 @@ impl Device {
         })
     }
 
-    /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, also encoded as `Q8_0`, or any integer. The row count of `matrix` is not
-    /// kept: the matrix is shared by all rows.
+    /// Copies a constant matrix of shape `[n, m]` without changing its encoding.
+    /// The matrix is shared by all rows and has no stored row count.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
         if descriptor.rank() != 2 {
@@ -298,13 +306,7 @@ impl Device {
             ));
         }
         matrix.check("matrix")?;
-        let buffer = match descriptor.dtype {
-            _ if descriptor.encoding == Encoding::Q8_0 => {
-                self.buffer_with(matrix.data.as_slice::<Q8Block>()?)?
-            }
-            DType::Float32 => self.buffer_with(matrix.data.as_slice::<f32>()?)?,
-            _ => self.buffer_with(matrix.data.as_slice::<i8>()?)?,
-        };
+        let buffer = self.buffer_with(matrix.data.as_slice::<u8>()?)?;
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),
             buffer,
@@ -389,13 +391,31 @@ impl Device {
             });
             return Ok(());
         }
-        let lhs_values = lhs.data.as_slice::<f32>()?;
-        let lhs_buffer = self.staged(&self.scratch.lhs, lhs_values)?;
+        let lhs_buffer = self.staged(&self.scratch.lhs, lhs.data.as_slice::<u8>()?)?;
         let out_buffer = self.reusable(&self.scratch.out, out_elements * size_of::<f32>())?;
 
         let mut queue = Queue::new(self.queue.clone());
         // `infer_matmul` has checked that the operand types are supported.
         match rhs.descriptor.plain() {
+            _ if lhs.descriptor.encoding.is_half() || rhs.descriptor.encoding.is_half() => {
+                let params = operators::HalfProduct {
+                    batch: tensor_engine_runtime::strided::Strided {
+                        count: 1,
+                        ..Default::default()
+                    },
+                    rows,
+                    k: n,
+                    m,
+                    period,
+                    lhs: lhs.descriptor.encoding as u32,
+                    rhs: rhs.descriptor.encoding as u32,
+                };
+                self.half_product(
+                    &queue.encoder()?,
+                    [&lhs_buffer, &rhs.buffer, &out_buffer],
+                    &params,
+                );
+            }
             Some(DType::Float32) => self.product(
                 &mut queue,
                 &Product::new(rows, n, m, period),

@@ -7,7 +7,8 @@ use std::mem::MaybeUninit;
 
 use tensor_engine_core::memory::{Space, hold};
 use tensor_engine_core::{
-    DType, Element, Encoding, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorError,
+    BFloat16, DType, Element, Encoding, ErrorCode, Float16, Q8Block, TensorBatch,
+    TensorBatchOutput, TensorError,
 };
 
 use crate::exp::Exp;
@@ -66,6 +67,9 @@ pub(super) struct Rows<'a, T> {
 
 impl<'a, T: Element> Rows<'a, T> {
     pub(super) fn new(batch: &TensorBatch<'a>) -> Result<Self, TensorError> {
+        if batch.descriptor.encoding != T::ENCODING {
+            return Err(unsupported(batch.descriptor.dtype));
+        }
         batch.check("operand")?;
         Ok(Self {
             elements: batch.data.as_slice()?,
@@ -85,6 +89,9 @@ pub(super) fn for_each_row<T: Element>(
     output: &mut TensorBatchOutput<'_>,
     mut write: impl FnMut(usize, &mut [MaybeUninit<T>]) -> Result<(), TensorError>,
 ) -> Result<(), TensorError> {
+    if output.descriptor.encoding != T::ENCODING {
+        return Err(unsupported(output.descriptor.dtype));
+    }
     output.check("output")?;
     let len = count(&output.descriptor.shape) / T::LEN;
     if len == 0 {
@@ -191,6 +198,8 @@ pub fn copy_all(
         })
     }
     match output.descriptor.encoding {
+        Encoding::Float16 => run::<Float16>(input, output),
+        Encoding::BFloat16 => run::<BFloat16>(input, output),
         Encoding::Q8_0 => run::<Q8Block>(input, output),
         _ => dispatch!(output.descriptor.dtype, run(input, output)),
     }
@@ -920,20 +929,31 @@ pub fn convert(
     dispatch!(input.descriptor.dtype, run(input, output))
 }
 
-/// The elements of an 8-bit tensor as `Float32`, row-major.
+/// Expand half storage, Int8, or Q8_0 to row-major Float32.
 pub fn dequantize(
     input: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     assert_shape(output, &input.descriptor.shape);
-    if input.descriptor.plain() == Some(DType::Int8) {
-        let input = Rows::<i8>::new(input)?;
-        return for_each_row(output, |row, out| {
+    fn expand<T: Element + Into<f32>>(
+        input: &TensorBatch<'_>,
+        output: &mut TensorBatchOutput<'_>,
+    ) -> Result<(), TensorError> {
+        let input = Rows::<T>::new(input)?;
+        for_each_row::<f32>(output, |row, out| {
             for (y, &x) in out.iter_mut().zip(input.row(row)) {
-                y.write(f32::from(x));
+                y.write(x.into());
             }
             Ok(())
-        });
+        })
+    }
+    match input.descriptor.encoding {
+        Encoding::Float16 => return expand::<Float16>(input, output),
+        Encoding::BFloat16 => return expand::<BFloat16>(input, output),
+        Encoding::Plain if input.descriptor.dtype == DType::Int8 => {
+            return expand::<i8>(input, output);
+        }
+        _ => {}
     }
     let [.., n, m] = input.descriptor.shape[..] else {
         return Err(unsupported(input.descriptor.dtype));
@@ -1091,15 +1111,15 @@ fn top_k<T: Float, R: Element>(
 }
 
 /// `Matrix::multiply`, or another product of the same types.
-type Multiply<T, M> =
-    fn(&[T], &[M], &mut [MaybeUninit<T>], usize, usize) -> Result<(), TensorError>;
+type Multiply<T, M, O> =
+    fn(&[T], &[M], &mut [MaybeUninit<O>], usize, usize) -> Result<(), TensorError>;
 
-pub(super) fn products<T: Element, M: Element>(
+pub(super) fn products<T: Element, M: Element, O: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
-    multiply: Multiply<T, M>,
+    multiply: Multiply<T, M, O>,
 ) -> Result<(), TensorError> {
     let batch_rank = output.descriptor.rank() - 2;
     let (lhs_batch, lhs_matrix) = lhs.descriptor.shape.split_at(lhs.descriptor.rank() - 2);
@@ -1151,6 +1171,9 @@ pub fn matmul_nd(
     selection: Option<&TensorBatch<'_>>,
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
+    if lhs.descriptor.encoding.is_half() || rhs.descriptor.encoding.is_half() {
+        return crate::half::product(lhs, rhs, selection, output, None);
+    }
     if !lhs.descriptor.dtype.is_float() {
         return crate::widen::nd(lhs, rhs, selection, output);
     }

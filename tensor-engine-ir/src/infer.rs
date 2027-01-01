@@ -91,11 +91,11 @@ fn infer_element(
             let dtype = infer_matmul_dtype(operands[0], operands[1])?;
             return Ok((dtype, Encoding::Plain));
         }
-        Node::Gather { .. } if operands[1].1 == Encoding::Plain => {
+        Node::Gather { .. } if operands[1].1 == Encoding::Plain && !operands[0].1.is_half() => {
             infer_dtype(node, &[operands[0].0, operands[1].0])?;
             return Ok(operands[0]);
         }
-        Node::Dequantize { .. } if operands[0].1 == Encoding::Q8_0 => {
+        Node::Dequantize { .. } if operands[0].1 == Encoding::Q8_0 || operands[0].1.is_half() => {
             return Ok((operands[0].0, Encoding::Plain));
         }
         _ => {}

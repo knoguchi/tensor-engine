@@ -11,8 +11,9 @@ pub struct MatmulDims {
     pub m: usize,
 }
 
-/// Returns the result dtype of `matmul`: that of the left operand, which is
-/// not encoded. The right one has the same, or is 8-bit for `Float32`.
+/// A product returns the left element type. Float16 and BFloat16 storage
+/// on either side use Float32 arithmetic. Only plain Float32 left inputs
+/// can be combined with Int8 or Q8_0 weights.
 pub fn infer_matmul_dtype(
     lhs: (DType, Encoding),
     rhs: (DType, Encoding),
@@ -23,6 +24,14 @@ pub fn infer_matmul_dtype(
             format!("matmul with {encoding:?} on the {side}"),
         )
     };
+    if lhs.1.is_half() || rhs.1.is_half() {
+        for ((dtype, encoding), side) in [(lhs, "left"), (rhs, "right")] {
+            if dtype != DType::Float32 || !(encoding == Encoding::Plain || encoding.is_half()) {
+                return Err(unsupported(encoding, side));
+            }
+        }
+        return Ok(DType::Float32);
+    }
     let ((lhs, Encoding::Plain), (rhs, encoding)) = (lhs, rhs) else {
         return Err(unsupported(lhs.1, "left"));
     };

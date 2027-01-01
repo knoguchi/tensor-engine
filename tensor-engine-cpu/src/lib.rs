@@ -5,6 +5,7 @@ mod arm64;
 mod bytes;
 pub mod codec;
 mod exp;
+mod half;
 mod int8;
 pub mod ops;
 mod packed;
@@ -39,7 +40,9 @@ pub fn matmul(
     output: &mut TensorBatchOutput<'_>,
 ) -> Result<(), TensorError> {
     let dims = validate_matmul(lhs, rhs, output)?;
-    // Of the encodings, `validate_matmul` accepts this one.
+    if lhs.descriptor.encoding.is_half() || rhs.descriptor.encoding.is_half() {
+        return half::product(lhs, rhs, None, output, Some(dims));
+    }
     if rhs.descriptor.encoding == Encoding::Q8_0 {
         return run::<f32, Q8Block>(lhs, rhs, output, dims);
     }
@@ -251,23 +254,23 @@ fn run<T: Float, M: Matrix<T>>(
     output: &mut TensorBatchOutput<'_>,
     dims: MatmulDims,
 ) -> Result<(), TensorError> {
-    run_with::<T, M>(lhs, rhs, output, dims, M::multiply)
+    run_with(lhs, rhs, output, dims, M::multiply)
 }
 
 /// Splits a batch into products and computes each with `multiply`, which is
 /// used like `Matrix::multiply`.
-fn run_with<T: Element, M: Element>(
+fn run_with<T: Element, M: Element, O: Element>(
     lhs: &TensorBatch<'_>,
     rhs: &TensorBatch<'_>,
     output: &mut TensorBatchOutput<'_>,
     dims: MatmulDims,
-    multiply: impl Fn(&[T], &[M], &mut [MaybeUninit<T>], usize, usize) -> Result<(), TensorError>,
+    multiply: impl Fn(&[T], &[M], &mut [MaybeUninit<O>], usize, usize) -> Result<(), TensorError>,
 ) -> Result<(), TensorError> {
     let rows = output.rows;
     let a = lhs.data.as_slice::<T>()?;
     let b = rhs.data.as_slice::<M>()?;
     // SAFETY: only initialized values are written below.
-    let out = unsafe { output.data.as_uninit_slice::<T>()? };
+    let out = unsafe { output.data.as_uninit_slice::<O>()? };
     if out.is_empty() {
         return Ok(());
     }
@@ -313,7 +316,13 @@ fn kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: u
 /// `kernel` for any CPU.
 ///
 /// Scans `b` in memory order, so the inner loop vectorizes.
-fn portable_kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: usize, m: usize) {
+fn portable_kernel<A: Element, B: Element, T: Float + From<A> + From<B>>(
+    a: &[A],
+    b: &[B],
+    out: &mut [MaybeUninit<T>],
+    n: usize,
+    m: usize,
+) {
     #[cfg(all(test, target_arch = "aarch64"))]
     arm64::portable();
     for (i, out_row) in out.chunks_exact_mut(m).enumerate() {
@@ -324,9 +333,10 @@ fn portable_kernel<T: Float>(a: &[T], b: &[T], out: &mut [MaybeUninit<T>], n: us
         let out_row = unsafe { &mut *(out_row as *mut [MaybeUninit<T>] as *mut [T]) };
 
         for (p, &x) in a[i * n..(i + 1) * n].iter().enumerate() {
+            let x = T::from(x);
             // No shortcut for x == 0: it would hide NaN and infinity in `b`.
             for (y, &z) in out_row.iter_mut().zip(&b[p * m..(p + 1) * m]) {
-                *y += x * z;
+                *y += x * T::from(z);
             }
         }
     }

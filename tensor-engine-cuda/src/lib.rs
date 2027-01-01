@@ -14,6 +14,9 @@
 //! [Device::upload_q81] opts into binary16 activation scales and a
 //! different rounding rule for dense Q8_0 weights.
 //!
+//! Use graph execution for Float16 or BFloat16 storage. Either matrix can
+//! use either encoding. Tiles are widened on load and summed in Float32.
+//!
 //! The CUDA driver is loaded when `Device::new` runs. Building the crate
 //! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
 //! from the CPU, so floating-point results agree with
@@ -307,6 +310,11 @@ impl MatmulAccelerator for CachedDevice {
         rhs: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
+        // Half storage is supported by graph execution. This legacy
+        // accelerator only caches DeviceMatrix operands.
+        if lhs.descriptor.encoding.is_half() || rhs.descriptor.encoding.is_half() {
+            return Ok(false);
+        }
         let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
         if !self.keep(&key, rhs)? {
             // Too large to keep: compute with a matrix that is dropped.
@@ -546,6 +554,12 @@ impl Device {
             ));
         }
         matrix.check("matrix")?;
+        if descriptor.encoding.is_half() {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "use graph execution for half storage",
+            ));
+        }
         let buffer = match descriptor.dtype {
             _ if descriptor.encoding == Encoding::Q8_0 => {
                 Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?)
@@ -570,6 +584,12 @@ impl Device {
         rhs: &DeviceMatrix,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
+        if lhs.descriptor.encoding != Encoding::Plain {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "device matrix requires a plain left operand",
+            ));
+        }
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
         if output.descriptor != result {
             return Err(error(

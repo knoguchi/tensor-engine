@@ -80,7 +80,7 @@ pub fn matmul_packed(
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
         let dims = validate_matmul(lhs, rhs, output)?;
-        run_with::<T, T>(lhs, rhs, output, dims, |a, b, out, n, m| {
+        run_with::<T, T, T>(lhs, rhs, output, dims, |a, b, out, n, m| {
             T::vector_kernel(packed.simd, a, b, Some(&*packed.panels), out, n, m);
             Ok(())
         })
@@ -98,6 +98,11 @@ pub fn matmul_packed(
                 [packed.n, packed.m]
             ),
         ));
+    }
+    // The packed SIMD path expects an unpacked left operand. Keep the
+    // original right matrix for mixed storage without expanding the left.
+    if lhs.descriptor.encoding.is_half() {
+        return crate::matmul(lhs, rhs, output);
     }
     match packed.dtype {
         DType::Float64 => run::<f64>(lhs, rhs, packed, output),

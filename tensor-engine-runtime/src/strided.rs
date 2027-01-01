@@ -180,6 +180,20 @@ impl Wide {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Call {
+    /// Stored elements repeat when a shared tensor supplies multiple rows.
+    HalfDecode {
+        count: u32,
+        encoding: u32,
+    },
+    /// Matrix strides are in elements. Zero denotes a plain Float32 operand.
+    HalfMatMul {
+        batch: Strided,
+        rows: u32,
+        k: u32,
+        m: u32,
+        lhs: u32,
+        rhs: u32,
+    },
     Wide(Wide),
     Contains {
         len: u32,
@@ -519,6 +533,32 @@ impl Call {
                 .ok()?;
             u32::try_from(elements(operand.descriptor, op.rows)).ok()?;
         }
+        let half = op.operands.iter().any(|a| a.descriptor.encoding.is_half());
+        if half {
+            if op.output.plain() != Some(DType::Float32)
+                || op.operands.iter().any(|a| {
+                    let d = a.descriptor;
+                    a.offset != 0
+                        || a.is_converted
+                        || d.dtype != DType::Float32
+                        || !(d.encoding.is_half() || d.encoding == Encoding::Plain)
+                        || !matches!(d.byte_size(op.rows), Ok(1..=4_294_967_295))
+                })
+            {
+                return None;
+            }
+            match (op.node, op.operands) {
+                (Node::Dequantize { .. }, [a]) if a.descriptor.shape == op.output.shape => {
+                    return Some(Self::HalfDecode {
+                        count: elements(a.descriptor, if a.is_constant { 1 } else { op.rows })
+                            as u32,
+                        encoding: a.descriptor.encoding as u32,
+                    });
+                }
+                (Node::MatMul { .. }, [_, _]) => {}
+                _ => return None,
+            }
+        }
         let shape = &op.output.shape;
         let rank = shape.len();
         let dtype = |i: usize| op.operands[i].descriptor.dtype;
@@ -651,7 +691,12 @@ impl Call {
                 // use the same matrix on the right.
                 let mut a = a.to_vec();
                 let mut batches = op.rows;
-                if bytes && a.len() == 2 && b.len() == 2 && rhs.is_constant && !lhs.is_constant {
+                if (bytes || half)
+                    && a.len() == 2
+                    && b.len() == 2
+                    && rhs.is_constant
+                    && !lhs.is_constant
+                {
                     a[0] *= batches;
                     batches = 1;
                 }
@@ -678,6 +723,16 @@ impl Call {
                         k as u32,
                         m as u32,
                     ));
+                }
+                if half {
+                    return Some(Self::HalfMatMul {
+                        batch,
+                        rows: rows as u32,
+                        k: k as u32,
+                        m: m as u32,
+                        lhs: lhs.descriptor.encoding as u32,
+                        rhs: rhs.descriptor.encoding as u32,
+                    });
                 }
                 Some(Self::MatMul {
                     batch,

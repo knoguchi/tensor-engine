@@ -35,6 +35,8 @@ pub(super) struct Functions {
     sum_partial: CudaFunction,
     contains: CudaFunction,
     dequantize_q8: CudaFunction,
+    decode_half: CudaFunction,
+    matmul_half: CudaFunction,
     wide: CudaFunction,
     pub(super) resident_update: CudaFunction,
     map: CudaFunction,
@@ -87,6 +89,8 @@ impl Functions {
             sum_partial: function("sum_partial")?,
             contains: function("set_contains")?,
             dequantize_q8: function("dequantize_q8")?,
+            decode_half: function("decode_half_storage")?,
+            matmul_half: function("matmul_half_storage")?,
             wide: function("wide_arithmetic")?,
             resident_update: function("resident_update")?,
             map: function("strided_map")?,
@@ -471,6 +475,83 @@ impl Device {
             .map_err(|e| driver_error("launch a product of Int8 matrices", &e))
     }
 
+    // Homogeneous dense operands can use cuBLAS without rounding a
+    // Float32 input or widening an entire matrix. The handle is tied to
+    // the ordinary stream, so explicit graph capture uses the tiled kernel.
+    #[cfg(not(te_rocm))]
+    fn half_gemm(
+        &self,
+        inputs: &[&GraphBuffer],
+        out: &mut GraphBuffer,
+        [rows, k, m]: [u32; 3],
+        encoding: u32,
+    ) -> Result<bool, TensorError> {
+        use sys::cudaDataType_t::{CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F};
+        use tensor_engine_core::Encoding;
+        let Some(blas) = &self.blas else {
+            return Ok(false);
+        };
+        if self.recording.is_some()
+            || [rows, k, m].iter().any(|&d| d == 0 || d > i32::MAX as u32)
+            || u64::from(rows) * u64::from(k) * 2 > inputs[0].byte_len() as u64
+            || u64::from(k) * u64::from(m) * 2 > inputs[1].byte_len() as u64
+            || u64::from(rows) * u64::from(m) * 4 > out.byte_len() as u64
+        {
+            return Ok(false);
+        }
+        let (ty, min_major) = match Encoding::try_from(encoding)? {
+            Encoding::Float16 => (CUDA_R_16F, 7),
+            Encoding::BFloat16 => (CUDA_R_16BF, 8),
+            _ => return Ok(false),
+        };
+        let stream = &self.stream;
+        if stream
+            .context()
+            .compute_capability()
+            .map_err(|e| driver_error("compute capability", &e))?
+            .0
+            < min_major
+        {
+            return Ok(false);
+        }
+        let (a, _a) = inputs[0].values().device_ptr(stream);
+        let (b, _b) = inputs[1].values().device_ptr(stream);
+        let (c, _c) = out.values_mut().device_ptr_mut(stream);
+        let (rows, k, m) = (rows as i32, k as i32, m as i32);
+        // SAFETY: the caller verified one dense, zero-offset product.
+        // Lengths above cover column-major C^T = B^T A^T and C is separate.
+        let status = unsafe {
+            sys::cublasGemmEx(
+                *blas.handle(),
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
+                m,
+                rows,
+                k,
+                (&1f32 as *const f32).cast(),
+                b as *const _,
+                ty,
+                m,
+                a as *const _,
+                ty,
+                k,
+                (&0f32 as *const f32).cast(),
+                c as *mut _,
+                CUDA_R_32F,
+                m,
+                sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if status == sys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+            return Ok(false);
+        }
+        status
+            .result()
+            .map_err(|e| error(ErrorCode::Internal, format!("half cuBLAS GEMM: {e:?}")))?;
+        Ok(true)
+    }
+
     /// Queues an operation that `Call::select` has accepted.
     pub(super) fn strided(
         &mut self,
@@ -580,6 +661,67 @@ impl Device {
                     .arg(&query_step);
                 // SAFETY: checked UInt32 rows, with zero steps for shared inputs.
                 launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::HalfDecode {
+                count: stored,
+                encoding,
+            } => {
+                let mut launch = stream.launch_builder(&functions.decode_half);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&count)
+                    .arg(&stored)
+                    .arg(&encoding);
+                // SAFETY: the validated source holds stored half words and
+                // the kernel repeats those words over the dense output.
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::HalfMatMul {
+                batch,
+                rows,
+                k,
+                m,
+                lhs,
+                rhs,
+            } => {
+                #[cfg(not(te_rocm))]
+                if lhs == rhs
+                    && batch.count == 1
+                    && batch.a_start == 0
+                    && batch.b_start == 0
+                    && batch.out_start == 0
+                    && transpose == [false; 2]
+                    && self.half_gemm(inputs, out, [rows, k, m], lhs)?
+                {
+                    self.graph_kernel = Some("HalfGemmEx");
+                    return Ok(());
+                }
+                self.graph_kernel = Some("HalfMatMul");
+                let space = Space(batch);
+                let mut launch = stream.launch_builder(&functions.matmul_half);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[1].values())
+                    .arg(out.values_mut())
+                    .arg(&space)
+                    .arg(&rows)
+                    .arg(&k)
+                    .arg(&m)
+                    .arg(&lhs)
+                    .arg(&rhs);
+                let config = LaunchConfig {
+                    grid_dim: (
+                        m.div_ceil(64),
+                        rows.div_ceil(64).min(MAX_GRID),
+                        batch.count.min(MAX_GRID),
+                    ),
+                    block_dim: (16, 16, 1),
+                    shared_mem_bytes: 0,
+                };
+                // SAFETY: batch offsets count elements, the kernel reads
+                // each operand at its checked width, and clips edge tiles.
+                launched(unsafe { launch.launch(config) })?;
             }
             Call::DequantizeQ8 { n, m, stored } => {
                 let mut launch = stream.launch_builder(&functions.dequantize_q8);

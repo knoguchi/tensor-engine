@@ -14,6 +14,11 @@ pub(super) struct Operators {
     sum_partial: Pipeline,
     contains: Pipeline,
     dequantize_q8: Pipeline,
+    decode_half: Pipeline,
+    half_elements: Pipeline,
+    half_vectors: Pipeline,
+    half_tiles: Option<Pipeline>,
+    half_full: Option<Pipeline>,
     pub(super) wide: Pipeline,
     map: Pipeline,
     transpose: [Pipeline; 4],
@@ -45,12 +50,28 @@ pub(super) struct Operators {
 
 impl Operators {
     pub fn new(
+        simd: bool,
         pipeline: impl Fn(&str) -> Result<Pipeline, TensorError>,
     ) -> Result<Self, TensorError> {
+        let tile = |name: &str| -> Result<Option<Pipeline>, TensorError> {
+            if !simd {
+                return Ok(None);
+            }
+            let p = pipeline(name)?;
+            Ok(
+                (p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= THREADS)
+                    .then_some(p),
+            )
+        };
         Ok(Self {
             sum_partial: pipeline("sum_partial")?,
             contains: pipeline("set_contains")?,
             dequantize_q8: pipeline("dequantize_q8")?,
+            decode_half: pipeline("decode_half_storage")?,
+            half_vectors: pipeline("half_product_vectors")?,
+            half_elements: pipeline("half_product_elements")?,
+            half_tiles: tile("half_product_tiles")?,
+            half_full: tile("half_product_full")?,
             wide: pipeline("wide_arithmetic")?,
             map: pipeline("strided_map")?,
             transpose: [
@@ -121,6 +142,8 @@ impl Operators {
             Call::SumPartial { .. } => fits(&[&self.sum_partial]),
             Call::Contains { .. }
             | Call::DequantizeQ8 { .. }
+            | Call::HalfDecode { .. }
+            | Call::HalfMatMul { .. }
             | Call::Wide(_)
             | Call::Map(..)
             | Call::Gather { .. }
@@ -171,7 +194,63 @@ struct Lines {
     indices: u32,
 }
 
+/// Element strides remain in logical elements regardless of storage width.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct HalfProduct {
+    pub batch: Strided,
+    pub rows: u32,
+    pub k: u32,
+    pub m: u32,
+    pub lhs: u32,
+    pub rhs: u32,
+    pub period: u32,
+}
+
 impl Device {
+    pub(super) fn half_product(
+        &self,
+        encoder: &Encoder,
+        buffers: [&SharedBuffer; 3],
+        p: &HalfProduct,
+    ) {
+        if let Some(tiles) = &self.operators.half_full
+            && p.period == 0
+            && p.rows.is_multiple_of(32)
+            && p.m.is_multiple_of(32)
+            && p.k.is_multiple_of(8)
+        {
+            let count = p.batch.count as usize * (p.rows / 32) as usize * (p.m / 32) as usize;
+            self.groups(encoder, tiles, &buffers, p, count.div_ceil(8));
+        } else if let Some(tiles) = &self.operators.half_tiles
+            && p.rows >= 8
+            && p.m >= 8
+        {
+            let count =
+                p.batch.count as usize * p.rows.div_ceil(16) as usize * p.m.div_ceil(16) as usize;
+            self.groups(encoder, tiles, &buffers, p, count.div_ceil(8));
+        } else if self.operators.half_vectors.threadExecutionWidth() == 32
+            && self.operators.half_vectors.maxTotalThreadsPerThreadgroup() >= THREADS
+        {
+            let count = p.batch.count as usize * p.rows as usize * p.m as usize;
+            self.groups(
+                encoder,
+                &self.operators.half_vectors,
+                &buffers,
+                p,
+                count.div_ceil(8),
+            );
+        } else {
+            self.step(
+                encoder,
+                &self.operators.half_elements,
+                &buffers,
+                p,
+                [p.m as usize, p.rows as usize, p.batch.count as usize],
+            );
+        }
+    }
+
     /// Encodes `call`, for which `Operators::support` is true. The operands
     /// must be inside of the buffers.
     pub(super) fn operator(
@@ -210,6 +289,40 @@ impl Device {
                     &[inputs[0], inputs[1], out],
                     &[len, queries, set_step, query_step],
                     [count, 1, 1],
+                );
+            }
+            Call::HalfDecode {
+                count: stored,
+                encoding,
+            } => {
+                self.step(
+                    encoder,
+                    &kernels.decode_half,
+                    &[inputs[0], out],
+                    &[stored, encoding],
+                    [count, 1, 1],
+                );
+            }
+            Call::HalfMatMul {
+                batch,
+                rows,
+                k,
+                m,
+                lhs,
+                rhs,
+            } => {
+                self.half_product(
+                    encoder,
+                    [inputs[0], inputs[1], out],
+                    &HalfProduct {
+                        batch,
+                        rows,
+                        k,
+                        m,
+                        lhs,
+                        rhs,
+                        period: 0,
+                    },
                 );
             }
             Call::DequantizeQ8 { n, m, stored } => {

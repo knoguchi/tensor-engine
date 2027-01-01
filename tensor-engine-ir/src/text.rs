@@ -488,7 +488,11 @@ impl<'a> Parser<'a> {
 
     fn input(&mut self, cardinality: Cardinality) -> Result<(), TensorError> {
         let name = self.next()?;
-        let (dtype, encoding) = if self.skip("Q8_0") {
+        let (dtype, encoding) = if self.skip("Float16") {
+            (DType::Float32, Encoding::Float16)
+        } else if self.skip("BFloat16") {
+            (DType::Float32, Encoding::BFloat16)
+        } else if self.skip("Q8_0") {
             (DType::Float32, Encoding::Q8_0)
         } else {
             (self.dtype()?, Encoding::Plain)

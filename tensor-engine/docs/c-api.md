@@ -57,6 +57,16 @@ matching floating types or a `TE_FLOAT32` left operand with `TE_INT8` or
 weights in the encoding `TE_Q8_0`. The latter paths round the input in groups of up to 32
 values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 
+## Use two-byte floating storage
+
+Declare `Float16` or `BFloat16` in the graph. Supply `TE_FLOAT32` as
+the descriptor dtype and `TE_FLOAT16_STORAGE` (2) or
+`TE_BFLOAT16_STORAGE` (3) as its encoding. Each input element occupies
+one native-endian, two-byte aligned word. Supply prepacked data. Plain
+Float32 buffers use `TE_PLAIN` (0). The graph can multiply any two of
+these formats or expand a stored input with `dequantize`. Both return
+plain Float32. Existing descriptor layouts and encoding codes are unchanged.
+
 ## Run a model
 
 ```lisp
