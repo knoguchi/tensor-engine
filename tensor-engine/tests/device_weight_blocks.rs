@@ -703,3 +703,246 @@ fn partition_weights() {
         }
     }
 }
+
+fn traffic<D: Consumer>(mut gpu: D) {
+    use std::os::unix::fs::FileExt;
+    use tensor_engine_runtime::{TrafficCosts, TrafficPolicy::*};
+    const ROWS: usize = 257;
+    const TOTAL: usize = 16;
+    let file = file();
+    let source = || {
+        WeightBlocks::new(
+            WeightFile::new(file.try_clone().unwrap(), 0),
+            0,
+            TensorDescriptor::new(DType::Float32, [TOTAL, K, N]),
+            CACHE,
+        )
+        .unwrap()
+    };
+    let x: Vec<f32> = (0..ROWS * K)
+        .map(|i| (((i * 17 + i / K) % 127) as f32 - 63.) / 64.)
+        .collect();
+    let features = Arc::new(gpu.upload(BufferView::from_slice(&x)).unwrap());
+    let make = |common: usize| {
+        (0..ROWS)
+            .map(|i| {
+                let j = i * 5 % S;
+                (2 * j + usize::from(j >= common)) as u32
+            })
+            .collect::<Vec<_>>()
+    };
+    let target = make(S);
+    let ids = Arc::new(gpu.upload(BufferView::from_slice(&target)).unwrap());
+    let mut expected = vec![0f32; ROWS * N];
+    for (r, &id) in target.iter().enumerate() {
+        for k in 0..K {
+            for j in 0..N {
+                expected[r * N + j] += x[r * K + k] * weight(id as usize, k * N + j);
+            }
+        }
+    }
+    let mut generate = |id: u32, dst: &mut [u8]| {
+        for (i, v) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            v.copy_from_slice(&weight(id as usize, i).to_ne_bytes());
+        }
+        Ok(())
+    };
+    fn median(mut f: impl FnMut()) -> u64 {
+        f();
+        let mut times = [0; 15];
+        for v in &mut times {
+            let t = Instant::now();
+            f();
+            *v = t.elapsed().as_nanos() as u64;
+        }
+        times.sort_unstable();
+        times[7]
+    }
+    let mut data = vec![0u8; CACHE];
+    let r = median(|| file.read_exact_at(&mut data[..B], 0).unwrap());
+    let r8 = median(|| file.read_exact_at(&mut data, 0).unwrap());
+    let read_block_ns = r8.saturating_sub(r) / 7;
+    let u = median(|| {
+        let _b = gpu.upload(BufferView::from_bytes(&data[..B])).unwrap();
+        gpu.finish().unwrap();
+    });
+    let u8 = median(|| {
+        let _b = gpu.upload(BufferView::from_bytes(&data)).unwrap();
+        gpu.finish().unwrap();
+    });
+    let upload_block_ns = u8.saturating_sub(u) / 7;
+    let directory = (0..S).map(|i| i as u32 * 2).collect::<Vec<_>>();
+    let lookup_ns = median(|| {
+        gpu.lookup_blocks(&ids, ROWS, TOTAL, &directory, 0).unwrap();
+    });
+    let compact_ns = median(|| {
+        gpu.compact_indices(&ids, ROWS, TOTAL).unwrap();
+    });
+    let (_, ranks) = gpu.compact_indices(&ids, ROWS, TOTAL).unwrap();
+    let ranks = Arc::new(ranks);
+    let bank = Arc::new(gpu.upload(BufferView::from_bytes(&data)).unwrap());
+    let extra_partition_ns = median(|| {
+        let _out = gpu.product(features.clone(), bank.clone(), ranks.clone(), ROWS, S);
+        gpu.finish().unwrap();
+    });
+    drop((bank, ranks));
+    let generate_block_ns = median(|| {
+        generate(3, &mut data[..B]).unwrap();
+        std::hint::black_box(&data);
+    });
+    let costs = TrafficCosts {
+        read_start_ns: r.saturating_sub(read_block_ns),
+        read_block_ns,
+        upload_start_ns: u.saturating_sub(upload_block_ns),
+        upload_block_ns,
+        lookup_ns,
+        compact_ns,
+        extra_partition_ns,
+        generate_block_ns,
+    };
+    println!(
+        "calibration255,{},{},{},{},{},{},{},{}",
+        costs.read_start_ns,
+        read_block_ns,
+        costs.upload_start_ns,
+        upload_block_ns,
+        lookup_ns,
+        compact_ns,
+        extra_partition_ns,
+        generate_block_ns
+    );
+    for slots in [4, 8, 16] {
+        for common in [0, 4, 8] {
+            let previous = make(common);
+            let prime = gpu.upload(BufferView::from_slice(&previous)).unwrap();
+            let policies = [Auto, Selected, Regenerate, Retain, Full];
+            for trial in 0..22 {
+                for i in 0..policies.len() {
+                    let fixed = policies[(i + trial) % policies.len()];
+                    let mut weights = source();
+                    if slots < S {
+                        drop(weights.select(&previous, CACHE).unwrap());
+                    }
+                    let mut cache = weights.on_device(&mut gpu, slots * B).unwrap();
+                    if slots >= S {
+                        drop(cache.select(&prime, ROWS, CACHE, usize::MAX).unwrap());
+                    }
+                    let mut actual = vec![0f32; ROWS * N];
+                    memory::reset_peaks();
+                    let t = Instant::now();
+                    // Native fixed retention has no planning or preliminary compaction.
+                    let result = if fixed == Retain && slots >= S {
+                        let s = cache.select(&ids, ROWS, slots * B, 1 << 20).unwrap();
+                        let (out, live) = cache.device().product(
+                            features.clone(),
+                            s.bank,
+                            s.indices,
+                            ROWS,
+                            slots,
+                        );
+                        let peak = (live + 4 * ROWS - 4)
+                            .max(slots * B + ROWS * 4 * (K + 1) + s.index_device_bytes);
+                        Ok((
+                            out,
+                            tensor_engine_runtime::TrafficStats {
+                                policy: fixed,
+                                estimated_ns: 0,
+                                regenerated: 0,
+                                device_hits: s.hits,
+                                index_upload_bytes: s.index_upload_bytes,
+                                execution: tensor_engine_runtime::PartitionStats {
+                                    partitions: 1,
+                                    distinct: S,
+                                    read_bytes: s.read_bytes,
+                                    weight_upload_bytes: s.weight_upload_bytes,
+                                    index_download_bytes: s.index_download_bytes,
+                                    workspace_peak_bytes: s.index_device_bytes,
+                                    device_peak_bytes: peak,
+                                },
+                            },
+                        ))
+                    } else {
+                        cache.execute_traffic(
+                            features.clone(),
+                            ids.clone(),
+                            ROWS,
+                            N * 4,
+                            slots * B,
+                            1 << 20,
+                            fixed,
+                            costs,
+                            Some(&mut generate),
+                            |device, p| {
+                                Ok(device
+                                    .product(
+                                        p.features,
+                                        p.bank,
+                                        p.indices,
+                                        p.rows,
+                                        p.descriptor.shape[0],
+                                    )
+                                    .0)
+                            },
+                        )
+                    };
+                    if (fixed == Retain && slots < S) || (fixed == Full && slots < TOTAL) {
+                        assert_eq!(result.err().unwrap().code(), ErrorCode::ResourceExhausted);
+                        continue;
+                    }
+                    let (y, stats) = result.unwrap();
+                    cache
+                        .device()
+                        .download_output(&y, &mut MutableBufferView::from_slice(&mut actual))
+                        .unwrap();
+                    let ns = t.elapsed().as_nanos();
+                    assert_eq!(actual, expected);
+                    let e = stats.execution;
+                    assert_eq!(e.distinct, S);
+                    assert_eq!(
+                        e.read_bytes,
+                        match stats.policy {
+                            Full => TOTAL * B,
+                            Regenerate => 0,
+                            _ => (S - common) * B,
+                        }
+                    );
+                    if stats.policy == Retain {
+                        assert_eq!(stats.device_hits, common);
+                    }
+                    let up = stats.index_upload_bytes + e.weight_upload_bytes;
+                    let down = e.index_download_bytes + ROWS * N * 4;
+                    let host = memory::peak(Space::Host);
+                    if trial > 0 {
+                        println!(
+                            "traffic255,{slots},{common},{fixed:?},{:?},{trial},{ns},{},{},{up},{down},{host},{},{},{},{}",
+                            stats.policy,
+                            stats.estimated_ns,
+                            e.read_bytes,
+                            e.device_peak_bytes + 4,
+                            e.partitions,
+                            stats.device_hits,
+                            stats.regenerated
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical GPU"]
+fn weight_traffic() {
+    #[cfg(target_os = "macos")]
+    traffic(Full::new().unwrap().with_grouped_rows(true));
+    #[cfg(target_os = "linux")]
+    {
+        let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+        println!("gpu,{}", ctx.name().unwrap());
+        if ctx.compute_capability().unwrap() == (6, 1) {
+            traffic(tensor_engine_cuda::PascalDevice::new().unwrap());
+        } else {
+            traffic(Full::new().unwrap().with_grouped_rows(true));
+        }
+    }
+}

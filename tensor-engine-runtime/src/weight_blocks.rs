@@ -1,5 +1,6 @@
 //! Sparse access to immutable banks. Source offsets are relative to one TileIo slot.
 mod device;
+pub use device::traffic::{BlockGenerator, TrafficCosts, TrafficPolicy, TrafficStats};
 mod partition;
 use crate::{Device, Pool, Scratch, TileIo};
 pub use device::{DeviceWeightBlocks, ResidentWeights, WeightPipelineStats};

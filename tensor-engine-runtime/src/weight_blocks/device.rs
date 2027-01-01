@@ -1,6 +1,7 @@
 //! A cache owns one source and layout and borrows one device. Only its
 //! block number varies, so no global source ID or pointer identity is needed.
 use super::*;
+pub(super) mod traffic;
 
 /// A resident matrix bank and the slot indices for this selection. Bind both
 /// as resident graph inputs. Other slots are outside the selection.
@@ -125,6 +126,13 @@ impl<S: TileIo, D: Device> DeviceWeightBlocks<'_, S, D> {
         let request = self
             .gpu
             .plan(ids, count, staging_budget, workspace_budget)?;
+        self.apply_request(request)
+    }
+
+    fn apply_request(
+        &mut self,
+        request: Request<D::Buffer>,
+    ) -> Result<ResidentWeights<D::Buffer>, TensorError> {
         self.weights.check_cancel()?;
         let stage = if request.pairs.is_empty() {
             None

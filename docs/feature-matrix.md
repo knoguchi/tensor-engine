@@ -58,6 +58,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Immutable weight block cache | N/A | HW | HW | No | [Bounded](../tensor-engine-runtime/docs/memory-management.md#cache-immutable-blocks-on-device) slots per source and device. Only misses upload weights. Includes Pascal on MX250. |
 | Pipelined weight selection | N/A | HW | HW | No | [One request ahead](../tensor-engine-runtime/docs/memory-management.md#pipeline-weight-requests) on a local reader thread during consumption. Includes Pascal on MX250. One shared bank, ordered writes. |
 | Partition oversized selections | N/A | HW | HW | No | [WeightBlocks::partition_resident](../tensor-engine-runtime/docs/memory-management.md#partition-oversized-selections) packs fixed-width rows by resident rank and scatters results to the original positions. Includes Pascal on MX250. |
+| Storage, host and GPU traffic planning | N/A | HW | HW | No | [DeviceWeightBlocks::execute_traffic](../tensor-engine-runtime/docs/memory-management.md#choose-a-weight-traffic-policy) chooses full, selected, regenerated or retained weights using local costs. Includes Pascal on MX250. |
 | Group rows by device-resident indices | N/A | HW | HW | Code | Float32 row vectors times a shared matrix bank selected by UInt32 IDs. Preserves choice order and repeated IDs. |
 | Gathered matrix bank times column vectors | N/A | HW | HW | Sim | Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |

@@ -62,6 +62,32 @@ impl<S: TileIo> WeightBlocks<S> {
         rows: usize,
         output_row_bytes: usize,
         budget: PartitionBudget,
+        consume: impl FnMut(&mut D, WeightPartition<D::Buffer>) -> Result<Arc<D::Buffer>, TensorError>,
+    ) -> Result<(Arc<D::Buffer>, PartitionStats), TensorError> {
+        self.run_partition(
+            device,
+            features,
+            ids,
+            rows,
+            output_row_bytes,
+            budget,
+            None,
+            None,
+            consume,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_partition<D: Device>(
+        &mut self,
+        device: &mut D,
+        features: Arc<D::Buffer>,
+        ids: &D::Buffer,
+        rows: usize,
+        output_row_bytes: usize,
+        budget: PartitionBudget,
+        prepared: Option<(Vec<u32>, D::Buffer, usize)>,
+        mut regenerate: Option<&mut super::BlockGenerator<'_>>,
         mut consume: impl FnMut(
             &mut D,
             WeightPartition<D::Buffer>,
@@ -84,7 +110,10 @@ impl<S: TileIo> WeightBlocks<S> {
         }
         let output_bytes = rows.checked_mul(output_row_bytes).ok_or_else(bad)?;
         let base = sum(&[input, ranks_bytes])?;
-        let (unique, ranks, scratch) = self.compact(device, ids, rows, budget.device_workspace)?;
+        let (unique, ranks, scratch) = match prepared {
+            Some(plan) => plan,
+            None => self.compact(device, ids, rows, budget.device_workspace)?,
+        };
         let mut stats = PartitionStats {
             distinct: unique.len(),
             index_download_bytes: 4 * (unique.len() + 1),
@@ -141,12 +170,24 @@ impl<S: TileIo> WeightBlocks<S> {
             } else {
                 (rows, features.clone(), ranks.clone(), None)
             };
-            let stage = self.load(keys.iter().copied(), (), 0)?;
-            let bank = Arc::new(device.upload(stage.data())?);
-            stats.read_bytes += stage.read_bytes;
+            let data = if let Some(generate) = regenerate.as_mut() {
+                Scratch::download(&mut Pool::default(), keys.len() * self.block, |dst| {
+                    for (&id, slot) in keys.iter().zip(dst.chunks_exact_mut(self.block)) {
+                        self.check_cancel()?;
+                        generate(id, slot)?;
+                    }
+                    self.check_cancel()
+                })?
+            } else {
+                let stage = self.load(keys.iter().copied(), (), 0)?;
+                stats.read_bytes += stage.read_bytes;
+                stage.data
+            };
+            let bank = Arc::new(device.upload(data.view())?);
             stats.weight_upload_bytes += keys.len() * self.block;
-            let descriptor = stage.descriptor.clone();
-            drop(stage);
+            let mut descriptor = self.descriptor.clone();
+            descriptor.shape[0] = keys.len();
+            drop(data);
             let extra = if split {
                 sum(&[n * feature_width, n * 8, n * output_row_bytes])?
             } else {
