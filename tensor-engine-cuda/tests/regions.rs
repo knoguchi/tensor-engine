@@ -254,3 +254,37 @@ fn persistent_slots_rebind_only_retained_outputs_and_survive_trim() {
     drop(snapshot);
     assert_eq!(gpu.resident_pool_stats().unwrap().reserved_bytes, 0);
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn interleaved_regions_reuse_equal_size_bindings() {
+    use tensor_engine_ir::Graph;
+    use tensor_engine_runtime::DeviceSession;
+    let mut gpu = Device::new().unwrap().with_region_replay();
+    let graphs: [Graph; 2] = [
+        "(graph (per_row x Float32) (output (mul (add x x) x)))",
+        "(graph (per_row x Float32) (output (add (mul (add x x) x) x)))",
+    ]
+    .map(|s| s.parse().unwrap());
+    let mut session = DeviceSession::new(&mut gpu);
+    for i in 0..10 {
+        let x = (i + 1) as f32;
+        let g = graphs[i % 2]
+            .resolve(&[TensorDescriptor::new(DType::Float32, [32])])
+            .unwrap();
+        let data = [x; 32];
+        let y = session
+            .execute_batch_resident(&g, &[input(&data, DType::Float32)], &[None], &[], 1, 1024)
+            .unwrap();
+        let mut values = [0f32; 32];
+        y[0].read(
+            MutableBufferView::from_slice(&mut values)
+                .overwrite_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(values, [2. * x * x + (i % 2) as f32 * x; 32]);
+    }
+    let stats = session.device().binding_stats();
+    assert_eq!((stats.reused, stats.updated), (15, 0));
+}
