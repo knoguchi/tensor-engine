@@ -19,7 +19,11 @@ struct Tensor {
     shape: Vec<usize>,
     dtype: String,
 }
-type Key = (String, usize, usize);
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum Key {
+    Range(String, usize, usize),
+    Bank(Vec<String>),
+}
 pub struct Weights {
     pub ops: ops::Executor,
     files: Vec<File>,
@@ -28,6 +32,7 @@ pub struct Weights {
     limit: usize,
     used: usize,
     clock: u64,
+    pub combine: bool,
     pub bytes: u64,
     pub total: u64,
     pub peak: usize,
@@ -107,6 +112,7 @@ impl Weights {
             ops: ops::Executor::default(),
             files,
             entries,
+            combine: std::env::var("TE_QWEN4_PROJECTIONS").as_deref() != Ok("0"),
             cache: HashMap::new(),
             limit,
             used: 0,
@@ -160,8 +166,34 @@ impl Weights {
         self.range(name, 0, self.shape(name)?.iter().product())
     }
     pub fn range(&mut self, name: &str, start: usize, count: usize) -> Result<Rc<Vec<f32>>> {
+        self.cached(Key::Range(name.to_owned(), start, count), count)
+    }
+
+    pub fn fits_bank(&self, count: usize) -> bool {
+        count <= self.limit / 4
+    }
+
+    // Decode directly into a cacheable bank. Individual ranges never acquire
+    // a second cache entry as a side effect of packing.
+    pub fn bank(&mut self, names: Vec<String>, count: usize) -> Result<Rc<Vec<f32>>> {
+        self.cached(Key::Bank(names), count)
+    }
+    fn load(&mut self, key: &Key, count: usize) -> Result<Vec<f32>> {
+        match key {
+            Key::Range(name, start, n) => self.decode(name, *start, *n),
+            Key::Bank(names) => {
+                let mut data = Vec::with_capacity(count);
+                for name in names {
+                    let len = self.shape(name)?.iter().product();
+                    data.extend(self.decode(name, 0, len)?);
+                }
+                Ok(data)
+            }
+        }
+    }
+
+    fn cached(&mut self, key: Key, count: usize) -> Result<Rc<Vec<f32>>> {
         self.clock += 1;
-        let key = (name.to_owned(), start, count);
         if let Some((age, data)) = self.cache.get_mut(&key) {
             *age = self.clock;
             return Ok(data.clone());
@@ -179,7 +211,17 @@ impl Weights {
                 self.used -= 4 * self.cache.remove(&oldest).unwrap().1.len();
             }
         }
-        let data: Vec<f32> = match self.tensor(name)?.dtype.as_str() {
+        let data = self.load(&key, count)?;
+        let data = Rc::new(data);
+        if size <= self.limit {
+            self.used += size;
+            self.peak = self.peak.max(self.used);
+            self.cache.insert(key, (self.clock, data.clone()));
+        }
+        Ok(data)
+    }
+    fn decode(&mut self, name: &str, start: usize, count: usize) -> Result<Vec<f32>> {
+        Ok(match self.tensor(name)?.dtype.as_str() {
             "BF16" => self
                 .read(name, start, count, 2)?
                 .as_chunks::<2>()
@@ -195,13 +237,30 @@ impl Weights {
                 .map(|b| f32::from_le_bytes(*b))
                 .collect(),
             _ => return Err(format!("expected BF16 or F32 for {name}").into()),
-        };
-        let data = Rc::new(data);
-        if size <= self.limit {
-            self.used += size;
-            self.peak = self.peak.max(self.used);
-            self.cache.insert(key, (self.clock, data.clone()));
-        }
-        Ok(data)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ordered_bank_reuses_one_cache_entry() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let mut w = Weights::open(&root, 1 << 20)?;
+        let names = ["a", "b"].map(|s| format!("layers.0.linear_attn.in_proj_{s}.weight"));
+        let mut raw = Weights::open(&root, 0)?;
+        let a = raw.get(&names[0])?;
+        let b = raw.get(&names[1])?;
+        let n = a.len() + b.len();
+        assert!(!raw.fits_bank(n));
+        let bank = w.bank(names.to_vec(), n)?;
+        assert_eq!(*bank, [a.as_slice(), b.as_slice()].concat());
+        let read = w.bytes;
+        assert!(Rc::ptr_eq(&bank, &w.bank(names.to_vec(), n)?));
+        assert_eq!((w.bytes, w.used, w.cache.len()), (read, 4 * n, 1));
+        let reversed = w.bank(names.into_iter().rev().collect(), n)?;
+        assert_eq!(*reversed, [b.as_slice(), a.as_slice()].concat());
+        Ok(())
     }
 }

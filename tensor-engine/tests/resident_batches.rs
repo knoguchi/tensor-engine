@@ -182,6 +182,7 @@ fn device_budget_and_lru() {
         .with_batch_stages();
     for (budget, scratch) in [
         (LIMIT, LIMIT),
+        (LIMIT - 1, LIMIT),
         (336 << 10, LIMIT),
         (LIMIT, LIMIT),
         (LIMIT, 0),
@@ -210,7 +211,7 @@ fn device_budget_and_lru() {
         );
         if scratch == 0 {
             assert_eq!(s.width, 1);
-        } else if budget == LIMIT {
+        } else if budget >= LIMIT - 1 {
             assert_eq!(s.width, T);
         } else {
             assert!((2..T).contains(&s.width));
@@ -223,5 +224,5 @@ fn device_budget_and_lru() {
         .unwrap();
         assert_eq!(actual, c.expected);
     }
-    assert_eq!((pipe.batch_stats().hits, pipe.batch_stats().builds), (1, 4));
+    assert_eq!((pipe.batch_stats().hits, pipe.batch_stats().builds), (2, 4));
 }

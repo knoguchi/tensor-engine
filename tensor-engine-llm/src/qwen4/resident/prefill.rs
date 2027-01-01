@@ -156,7 +156,7 @@ impl<D: Device> Sequence<D> {
                 let z = b.norm_channels(w, &format!("{p}.hc_norm"), prev, c, t)?;
                 let flat = b.shape(z, &[t, h * n])?;
                 let flat = b.g.transpose(flat, [1, 0])?;
-                let low = b.matrix(w, &format!("{p}.input_mix_weight_down"), flat)?;
+                let (low, gain) = b.mix_inputs(w, &p, flat, i + 1 != c.num_hidden_layers)?;
                 let low = scale(&mut b.g, low, 1. / n as f64)?;
                 let low = b.silu(low)?;
                 let weights = b.matrix(w, &format!("{p}.input_mix_weight_up"), low)?;
@@ -173,7 +173,7 @@ impl<D: Device> Sequence<D> {
                     e.cache_batch(w, c, &format!("{root}.self_attn"), &mix, state, start)?;
                     return Ok(last);
                 }
-                let gain = b.matrix(w, &format!("{p}.block_inject_weight"), flat)?;
+                let gain = gain.ok_or("missing injection")?;
                 let gain = scale(&mut b.g, gain, 1. / n as f64)?;
                 let gain = b.sigmoid(gain)?;
                 let gain = scale(&mut b.g, gain, 2.)?;
@@ -342,8 +342,7 @@ impl<D: Device> Engine<D> {
         let key = b.expand(key, t * h, t * k, d, 1.)?;
         let q = b.shape(q, &[t, h, d])?;
         let key = b.shape(key, &[t, h, d])?;
-        let a = b.matrix(w, &format!("{p}.in_proj_a"), x)?;
-        let beta = b.matrix(w, &format!("{p}.in_proj_b"), x)?;
+        let [a, beta] = b.projections(w, p, ["in_proj_a", "in_proj_b"], x)?;
         let bias = b.constant(w.get(&format!("{p}.dt_bias"))?, [h, 1]);
         let log = b.constant(w.get(&format!("{p}.A_log"))?, [h, 1]);
         let a = b.g.binary(Add, a, bias)?;
@@ -536,8 +535,7 @@ impl<D: Device> Engine<D> {
         let (t, kv, d) = (x.desc.shape[1], c.num_key_value_heads, c.head_dim);
         let mut b = Build::new();
         let x = b.resident(x);
-        let key = b.matrix(w, &format!("{p}.k_proj"), x)?;
-        let value = b.matrix(w, &format!("{p}.v_proj"), x)?;
+        let [key, value] = b.projections(w, p, ["k_proj", "v_proj"], x)?;
         let key = b.g.transpose(key, [1, 0])?;
         let key = b.shape(key, &[t * kv, d])?;
         let key = b.rms(w, &format!("{p}.k_norm"), key, d, c.rms_norm_eps, true)?;

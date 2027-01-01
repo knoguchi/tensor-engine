@@ -75,8 +75,7 @@ impl<B> Build<B> {
         pos: usize,
     ) -> Result<CacheUpdate> {
         let (d, kv) = (c.head_dim, c.num_key_value_heads);
-        let k = self.matrix(w, &format!("{p}.k_proj"), x)?;
-        let v = self.matrix(w, &format!("{p}.v_proj"), x)?;
+        let [k, v] = self.projections(w, p, ["k_proj", "v_proj"], x)?;
         let k = self.shape(k, &[kv, d])?;
         let k = self.rms(w, &format!("{p}.k_norm"), k, d, c.rms_norm_eps, true)?;
         let k = self.rotate(c, k, d, pos)?;

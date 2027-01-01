@@ -17,6 +17,10 @@ pub struct DeviceStats {
     pub peak_pool_bytes: Option<usize>,
     /// Ordered rank-one updates submitted as a single kernel per sequence chunk.
     pub scan_dispatches: u64,
+    /// Original matrix products eliminated by resident plan selection.
+    pub products_saved: usize,
+    /// Submissions where the planner combined projections.
+    pub combined_graphs: usize,
     pub uploaded_bytes: usize,
     pub downloaded_bytes: usize,
     pub matched_weight_bytes: usize,

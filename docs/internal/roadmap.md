@@ -17,6 +17,7 @@ Review all four columns when changing a backend. Follow the
 | --- | --- | --- | --- |
 | S | [Implemented](validation.md#shared-input-matrix-products) | Combine matrix products sharing an input | Compare packing and output traffic with repeated input reads. Reuse adjacent weight slices. Verified both operand orders and budget fallback on Metal and CUDA. [CUDA measurements](../../benchmarks/performance/shared-input-products/README.md) show a 17.81% slowdown for separate right weights at K=128 and 256 positions. Keep batching opt-in. |
 | S | [Implemented](../../benchmarks/performance/shared-input-products/README.md#dispatch-aware-selection) | Account for packing and output materialization when combining products | CUDA prices extra launches using measured map spacing. The former +17.81% case now stays independent (0.00% paired change). Seven other cases retained batching. Revalidate the calibration on other GPU families. |
+| S | [Implemented](validation.md#qwen4-shared-projections) | Apply shared-input batching to Qwen4 resident graphs | Cache ordered weight banks, preserve plans across equivalent memory budgets and check predictions against #263 on Metal and CUDA. |
 
 ## v0.7.0 priorities
 

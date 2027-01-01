@@ -27,10 +27,14 @@ pub(super) struct Engine<D: Device> {
     join_submissions: bool,
 }
 impl<D: Device> Engine<D> {
-    pub fn new(device: D, budget: usize) -> Self {
+    pub fn new(device: D, budget: usize, combine: bool) -> Self {
+        let mut device =
+            ResidentPipeline::new(device, budget, EvictionPolicy::SecondChance, 128).with_fusion();
+        if combine {
+            device = device.with_batch_stages();
+        }
         Self {
-            device: ResidentPipeline::new(device, budget, EvictionPolicy::SecondChance, 128)
-                .with_fusion(),
+            device,
             slots: Default::default(),
             budget,
             live: Default::default(),
@@ -140,6 +144,9 @@ impl<D: Device> Engine<D> {
             .device
             .submit(slot, graph, &args, &b.buffers, &keys, 1, reserve)
             .map_err(|e| format!("{name}: {e}"))?;
+        let saved = self.device.batch_stats().products_saved;
+        self.stats.products_saved += saved;
+        self.stats.combined_graphs += usize::from(saved > 0);
         self.track(out)
     }
     pub(super) fn track<const N: usize>(
@@ -260,6 +267,49 @@ impl<B> Build<B> {
             None,
             true,
         )
+    }
+    // Expose adjacent immutable rows. Keep independent MatMul nodes so
+    // ResidentPipeline can decline or split a group at the current budget.
+    pub fn projections<const N: usize>(
+        &mut self,
+        w: &mut Weights,
+        prefix: &str,
+        suffixes: [&str; N],
+        x: Id,
+    ) -> Result<[Id; N]> {
+        let keys = suffixes.map(|suffix| format!("{prefix}.{suffix}"));
+        let names = keys.each_ref().map(|key| format!("{key}.weight"));
+        let mut rows = 0usize;
+        let mut widths = [0; N];
+        let mut cols = 0;
+        for (i, name) in names.iter().enumerate() {
+            let &[m, k] = w.shape(name)? else {
+                return Err("expected projection matrix".into());
+            };
+            if i > 0 && k != cols {
+                return Err("incompatible projection widths".into());
+            }
+            widths[i] = m;
+            cols = k;
+            rows = rows.checked_add(m).ok_or("projection height overflow")?;
+        }
+        let count = rows.checked_mul(cols).ok_or("projection size overflow")?;
+        let mut out = [x; N];
+        if !w.combine || !w.fits_bank(count) {
+            for (id, key) in out.iter_mut().zip(keys) {
+                *id = self.matrix(w, &key, x)?;
+            }
+            return Ok(out);
+        }
+        let bank = self.constant(w.bank(names.into(), count)?, [rows, cols]);
+
+        let mut start = 0;
+        for (y, m) in out.iter_mut().zip(widths) {
+            let weight = self.g.slice(bank, 0, start, m)?;
+            *y = self.g.matmul(weight, x)?;
+            start += m;
+        }
+        Ok(out)
     }
     pub fn matrix(&mut self, w: &mut Weights, key: &str, x: Id) -> Result<Id> {
         let name = format!("{key}.weight");

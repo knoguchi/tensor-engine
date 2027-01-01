@@ -1434,7 +1434,10 @@ TopK can also prevent batching.
 Keep enough pipeline slots for the active shapes. Alternating two
 shapes under one graph ID normally needs two slots. Changes to the
 graph, input descriptors, constant flags, row count or available memory
-can require another variant. A hit reuses the program and binds the
+can require another variant. The planner distinguishes host-backed
+constant weights from resident-only bindings. Changes in available
+bytes reuse the plan while the same candidates fit. Crossing a
+candidate's peak byte requirement triggers a new lookup. A hit reuses the program and binds the
 current buffers. The cache retains no input values for batching.
 Use `batch_stats().decision` to inspect the last choice, `width` for
 the largest group and `hits` and `builds` for cumulative counts.
