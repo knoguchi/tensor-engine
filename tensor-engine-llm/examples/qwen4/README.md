@@ -68,7 +68,11 @@ for stable regions in the resident pipeline. Inspect
 `Session::device_stats().unwrap().regions` to distinguish captures, replays
 and invalidations from plan hits. `peak_pool_bytes` records the high-water
 mark of the resident graph-buffer pool where supported. It excludes
-driver resources and the optional BF16 cache.
+driver resources and the optional BF16 cache. Use `Session::pool_stats()`
+for cumulative pool statistics across sequence resets. In benchmark mode,
+set `TE_QWEN4_TRACE_POOL=1` to print a `pool` line on stderr after each
+sequence. The fields are allocation count, reuse count, reserved bytes,
+idle bytes and peak reserved bytes.
 
 For other layouts and streamed weights, prefix execution remains
 sequential. It queues up to four tokens between waits for resident

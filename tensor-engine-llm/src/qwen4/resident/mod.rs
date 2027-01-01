@@ -15,6 +15,7 @@ pub(super) trait Resident {
     fn reset(&mut self);
     fn prefill(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<u32>;
     fn stats(&self) -> DeviceStats;
+    fn pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats>;
     fn step(
         &mut self,
         w: &mut Weights,
@@ -102,6 +103,9 @@ impl<D: Device> Resident for Sequence<D> {
         let mut id = 0;
         self.step(w, c, last, true, Some(&mut id))?;
         Ok(id)
+    }
+    fn pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats> {
+        self.engine.device.pool_stats()
     }
     fn stats(&self) -> DeviceStats {
         DeviceStats {

@@ -168,6 +168,12 @@ pool. `builds`, `hits` and `slot_hits` count new dispatch plans, repeated
 uses and successful matches to the prior physical slot. Read the latest
 record for a device instead of summing records.
 
+CUDA graph execution on a TE-owned stream reuses idle buffers of the
+same size even with direct submission. Views and retained outputs keep
+their allocations live. The pool releases idle storage under budget
+pressure and when the last graph model is released. Streams supplied
+through `te_gpu_set_stream` keep their existing allocation behavior.
+
 On CUDA, set `TE_CUDA_REGION_REPLAY=1` before `te_gpu_set_device` to let
 the runtime capture and replay eligible graph regions. The default is
 direct submission. Caller-owned streams selected by `te_gpu_set_stream`

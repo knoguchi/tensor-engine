@@ -13,6 +13,7 @@ fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize) 
         return Err("expected a nonempty prompt, continuation and positive repeat count".into());
     }
     let trace = std::env::var_os("TE_QWEN4_TRACE_REGIONS").is_some();
+    let trace_pool = std::env::var_os("TE_QWEN4_TRACE_POOL").is_some();
     let mut timings = Vec::with_capacity(input.len() - prompt + 1);
     for _ in 0..repeats {
         model.reset();
@@ -35,6 +36,12 @@ fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize) 
                 stats
                     .peak_pool_bytes
                     .ok_or("missing resident pool statistics")?,
+            );
+        }
+        if trace_pool && let Some(s) = model.pool_stats() {
+            eprintln!(
+                "pool {} {} {} {} {}",
+                s.allocations, s.reuses, s.reserved_bytes, s.free_bytes, s.peak_reserved_bytes
             );
         }
         for (elapsed, id) in timings.drain(..) {
