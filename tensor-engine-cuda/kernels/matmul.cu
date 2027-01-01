@@ -553,6 +553,81 @@ extern "C" __global__ void compact_indices(
     }
     if (!t) requests[0] = total;
 }
+
+// One block protects all requested hits before assigning any victim. Only
+// the two counts and (missing key, physical slot) pairs leave the GPU.
+extern "C" __global__ void lookup_blocks(
+    const unsigned *ids, const unsigned *keys, unsigned *used,
+    unsigned *requests, unsigned *ranks, unsigned count,
+    unsigned blocks, unsigned capacity, unsigned hand)
+{
+    __shared__ unsigned next, key, slot, distinct;
+    const unsigned t = threadIdx.x;
+    for (size_t s = t; s < capacity; s += blockDim.x) used[s] = 0;
+    if (!t) {
+        next = blocks;
+        distinct = 0;
+    }
+    __syncthreads();
+
+    bool invalid = false;
+    unsigned first = blocks;
+    for (size_t i = t; i < count; i += blockDim.x) {
+        const unsigned id = ids[i];
+        invalid |= id >= blocks;
+        unsigned s = 0;
+        while (s < capacity && keys[s] != id) ++s;
+        ranks[i] = s;
+        if (s < capacity) atomicExch(used + s, 1u);
+        else first = min(first, ids[i]);
+    }
+    if (first < blocks) atomicMin(&next, first);
+    if (__syncthreads_or(invalid)) {
+        if (!t) requests[0] = requests[1] = 0;
+        return;
+    }
+
+    unsigned hits = 0;
+    for (size_t s = t; s < capacity; s += blockDim.x) hits += used[s];
+    if (hits) atomicAdd(&distinct, hits);
+    __syncthreads();
+    unsigned misses = 0;
+    for (;;) {
+        if (!t) {
+            if (next == blocks) {
+                requests[0] = distinct;
+                requests[1] = misses;
+                slot = capacity;
+            } else if (distinct == capacity) {
+                requests[0] = 0;
+                requests[1] = 1; // request exceeds cache capacity
+                slot = capacity;
+            } else {
+                while (used[hand]) hand = (hand + 1 == capacity) ? 0 : hand + 1;
+                slot = hand;
+                used[hand] = 1;
+                ++distinct;
+                key = next;
+                requests[2ull + 2ull * misses] = key;
+                requests[3ull + 2ull * misses] = slot;
+                next = blocks;
+            }
+        }
+        __syncthreads();
+        if (slot == capacity) return;
+        // Resolve all duplicates in parallel, then choose the lowest remaining
+        // missing ID to coalesce adjacent block writes. A warm request bypasses this scan.
+        first = blocks;
+        for (size_t i = t; i < count; i += blockDim.x) {
+            if (ranks[i] != capacity) continue;
+            if (ids[i] == key) ranks[i] = slot;
+            else first = min(first, ids[i]);
+        }
+        if (first < blocks) atomicMin(&next, first);
+        ++misses;
+        __syncthreads();
+    }
+}
 #endif
 
 // Each block computes 32 adjacent output columns for one (token, choice).

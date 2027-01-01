@@ -267,3 +267,79 @@ kernel void compact_indices(
     } while (base < blocks);
     if (tid == 0) list[0] = total;
 }
+
+// Protect all referenced slots before choosing any victims. This single
+// workgroup keeps all hit IDs and the inverse map on the device.
+kernel void lookup_blocks(
+    device const uint *ids [[buffer(0)]], device const uint *keys [[buffer(1)]],
+    device atomic_uint *used [[buffer(2)]], device uint *ranks [[buffer(3)]],
+    device uint2 *list [[buffer(4)]], device atomic_uint &invalid [[buffer(5)]],
+    constant uint4 &p [[buffer(6)]], uint tid [[thread_index_in_threadgroup]])
+{
+    const uint count = p.x, blocks = p.y, capacity = p.z;
+    threadgroup atomic_uint first_miss;
+    if (tid == 0) atomic_store_explicit(&first_miss, blocks, memory_order_relaxed);
+    for (ulong s = tid; s < capacity; s += 256)
+        atomic_store_explicit(&used[s], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    uint first = blocks;
+    for (ulong i = tid; i < count; i += 256) {
+        const uint id = ids[i];
+        if (id >= blocks) {
+            atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+            ranks[i] = 0;
+            continue;
+        }
+        uint s = 0;
+        while (s < capacity && keys[s] != id) ++s;
+        ranks[i] = s;
+        if (s < capacity)
+            atomic_store_explicit(&used[s], 1u, memory_order_relaxed);
+        else
+            first = min(first, ids[i]);
+    }
+    if (first < blocks) atomic_fetch_min_explicit(&first_miss, first, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    threadgroup uint slot, key;
+    uint total = 0, misses = 0, hand = p.w;
+    if (tid == 0) {
+        for (uint s = 0; s < capacity; ++s)
+            total += atomic_load_explicit(&used[s], memory_order_relaxed);
+    }
+    // Choose one destination per distinct miss, in storage order.
+    // Resolve all duplicates in parallel and find the next missing ID
+    // in the same pass. A warm request needs no second scan of the IDs.
+    for (;;) {
+        if (tid == 0) {
+            uint next = atomic_load_explicit(&first_miss, memory_order_relaxed);
+            if (next == blocks) {
+                list[0] = uint2(misses, total);
+                slot = capacity;
+            } else if (total == capacity) {
+                list[0] = uint2(0);
+                slot = capacity;
+            } else {
+                while (atomic_load_explicit(&used[hand], memory_order_relaxed))
+                    hand = hand + 1 == capacity ? 0 : hand + 1;
+                slot = hand;
+                atomic_store_explicit(&used[hand], 1u, memory_order_relaxed);
+                hand = hand + 1 == capacity ? 0 : hand + 1;
+                key = next;
+                list[++misses] = uint2(key, slot);
+                ++total;
+                atomic_store_explicit(&first_miss, blocks, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (slot == capacity) return;
+        first = blocks;
+        // Each thread exclusively owns these positions across all passes.
+        for (ulong i = tid; i < count; i += 256) {
+            if (ranks[i] != capacity) continue;
+            if (ids[i] == key) ranks[i] = slot;
+            else first = min(first, ids[i]);
+        }
+        if (first < blocks) atomic_fetch_min_explicit(&first_miss, first, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

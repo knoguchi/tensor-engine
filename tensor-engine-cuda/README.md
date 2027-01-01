@@ -78,6 +78,12 @@ per row and share the right matrix across rows for multiplication. Inspect
 `prepare_backend` and call `require_device()` or execute with strict mode
 to reject CPU fallback before submitting any work.
 
+For an immutable matrix bank, use `WeightBlocks::select_resident` or
+`WeightBlocks::on_device` with the same Pascal device. Call
+`cached_product(x, bank, ids, [rows, slots, k, n])` directly with Float32
+vectors and matrices and one resident UInt32 slot per row. This path
+does not extend the set of operations accepted by the graph planner.
+
 ## Dense F32 products
 
 Direct calls and graph execution share the same dispatch for a left

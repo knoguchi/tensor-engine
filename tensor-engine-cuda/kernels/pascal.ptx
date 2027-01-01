@@ -76,3 +76,307 @@ dot_loop:
     st.global.f32 [c], acc;
     ret;
 }
+
+// Resolve existing slots in parallel. The second phase uses one thread to
+// assign distinct misses in request order, skipping every requested hit.
+// Header = [distinct, misses], followed by [id, slot] pairs. With distinct
+// zero, the second word indicates an invalid ID (0) or a full bank (1).
+.visible .entry pascal_lookup(
+    .param .u64 in_ids, .param .u64 keys, .param .u64 used,
+    .param .u64 report, .param .u64 ranks,
+    .param .u32 count, .param .u32 blocks, .param .u32 slots, .param .u32 hand
+) {
+    .reg .pred p;
+    .reg .u64 ids_ptr, key_ptr, used_ptr, reply_ptr, rank_ptr, tmp, ptr;
+    .reg .u32 tid, step, i, n, limit, cap, j, cursor, value, key, flag, one;
+    .reg .u32 total, misses, zero, bad, cold;
+    ld.param.u64 ids_ptr, [in_ids];
+    ld.param.u64 key_ptr, [keys];
+    ld.param.u64 used_ptr, [used];
+    ld.param.u64 reply_ptr, [report];
+    ld.param.u64 rank_ptr, [ranks];
+    ld.param.u32 n, [count];
+    ld.param.u32 limit, [blocks];
+    ld.param.u32 cap, [slots];
+    ld.param.u32 cursor, [hand];
+    mov.u32 tid, %tid.x;
+    mov.u32 step, %ntid.x;
+    mov.u32 i, tid;
+    mov.u32 one, 1;
+    mov.u32 zero, 0;
+    mov.u32 bad, 0;
+    mov.u32 cold, 0;
+hit_row:
+    setp.ge.u32 p, i, n;
+    @p bra hits_done;
+    mul.wide.u32 tmp, i, 4;
+    add.u64 ptr, ids_ptr, tmp;
+    ld.global.u32 value, [ptr];
+    setp.ge.u32 p, value, limit;
+    @p mov.u32 bad, 1;
+    mov.u32 j, 0;
+hit_search:
+    mul.wide.u32 tmp, j, 4;
+    add.u64 ptr, key_ptr, tmp;
+    ld.global.u32 key, [ptr];
+    setp.eq.u32 p, key, value;
+    @p bra mark_hit;
+    add.u32 j, j, 1;
+    setp.lt.u32 p, j, cap;
+    @p bra hit_search;
+    mov.u32 cold, 1;
+    bra store_rank;
+mark_hit:
+    add.u64 ptr, used_ptr, tmp;
+    atom.global.exch.b32 flag, [ptr], one;
+store_rank:
+    mul.wide.u32 tmp, i, 4;
+    add.u64 ptr, rank_ptr, tmp;
+    st.global.u32 [ptr], j;
+    add.u32 i, i, step;
+    setp.ge.u32 p, i, step;
+    @p bra hit_row;
+hits_done:
+    // Temporarily use the zeroed header for two block-wide OR flags.
+    setp.ne.u32 p, bad, 0;
+    @p atom.global.exch.b32 flag, [reply_ptr], one;
+    setp.ne.u32 p, cold, 0;
+    @p atom.global.exch.b32 flag, [reply_ptr+4], one;
+    bar.sync 0;
+    setp.ne.u32 p, tid, 0;
+    @p ret;
+    ld.global.u32 bad, [reply_ptr];
+    setp.ne.u32 p, bad, 0;
+    @p bra invalid_id;
+    mov.u32 total, 0;
+    mov.u32 misses, 0;
+    mov.u32 j, 0;
+count_hits:
+    mul.wide.u32 tmp, j, 4;
+    add.u64 ptr, used_ptr, tmp;
+    ld.global.u32 flag, [ptr];
+    add.u32 total, total, flag;
+    add.u32 j, j, 1;
+    setp.lt.u32 p, j, cap;
+    @p bra count_hits;
+    ld.global.u32 cold, [reply_ptr+4];
+    setp.eq.u32 p, cold, 0;
+    @p bra report_counts;
+    mov.u32 i, 0;
+miss_row:
+    mul.wide.u32 tmp, i, 4;
+    add.u64 ptr, ids_ptr, tmp;
+    ld.global.u32 value, [ptr];
+    add.u64 ptr, rank_ptr, tmp;
+    ld.global.u32 j, [ptr];
+    setp.lt.u32 p, j, cap;
+    @p bra next_row;
+    mov.u32 j, 0;
+find_miss:
+    setp.eq.u32 p, j, misses;
+    @p bra new_miss;
+    mul.wide.u32 tmp, j, 8;
+    add.u64 ptr, reply_ptr, tmp;
+    ld.global.u32 key, [ptr+8];
+    setp.eq.u32 p, key, value;
+    @p bra seen_miss;
+    add.u32 j, j, 1;
+    bra find_miss;
+seen_miss:
+    ld.global.u32 j, [ptr+12];
+    bra store_miss;
+new_miss:
+    setp.eq.u32 p, total, cap;
+    @p bra no_space;
+find_slot:
+    mov.u32 j, cursor;
+    add.u32 cursor, cursor, 1;
+    setp.eq.u32 p, cursor, cap;
+    @p mov.u32 cursor, 0;
+    mul.wide.u32 tmp, j, 4;
+    add.u64 ptr, used_ptr, tmp;
+    ld.global.u32 flag, [ptr];
+    setp.ne.u32 p, flag, 0;
+    @p bra find_slot;
+    st.global.u32 [ptr], one;
+    mul.wide.u32 tmp, misses, 8;
+    add.u64 ptr, reply_ptr, tmp;
+    st.global.u32 [ptr+8], value;
+    st.global.u32 [ptr+12], j;
+    add.u32 misses, misses, 1;
+    add.u32 total, total, 1;
+store_miss:
+    mul.wide.u32 tmp, i, 4;
+    add.u64 ptr, rank_ptr, tmp;
+    st.global.u32 [ptr], j;
+next_row:
+    add.u32 i, i, 1;
+    setp.lt.u32 p, i, n;
+    @p bra miss_row;
+report_counts:
+    st.global.u32 [reply_ptr], total;
+    st.global.u32 [reply_ptr+4], misses;
+    ret;
+invalid_id:
+    st.global.u32 [reply_ptr], zero;
+    st.global.u32 [reply_ptr+4], zero;
+    ret;
+no_space:
+    st.global.u32 [reply_ptr], zero;
+    st.global.u32 [reply_ptr+4], one;
+    ret;
+}
+
+// x[rows,k] times bank[ids[row],k,n]. One lane per output element.
+.visible .entry pascal_cached_product(
+    .param .u64 lhs, .param .u64 rhs, .param .u64 ranks,
+    .param .u64 dst, .param .u64 status, .param .u32 count,
+    .param .u32 slots, .param .u32 inner_dim, .param .u32 cols
+) {
+    .reg .pred done;
+    .reg .u32 tid, block, size, i, len, row, col, k, n, slot, cap, flag;
+    .reg .u64 a, b, c, off, stride, ptr;
+    .reg .f32 x, y, acc;
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mad.lo.u32 i, block, size, tid;
+    ld.param.u32 len, [count];
+    setp.ge.u32 done, i, len;
+    @done ret;
+    ld.param.u64 a, [lhs];
+    ld.param.u64 b, [rhs];
+    ld.param.u64 c, [dst];
+    ld.param.u64 ptr, [ranks];
+    ld.param.u32 cap, [slots];
+    ld.param.u32 k, [inner_dim];
+    ld.param.u32 n, [cols];
+    div.u32 row, i, n;
+    rem.u32 col, i, n;
+    mul.wide.u32 off, row, 4;
+    add.u64 ptr, ptr, off;
+    ld.global.u32 slot, [ptr];
+    setp.ge.u32 done, slot, cap;
+    @done bra bad_slot;
+    mul.lo.u32 slot, slot, k;
+    mad.lo.u32 col, slot, n, col;
+    mul.lo.u32 row, row, k;
+    mul.wide.u32 off, row, 4;
+    add.u64 a, a, off;
+    mul.wide.u32 off, col, 4;
+    add.u64 b, b, off;
+    mul.wide.u32 off, i, 4;
+    add.u64 c, c, off;
+    mul.wide.u32 stride, n, 4;
+    mov.f32 acc, 0f00000000;
+product_loop:
+    ld.global.f32 x, [a];
+    ld.global.f32 y, [b];
+    fma.rn.f32 acc, x, y, acc;
+    add.u64 a, a, 4;
+    add.u64 b, b, stride;
+    sub.u32 k, k, 1;
+    setp.ne.u32 done, k, 0;
+    @done bra product_loop;
+    st.global.f32 [c], acc;
+    ret;
+bad_slot:
+    ld.param.u64 ptr, [status];
+    mov.u32 flag, 1;
+    atom.global.exch.b32 slot, [ptr], flag;
+    ret;
+}
+
+// Uncached control. Insert each distinct ID into an ordered device list,
+// then emit a rank for every request. No storage scales with the source bank.
+.visible .entry pascal_compact(
+    .param .u64 in_ids, .param .u64 list_ptr, .param .u64 ranks,
+    .param .u32 count, .param .u32 blocks
+) {
+    .reg .pred p;
+    .reg .u32 i, j, n, limit, total, value, key, tid, step;
+    .reg .u64 a, b, c, tmp, addr;
+    ld.param.u64 a, [in_ids];
+    ld.param.u64 b, [list_ptr];
+    ld.param.u64 c, [ranks];
+    ld.param.u32 n, [count];
+    ld.param.u32 limit, [blocks];
+    mov.u32 tid, %tid.x;
+    mov.u32 step, %ntid.x;
+    setp.ne.u32 p, tid, 0;
+    @p bra ordered;
+    mov.u32 i, 0;
+    mov.u32 total, 0;
+insert_row:
+    mul.wide.u32 tmp, i, 4;
+    add.u64 addr, a, tmp;
+    ld.global.u32 value, [addr];
+    setp.ge.u32 p, value, limit;
+    @p bra bad_id;
+    mov.u32 j, 0;
+search:
+    setp.eq.u32 p, j, total;
+    @p bra append;
+    mul.wide.u32 tmp, j, 4;
+    add.u64 addr, b, tmp;
+    ld.global.u32 key, [addr+4];
+    setp.eq.u32 p, key, value;
+    @p bra next_id;
+    setp.gt.u32 p, key, value;
+    @p bra insert;
+    add.u32 j, j, 1;
+    bra search;
+insert:
+    st.global.u32 [addr+4], value;
+    mov.u32 value, key;
+    add.u32 j, j, 1;
+    setp.eq.u32 p, j, total;
+    @p bra append;
+    add.u64 addr, addr, 4;
+    ld.global.u32 key, [addr+4];
+    bra insert;
+append:
+    mul.wide.u32 tmp, total, 4;
+    add.u64 addr, b, tmp;
+    st.global.u32 [addr+4], value;
+    add.u32 total, total, 1;
+next_id:
+    add.u32 i, i, 1;
+    setp.lt.u32 p, i, n;
+    @p bra insert_row;
+    bra publish;
+bad_id:
+    mov.u32 total, 0;
+publish:
+    st.global.u32 [b], total;
+ordered:
+    bar.sync 0;
+    ld.global.u32 total, [b];
+    setp.eq.u32 p, total, 0;
+    @p ret;
+    mov.u32 i, tid;
+rank_row:
+    setp.ge.u32 p, i, n;
+    @p ret;
+    mul.wide.u32 tmp, i, 4;
+    add.u64 addr, a, tmp;
+    ld.global.u32 value, [addr];
+    mov.u32 j, 0;
+find_rank:
+    mul.wide.u32 tmp, j, 4;
+    add.u64 addr, b, tmp;
+    ld.global.u32 key, [addr+4];
+    setp.eq.u32 p, key, value;
+    @p bra emit;
+    add.u32 j, j, 1;
+    setp.lt.u32 p, j, total;
+    @p bra find_rank;
+emit:
+    mul.wide.u32 tmp, i, 4;
+    add.u64 addr, c, tmp;
+    st.global.u32 [addr], j;
+    add.u32 i, i, step;
+    setp.ge.u32 p, i, step;
+    @p bra rank_row;
+    ret;
+}

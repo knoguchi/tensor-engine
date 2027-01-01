@@ -851,6 +851,152 @@ impl tensor_engine_runtime::Device for Device {
         Ok((unique, ranks))
     }
 
+    #[cfg(not(te_rocm))]
+    fn lookup_blocks(
+        &mut self,
+        ids: &GraphBuffer,
+        count: usize,
+        blocks: usize,
+        slots: &[u32],
+        hand: usize,
+    ) -> Result<(Vec<(u32, u32)>, usize, GraphBuffer), TensorError> {
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid CUDA weight lookup");
+        let n = u32::try_from(count).map_err(|_| invalid())?;
+        let bank = u32::try_from(blocks).map_err(|_| invalid())?;
+        let capacity = u32::try_from(slots.len()).map_err(|_| invalid())?;
+        if n == 0
+            || bank == 0
+            || hand >= slots.len()
+            || !ids.is_on(self)
+            || ids.byte_len() != count * 4
+        {
+            return Err(invalid());
+        }
+        if self.recording.is_some() {
+            return Err(error(
+                ErrorCode::InvalidGraph,
+                "weight lookup during graph capture",
+            ));
+        }
+        self.flush_region()?;
+        let hand = hand as u32;
+        let keys = self
+            .stream
+            .clone_htod(slots)
+            .map_err(|e| driver_error("upload weight directory", &e))?;
+        // SAFETY: lookup_blocks initializes all flags before scanning.
+        let mut used = unsafe { self.stream.alloc::<u32>(slots.len()) }
+            .map_err(|e| driver_error("allocate weight flags", &e))?;
+        // SAFETY: lookup_blocks fills both counters. Read only the returned
+        // pair prefix, never the unused tail.
+        let mut requests = unsafe { self.stream.alloc::<u32>(2 + 2 * slots.len()) }
+            .map_err(|e| driver_error("allocate cache misses", &e))?;
+        let mut ranks = GraphBuffer::uninit(&self.stream, count * 4)?;
+        let mut launch = self.stream.launch_builder(&self.lookup_blocks);
+        launch
+            .arg(ids.values())
+            .arg(&keys)
+            .arg(&mut used)
+            .arg(&mut requests)
+            .arg(ranks.values_mut())
+            .arg(&n)
+            .arg(&bank)
+            .arg(&capacity)
+            .arg(&hand);
+        // SAFETY: one block scans count IDs, assigns at most capacity slots
+        // and writes all ranks on success. Invalid selections discard ranks.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("lookup weight blocks", &e))?;
+        let mut header = [0u32; 2];
+        self.stream
+            .memcpy_dtoh(&requests.slice(..2), &mut header[..])
+            .map_err(|e| driver_error("read weight lookup counts", &e))?;
+        self.finish_graph_step()?;
+        let [distinct, misses] = header.map(|v| v as usize);
+        if distinct == 0 {
+            return Err(if misses == 0 {
+                error(ErrorCode::IndexOutOfRange, "weight index outside bank")
+            } else {
+                error(
+                    ErrorCode::ResourceExhausted,
+                    "weight request exceeds device cache",
+                )
+            });
+        }
+        if distinct > count.min(slots.len()) || misses > distinct {
+            return Err(invalid());
+        }
+        let mut pairs = Vec::new();
+        if misses != 0 {
+            let mut words = vec![0u32; 2 * misses];
+            self.stream
+                .memcpy_dtoh(&requests.slice(2..2 + words.len()), &mut words[..])
+                .and_then(|()| self.stream.synchronize())
+                .map_err(|e| driver_error("read missing weight IDs", &e))?;
+            pairs.extend(
+                words
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[id, slot]| (id, slot)),
+            );
+        }
+        self.graph_kernel = Some("lookup_blocks");
+        Ok((pairs, distinct, ranks))
+    }
+
+    #[cfg(not(te_rocm))]
+    fn weight_bank(&mut self, bytes: usize) -> Result<GraphBuffer, TensorError> {
+        if bytes == 0 || self.recording.is_some() {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA weight bank"));
+        }
+        self.flush_region()?;
+        let mut bank = GraphBuffer::uninit(&self.stream, bytes)?;
+        self.stream
+            .memset_zeros(bank.values_mut())
+            .map_err(|e| driver_error("initialize weight bank", &e))?;
+        self.finish_graph_step()?;
+        Ok(bank)
+    }
+
+    #[cfg(not(te_rocm))]
+    fn write_blocks(
+        &mut self,
+        bank: &mut GraphBuffer,
+        offset: usize,
+        src: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        let bytes = src.as_slice::<i8>()?;
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid CUDA weight block write");
+        let end = offset.checked_add(bytes.len()).ok_or_else(invalid)?;
+        if !bank.is_on(self)
+            || !bank.storage.writable()
+            || bank.pending.is_some()
+            || self.recording.is_some()
+            || end > bank.byte_len()
+        {
+            return Err(invalid());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.flush_region()?;
+        // SAFETY: this exclusive graph allocation covers the checked byte span.
+        // values_mut also invalidates any derived packed representation.
+        let mut target =
+            unsafe { bank.values_mut().transmute_mut::<i8>(end) }.ok_or_else(invalid)?;
+        self.stream
+            .memcpy_htod(bytes, &mut target.slice_mut(offset..end))
+            .map_err(|e| driver_error("upload weight blocks", &e))?;
+        self.finish_graph_step()
+    }
+
     fn resident_fusion(
         &self,
         graph: &tensor_engine_ir::ResolvedGraph<'_>,

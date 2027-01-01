@@ -164,6 +164,44 @@ pub trait Device {
         ))
     }
 
+    /// Resolve resident UInt32 IDs to physical cache slots. Return only
+    /// (missing block, destination slot) pairs, the distinct count and device
+    /// ranks. Protect all hits before assigning misses in circular order.
+    /// u32::MAX denotes a vacant slot. Never fall back to downloading IDs.
+    #[allow(clippy::type_complexity)]
+    fn lookup_blocks(
+        &mut self,
+        _ids: &Self::Buffer,
+        _count: usize,
+        _blocks: usize,
+        _slots: &[u32],
+        _hand: usize,
+    ) -> Result<(Vec<(u32, u32)>, usize, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "device block lookup unsupported",
+        ))
+    }
+    /// Allocate an initialized bank of immutable weight slots.
+    fn weight_bank(&mut self, _bytes: usize) -> Result<Self::Buffer, TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "device weight banks unsupported",
+        ))
+    }
+    /// Patch an exclusively owned bank and complete the host copy before return.
+    fn write_blocks(
+        &mut self,
+        _bank: &mut Self::Buffer,
+        _offset: usize,
+        _src: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "device weight uploads unsupported",
+        ))
+    }
+
     /// Additional peak workspace in bytes, or None for an unsupported call.
     /// Check the shapes, types, offsets and constant operands here.
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize>;

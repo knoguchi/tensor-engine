@@ -96,6 +96,139 @@ impl tensor_engine_runtime::Device for Device {
         Ok((unique, ranks))
     }
 
+    fn lookup_blocks(
+        &mut self,
+        ids: &GraphBuffer,
+        count: usize,
+        blocks: usize,
+        slots: &[u32],
+        hand: usize,
+    ) -> Result<(Vec<(u32, u32)>, usize, GraphBuffer), TensorError> {
+        let args = [
+            super::to_u32(count)?,
+            super::to_u32(blocks)?,
+            super::to_u32(slots.len())?,
+            super::to_u32(hand)?,
+        ];
+        if count == 0
+            || blocks == 0
+            || hand >= slots.len()
+            || ids.len != count * 4
+            || !ids.pool.same_queue(&self.pool)
+            || !ids.buffer.offset.is_multiple_of(4)
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal block lookup",
+            ));
+        }
+        if self.lookup_blocks.maxTotalThreadsPerThreadgroup() < 256 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "Metal block lookup group too large",
+            ));
+        }
+        let keys = self.upload(BufferView::from_slice(slots))?;
+        let used = self.graph_buffer(size_of_val(slots))?;
+        let ranks = self.graph_buffer(ids.len)?;
+        let list = self.graph_buffer((slots.len() + 1) * 8)?;
+        self.queued(|device, queue| {
+            device.groups(
+                &*queue.encoder()?,
+                &device.lookup_blocks,
+                &[
+                    &ids.buffer,
+                    &keys.buffer,
+                    &used.buffer,
+                    &ranks.buffer,
+                    &list.buffer,
+                    &device.invalid_index,
+                ],
+                &args,
+                1,
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        let start = crate::timeline::start();
+        let ptr = list.buffer.contents().cast::<u32>().as_ptr();
+        // SAFETY: the completed dispatch initializes both header words
+        // even on capacity failure. The list is a new aligned allocation.
+        let [misses, total] = unsafe { [ptr.read(), ptr.add(1).read()] };
+        if total == 0 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "distinct weights exceed Metal cache capacity",
+            ));
+        }
+        if misses > total || total as usize > slots.len().min(count) {
+            return Err(error(
+                ErrorCode::Internal,
+                "invalid Metal block lookup counts",
+            ));
+        }
+        // SAFETY: only the prefix with a complete pair per miss is initialized.
+        let pairs =
+            unsafe { std::slice::from_raw_parts(ptr.add(2).cast::<[u32; 2]>(), misses as usize) };
+        let result = pairs.iter().map(|&[id, slot]| (id, slot)).collect();
+        let downloaded = (1 + pairs.len()) * 8;
+        crate::timeline::copied(start, "down", downloaded);
+        self.pool.download(downloaded);
+        Ok((result, total as usize, ranks))
+    }
+
+    fn weight_bank(&mut self, bytes: usize) -> Result<GraphBuffer, TensorError> {
+        if bytes == 0 {
+            return Err(error(ErrorCode::InvalidBuffer, "empty Metal weight bank"));
+        }
+        self.wait()?;
+        let bank = self.graph_buffer(bytes)?;
+        // SAFETY: no outstanding GPU operations and the bank exclusively
+        // owns this allocation. Initialize unused slots even on pool reuse.
+        unsafe {
+            bank.buffer
+                .contents()
+                .cast::<u8>()
+                .as_ptr()
+                .write_bytes(0, bytes)
+        };
+        Ok(bank)
+    }
+
+    fn write_blocks(
+        &mut self,
+        bank: &mut GraphBuffer,
+        offset: usize,
+        src: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        let data = src.as_slice::<u8>()?;
+        if !bank.pool.same_queue(&self.pool)
+            || bank.owner.is_some()
+            || offset > bank.len
+            || data.len() > bank.len - offset
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal weight patch",
+            ));
+        }
+        self.wait()?;
+        let start = crate::timeline::start();
+        bank.packed = None;
+        // SAFETY: this queue is idle, the range is checked and the caller
+        // has exclusive access to the owning bank, not a view.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                bank.buffer.contents().cast::<u8>().as_ptr().add(offset),
+                data.len(),
+            );
+        }
+        crate::timeline::copied(start, "up", data.len());
+        self.pool.upload(data.len());
+        Ok(())
+    }
+
     fn enqueue_update(
         &mut self,
         target: &mut std::sync::Arc<GraphBuffer>,

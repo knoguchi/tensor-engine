@@ -73,6 +73,7 @@ pub struct Device {
     product_elements: Pipeline,
     product_vector: Pipeline,
     compact_indices: Pipeline,
+    lookup_blocks: Pipeline,
     selected_rows: Pipeline,
     grouped_rows: Pipeline,
     grouped_rows_simd: Option<Pipeline>,
@@ -278,6 +279,7 @@ impl Device {
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
             compact_indices: pipeline(&library, "compact_indices")?,
+            lookup_blocks: pipeline(&library, "lookup_blocks")?,
             selected_rows: pipeline(&library, "selected_rows_f32")?,
             grouped_rows: pipeline(&library, "grouped_rows_f32")?,
             grouped_rows_simd: if simd {
