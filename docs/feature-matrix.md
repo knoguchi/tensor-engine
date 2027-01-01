@@ -41,6 +41,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
+| Eliminate redundant graph operations | HW | HW | HW | Code | Call `ResolvedGraph::optimized()` once per input signature to share identical expressions and simplify transposes, slices and reshapes. |
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
 | Scatter and scatter-add | HW | HW | HW | Code | Float32 slices, one UInt32 index vector per row or shared. Invalid destinations are skipped. Repeated indices use the last update or add in input order. |
