@@ -70,6 +70,11 @@ pub struct Device {
     binary_upload: Pipeline,
     product_elements: Pipeline,
     product_vector: Pipeline,
+    selected_rows: Pipeline,
+    grouped_rows: Pipeline,
+    grouped_rows_simd: Option<Pipeline>,
+    group_rows: bool,
+    grouped_dispatches: u64,
     packed_products: Option<packed::Cache>,
     copy_slice: Pipeline,
     resident_update: Pipeline,
@@ -134,6 +139,17 @@ impl DeviceMatrix {
 }
 
 impl Device {
+    /// Disable grouping to run one direct product per selected row instead.
+    pub fn with_grouped_rows(mut self, enabled: bool) -> Self {
+        self.group_rows = enabled;
+        self
+    }
+
+    /// Encoded grouped row kernels, excluding direct per-row products.
+    pub fn grouped_row_dispatches(&self) -> u64 {
+        self.grouped_dispatches
+    }
+
     /// Number of compute dispatches encoded through the graph kernel helpers.
     /// Excludes internal commands of Metal Performance Shaders.
     pub fn dispatch_count(&self) -> u64 {
@@ -236,6 +252,17 @@ impl Device {
             rank_one_scan: pipeline(&exact, "rank_one_scan")?,
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
+            selected_rows: pipeline(&library, "selected_rows_f32")?,
+            grouped_rows: pipeline(&library, "grouped_rows_f32")?,
+            grouped_rows_simd: if simd {
+                let p = pipeline(&library, "grouped_rows_simd")?;
+                (p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= 256)
+                    .then_some(p)
+            } else {
+                None
+            },
+            group_rows: true,
+            grouped_dispatches: 0,
             packed_products: None,
             byte_products,
             operators,

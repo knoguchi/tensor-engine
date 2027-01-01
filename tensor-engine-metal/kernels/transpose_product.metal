@@ -163,3 +163,54 @@ kernel void transpose_full(
         for (uint j = 0; j < 4; ++j)
             simdgroup_store(acc[i][j], out + ulong(i*8)*p.m + j*8, p.m);
 }
+
+kernel void grouped_rows_simd(
+    device const float *x [[buffer(0)]], device const float *bank [[buffer(1)]],
+    device const uint *ids [[buffer(2)]], device float *out [[buffer(3)]],
+    device atomic_uint &invalid [[buffer(4)]], constant uint *p [[buffer(5)]],
+    uint block [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    const uint matrices = p[0], choices = p[1], k = p[2], n = p[3];
+    const uint broadcast = p[4], pairs = p[5], tiles = (n-1)/32+1;
+    const uint tile = block % tiles, group = (block / tiles) % matrices;
+    const uint first = block / tiles / matrices * 32;
+
+    threadgroup uint selected[32], ranks[32], count;
+    gather_routes(ids, out, invalid, first, pairs, group, matrices, tile, n, tid, selected, ranks, count);
+
+    // Each SIMD group handles a disjoint K stripe of an 8 x 32 tile.
+    threadgroup float scratch[8][256];
+    uint warp = tid / 32, lane = tid % 32;
+    threadgroup float *part = scratch[warp];
+    for (uint start = 0; start < count; start += 8) {
+        uint rows = min(count-start, 8u);
+        simdgroup_float8x8 acc[4];
+        for (uint j=0; j<4; ++j) acc[j] = simdgroup_float8x8(0.0f);
+        uint a = ranks[start + min(lane/8, rows-1)];
+        uint b = ranks[start + min(4+lane/8, rows-1)];
+        ulong left = ulong(broadcast ? a/choices : a)*k + lane%8;
+        ulong right = ulong(broadcast ? b/choices : b)*k + lane%8;
+        for (ulong i = warp*8; i < k; i += 64) {
+            part[lane] = x[left+i];
+            part[lane+32] = x[right+i];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 lhs;
+            simdgroup_load(lhs,part,8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint j=0; j<4; ++j) {
+                simdgroup_float8x8 rhs;
+                simdgroup_load(rhs,bank+(ulong(group)*k+i)*n+tile*32+j*8,n);
+                simdgroup_multiply_accumulate(acc[j],lhs,rhs,acc[j]);
+            }
+        }
+        for (uint j=0; j<4; ++j) simdgroup_store(acc[j],part+j*8,32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp<rows) {
+            float v = scratch[0][tid];
+            for (uint j=1; j<8; ++j) v += scratch[j][tid];
+            out[ulong(ranks[start+warp])*n+tile*32+lane] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

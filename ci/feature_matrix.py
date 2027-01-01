@@ -36,6 +36,7 @@ SYMBOLS = {
         "pub fn with_persistent_bindings(",
     ),
     "Cached BF16 matrix products": ("bf16.rs", "pub fn with_bf16_cache("),
+    "Group rows by device-resident indices": ("lib.rs", "pub fn grouped_row_dispatches("),
     "Gathered matrix bank times column vectors": ("expression.rs", "Column("),
     "MatMul with bias and activation": ("expression.rs", "Kernel::Projection("),
     "UInt8 conversion inside MatMul": ("expression.rs", "Kernel::UInt8MatMul"),
