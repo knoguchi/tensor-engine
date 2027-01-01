@@ -11,6 +11,12 @@ Track implementation and verification in the [backend feature matrix](../feature
 Review all four columns when changing a backend. Follow the
 [maintenance checks](writing.md#backend-feature-matrix) before marking a path verified.
 
+## Next runtime work
+
+| Priority | Status | Work | Verification |
+| --- | --- | --- | --- |
+| S | [Implemented](validation.md#shared-input-matrix-products) | Combine matrix products sharing an input | Compare packing and output traffic with repeated input reads. Reuse adjacent weight slices. Verified both operand orders and budget fallback on Metal and CUDA. Measure throughput separately on idle hosts. |
+
 ## v0.7.0 priorities
 
 Install ClickHouse with TE linked into the same binary on each machine.
