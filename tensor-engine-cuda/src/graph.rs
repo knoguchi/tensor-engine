@@ -733,6 +733,17 @@ impl Device {
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn resident_fusion(
+        &self,
+        graph: &tensor_engine_ir::ResolvedGraph<'_>,
+        _rows: usize,
+    ) -> Option<Box<dyn tensor_engine_runtime::Fusion<Self> + Send>> {
+        self.recording.is_none().then(|| {
+            Box::new(super::expression::Expressions::resident(graph))
+                as Box<dyn tensor_engine_runtime::Fusion<Self> + Send>
+        })
+    }
+
     fn set_resident_pool_limit(&mut self, bytes: Option<usize>) {
         self.graph_pool
             .get_or_insert_with(Default::default)

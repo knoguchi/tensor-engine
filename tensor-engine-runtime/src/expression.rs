@@ -78,6 +78,7 @@ struct Region {
 
 /// Which operations of a graph can be computed together. Does not depend on
 /// the shapes, so it can be kept with the graph.
+#[derive(Clone)]
 pub struct Cones {
     byte_products: HashMap<ValueId, [ValueId; 2]>,
     projections: HashMap<ValueId, Projection>,

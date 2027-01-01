@@ -101,6 +101,7 @@ to disable this fusion independently.
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
+| ResidentPipeline expression fusion | N/A | HW | No | Code | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
 | Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
 | Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
 | Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |

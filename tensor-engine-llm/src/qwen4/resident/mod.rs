@@ -62,15 +62,18 @@ impl<D: Device> Resident for Sequence<D> {
         self.history.clear();
         self.layers.fill_with(Layer::empty)
     }
-    fn prefill(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<()> {
-        if self.can_batch(w, c, ids) {
-            for chunk in ids.chunks(32) {
-                let result = self.batch(w, c, chunk);
-                let finished = self.engine.device.finish();
-                result?;
-                finished?;
+    fn prefill(&mut self, w: &mut Weights, c: &Config, mut ids: &[u32]) -> Result<()> {
+        while ids.len() > 1 && self.can_batch(w, c, ids) {
+            let rows = self.prefix_rows(w, c, ids.len())?;
+            if rows < 2 {
+                break;
             }
-            return Ok(());
+            let (chunk, rest) = ids.split_at(rows);
+            let result = self.batch(w, c, chunk);
+            let finished = self.engine.device.finish();
+            result?;
+            finished?;
+            ids = rest;
         }
         // Bound in-flight host uploads. A streamed model can replace a
         // device's worth of weights in one step, so drain it per token.

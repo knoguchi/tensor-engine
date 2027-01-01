@@ -2,7 +2,7 @@
 mod memory;
 pub use memory::{ResidentMemory, ResidentStorage, StorageIdentity};
 mod update;
-use super::{Device, PlanCache};
+use super::{Device, DeviceOp, Fusion, PlanCache, Replacement};
 use crate::{DeviceResources, EvictionPolicy, ModelCache};
 use std::{collections::VecDeque, sync::Arc};
 use tensor_engine_core::{MutableBufferView, TensorBatch, TensorDescriptor, TensorError};
@@ -61,9 +61,54 @@ fn binary_upload<D: Device>(
     })
 }
 
-struct Slot {
+struct Slot<D: Device> {
     id: u64,
     graph: Graph,
+    fusion: Option<Programs<D>>,
+}
+
+// The kernels are keyed by IR value IDs. Keep them with the same graph,
+// shape and row count as the plan that refers to those IDs.
+struct Programs<D: Device> {
+    inputs: Vec<TensorDescriptor>,
+    rows: usize,
+    // Preserve Sync for pipelines with thread-safe devices. Access is
+    // exclusive through &mut self, so no runtime locking is required.
+    provider: std::sync::Mutex<Box<dyn Fusion<D> + Send>>,
+}
+
+struct Borrowed<'a, D: Device>(&'a dyn Fusion<D>);
+impl<D: Device> Fusion<D> for Borrowed<'_, D> {
+    fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+        self.0.select(graph, id)
+    }
+
+    fn select_batch(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+    ) -> Option<Replacement> {
+        self.0.select_batch(graph, id, rows)
+    }
+
+    fn compute(
+        &self,
+        device: &mut D,
+        op: &DeviceOp<'_>,
+        inputs: &[&D::Buffer],
+    ) -> Result<D::Buffer, TensorError> {
+        self.0.compute(device, op, inputs)
+    }
+
+    fn enqueue(
+        &self,
+        device: &mut D,
+        op: &DeviceOp<'_>,
+        inputs: &[&D::Buffer],
+    ) -> Result<D::Buffer, TensorError> {
+        self.0.enqueue(device, op, inputs)
+    }
 }
 
 // Builders may reconstruct the same program on every invocation. Compare
@@ -99,7 +144,8 @@ pub struct ResidentOutputs<B> {
 pub struct ResidentPipeline<D: Device> {
     device: D,
     weights: ModelCache<D::Buffer>,
-    slots: VecDeque<Slot>,
+    slots: VecDeque<Slot<D>>,
+    fusion: bool,
     capacity: usize,
     plans: PlanCache,
     pending: bool,
@@ -116,12 +162,20 @@ impl<D: Device> ResidentPipeline<D> {
             device,
             weights: ModelCache::new(budget, policy),
             slots: VecDeque::new(),
+            fusion: false,
             capacity,
             plans: PlanCache::with_capacity(capacity),
             pending: false,
             scan_dispatches: 0,
             ledger: None,
         }
+    }
+
+    /// Opt in to backend expression kernels. Each graph ID keeps programs
+    /// for its most recent shape. Unsupported backends keep ordinary plans.
+    pub fn with_fusion(mut self) -> Self {
+        self.fusion = true;
+        self
     }
 
     // Unlimited logical budgets must not create an unbounded scratch cache.
@@ -229,17 +283,41 @@ impl<D: Device> ResidentPipeline<D> {
             .iter()
             .position(|s| s.id == id)
             .and_then(|i| self.slots.remove(i));
-        let slot = match previous {
+        let mut slot = match previous {
             Some(slot) if equivalent(&slot.graph, &graph) => slot,
             old => {
                 if let Some(old) = old {
                     self.plans.forget(old.graph.identity());
                 }
-                Slot { id, graph }
+                Slot {
+                    id,
+                    graph,
+                    fusion: None,
+                }
             }
         };
         let types: Vec<_> = inputs.iter().map(|i| i.descriptor.clone()).collect();
         let result = slot.graph.resolve(&types).and_then(|resolved| {
+            if self.fusion {
+                if slot
+                    .fusion
+                    .as_ref()
+                    .is_some_and(|p| p.rows != rows || p.inputs != types)
+                {
+                    self.plans.forget(slot.graph.identity());
+                    slot.fusion = None;
+                }
+                if slot.fusion.is_none() {
+                    slot.fusion = self
+                        .device
+                        .resident_fusion(&resolved, rows)
+                        .map(|provider| Programs {
+                            inputs: types,
+                            rows,
+                            provider: std::sync::Mutex::new(provider),
+                        });
+                }
+            }
             let queued = self.device.supports_resident_queue();
             let mut base = 0;
             let mut limit = None;
@@ -332,6 +410,10 @@ impl<D: Device> ResidentPipeline<D> {
                     session.binary_upload = upload;
                     session.pipeline = true;
                     session.query = signal;
+                    if let Some(programs) = &mut slot.fusion {
+                        let provider = programs.provider.get_mut().unwrap();
+                        session.set_fusion(Borrowed(&**provider));
+                    }
                     session.set_plan_cache(&mut self.plans);
                     let buffers = session.execute_batch_resident(
                         &resolved, inputs, resident, keys, rows, available,

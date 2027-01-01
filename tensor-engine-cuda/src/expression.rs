@@ -89,7 +89,7 @@ enum Program {
 /// Evaluates chains of elementwise operations in one launch. Make one for each
 /// execution.
 pub struct Expressions<'a> {
-    cones: &'a Cones,
+    cones: std::borrow::Cow<'a, Cones>,
     candidates: OnceCell<Vec<bool>>,
     rms_norm: bool,
     stencil: bool,
@@ -100,6 +100,14 @@ pub struct Expressions<'a> {
 impl<'a> Expressions<'a> {
     /// `cones` must be from the graph that is executed.
     pub fn new(cones: &'a Cones) -> Self {
+        Self::from_cones(std::borrow::Cow::Borrowed(cones))
+    }
+
+    pub(super) fn resident(graph: &ResolvedGraph<'_>) -> Expressions<'static> {
+        Expressions::from_cones(std::borrow::Cow::Owned(Cones::new(graph.graph())))
+    }
+
+    fn from_cones(cones: std::borrow::Cow<'a, Cones>) -> Self {
         Self {
             cones,
             candidates: OnceCell::new(),

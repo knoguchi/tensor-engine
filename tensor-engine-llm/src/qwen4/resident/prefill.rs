@@ -14,6 +14,72 @@ impl<D: Device> Sequence<D> {
             && w.total.saturating_mul(2) <= (self.engine.budget / 2) as u64
     }
 
+    // Model the live frontiers of the layer-major graphs in F32 elements.
+    // Count a full state per row even when scan fusion can recycle it. This
+    // also bounds the size of the unrolled graph on non-fusing backends.
+    pub(super) fn prefix_rows(&self, w: &Weights, c: &Config, rows: usize) -> Result<usize> {
+        use tensor_engine_runtime::RowBatch;
+        let weights = usize::try_from(w.total)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2);
+        let live = self.engine.live_bytes();
+        // Cache append can hold the previous cache and its replacement.
+        let persistent = weights.saturating_add(live.saturating_mul(2));
+        let mut batch = RowBatch::new(rows, self.engine.budget, persistent);
+        let product = |dims: &[usize]| dims.iter().copied().fold(1usize, usize::saturating_mul);
+        let h = c.hidden_size;
+        let residual = product(&[h, c.hc_count]);
+        let state = product(&[
+            c.linear_num_value_heads,
+            c.linear_key_head_dim,
+            c.linear_value_head_dim,
+        ]);
+        let kv = product(&[2, c.num_key_value_heads, c.head_dim]);
+        let index = product(&[c.indexer_head_dim, c.indexer_n_heads.saturating_add(1)]);
+        let mut stage = |fixed: usize, parts: &[usize]| {
+            let row = parts.iter().copied().fold(residual, usize::saturating_add);
+            batch.stage(fixed.saturating_mul(4), row.saturating_mul(4));
+        };
+        // Normalization, mixing and residual update.
+        stage(0, &[residual, residual, residual, h, h]);
+        for i in 0..c.num_hidden_layers {
+            let terminal = i + 1 == c.num_hidden_layers;
+            for (kind, dilation, enabled) in [
+                ("ple", c.ngram_size, c.ple_layer_ids.contains(&(i + 1))),
+                ("linear_attn", 1, !terminal),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let [width, 1, taps] = *w.shape(&format!("layers.{i}.{kind}.conv1d.weight"))?
+                else {
+                    return Err("invalid convolution shape".into());
+                };
+                let history = product(&[width, taps.saturating_sub(1), dilation]);
+                // Concatenated input, gathered windows and filter products.
+                stage(
+                    history,
+                    &[residual, width, product(&[2, taps, width]), taps],
+                );
+            }
+            if !terminal {
+                let heads = c.linear_num_value_heads;
+                let qk = product(&[2, heads, c.linear_key_head_dim]);
+                let value = product(&[heads, c.linear_value_head_dim]);
+                stage(state, &[state, qk, value, value, heads, heads, h]);
+                let [_, pair, _] = *w.shape(&format!("layers.{i}.mlp.experts.gate_up_proj"))?
+                else {
+                    return Err("expected packed experts".into());
+                };
+                let routed = product(&[c.num_experts_per_tok, h]);
+                let gates = product(&[c.num_experts_per_tok, pair]);
+                stage(0, &[h, c.num_experts, routed, routed, routed, gates, gates]);
+            }
+        }
+        stage(0, &[h, kv, kv, index, index]);
+        Ok(batch.rows())
+    }
+
     pub(super) fn batch(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<()> {
         let t = ids.len();
         let start = self.history.len();
@@ -466,11 +532,11 @@ impl<D: Device> Engine<D> {
                 None => keys,
             });
         }
-        if (start + t) % group == 1
-            && let Some(last) = tail
-        {
-            let row = b.ids(vec![0]);
-            tail = Some(b.g.gather(last, row, 0)?);
+        if (start + t) % group == 1 && tail.is_some() {
+            // Gather requires a whole input. Read the final key directly
+            // instead of gathering from a slice with a nonzero offset.
+            let row = b.ids(vec![(t - 1) as u32]);
+            tail = Some(b.g.gather(keys, row, 0)?);
         }
         let slot = format!("{p}.prefix.{}.{}", pool.is_some(), tail.is_some());
         match (pool, tail) {

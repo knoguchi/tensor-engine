@@ -53,6 +53,8 @@ def group(k):
         return "index"
     if k.startswith(("strided_map", "cpy", "concat", "fill")):
         return "layout"
+    if k.startswith("expression_"):
+        return "fused"
     if "reduce" in k or "norm" in k or "soft" in k or "reduction" in k:
         return "reduction"
     if k.startswith(("dsv", "ssm", "rope")):
@@ -186,6 +188,11 @@ def trace(tag):
 
 
 fields = "wall_ns active_ns kernel kernel_ns replayed graph_launch scan alloc api api_ns sync sync_ns h2d h2d_bytes d2h d2h_bytes d2d d2d_bytes word_uploads"
+if (root / "resident128.sqlite").exists():
+    trace("resident128")
+    write("resident-trace", "trace run phase " + fields, summary)
+    write("resident-families", "trace phase family calls gpu_us", families)
+    sys.exit(0)
 for length in (32, 128):
     for backend in ("te", "llama"):
         trace(backend + str(length))

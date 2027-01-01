@@ -153,3 +153,50 @@ operations.csv. The original archive on black is
 `~/profiles/tensor-engine/4a75e5f-qwen-wide`. Trace names prev128, te128,
 single128, llama128 and eager128 identify the saved revision, pooled TE,
 one-prefix TE, native llama.cpp and llama.cpp without replay.
+
+## Resident batching and fusion
+
+[Measured rates](resident.csv) use the same black fixture, P-core and
+continuation as above. Each condition alternates binary order for four
+rounds with one cold and five warm runs per process. The median covers
+20 warm durations. All 408 prediction IDs per variant and condition
+matched the baseline, including the cold runs. This checks greedy IDs
+on a fixed continuation only. The llama.cpp discrepancy above remains.
+
+| Prompt | MiB | Base pp / tg | Batch only | Batch and fusion |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 512 | 8956 / 679 | 8921 / 675 | 13361 / 1230 |
+| 33 | 512 | 9439 / 688 | 9446 / 685 | 14002 / 1230 |
+| 34 | 512 | 7363 / 691 | 9626 / 677 | 14211 / 1230 |
+| 128 | 384 | 12944 / 634 | 27507 / 640 | 36153 / 1175 |
+| 128 | 512 | 13003 / 642 | 27349 / 638 | 36150 / 1176 |
+| 512 | 400 | 15630 / 633 | 43758 / 616 | 42877 / 1160 |
+| 512 | 512 | 15655 / 639 | 56738 / 626 | 64541 / 1164 |
+| 1024 | 512 | 16173 / 631 | 54166 / 602 | 47013 / 1150 |
+
+The last token stays separate. RowBatch limits each eligible prefix by
+the estimated live storage of every stage and replans after each chunk.
+The model supplies the stage sizes. A lower budget splits the 511-row
+prefix into two chunks at 400 MiB, versus one at 512 MiB. The fused path
+has lower prefill throughput than batching alone by 2.0% at 512/400
+and 13.2% at 1024/512. Both use two chunks. Investigate rebuilding
+programs for alternating shapes before changing fusion policy.
+
+[CUDA traces](resident-trace.csv) show 370 prefill launches and 2860
+launches over 16 decode steps at 128/512. The saved te128 trace had
+2431 and 7980. Four-byte uploads fell from 560 to 6 and 2192 to 80.
+[Kernel families](resident-families.csv) include expression kernels
+and two prefill scan launches. The resident provider keeps the latest
+shape per graph slot. The cached plan is valid only inside the interval
+preserving the accepted and rejected fusion candidates.
+
+To reproduce, build the qwen4 example in release mode with cuda,qwen4
+and copy it to base (4a75e5f), batch (current code without the
+`.with_fusion()` call in Qwen4 Engine::new), and both (current code).
+Use the disposable directory and Wide inputs above. Run
+`bash benchmarks/stress/qwen-cuda/resident.sh` and
+`python3 benchmarks/stress/qwen-cuda/resident.py results`.
+For the instrumented build, follow build.sh and capture.sh with trace
+name resident128 and run analyze.py on the resulting directory.
+Raw samples and Nsight Systems files are under
+`~/profiles/tensor-engine/4a75e5f-resident-batch` on black.

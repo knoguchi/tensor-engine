@@ -54,6 +54,8 @@ pub(super) struct PlanWith<G> {
     /// Projection root, secondary state output and [T,B,R,C].
     pub(super) scans: Vec<(ValueId, ValueId, [usize; 4])>,
     pub(super) fused: Vec<Option<super::Replacement>>,
+    /// Inclusive budget interval that leaves every fusion decision unchanged.
+    pub(super) fusion_budget: std::ops::RangeInclusive<usize>,
     /// The value that holds the elements. A reshaped value and a slice that
     /// is contiguous in its operand have none themselves.
     pub(super) storage: Vec<ValueId>,
@@ -108,6 +110,7 @@ impl<'g> Plan<'g> {
         let mut plan = Plan {
             graph,
             fused: Vec::new(),
+            fusion_budget: 0..=usize::MAX,
             scans: Vec::new(),
             joint: None,
             storage: Vec::new(),
@@ -396,7 +399,9 @@ impl<'g> Plan<'g> {
                 self.skip[i] = true;
                 continue;
             }
-            if let Some(spec) = select(id)
+            // Preserve mandatory multi-output replacements installed by scan lowering.
+            if self.fused[i].is_none()
+                && let Some(spec) = select(id)
                 && spec.inputs.iter().all(|v| {
                     v.index() < i
                         && ir.is_required(*v)
@@ -407,8 +412,17 @@ impl<'g> Plan<'g> {
                 let bytes = spec.inputs.iter().try_fold(self.byte_len[i], |n, v| {
                     n.checked_add(self.byte_len[v.index()])
                 });
-                if bytes.is_some_and(|n| n <= budget) {
-                    self.fused[i] = Some(spec);
+                // The same decisions produce the same live set at each
+                // earlier node. Include declined candidates so a larger
+                // budget can unlock replacements on the next submission.
+                if let Some(required) = bytes {
+                    let (lo, hi) = (*self.fusion_budget.start(), *self.fusion_budget.end());
+                    if required <= budget {
+                        self.fusion_budget = lo.max(required)..=hi;
+                        self.fused[i] = Some(spec);
+                    } else {
+                        self.fusion_budget = lo..=hi.min(required - 1);
+                    }
                 }
             }
             for owner in self.reads(id, node) {
@@ -455,6 +469,7 @@ impl<G> PlanWith<G> {
             graph,
             joint: self.joint,
             fused: self.fused,
+            fusion_budget: self.fusion_budget,
             scans: self.scans,
             storage: self.storage,
             byte_len: self.byte_len,

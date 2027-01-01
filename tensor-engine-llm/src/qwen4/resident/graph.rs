@@ -28,7 +28,8 @@ pub(super) struct Engine<D: Device> {
 impl<D: Device> Engine<D> {
     pub fn new(device: D, budget: usize) -> Self {
         Self {
-            device: ResidentPipeline::new(device, budget, EvictionPolicy::SecondChance, 128),
+            device: ResidentPipeline::new(device, budget, EvictionPolicy::SecondChance, 128)
+                .with_fusion(),
             slots: Default::default(),
             budget,
             live: Default::default(),
