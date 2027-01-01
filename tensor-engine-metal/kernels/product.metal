@@ -42,7 +42,18 @@ kernel void product_vector(
     a += start.x + ulong(p.period == 0 ? at.y : at.y % p.period) * p.k;
     b += start.y;
     float sum = 0.0f;
-    for (ulong i = at.x; i < p.k; i += lanes) sum = fma(a[i], b[i], sum);
+    // Issue independent reads ahead of the four dependent FMAs. Keep
+    // adjacent lanes contiguous and preserve the original accumulation order.
+    ulong i = at.x;
+    for (; i + 3 * lanes < p.k; i += 4 * lanes) {
+        float4 a4 = float4(a[i], a[i + lanes], a[i + 2 * lanes], a[i + 3 * lanes]);
+        float4 b4 = float4(b[i], b[i + lanes], b[i + 2 * lanes], b[i + 3 * lanes]);
+        sum = fma(a4.x, b4.x, sum);
+        sum = fma(a4.y, b4.y, sum);
+        sum = fma(a4.z, b4.z, sum);
+        sum = fma(a4.w, b4.w, sum);
+    }
+    for (; i < p.k; i += lanes) sum = fma(a[i], b[i], sum);
     sum = simd_sum(sum);
     if (at.x == 0) out[ulong(at.z) * p.rows + at.y] = sum;
 }

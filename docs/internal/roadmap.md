@@ -21,7 +21,7 @@ the [four baseline cases](#standard-stress-tests) before changing execution.
 | S | [Implemented in #212](validation.md#dependent-cuda-graphs) | Queue dependent CUDA graphs | Defer waits to explicit boundaries. Check cross-graph hazards, delayed errors and cancellation against synchronous execution. |
 | S | [Implemented in #213](validation.md#shared-resident-memory) | Account for shared allocations across graphs | Charge each backing allocation once across views, cached weights and in-flight submissions. Verify release at the last use under a tight budget. |
 | S | [Implemented in #214](validation.md#plans-for-varying-shapes) | Reuse plans across varying shapes | Alternate shapes and budgets. Check cache hits, invalidation, planning time and output order against fresh plans. |
-| S | Open | Establish comparable traces for all four workloads | Save the [baseline and correctness checks](#validation-protocol) for the current revision. Distinguish selected optimizations from executed work. |
+| S | [Baseline recorded](../../benchmarks/stress/README.md) | Establish comparable traces for all four workloads | Save the [baseline and correctness checks](#validation-protocol) for the current revision. Distinguish selected optimizations from executed work. |
 | S | Open | Reuse physical buffers in resident graph sequences | Start with Qwen4 decode and weather stages. After warm-up, reuse scratch for stable shapes. Account for retained outputs, views and in-flight users under #213. Test cancellation, retry and budget cuts. |
 | S | Open | Replay stable regions around dynamic work | Reuse CUDA Graphs between input, shape and observation boundaries. Test changed indices, bindings and shapes against direct submission. Count captures, replays and invalidations separately from #214 plan hits. Check equivalent Metal plan and buffer reuse. |
 | A | Open | Fuse elementwise operations across compatible reductions | Cover normalization, gated sums and field diagnostics. Preserve axes, accumulator type, shared outputs and exceptional values. Compare launches and intermediate bytes with fusion disabled. |
@@ -62,6 +62,14 @@ or unoptimized control even when a specialized path is faster.
 | Reduction and pointwise chains | Attention normalization, Qwen4 channel mixing, D2Q9 moments and weather diagnostics combine many small operations. | Reuse the existing fusion machinery across compatible producer and consumer operations. Test shared intermediates and reductions whose result controls host execution. |
 | Indexed reads and layout | Expert selection and KV lookup vary with data. Wind links and weather neighbor tables usually stay fixed. | Distinguish dynamic grouping from reusable index maps. Keep indices resident, propagate strides and avoid materializing full permutations when a consumer can read the layout. |
 | Observation and synchronization | Token predictions, sampled populations and stability checks expose selected values to the caller. | Wait only for required outputs. Discard speculative stage results after a failed check and prevent stale output publication on retry. |
+
+### Component measurements
+
+[Metal component tests](../../benchmarks/stress/metal/README.md) now isolate
+queue completion, deferred readback registration, indexed reads and vector
+projections. Use short stage probes for the three RK stages, physics and
+a single wind step. Report improvements at the measured scope. Stable
+address reuse and replay across resident submissions remain open.
 
 ### First controlled experiment
 

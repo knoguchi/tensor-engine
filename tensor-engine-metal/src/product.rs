@@ -210,6 +210,27 @@ impl Device {
             );
             return Ok(());
         }
+        // A row vector times a transposed weight matrix has the same
+        // contiguous output layout as W x v. Swap batch offsets and strides
+        // along with the operands, including broadcast axes.
+        if rows == 1 && product.transpose[1] != 0 && k >= lanes && lanes <= 256 {
+            let mut gemv = Product::new(product.m, product.k, 1, 0);
+            gemv.batch = Strided {
+                a_start: batch.b_start,
+                b_start: batch.a_start,
+                a: batch.b,
+                b: batch.a,
+                ..batch
+            };
+            self.step(
+                &*queue.encoder()?,
+                &self.product_vector,
+                &[buffers[1], buffers[0], buffers[2]],
+                &gemv,
+                [lanes, m, count],
+            );
+            return Ok(());
+        }
         // Outer products and short, batched vector-matrix products in
         // recurrent updates can stay on the current compute encoder.
         let simple = k == 1 || (count > 1 && rows == 1 && k <= 128 && m <= 128);
@@ -275,3 +296,6 @@ impl Device {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod bench;
