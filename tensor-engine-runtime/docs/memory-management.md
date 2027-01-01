@@ -981,6 +981,14 @@ For example, two overlapping 2 MiB views of the same 4 MiB tensor consume
 distinct 2 MiB weights and one 2 MiB result bring the total to 12 MiB.
 A compact copy or a copy-on-write update needs room for separate storage.
 
+When a new keyed weight and the result cannot both fit, Metal and CUDA
+can use the fresh upload as the result of a single Float32 Add or Mul.
+This requires an idle queue, one logical row, one direct output and
+two equal-shaped inputs, one resident and one shared host weight.
+Only the new device copy changes. The pipeline skips caching that copy
+and retains the existing weights. Broadcasting and multiple outputs
+use ordinary allocation and eviction.
+
 Inspect `pipeline.memory()` for live bytes, pending bytes, peak reservations
 including workspace, and model evictions. Cached bytes are part of live
 bytes. The budget covers logical payloads registered with this pipeline.

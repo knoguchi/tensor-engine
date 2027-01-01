@@ -107,6 +107,24 @@ pub trait Device {
     fn last_kernel(&self) -> Option<&'static str> {
         None
     }
+    /// Can a fresh host upload serve as the output of this binary op?
+    /// The backend must require no extra workspace or resident writes.
+    fn supports_binary_upload(&self, _op: &DeviceOp<'_>) -> bool {
+        false
+    }
+
+    /// Upload one operand into fresh storage and overwrite only that copy.
+    /// The other operand may be an aliased resident view.
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        _resident: &Self::Buffer,
+        _upload: BufferView<'_>,
+        _upload_first: bool,
+    ) -> Result<Self::Buffer, TensorError> {
+        Err(internal(op.id, "does not support binary upload"))
+    }
+
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
     /// Can this export share its source without a compact allocation?
@@ -614,6 +632,7 @@ pub struct DeviceSession<'d, D: Device> {
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     pipeline: bool,
     unified: bool,
+    binary_upload: Option<pipeline::BinaryUpload>,
     replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
@@ -649,6 +668,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             fusion: None,
             pipeline: false,
             unified: false,
+            binary_upload: None,
             replay: None,
             shared_aliases: None,
             query: None,
@@ -1593,6 +1613,23 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     }
                 }
                 on_device = false;
+            } else if let Some(upload) = self.binary_upload.filter(|u| u.output == id) {
+                if !placement.has_room(id) {
+                    return Err(TensorError::new(
+                        ErrorCode::ResourceExhausted,
+                        "upload result exceeds budget",
+                    ));
+                }
+                let other = placement
+                    .get(upload.resident)
+                    .ok_or_else(|| internal(id, "missing resident binary operand"))?;
+                let data = host.operand(upload.source, plan, rows)?.data;
+                uploaded += data.byte_len();
+                let result = device.enqueue_binary_upload(&op, other, data, upload.first)?;
+                // Only the result is inserted. No cache slot may point to
+                // the overwritten upload under the source content key.
+                placement.insert(id, Arc::new(result));
+                on_device = true;
             } else if let Some((victims, workspace)) = victims {
                 for owner in victims {
                     let spill = host.ensure(owner, plan, &mut pool, device, &placement)?;

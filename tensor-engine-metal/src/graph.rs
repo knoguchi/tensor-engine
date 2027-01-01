@@ -1,7 +1,11 @@
 use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
 use objc2_metal::{MTLBuffer, MTLResource};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
-use tensor_engine_runtime::{DeviceOp, dense::Kernel, strided::Call};
+use tensor_engine_runtime::{
+    DeviceOp,
+    dense::{Kernel, binary_upload_code},
+    strided::Call,
+};
 
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
@@ -158,6 +162,40 @@ impl tensor_engine_runtime::Device for Device {
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         self.workspace(op)
+    }
+
+    fn supports_binary_upload(&self, op: &DeviceOp<'_>) -> bool {
+        binary_upload_code(op).is_some()
+    }
+
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        resident: &GraphBuffer,
+        upload: BufferView<'_>,
+        upload_first: bool,
+    ) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(1)?;
+        if !resident.is_on(self) || resident.len < bytes || upload.byte_len() != bytes {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal binary upload",
+            ));
+        }
+        let code = binary_upload_code(op)
+            .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported binary upload"))?;
+        let out = self.upload(upload)?;
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.binary_upload,
+                &[&resident.buffer, &out.buffer],
+                &[code, upload_first as u32],
+                [bytes / 4, 1, 1],
+            );
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {

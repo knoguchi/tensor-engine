@@ -2,6 +2,71 @@
 
 ## Shared resident memory
 
+### Reusing a fresh upload for the result
+
+[Wall samples](../../benchmarks/performance/resident-pipeline/shared-upload.csv) · [Metal waits](../../benchmarks/performance/resident-pipeline/shared-upload-trace.csv)
+
+For the three Add graphs below, a 10 MiB budget covers a 4 MiB input
+owner, two cached 2 MiB weights and one 2 MiB slot. In steady state
+the first graph uploads its missing weight into that slot and writes
+the result there in place. The other graphs reuse the slot in GPU
+order after the caller drops each output. The first weight stays
+uncached. All three results are checked during warmup and the last
+queued result is checked after timing.
+
+The two backends share the eligibility check. A single direct Float32
+Add or Mul can consume a fresh keyed host upload at an idle queue
+boundary when shapes match, there is one row, and allocating a separate
+result would exceed the budget. The resident operand is read-only.
+Tests repeat a key, reverse operands, read a sibling view and verify a
+broadcast is rejected when a separate allocation would exceed budget.
+
+Each timing column is the median in µs of 84 cycles. Manual and Previous
+are saved runs from f5b0fe0 (manual) and 8fadf79 (shared). Control runs
+the manual API alongside New. Deltas compare New to those three columns
+in order. The last columns show new upload MiB, evictions and logical
+peak MiB. Downloads were zero. Live and reservation peaks matched.
+
+| GPU | Wait | MiB | Manual | Previous | Control | New | vs Manual | vs Previous | vs Control | H2D | Evict | Peak |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| metal | End | 10 | 314.96 | 380.98 | 257.08 | 183.04 | -41.9% | -52.0% | -28.8% | 2 | 0 | 10 |
+| cuda | End | 10 | 455.19 | 461.39 | 605.61 | 213.46 | -53.1% | -53.7% | -64.8% | 2 | 0 | 10 |
+| metal | End | 11 | 302.25 | 413.10 | 254.25 | 185.90 | -38.5% | -55.0% | -26.9% | 2 | 0 | 10 |
+| cuda | End | 11 | 454.32 | 462.43 | 604.64 | 211.07 | -53.5% | -54.4% | -65.1% | 2 | 0 | 10 |
+| metal | End | 12 | 329.00 | 219.12 | 261.62 | 175.90 | -46.5% | -19.7% | -32.8% | 0 | 0 | 12 |
+| cuda | End | 12 | 451.49 | 15.93 | 600.51 | 23.90 | -94.7% | +50.0% | -96.0% | 0 | 0 | 12 |
+| metal | End | 13 | 349.75 | 231.60 | 266.00 | 182.40 | -47.8% | -21.2% | -31.4% | 0 | 0 | 12 |
+| cuda | End | 13 | 453.80 | 15.88 | 612.68 | 24.00 | -94.7% | +51.1% | -96.1% | 0 | 0 | 12 |
+| metal | End | 14 | 225.94 | 219.98 | 172.58 | 182.77 | -19.1% | -16.9% | +5.9% | 0 | 0 | 12 |
+| cuda | End | 14 | 15.93 | 15.96 | 22.35 | 23.88 | +49.9% | +49.6% | +6.8% | 0 | 0 | 12 |
+| metal | End | 16 | 219.69 | 222.13 | 177.02 | 173.96 | -20.8% | -21.7% | -1.7% | 0 | 0 | 12 |
+| cuda | End | 16 | 15.90 | 15.96 | 23.08 | 24.54 | +54.3% | +53.7% | +6.3% | 0 | 0 | 12 |
+| metal | Each | 10 | 893.31 | 795.94 | 544.75 | 637.04 | -28.7% | -20.0% | +16.9% | 2 | 0 | 10 |
+| cuda | Each | 10 | 465.55 | 469.03 | 594.47 | 213.18 | -54.2% | -54.5% | -64.1% | 2 | 0 | 10 |
+| metal | Each | 11 | 633.56 | 642.17 | 497.33 | 437.04 | -31.0% | -31.9% | -12.1% | 2 | 0 | 10 |
+| cuda | Each | 11 | 467.55 | 468.20 | 602.33 | 212.60 | -54.5% | -54.6% | -64.7% | 2 | 0 | 10 |
+| metal | Each | 12 | 624.23 | 461.71 | 471.42 | 408.67 | -34.5% | -11.5% | -13.3% | 0 | 0 | 12 |
+| cuda | Each | 12 | 466.97 | 26.35 | 602.72 | 36.56 | -92.2% | +38.8% | -93.9% | 0 | 0 | 12 |
+| metal | Each | 13 | 613.56 | 484.31 | 474.15 | 388.44 | -36.7% | -19.8% | -18.1% | 0 | 0 | 12 |
+| cuda | Each | 13 | 466.73 | 26.27 | 641.12 | 35.86 | -92.3% | +36.5% | -94.4% | 0 | 0 | 12 |
+| metal | Each | 14 | 472.48 | 447.04 | 387.08 | 392.13 | -17.0% | -12.3% | +1.3% | 0 | 0 | 12 |
+| cuda | Each | 14 | 25.65 | 26.40 | 36.53 | 38.41 | +49.8% | +45.5% | +5.2% | 0 | 0 | 12 |
+| metal | Each | 16 | 392.73 | 413.96 | 384.81 | 392.33 | -0.1% | -5.2% | +2.0% | 0 | 0 | 12 |
+| cuda | Each | 16 | 25.58 | 26.56 | 33.38 | 36.74 | +43.6% | +38.3% | +10.1% | 0 | 0 | 12 |
+
+On Metal, every traced steady-state cycle at 10 and 11 MiB waited once
+(20 trials per budget, TE_METAL_TIMELINE=1). Median wait time fell from
+225 to 139 µs and from 269 to 161 µs. Explicit waits after every graph
+still occur in Each mode. Metal Each at 10 MiB was 16.9% slower than
+its contemporary manual control.
+
+On black the manual control also slowed substantially against the
+saved runs. At 16 MiB queued CUDA rose from 15.90 to 23.08 µs for the
+manual API. Shared execution rose from 15.96 to 24.54 µs. The upload
+optimization is inactive once all weights fit. These runs do not
+isolate the cause of the timing shift. The Metal wait count does not
+describe CUDA host uploads.
+
 ### Queue pressure follow-up
 
 [New samples](../../benchmarks/performance/resident-pipeline/shared-pressure.csv) · [Metal timeline summaries](../../benchmarks/performance/resident-pipeline/shared-metal-trace.csv)

@@ -296,3 +296,76 @@ fn compact_export_needs_space_beyond_its_owner() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(target_os = "linux", ignore = "requires CUDA hardware")]
+fn only_a_fresh_upload_can_become_the_binary_result() {
+    let (g, x) = gpu_with(&[1., 2., 3., 4., 5., 6., 7., 8.]);
+    let mut pipe = Pipe::with_shared_budget(g, 48, EvictionPolicy::Lru, 4);
+    let v = views(&mut pipe, x, 8);
+    pipe.finish().unwrap();
+    let weight = [2f32, 3., 4., 5.];
+    let args = [
+        arg(4),
+        TensorBatch {
+            data: BufferView::from_slice(&weight),
+            is_constant: true,
+            ..arg(4)
+        },
+    ];
+    for (expr, expected) in [
+        ("(mul w a)", [6., 12., 20., 30.]),
+        ("(add a w)", [5., 7., 9., 11.]),
+    ] {
+        // Re-submit with the same key. A cached overwritten weight
+        // would corrupt the second result.
+        for _ in 0..2 {
+            let g = format!("(graph (per_row a Float32) (shared w Float32) (output {expr}))");
+            let out = pipe
+                .submit(
+                    1,
+                    g.parse().unwrap(),
+                    &args,
+                    &[Some(v[1].clone()), None],
+                    &[None, Some([1; 16])],
+                    1,
+                    48,
+                )
+                .unwrap();
+            assert_eq!(out.resources.uploaded_bytes, 16);
+            assert_eq!(out.resources.peak_bytes, 48);
+            assert_eq!(pipe.cached_bytes(), 0);
+            assert_eq!(pipe.memory().unwrap().allocations, 2);
+            let mut data = [0f32; 4];
+            pipe.download_output(
+                &out.buffers[0],
+                &mut MutableBufferView::from_slice(&mut data),
+            )
+            .unwrap();
+            assert_eq!(data, expected);
+        }
+    }
+    let mut data = [0f32; 4];
+    pipe.download_output(&v[0], &mut MutableBufferView::from_slice(&mut data))
+        .unwrap();
+    assert_eq!(data, [1., 2., 3., 4.]);
+    // A broadcast weight is smaller than the output and must stay separate.
+    let graph = "(graph (per_row a Float32) (shared w Float32) (output (add a w)))";
+    let small = TensorBatch {
+        data: BufferView::from_slice(&weight[..1]),
+        is_constant: true,
+        ..arg(1)
+    };
+    let result = pipe.submit(
+        2,
+        graph.parse().unwrap(),
+        &[arg(4), small],
+        &[Some(v[0].clone()), None],
+        &[None, Some([2; 16])],
+        1,
+        36,
+    );
+    assert!(matches!(result, Err(e) if e.code() == ErrorCode::ResourceExhausted));
+    drop(v);
+    assert_eq!(pipe.memory().unwrap().allocations, 0);
+}

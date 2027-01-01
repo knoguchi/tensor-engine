@@ -6,8 +6,60 @@ use super::{Device, PlanCache};
 use crate::{DeviceResources, EvictionPolicy, ModelCache};
 use std::{collections::VecDeque, sync::Arc};
 use tensor_engine_core::{MutableBufferView, TensorBatch, TensorDescriptor, TensorError};
-use tensor_engine_ir::{Graph, Node};
+use tensor_engine_ir::{Graph, Node, ResolvedGraph, ValueId};
 pub use update::SliceUpdate;
+
+#[derive(Clone, Copy)]
+pub(super) struct BinaryUpload {
+    pub output: ValueId,
+    pub source: ValueId,
+    pub resident: ValueId,
+    pub first: bool,
+}
+
+// A direct binary result has no other readers of the new upload.
+// Never donate an existing allocation, even if its handle looks unique.
+fn binary_upload<D: Device>(
+    device: &D,
+    graph: &ResolvedGraph<'_>,
+    inputs: &[TensorBatch<'_>],
+    resident: &[Option<Arc<D::Buffer>>],
+    keys: &[Option<[u8; 16]>],
+    rows: usize,
+) -> Option<BinaryUpload> {
+    let ir = graph.graph();
+    let &[output] = ir.outputs() else { return None };
+    let Node::Binary { lhs, rhs, .. } = *ir.node(output) else {
+        return None;
+    };
+    let [Node::Input { index: a }, Node::Input { index: b }] = [ir.node(lhs), ir.node(rhs)] else {
+        return None;
+    };
+    let (source, other, first, index) = match (resident.get(*a)?, resident.get(*b)?) {
+        (None, Some(_)) => (lhs, rhs, true, *a),
+        (Some(_), None) => (rhs, lhs, false, *b),
+        _ => return None,
+    };
+    if ir.cardinality(source) != tensor_engine_ir::Cardinality::Shared
+        || !inputs.get(index)?.is_constant
+        || keys.get(index)?.is_none()
+    {
+        return None;
+    }
+    let operands = [*a, *b].map(|i| super::Operand {
+        descriptor: &inputs[i].descriptor,
+        offset: 0,
+        is_constant: inputs[i].is_constant,
+        is_converted: false,
+    });
+    let op = super::operation(graph, output, &operands, rows).ok()?;
+    device.supports_binary_upload(&op).then_some(BinaryUpload {
+        output,
+        source,
+        resident: other,
+        first,
+    })
+}
 
 struct Slot {
     id: u64,
@@ -161,6 +213,7 @@ impl<D: Device> ResidentPipeline<D> {
             let queued = self.device.supports_resident_queue();
             let mut base = 0;
             let mut limit = None;
+            let mut upload = None;
             if let Some(m) = &mut self.ledger {
                 for b in resident.iter().flatten() {
                     m.track(b, false);
@@ -210,10 +263,24 @@ impl<D: Device> ResidentPipeline<D> {
                         }
                     }
                 }
-                base = self.reserve(
-                    Some(id),
-                    working_set.saturating_sub(external).saturating_sub(cached),
-                )?;
+                let mut need = working_set.saturating_sub(external).saturating_sub(cached);
+                // At a clean queue boundary a fresh upload can use an idle
+                // slot. Prefer bypassing cache admission over evicting an
+                // existing weight if the result fits in that same slot.
+                if !self.pending
+                    && cached == 0
+                    && rows > 0
+                    && need > m.budget.saturating_sub(m.used())
+                    && let Some(candidate) =
+                        binary_upload(&self.device, &resolved, inputs, resident, keys, rows)
+                {
+                    let bytes = resolved.output_descriptors()[0].byte_size(rows)?;
+                    if bytes <= m.budget.saturating_sub(m.used()) {
+                        need = bytes;
+                        upload = Some(candidate);
+                    }
+                }
+                base = self.reserve(Some(id), need)?;
                 let m = self.ledger.as_mut().unwrap();
                 limit = Some(m.budget - base);
                 for b in resident
@@ -232,6 +299,7 @@ impl<D: Device> ResidentPipeline<D> {
                 |session, available| {
                     let available = limit.unwrap_or(available);
                     session.unified = limit.is_some();
+                    session.binary_upload = upload;
                     session.pipeline = true;
                     session.query = signal;
                     if self.capacity > 0 {

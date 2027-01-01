@@ -62,6 +62,7 @@ pub struct Device {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    binary_upload: Pipeline,
     product_elements: Pipeline,
     product_vector: Pipeline,
     copy_slice: Pipeline,
@@ -213,6 +214,7 @@ impl Device {
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
             elementwise,
+            binary_upload: pipeline(&exact, "binary_upload_f32")?,
             double: pipeline(&exact, "soft_double")?,
             column: pipeline(&exact, "column")?,
             merge_column: pipeline(&exact, "merge_column")?,
