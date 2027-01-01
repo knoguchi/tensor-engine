@@ -3,7 +3,10 @@ mod admission;
 mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod pipeline;
-pub use pipeline::{ResidentChain, ResidentOutputs, ResidentPipeline, SliceUpdate};
+pub use pipeline::{
+    ResidentChain, ResidentMemory, ResidentOutputs, ResidentPipeline, ResidentStorage, SliceUpdate,
+    StorageIdentity,
+};
 mod replay;
 pub use replay::PlanCache;
 pub(crate) mod inputs;
@@ -104,8 +107,34 @@ pub trait Device {
     fn last_kernel(&self) -> Option<&'static str> {
         None
     }
+    /// Can a fresh host upload serve as the output of this binary op?
+    /// The backend must require no extra workspace or resident writes.
+    fn supports_binary_upload(&self, _op: &DeviceOp<'_>) -> bool {
+        false
+    }
+
+    /// Upload one operand into fresh storage and overwrite only that copy.
+    /// The other operand may be an aliased resident view.
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        _resident: &Self::Buffer,
+        _upload: BufferView<'_>,
+        _upload_first: bool,
+    ) -> Result<Self::Buffer, TensorError> {
+        Err(internal(op.id, "does not support binary upload"))
+    }
+
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
+    /// Can this export share its source without a compact allocation?
+    fn shares_resident_slice(
+        &self,
+        _source: &Self::Buffer,
+        _range: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
     /// Export a contiguous byte range in a resident buffer. Views must keep
     /// the allocation alive and apply the offset on every read. Return None
     /// for the portable host-staging path. Never expose allocation padding.
@@ -273,6 +302,18 @@ pub trait Device {
         false
     }
 
+    /// Start queued work before a host upload under memory pressure.
+    /// Return true only when wait_prefix can fence all uses so far.
+    fn commit_prefix(&mut self) -> bool {
+        false
+    }
+
+    /// Wait for the last committed prefix. Later commands and their
+    /// resources remain pending until finish, including deferred checks.
+    fn wait_prefix(&mut self) -> Result<(), TensorError> {
+        self.finish()
+    }
+
     /// Drain queued work and report deferred errors before the session returns.
     fn finish(&mut self) -> Result<(), TensorError> {
         Ok(())
@@ -404,6 +445,16 @@ impl<B> Default for DeviceCache<B> {
 }
 
 impl<B> DeviceCache<B> {
+    pub(super) fn buffers(&self) -> impl Iterator<Item = &Arc<B>> {
+        self.weights.values().map(|w| &w.buffer)
+    }
+    pub(super) fn retain_matching(
+        &mut self,
+        keep: impl Fn(usize, [u8; 16], &TensorDescriptor) -> bool,
+    ) {
+        self.weights.retain(|&i, w| keep(i, w.key, &w.descriptor));
+        self.bytes = self.slots().map(|(_, n, _)| n).sum();
+    }
     pub(super) fn slots(&self) -> impl Iterator<Item = (usize, usize, u8)> + '_ {
         self.weights.iter().map(|(&slot, w)| {
             (
@@ -580,6 +631,8 @@ pub struct DeviceSession<'d, D: Device> {
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     pipeline: bool,
+    unified: bool,
+    binary_upload: Option<pipeline::BinaryUpload>,
     replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
@@ -614,6 +667,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             device,
             fusion: None,
             pipeline: false,
+            unified: false,
+            binary_upload: None,
             replay: None,
             shared_aliases: None,
             query: None,
@@ -1098,7 +1153,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }
-        if self.cache.bytes > budget {
+        if !self.unified && self.cache.bytes > budget {
             self.clear();
         }
         self.run_resident(graph, inputs, on_device, cache_keys, (rows, true), budget)
@@ -1343,6 +1398,21 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         let mut placement = Placement::new(ir, plan, budget);
         placement.query = self.query.clone();
+        // Root storage has already been reserved across submissions. Local
+        // slots are pinned aliases and cannot free bytes through eviction.
+        let mut local_sizes;
+        if self.unified {
+            local_sizes = plan.byte_len.clone();
+            for (i, &id) in ir.inputs().iter().enumerate() {
+                if on_device.get(i).is_some_and(Option::is_some)
+                    || self.cache.weights.contains_key(&i)
+                {
+                    local_sizes[id.index()] = 0;
+                    placement.pin(id);
+                }
+            }
+            placement.set_sizes(&local_sizes);
+        }
         let weight_key = |id: ValueId| {
             if cache_keys.is_empty() || ir.cardinality(id) != Cardinality::Shared {
                 return None;
@@ -1543,6 +1613,23 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     }
                 }
                 on_device = false;
+            } else if let Some(upload) = self.binary_upload.filter(|u| u.output == id) {
+                if !placement.has_room(id) {
+                    return Err(TensorError::new(
+                        ErrorCode::ResourceExhausted,
+                        "upload result exceeds budget",
+                    ));
+                }
+                let other = placement
+                    .get(upload.resident)
+                    .ok_or_else(|| internal(id, "missing resident binary operand"))?;
+                let data = host.operand(upload.source, plan, rows)?.data;
+                uploaded += data.byte_len();
+                let result = device.enqueue_binary_upload(&op, other, data, upload.first)?;
+                // Only the result is inserted. No cache slot may point to
+                // the overwritten upload under the source content key.
+                placement.insert(id, Arc::new(result));
+                on_device = true;
             } else if let Some((victims, workspace)) = victims {
                 for owner in victims {
                     let spill = host.ensure(owner, plan, &mut pool, device, &placement)?;
@@ -1831,6 +1918,30 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             for &id in ir.outputs() {
                 let owner = plan.storage[id.index()];
                 let whole = host.descriptor(id)?.byte_size(rows)? == plan.byte_len[owner.index()];
+                if self.unified {
+                    let len = host.descriptor(id)?.byte_size(rows)?;
+                    let shares = placement.get(owner).is_some_and(|b| {
+                        whole
+                            || plan.start[id.index()].is_some_and(|start| {
+                                start
+                                    .checked_add(len)
+                                    .is_some_and(|end| device.shares_resident_slice(b, start..end))
+                            })
+                    });
+                    if !shares {
+                        let needed = copies
+                            .bytes()
+                            .checked_add(len)
+                            .filter(|n| *n <= placement.remaining())
+                            .ok_or_else(|| {
+                                TensorError::new(
+                                    ErrorCode::ResourceExhausted,
+                                    "resident export exceeds remaining budget",
+                                )
+                            })?;
+                        placement.account_workspace(needed);
+                    }
+                }
                 let buffer = match placement.get(owner) {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {

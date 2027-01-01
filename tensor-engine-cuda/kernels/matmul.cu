@@ -277,6 +277,17 @@ extern "C" __global__ void elementwise_f32(
     }
 }
 
+// One thread owns each element of the fresh upload. No broadcast.
+extern "C" __global__ void binary_upload_f32(
+    const float *resident, float *upload, unsigned count, unsigned op, unsigned first)
+{
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float a = first ? upload[i] : resident[i];
+    float b = first ? resident[i] : upload[i];
+    upload[i] = op == 0 ? a + b : a * b;
+}
+
 // Codes match expression/epilogue.rs. Keep the same operation order as
 // sigmoid(z) = reciprocal(1 + exp(-z)) and SiLU(z) = z * sigmoid(z).
 __device__ __forceinline__ float activate_bias(float z, unsigned activation) {

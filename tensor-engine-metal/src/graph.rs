@@ -1,7 +1,11 @@
 use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
 use objc2_metal::{MTLBuffer, MTLResource};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
-use tensor_engine_runtime::{DeviceOp, dense::Kernel, strided::Call};
+use tensor_engine_runtime::{
+    DeviceOp,
+    dense::{Kernel, binary_upload_code},
+    strided::Call,
+};
 
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
@@ -50,6 +54,10 @@ impl tensor_engine_runtime::Device for Device {
         Ok(replacement)
     }
 
+    fn shares_resident_slice(&self, source: &GraphBuffer, range: std::ops::Range<usize>) -> bool {
+        !range.is_empty() && (source.buffer.offset + range.start).is_multiple_of(4)
+    }
+
     fn resident_slice(
         &mut self,
         source: &std::sync::Arc<GraphBuffer>,
@@ -89,6 +97,7 @@ impl tensor_engine_runtime::Device for Device {
             },
             len,
             pool: source.pool.clone(),
+            identity: Default::default(),
             owner: Some(source.owner.as_ref().unwrap_or(source).clone()),
         })))
     }
@@ -153,6 +162,40 @@ impl tensor_engine_runtime::Device for Device {
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         self.workspace(op)
+    }
+
+    fn supports_binary_upload(&self, op: &DeviceOp<'_>) -> bool {
+        binary_upload_code(op).is_some()
+    }
+
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        resident: &GraphBuffer,
+        upload: BufferView<'_>,
+        upload_first: bool,
+    ) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(1)?;
+        if !resident.is_on(self) || resident.len < bytes || upload.byte_len() != bytes {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal binary upload",
+            ));
+        }
+        let code = binary_upload_code(op)
+            .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported binary upload"))?;
+        let out = self.upload(upload)?;
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.binary_upload,
+                &[&resident.buffer, &out.buffer],
+                &[code, upload_first as u32],
+                [bytes / 4, 1, 1],
+            );
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
@@ -290,6 +333,21 @@ impl tensor_engine_runtime::Device for Device {
         }
     }
 
+    fn commit_prefix(&mut self) -> bool {
+        self.pending.borrow_mut().commit();
+        true
+    }
+
+    fn wait_prefix(&mut self) -> Result<(), TensorError> {
+        // Leave the current encoder open. Only a full wait may advance
+        // the host-write epoch or inspect the shared invalid-index flag.
+        if self.pending.borrow().has_open_command() {
+            self.pending.borrow_mut().wait_committed()
+        } else {
+            self.wait()
+        }
+    }
+
     fn finish(&mut self) -> Result<(), TensorError> {
         let result = self.wait();
         self.pool.trim(&mut self.trimmed);
@@ -367,6 +425,7 @@ impl Device {
             buffer,
             len,
             pool: self.pool.clone(),
+            identity: Default::default(),
             owner: None,
         }
     }
@@ -390,6 +449,16 @@ pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Resul
         }
     }
     Ok(())
+}
+
+impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
+    fn storage(&self) -> (&tensor_engine_runtime::StorageIdentity, usize) {
+        let root = self.owner.as_deref().unwrap_or(self);
+        (&root.identity, root.len)
+    }
+    fn is_view(&self) -> bool {
+        self.owner.is_some()
+    }
 }
 
 impl GraphBuffer {

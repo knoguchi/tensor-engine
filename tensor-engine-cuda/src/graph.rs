@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_ir::ValueId;
 use tensor_engine_runtime::strided::Call;
-use tensor_engine_runtime::{DeviceOp, dense::Kernel};
+use tensor_engine_runtime::{
+    DeviceOp,
+    dense::{Kernel, binary_upload_code},
+};
 
 // Keep at most one same-size intermediate across synchronous calls.
 // Without the I/O allocations keeping the CUDA pool warm, synchronization
@@ -245,9 +248,22 @@ impl Prefetch {
     }
 }
 
+impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
+    fn storage(&self) -> (&tensor_engine_runtime::StorageIdentity, usize) {
+        match &self.storage {
+            Storage::View(root) => root.storage(),
+            _ => (&self.identity, self.bytes),
+        }
+    }
+    fn is_view(&self) -> bool {
+        !matches!(self.storage, Storage::Owned) || self.pending.is_some()
+    }
+}
+
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
+    identity: tensor_engine_runtime::StorageIdentity,
     words: ManuallyDrop<CudaSlice<f32>>,
     storage: Storage,
     pending: Option<Arc<PinnedHostSlice<u8>>>,
@@ -293,6 +309,7 @@ impl GraphBuffer {
     pub fn from_values(values: CudaSlice<f32>) -> Self {
         let bytes = values.len() * 4;
         Self {
+            identity: Default::default(),
             words: ManuallyDrop::new(values),
             pending: None,
             storage: Storage::Owned,
@@ -307,6 +324,7 @@ impl GraphBuffer {
         let words = unsafe { stream.alloc::<f32>(bytes.div_ceil(4).max(1)) }
             .map_err(|e| driver_error("allocate graph output", &e))?;
         Ok(Self {
+            identity: Default::default(),
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Owned,
@@ -398,6 +416,7 @@ impl Device {
         // relinquishes the pointer on all exits, including unwinding.
         let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
         Some(GraphBuffer {
+            identity: Default::default(),
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Borrowed,
@@ -746,6 +765,10 @@ impl tensor_engine_runtime::Device for Device {
         Ok(replacement)
     }
 
+    fn shares_resident_slice(&self, _source: &GraphBuffer, range: std::ops::Range<usize>) -> bool {
+        !range.is_empty() && range.start.is_multiple_of(4) && range.len().is_multiple_of(4)
+    }
+
     fn resident_slice(
         &mut self,
         source: &Arc<GraphBuffer>,
@@ -935,6 +958,48 @@ impl tensor_engine_runtime::Device for Device {
         }
         self.finish_graph_step()?;
         self.run_tiles(plan, x, w, out)
+    }
+
+    fn supports_binary_upload(&self, op: &DeviceOp<'_>) -> bool {
+        self.recording.is_none() && binary_upload_code(op).is_some()
+    }
+
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        resident: &GraphBuffer,
+        upload: BufferView<'_>,
+        upload_first: bool,
+    ) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(1)?;
+        if self.recording.is_some()
+            || !resident.is_on(self)
+            || resident.bytes < bytes
+            || upload.byte_len() != bytes
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid binary upload"));
+        }
+        let code = binary_upload_code(op)
+            .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported binary upload"))?;
+        let count = (bytes / 4) as u32;
+        let first = u32::from(upload_first);
+        let mut out = self.enqueue_input(upload)?;
+        let mut launch = self.kernel_stream().launch_builder(&self.binary_upload);
+        launch
+            .arg(resident.values())
+            .arg(out.values_mut())
+            .arg(&count)
+            .arg(&code)
+            .arg(&first);
+        let cfg = LaunchConfig {
+            grid_dim: (count.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: both buffers cover the validated u32 element count.
+        // Only the new allocation is written, once per in-range lane.
+        unsafe { launch.launch(cfg) }.map_err(|e| driver_error("binary upload", &e))?;
+        Ok(out)
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {

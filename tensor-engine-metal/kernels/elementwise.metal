@@ -22,3 +22,16 @@ kernel void elementwise_f32(
         case 4: out[i] = 1.0f / x; break;
     }
 }
+
+// One-to-one indexing only. The freshly uploaded input has no other
+// readers. Bind it once as read/write to avoid aliasing kernel arguments.
+kernel void binary_upload_f32(
+    device const float *resident [[buffer(0)]],
+    device float *upload [[buffer(1)]],
+    constant uint2 &params [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    float a = params.y ? upload[i] : resident[i];
+    float b = params.y ? resident[i] : upload[i];
+    upload[i] = params.x == 0 ? a + b : a * b;
+}

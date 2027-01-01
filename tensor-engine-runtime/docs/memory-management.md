@@ -969,12 +969,43 @@ execution time of earlier submissions.
 
 ### Chaining resident graphs
 
-Use `ResidentPipeline::new(device, budget, policy, capacity)` for a series
-of strict device-only graphs. Submit a graph with a stable numeric ID,
+Use `ResidentPipeline::with_shared_budget(device, budget, policy, capacity)`
+on CUDA or Metal to give a chain of device-only graphs one budget in bytes. Submit a graph with a stable numeric ID,
 input batches, optional device buffers, immutable content keys, row count
 and working set. Pass a returned buffer directly to a later submission
-on the same pipeline. Subtract caller-owned live outputs from the budget
-with `set_budget` before the next submission.
+on the same pipeline. Supply the full working set of each graph, including
+its inputs. The pipeline accounts for previously registered storage.
+
+For example, two overlapping 2 MiB views of the same 4 MiB tensor consume
+4 MiB together, even when the tensor is also cached as a weight. Three
+distinct 2 MiB weights and one 2 MiB result bring the total to 12 MiB.
+A compact copy or a copy-on-write update needs room for separate storage.
+
+When a new keyed weight and the result cannot both fit, Metal and CUDA
+can use the fresh upload as the result of a single Float32 Add or Mul.
+This requires an idle queue, one logical row, one direct output and
+two equal-shaped inputs, one resident and one shared host weight.
+Only the new device copy changes. The pipeline skips caching that copy
+and retains the existing weights. Broadcasting and multiple outputs
+use ordinary allocation and eviction.
+
+Inspect `pipeline.memory()` for live bytes, pending bytes, peak reservations
+including workspace, and model evictions. Cached bytes are part of live
+bytes. The budget covers logical payloads registered with this pipeline.
+It excludes allocator padding, free pool buffers and driver overhead.
+External inputs enter accounting on submission. Keep related graphs on
+one pipeline to share the accounting.
+
+Dropping the last handle releases live bytes. Queued work can keep a
+reservation pending until `finish()` or reuse it for an equal-sized GPU
+output on the same ordered queue. Under pressure, submission can wait for
+completion and evict idle weights. If retained inputs and outputs leave
+too little space, release unused handles or raise the budget with
+`set_budget` before retrying.
+
+With the original `ResidentPipeline::new` constructor, continue subtracting
+caller-owned live outputs manually with `set_budget`. In this mode
+`memory()` returns `None`.
 
 On Metal and CUDA, a contiguous `slice` of a resident tensor can share
 its storage with the next graph. For example, with one logical row,

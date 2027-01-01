@@ -100,6 +100,9 @@ impl<'a, B> Placement<'a, B> {
         }
     }
 
+    pub fn set_sizes(&mut self, sizes: &'a [usize]) {
+        self.sizes = sizes;
+    }
     pub fn pin(&mut self, id: ValueId) {
         self.pinned.resize(self.sizes.len(), false);
         self.pinned[id.index()] = true;

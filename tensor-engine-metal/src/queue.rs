@@ -67,6 +67,10 @@ impl Queue {
         }
     }
 
+    pub fn has_open_command(&self) -> bool {
+        self.command.is_some()
+    }
+
     pub fn is_idle(&self) -> bool {
         self.command.is_none() && self.committed.is_empty()
     }
@@ -89,6 +93,10 @@ impl Queue {
                 batch.drain();
             }
         }
+        self.wait_committed()
+    }
+
+    pub fn wait_committed(&mut self) -> Result<(), TensorError> {
         let mut result = Ok(());
         for command in self.committed.drain(..) {
             let start = crate::timeline::start();
@@ -226,6 +234,7 @@ impl Pool {
 
 /// A Metal allocation owned by the runtime for one graph value.
 pub struct GraphBuffer {
+    pub(super) identity: tensor_engine_runtime::StorageIdentity,
     pub(super) buffer: SharedBuffer,
     /// Bytes of the value. The allocation can be longer.
     pub(super) len: usize,
