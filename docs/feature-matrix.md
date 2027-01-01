@@ -44,6 +44,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Eliminate redundant graph operations | HW | HW | HW | Code | Call `ResolvedGraph::optimized()` once per input signature to share identical expressions and simplify transposes, slices and reshapes. |
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
+| Fetch selected weight blocks from storage | HW | HW | HW | Code | Host-side `WeightBlocks::select` compacts immutable axis-zero slices and remaps host IDs before upload. Separate staging and cache budgets. |
 | Scatter and scatter-add | HW | HW | HW | Code | Float32 slices, one UInt32 index vector per row or shared. Invalid destinations are skipped. Repeated indices use the last update or add in input order. |
 | Convolution | HW | HW | HW | Code | Float32 conv2d on contiguous CHW or NCHW inputs with OIHW filters. Supports asymmetric padding, strides, dilation and groups including depthwise filters. |
 | Float16 and BFloat16 storage | HW | HW | HW | Code | Graph MatMul on either side, mixed inputs, Float32 accumulation and output. Use dequantize for other consumers. CUDA standalone DeviceMatrix excludes these encodings. |

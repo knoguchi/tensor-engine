@@ -22,6 +22,10 @@ pub use scan::RankOneScan;
 mod scratch;
 pub mod strided;
 mod tiles;
+mod weight_blocks;
+#[cfg(unix)]
+pub use weight_blocks::WeightFile;
+pub use weight_blocks::{SelectedWeights, WeightBlocks};
 mod worker;
 pub use tiles::Tiles as MatmulTiles;
 pub use worker::WorkerStats;
