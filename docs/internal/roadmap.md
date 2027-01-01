@@ -66,10 +66,13 @@ or unoptimized control even when a specialized path is faster.
 ### Component measurements
 
 [Metal component tests](../../benchmarks/stress/metal/README.md) now isolate
-queue completion, deferred readback registration, indexed reads and vector
-projections. Use short stage probes for the three RK stages, physics and
-a single wind step. Report improvements at the measured scope. Stable
-address reuse and replay across resident submissions remain open.
+queue completion, readback registration, vector projections, alternating
+buffer sizes, fused RMS normalization, neighbor reads and ordered rank-one
+updates. Use short stage probes for the three RK stages, physics and a
+single wind step. Metal reuses idle buffers within a finite budget but
+does not guarantee stable addresses. Prove reuse across production
+sequences before closing the storage item. Recognition of stateful scans
+in the graph, multi-row stencil fusion and replay remain open.
 
 ### First controlled experiment
 

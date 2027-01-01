@@ -117,3 +117,29 @@ returns false. The first execution compiles each selected kernel.
 Subsequent calls bind the current input buffers and row strides.
 The C interface maintains one resolution per loaded model and releases
 the pipelines when the model or device is dropped.
+
+For one logical row, a map expression can read neighbors directly from
+a Float32 vector via same-length UInt32 index vectors. The planner keeps
+a separate Gather when another consumer or a graph output needs it.
+Out-of-range indices still report an error at completion. The cache can
+also fuse a final-axis Float32 RMS normalization with its scale, epsilon
+and weight. Narrow axes continue to use the existing reduction path.
+
+## Ordered matrix updates
+
+Use `Device::enqueue_rank_one_scan` for an adaptive filter with a dense
+Float32 state. All input buffers must belong to the same Metal queue.
+Pass a `RankOneScan` with shape `[steps, streams, rows, columns]` and
+row-major data. Each stream starts with its own matrix S. At each step
+the kernel computes
+
+```text
+S = decay * S
+S = S + outer(key, gain * (target - transpose(key) * S))
+output = transpose(query) * S
+```
+
+The call returns a new final state and all outputs. Use the first buffer
+as the next scan's initial state without a host copy. Finish the queue
+before consuming results on the host. The state supports 1 through 128
+rows on a 32-lane SIMD pipeline. Reduction order can affect rounding.
