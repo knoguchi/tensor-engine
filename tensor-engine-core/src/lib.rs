@@ -12,6 +12,7 @@ mod error;
 mod half;
 mod matmul;
 pub mod memory;
+pub mod native_half;
 pub mod sparse;
 
 pub use accelerator::MatmulAccelerator;

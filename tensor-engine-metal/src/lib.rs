@@ -29,6 +29,7 @@ mod double;
 mod expression;
 mod graph;
 pub use expression::Expressions;
+mod native_half;
 mod operators;
 mod packed;
 mod product;
@@ -89,6 +90,7 @@ pub struct Device {
     resident_update: Pipeline,
     rank_one_scan: Pipeline,
     sparse_matmul: Pipeline,
+    native_half: [Option<Pipeline>; 2],
     transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
@@ -285,6 +287,7 @@ impl Device {
             resident_update: pipeline(&library, "resident_update")?,
             rank_one_scan: pipeline(&exact, "rank_one_scan")?,
             sparse_matmul: pipeline(&exact, "csr_matmul_f32")?,
+            native_half: [None, None],
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
             compact_indices: pipeline(&library, "compact_indices")?,
