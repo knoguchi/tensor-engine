@@ -1,0 +1,7 @@
+backend,steps,streams,rows,cols,sample_every,trials,sequential_ns,queued_ns,repeat_ns,dense_ns,sequential_scans,queued_scans,repeat_scans,dense_scans,max_abs_error
+metal,7,2,17,11,1,9,1355500,252916,225459,171750,7,7,7,1,0
+metal,32,4,32,64,3,9,5453959,536083,495625,236125,32,32,32,1,0
+metal,129,2,64,65,8,9,14368917,877583,681375,296750,129,129,129,1,0
+cuda,7,2,17,11,1,9,46404,30601,20990,6830,7,7,7,1,0
+cuda,32,4,32,64,3,9,220854,123646,77082,16988,32,32,32,1,0
+cuda,129,2,64,65,8,9,878798,491272,300395,55629,129,129,129,1,0

@@ -1147,6 +1147,57 @@ fn twice<D: Device>(
 }
 ```
 
+#### Carrying state through a repeated region
+
+Use `ResidentPipeline::repeat` when each step consumes the previous
+step's result. Put the state tensors first in both the input and output
+lists. Their descriptors must match and they must be per-row tensors.
+The other inputs can change on each step. The remaining outputs are
+observations. The pipeline resolves the graph once per call and binds
+the new handles in order. There is no implicit readback between steps
+on devices that support an ordered queue.
+
+For example, take a graph with per-row Float32 inputs `s` and `x`,
+a next state `s + x` and an observation `(s + x) * (s + x)`.
+Given an uploaded `initial` handle and one uploaded handle per step
+in `increments`, collect the squared state after every eighth update.
+
+```rust,ignore
+let region = RepeatedRegion {
+    id: 42,
+    graph: Arc::new("(graph (per_row s Float32) (per_row x Float32)
+        (let* ((next (add s x))) (output next (mul next next))))".parse()?),
+    inputs: &templates,
+    rows: 1,
+    working_set,
+    sample_every: 8,
+};
+let result = pipeline.repeat(
+    &region,
+    std::slice::from_ref(&initial),
+    increments.iter().map(std::slice::from_ref),
+    |_, step, _| Ok(step == 19),
+)?;
+pipeline.finish()?;
+```
+
+Supply a `TensorBatch` template for each input with the correct shape,
+row count and constant flag. Its host data can be empty. Use the same
+working set as a single `submit`. With at least 19 increments the result
+holds state 19 and observations 8 and 16. The iterator never supplies
+step 20. An empty iterator returns the initial handles unchanged.
+
+The callback receives a `StepBoundary`, the one-based step number and
+all outputs. Use `boundary.download_output` to test a device value when
+a host decision is required. This waits for queued work. Returning true
+keeps the current update, including any sample due on that step. An
+error drains the queue and returns no partial result.
+
+Retained observations can be views of earlier states. Use
+`with_shared_budget` to include their backing allocations in the
+budget. For a known dense rank-one sequence with no intermediate stop
+decision, `submit_scan` can still run the entire sequence in one kernel.
+
 #### Updating a slice
 
 Use `ResidentPipeline::update_slice` with two buffers on the same Metal

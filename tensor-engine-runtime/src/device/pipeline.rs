@@ -1,6 +1,8 @@
 //! Ordered, device-only graph chains with explicit host boundaries.
 mod memory;
+mod repeat;
 pub use memory::{ResidentMemory, ResidentStorage, StorageIdentity};
+pub use repeat::{RepeatResult, RepeatedRegion, StepBoundary};
 mod update;
 use super::{Device, DeviceOp, Fusion, PlanCache, Replacement};
 use crate::{DeviceResources, EvictionPolicy, ModelCache};
@@ -63,7 +65,7 @@ fn binary_upload<D: Device>(
 
 struct Slot<D: Device> {
     id: u64,
-    graph: Graph,
+    graph: Arc<Graph>,
     fusion: Option<Programs<D>>,
 }
 
@@ -342,13 +344,45 @@ impl<D: Device> ResidentPipeline<D> {
         rows: usize,
         working_set: usize,
     ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
+        self.with_region(id, graph, inputs, rows, |pipe, resolved, fusion| {
+            pipe.submit_resolved(
+                signal,
+                id,
+                resolved,
+                fusion,
+                inputs,
+                resident,
+                keys,
+                rows,
+                working_set,
+            )
+        })
+    }
+
+    fn with_region<T>(
+        &mut self,
+        id: u64,
+        graph: impl std::borrow::Borrow<Graph> + Into<Arc<Graph>>,
+        inputs: &[TensorBatch<'_>],
+        rows: usize,
+        run: impl FnOnce(
+            &mut Self,
+            &ResolvedGraph<'_>,
+            &mut Option<Programs<D>>,
+        ) -> Result<T, TensorError>,
+    ) -> Result<T, TensorError> {
         let previous = self
             .slots
             .iter()
             .position(|s| s.id == id)
             .and_then(|i| self.slots.remove(i));
         let mut slot = match previous {
-            Some(slot) if equivalent(&slot.graph, &graph) => slot,
+            Some(slot)
+                if std::ptr::eq(slot.graph.as_ref(), graph.borrow())
+                    || equivalent(&slot.graph, graph.borrow()) =>
+            {
+                slot
+            }
             old => {
                 if let Some(old) = old {
                     self.plans.forget(old.graph.identity());
@@ -356,7 +390,7 @@ impl<D: Device> ResidentPipeline<D> {
                 }
                 Slot {
                     id,
-                    graph,
+                    graph: graph.into(),
                     fusion: None,
                 }
             }
@@ -383,130 +417,7 @@ impl<D: Device> ResidentPipeline<D> {
                         });
                 }
             }
-            let queued = self.device.supports_resident_queue();
-            let mut base = 0;
-            let mut limit = None;
-            let mut upload = None;
-            if let Some(m) = &mut self.ledger {
-                for b in resident.iter().flatten() {
-                    m.track(b, false);
-                }
-                // working_set describes one graph, including inputs. Remove
-                // locally counted inputs already paid for by the ledger.
-                let external = inputs
-                    .iter()
-                    .zip(resident)
-                    .filter(|(_, b)| b.is_some())
-                    .try_fold(0usize, |n, (input, _)| {
-                        Ok::<_, TensorError>(
-                            n.saturating_add(input.descriptor.byte_size(if input.is_constant {
-                                1
-                            } else {
-                                rows
-                            })?),
-                        )
-                    })?;
-                let cached = self.weights.retain_matching(id, |i, key, desc| {
-                    !resident.get(i).is_some_and(Option::is_some)
-                        && keys.get(i) == Some(&Some(key))
-                        && inputs.get(i).is_some_and(|x| x.descriptor == *desc)
-                        && slot.graph.inputs().get(i).is_some_and(|&v| {
-                            slot.graph.is_required(v)
-                                && slot.graph.cardinality(v)
-                                    == tensor_engine_ir::Cardinality::Shared
-                        })
-                });
-                // A cache miss needs its own upload space. It does not
-                // prevent a later GPU write from inheriting an ordered
-                // output slot. Keep host inputs in the local working set.
-                if self.pending && queued && rows != 0 {
-                    let outputs = slot.graph.outputs();
-                    for (i, (&v, desc)) in outputs
-                        .iter()
-                        .zip(resolved.output_descriptors())
-                        .enumerate()
-                    {
-                        if !outputs[..i].contains(&v)
-                            && !matches!(
-                                slot.graph.node(v),
-                                Node::Input { .. } | Node::Slice { .. } | Node::Reshape { .. }
-                            )
-                        {
-                            m.reuse_output(desc.byte_size(rows)?);
-                        }
-                    }
-                }
-                let mut need = working_set.saturating_sub(external).saturating_sub(cached);
-                // At a clean queue boundary a fresh upload can use an idle
-                // slot. Prefer bypassing cache admission over evicting an
-                // existing weight if the result fits in that same slot.
-                if !self.pending
-                    && cached == 0
-                    && rows > 0
-                    && need > m.budget.saturating_sub(m.used())
-                    && let Some(candidate) =
-                        binary_upload(&self.device, &resolved, inputs, resident, keys, rows)
-                {
-                    let bytes = resolved.output_descriptors()[0].byte_size(rows)?;
-                    if bytes <= m.budget.saturating_sub(m.used()) {
-                        need = bytes;
-                        upload = Some(candidate);
-                    }
-                }
-                base = self.reserve(Some(id), need)?;
-                let m = self.ledger.as_mut().unwrap();
-                limit = Some(m.budget - base);
-                for b in resident
-                    .iter()
-                    .flatten()
-                    .chain(self.weights.buffers(Some(id)))
-                {
-                    m.track(b, queued);
-                }
-            }
-            self.pending |= queued;
-            let result = self.weights.with_session(
-                &mut self.device,
-                id,
-                if limit.is_some() { 0 } else { working_set },
-                |session, available| {
-                    let available = limit.unwrap_or(available);
-                    session.unified = limit.is_some();
-                    session.binary_upload = upload;
-                    session.pipeline = true;
-                    session.query = signal;
-                    if let Some(programs) = &mut slot.fusion {
-                        let provider = programs.provider.get_mut().unwrap();
-                        session.set_fusion(Borrowed(&**provider));
-                    }
-                    session.set_plan_cache(&mut self.plans);
-                    let buffers = session.execute_batch_resident(
-                        &resolved, inputs, resident, keys, rows, available,
-                    )?;
-                    self.scan_dispatches += session.scan_dispatches;
-                    Ok(ResidentOutputs {
-                        buffers,
-                        descriptors: resolved.output_descriptors().to_vec(),
-                        resources: session.resources(),
-                    })
-                },
-            );
-            let mut out = result?;
-            if let Some(m) = &mut self.ledger {
-                for b in out.buffers.iter().chain(self.weights.buffers(Some(id))) {
-                    m.track(b, queued);
-                }
-                let peak = (base + out.resources.peak_bytes).max(m.used());
-                m.peak = m.peak.max(peak);
-                out.resources.peak_bytes = peak;
-                if peak > m.budget {
-                    return Err(TensorError::new(
-                        tensor_engine_core::ErrorCode::ResourceExhausted,
-                        "resident exports exceed the pipeline budget",
-                    ));
-                }
-            }
-            Ok(out)
+            run(self, &resolved, &mut slot.fusion)
         });
         if result.is_err() {
             self.device.forget_regions(slot.graph.identity());
@@ -522,6 +433,144 @@ impl<D: Device> ResidentPipeline<D> {
             self.slots.push_back(slot);
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_resolved(
+        &mut self,
+        signal: Option<Arc<crate::query::Signal>>,
+        id: u64,
+        resolved: &ResolvedGraph<'_>,
+        fusion: &mut Option<Programs<D>>,
+        inputs: &[TensorBatch<'_>],
+        resident: &[Option<Arc<D::Buffer>>],
+        keys: &[Option<[u8; 16]>],
+        rows: usize,
+        working_set: usize,
+    ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
+        let queued = self.device.supports_resident_queue();
+        let mut base = 0;
+        let mut limit = None;
+        let mut upload = None;
+        if let Some(m) = &mut self.ledger {
+            for b in resident.iter().flatten() {
+                m.track(b, false);
+            }
+            // working_set describes one graph, including inputs. Remove
+            // locally counted inputs already paid for by the ledger.
+            let external = inputs
+                .iter()
+                .zip(resident)
+                .filter(|(_, b)| b.is_some())
+                .try_fold(0usize, |n, (input, _)| {
+                    Ok::<_, TensorError>(
+                        n.saturating_add(input.descriptor.byte_size(if input.is_constant {
+                            1
+                        } else {
+                            rows
+                        })?),
+                    )
+                })?;
+            let cached = self.weights.retain_matching(id, |i, key, desc| {
+                !resident.get(i).is_some_and(Option::is_some)
+                    && keys.get(i) == Some(&Some(key))
+                    && inputs.get(i).is_some_and(|x| x.descriptor == *desc)
+                    && resolved.graph().inputs().get(i).is_some_and(|&v| {
+                        resolved.graph().is_required(v)
+                            && resolved.graph().cardinality(v)
+                                == tensor_engine_ir::Cardinality::Shared
+                    })
+            });
+            // A cache miss needs its own upload space. It does not
+            // prevent a later GPU write from inheriting an ordered
+            // output slot. Keep host inputs in the local working set.
+            if self.pending && queued && rows != 0 {
+                let outputs = resolved.graph().outputs();
+                for (i, (&v, desc)) in outputs
+                    .iter()
+                    .zip(resolved.output_descriptors())
+                    .enumerate()
+                {
+                    if !outputs[..i].contains(&v)
+                        && !matches!(
+                            resolved.graph().node(v),
+                            Node::Input { .. } | Node::Slice { .. } | Node::Reshape { .. }
+                        )
+                    {
+                        m.reuse_output(desc.byte_size(rows)?);
+                    }
+                }
+            }
+            let mut need = working_set.saturating_sub(external).saturating_sub(cached);
+            // At a clean queue boundary a fresh upload can use an idle
+            // slot. Prefer bypassing cache admission over evicting an
+            // existing weight if the result fits in that same slot.
+            if !self.pending
+                && cached == 0
+                && rows > 0
+                && need > m.budget.saturating_sub(m.used())
+                && let Some(candidate) =
+                    binary_upload(&self.device, resolved, inputs, resident, keys, rows)
+            {
+                let bytes = resolved.output_descriptors()[0].byte_size(rows)?;
+                if bytes <= m.budget.saturating_sub(m.used()) {
+                    need = bytes;
+                    upload = Some(candidate);
+                }
+            }
+            base = self.reserve(Some(id), need)?;
+            let m = self.ledger.as_mut().unwrap();
+            limit = Some(m.budget - base);
+            for b in resident
+                .iter()
+                .flatten()
+                .chain(self.weights.buffers(Some(id)))
+            {
+                m.track(b, queued);
+            }
+        }
+        self.pending |= queued;
+        let result = self.weights.with_session(
+            &mut self.device,
+            id,
+            if limit.is_some() { 0 } else { working_set },
+            |session, available| {
+                let available = limit.unwrap_or(available);
+                session.unified = limit.is_some();
+                session.binary_upload = upload;
+                session.pipeline = true;
+                session.query = signal;
+                if let Some(programs) = fusion {
+                    let provider = programs.provider.get_mut().unwrap();
+                    session.set_fusion(Borrowed(&**provider));
+                }
+                session.set_plan_cache(&mut self.plans);
+                let buffers = session
+                    .execute_batch_resident(resolved, inputs, resident, keys, rows, available)?;
+                self.scan_dispatches += session.scan_dispatches;
+                Ok(ResidentOutputs {
+                    buffers,
+                    descriptors: resolved.output_descriptors().to_vec(),
+                    resources: session.resources(),
+                })
+            },
+        );
+        let mut out = result?;
+        if let Some(m) = &mut self.ledger {
+            for b in out.buffers.iter().chain(self.weights.buffers(Some(id))) {
+                m.track(b, queued);
+            }
+            let peak = (base + out.resources.peak_bytes).max(m.used());
+            m.peak = m.peak.max(peak);
+            out.resources.peak_bytes = peak;
+            if peak > m.budget {
+                return Err(TensorError::new(
+                    tensor_engine_core::ErrorCode::ResourceExhausted,
+                    "resident exports exceed the pipeline budget",
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// Wait once for the entire chain and surface delayed device errors.

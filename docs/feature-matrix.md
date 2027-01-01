@@ -113,6 +113,7 @@ to disable this fusion independently.
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
 | ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
+| Ordered resident graph repetition | N/A | HW | HW | Code | `ResidentPipeline::repeat` carries fixed-shape state, samples observations and supports early termination. ROCm waits between graphs. |
 | Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
 | Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
 | Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |

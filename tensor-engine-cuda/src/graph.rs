@@ -263,6 +263,9 @@ impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
             _ => (&self.identity, self.bytes),
         }
     }
+    fn logical_bytes(&self) -> usize {
+        self.bytes
+    }
     fn is_view(&self) -> bool {
         !self.storage.writable() || self.pending.is_some()
     }

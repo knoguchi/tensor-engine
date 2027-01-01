@@ -30,6 +30,7 @@ HOOKS = {
 # Separate entry points outside the Device trait. These checks only flag
 # source drift. They cannot promote a backend to Sim or HW.
 SYMBOLS = {
+    "Ordered resident graph repetition": ("graph.rs", "fn logical_bytes(&self)"),
     "Metal dispatch plan and binding reuse": (
         "bindings.rs",
         "pub fn with_persistent_bindings(",

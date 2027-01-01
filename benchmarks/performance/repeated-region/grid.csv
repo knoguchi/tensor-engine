@@ -1,0 +1,5 @@
+backend,height,width,steps,sample_every,sequential_ns,queued_ns,repeat_ns,max_abs_error
+metal,31,47,17,4,2861625,329417,304416,0
+metal,192,256,64,4,9618458,658875,673792,0
+cuda,31,47,17,4,219071,78602,76089,0
+cuda,192,256,64,4,950152,388392,388197,0

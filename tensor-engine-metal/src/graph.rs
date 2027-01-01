@@ -529,6 +529,9 @@ impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
         let root = self.owner.as_deref().unwrap_or(self);
         (&root.identity, root.len)
     }
+    fn logical_bytes(&self) -> usize {
+        self.len
+    }
     fn is_view(&self) -> bool {
         self.owner.is_some()
     }
