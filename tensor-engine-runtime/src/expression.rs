@@ -169,6 +169,79 @@ pub fn transpose_product(
     ))
 }
 
+/// Last-axis Float32 RMS normalization. Preserve the scale from the graph
+/// and round intermediate results in the same order as the source operators.
+#[derive(Clone, Copy, Debug)]
+pub struct RmsNorm {
+    pub width: usize,
+    pub scale: f32,
+    pub epsilon: f32,
+}
+
+impl RmsNorm {
+    /// Recognize `(x * reciprocal(sqrt(sum(x*x) * scale + epsilon))) * weight`.
+    /// The weight covers the entire input or broadcasts across the last-axis
+    /// vectors. Backend-specific width and dispatch limits apply separately.
+    pub fn select(g: &ResolvedGraph<'_>, id: ValueId) -> Option<(Replacement, Self)> {
+        use tensor_engine_ir::{
+            BinaryOp::{Add, Mul},
+            UnaryOp::{Reciprocal, Sqrt},
+        };
+        let binary = |v, op| match *g.node(v) {
+            Node::Binary {
+                op: actual,
+                lhs,
+                rhs,
+            } if actual == op => Some((lhs, rhs)),
+            _ => None,
+        };
+        let unary = |v, op| match *g.node(v) {
+            Node::Unary { op: actual, input } if actual == op => Some(input),
+            _ => None,
+        };
+        let scalar = |v| match *g.node(v) {
+            Node::Scalar {
+                dtype: DType::Float32,
+                value,
+            } => Some(value as f32),
+            _ => None,
+        };
+        let (normalized, weight) = binary(id, Mul)?;
+        let (x, inv) = binary(normalized, Mul)?;
+        let (mean, eps) = binary(unary(unary(inv, Reciprocal)?, Sqrt)?, Add)?;
+        let (sum, scale) = binary(mean, Mul)?;
+        let Node::ReduceSum { input, axis } = *g.node(sum) else {
+            return None;
+        };
+        let ty = g.descriptor(x)?;
+        let w = g.descriptor(weight)?;
+        let width = *ty.shape.last()?;
+        if binary(input, Mul)? != (x, x)
+            || axis + 1 != ty.rank()
+            || ty.shape.contains(&0)
+            || ty.plain() != Some(DType::Float32)
+            || g.descriptor(id)? != ty
+            || w.plain() != Some(DType::Float32)
+            || !(w == ty
+                || w.shape.last() == Some(&width)
+                    && w.byte_size(1).ok()? == width.checked_mul(4)?)
+        {
+            return None;
+        }
+        Some((
+            Replacement {
+                name: "RmsNorm",
+                inputs: vec![x, weight],
+            },
+            Self {
+                width,
+                scale: scalar(scale)?,
+                epsilon: scalar(eps)?,
+            },
+        ))
+    }
+}
+
 impl Cones {
     pub fn new(graph: &Graph) -> Self {
         let mut readers = vec![Vec::new(); graph.nodes().count()];

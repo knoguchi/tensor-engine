@@ -79,7 +79,8 @@ sequences before closing the storage item. [Metal](../../benchmarks/stress/metal
 and [CUDA and ROCm](../../benchmarks/stress/automatic-scan/README.md)
 recognize unrolled rank-one scans in resident graphs with a final state
 and ordered projections. [Single-row stencil fusion](../../benchmarks/performance/stencil-fusion/README.md)
-shares one matcher across Metal, CUDA and HIP. AMD hardware validation, sampled observations,
+and [wide RMS normalization](../../benchmarks/performance/rms-fusion/README.md)
+use shared matchers across Metal, CUDA and HIP. AMD hardware validation, sampled observations,
 early exits, grid loops, multi-row stencil fusion and replay remain open.
 
 ### First controlled experiment

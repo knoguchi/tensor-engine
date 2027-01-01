@@ -20,7 +20,9 @@ use std::sync::Arc;
 use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
 use tensor_engine_ir::{ResolvedGraph, ValueId};
 pub use tensor_engine_runtime::expression::{Cones, EpilogueMode};
-use tensor_engine_runtime::expression::{Expression, Kernel, LEAVES, stencil, transpose_product};
+use tensor_engine_runtime::expression::{
+    Expression, Kernel, LEAVES, RmsNorm, stencil, transpose_product,
+};
 use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
@@ -29,6 +31,7 @@ pub(super) struct Functions {
     gemm_u8: CudaFunction,
     gemv_bias: CudaFunction,
     gemm_bias: CudaFunction,
+    rms_norm: CudaFunction,
     map: CudaFunction,
     stencil: CudaFunction,
     chain: CudaFunction,
@@ -52,6 +55,7 @@ impl Functions {
             gemv_bias: function("gemv_bias")?,
             gemm_bias: function("gemm_bias")?,
             stencil: function("expression_stencil")?,
+            rms_norm: function("expression_rms_norm")?,
             map: function("expression_map")?,
             chain: function("expression_chain")?,
             warp_sum: function("expression_warp_sum")?,
@@ -73,6 +77,7 @@ struct Indices([u64; LEAVES]);
 unsafe impl DeviceRepr for Indices {}
 
 enum Program {
+    RmsNorm(RmsNorm),
     Standard(Kernel, Vec<stencil::Lookup>),
     Product {
         logical: [TensorDescriptor; 2],
@@ -86,6 +91,7 @@ enum Program {
 pub struct Expressions<'a> {
     cones: &'a Cones,
     candidates: OnceCell<Vec<bool>>,
+    rms_norm: bool,
     stencil: bool,
     programs: RefCell<HashMap<ValueId, Program>>,
     mode: EpilogueMode,
@@ -97,6 +103,7 @@ impl<'a> Expressions<'a> {
         Self {
             cones,
             candidates: OnceCell::new(),
+            rms_norm: true,
             stencil: true,
             programs: RefCell::default(),
             mode: EpilogueMode::Auto,
@@ -114,6 +121,12 @@ impl<'a> Expressions<'a> {
         self
     }
 
+    /// Control wide RMS normalization independently of expression fusion.
+    pub fn with_rms_norm(mut self, enabled: bool) -> Self {
+        self.rms_norm = enabled;
+        self
+    }
+
     fn select_rows(
         &self,
         graph: &ResolvedGraph<'_>,
@@ -121,7 +134,14 @@ impl<'a> Expressions<'a> {
         rows: usize,
         mode: EpilogueMode,
     ) -> Option<Replacement> {
-        let (replacement, kernel) = if mode != EpilogueMode::Separate
+        let (replacement, kernel) = if self.rms_norm
+            && let Some((spec, norm)) = RmsNorm::select(graph, id)
+            && norm.width > 256
+            && rows > 0
+            && graph.descriptor(id)?.byte_size(rows).ok()? <= u32::MAX as usize
+        {
+            (spec, Program::RmsNorm(norm))
+        } else if mode != EpilogueMode::Separate
             && let Some((spec, logical, transpose)) = transpose_product(graph, id, rows)
         {
             (
@@ -220,6 +240,7 @@ impl Fusion<Device> for Expressions<'_> {
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
+            Program::RmsNorm(norm) => return launch_rms_norm(norm, device, op, inputs),
             Program::Product {
                 logical,
                 transpose,
@@ -445,4 +466,69 @@ impl Fusion<Device> for PackRows {
         unsafe { launch.launch(cfg) }.map_err(|e| driver_error("pack rows", &e))?;
         Ok(out)
     }
+}
+
+fn launch_rms_norm(
+    norm: &RmsNorm,
+    device: &mut Device,
+    op: &DeviceOp<'_>,
+    inputs: &[&GraphBuffer],
+) -> Result<GraphBuffer, TensorError> {
+    let invalid = || {
+        error(
+            ErrorCode::InvalidBuffer,
+            "invalid RMS normalization operands",
+        )
+    };
+    let bytes = op.output.byte_size(op.rows)?;
+    if bytes == 0 || bytes > u32::MAX as usize || inputs.len() != 2 || op.operands.len() != 2 {
+        return Err(invalid());
+    }
+    let line_bytes = norm.width * 4;
+    let row_bytes = op.output.byte_size(1)?;
+    let weight_bytes = op.operands[1].descriptor.byte_size(1)?;
+    if row_bytes % line_bytes != 0
+        || !(weight_bytes == row_bytes || weight_bytes == line_bytes)
+        || op.operands[0].descriptor != op.output
+    {
+        return Err(invalid());
+    }
+    for (operand, input) in op.operands.iter().zip(inputs) {
+        let rows = if operand.is_constant { 1 } else { op.rows };
+        if operand.offset != 0
+            || operand.is_converted
+            || !input.is_on(device)
+            || input.byte_len() < operand.descriptor.byte_size(rows)?
+        {
+            return Err(invalid());
+        }
+    }
+    let width = norm.width as u32;
+    let lines = (row_bytes / line_bytes) as u32;
+    let weights = (weight_bytes / line_bytes) as u32;
+    let x_stride = if op.operands[0].is_constant { 0 } else { lines };
+    let w_stride = if op.operands[1].is_constant {
+        0
+    } else {
+        weights
+    };
+    let mut out = device.graph_output(op)?;
+    let mut call = device
+        .kernel_stream()
+        .launch_builder(&device.expression.rms_norm);
+    call.arg(inputs[0].values())
+        .arg(inputs[1].values())
+        .arg(out.values_mut())
+        .arg(&width)
+        .arg(&lines)
+        .arg(&weights)
+        .arg(&x_stride)
+        .arg(&w_stride)
+        .arg(&norm.scale)
+        .arg(&norm.epsilon);
+    // SAFETY: one block per output line, with complete input rows and
+    // either a full weight row or a single broadcast vector checked above.
+    unsafe { call.launch(blocks((bytes / line_bytes) as u32)) }
+        .map_err(|e| driver_error("launch RMS normalization", &e))?;
+    Ok(out)
 }

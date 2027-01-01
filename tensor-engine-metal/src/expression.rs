@@ -8,11 +8,11 @@ use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
 use tensor_engine_ir::{ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
     DeviceOp, Fusion, Operand, Replacement,
-    expression::{Cones, EpilogueMode, Kernel, LEAVES, stencil, transpose_product},
+    expression::{Cones, EpilogueMode, Kernel, LEAVES, RmsNorm, stencil, transpose_product},
 };
 
 enum MetalKernel {
-    RmsNorm(super::operators::RmsNorm),
+    RmsNorm(RmsNorm),
     Generated(Kernel),
     Product {
         logical: [TensorDescriptor; 2],
@@ -71,7 +71,9 @@ impl Expressions {
         let (mut replacement, mut kernel) = transpose_product(graph, id, rows)
             .map(|(spec, logical, transpose)| (spec, MetalKernel::Product { logical, transpose }))
             .or_else(|| {
-                super::operators::RmsNorm::select(graph, id)
+                RmsNorm::select(graph, id)
+                    // Short lines do not amortize a full threadgroup and barriers.
+                    .filter(|(_, norm)| norm.width > super::operators::THREADS)
                     .map(|(r, p)| (r, MetalKernel::RmsNorm(p)))
             })
             .or_else(|| {
@@ -197,7 +199,7 @@ impl Fusion<Device> for &Expressions {
         } = &mut *s;
         let kernel = match &*kernel {
             MetalKernel::Generated(kernel) => kernel,
-            MetalKernel::RmsNorm(norm) => return norm.enqueue(device, op, inputs),
+            MetalKernel::RmsNorm(norm) => return device.enqueue_rms_norm(norm, op, inputs),
             MetalKernel::Product { logical, transpose } => {
                 let operands = [0, 1].map(|i| Operand {
                     descriptor: &logical[i],

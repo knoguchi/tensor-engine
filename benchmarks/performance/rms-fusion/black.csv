@@ -1,0 +1,15 @@
+case,lines,width,rows,variant,fusion,graph_ops,peak_device_bytes,max_cpu_error,max_separate_error,median_ns,cuda_launches,peak_allocated_bytes,kernel_names
+rms,1,1024,1,separate,Expression,2,12292,0.00000023841858,0,12992,2,12292,expression_long_sum expression_map
+rms,1,1024,1,fused,RmsNorm,1,12288,0.00000023841858,0,8138,1,12288,expression_rms_norm
+rms,8,128,1,separate,Expression,2,8736,0.00000023841858,0,12696,2,8736,expression_warp_sum expression_map
+rms,8,128,1,fused,Expression,2,8736,0.00000023841858,0,12546,2,8736,expression_warp_sum expression_map
+rms,32,1024,1,separate,Expression,2,266368,0.00000047683716,0,14428,2,266368,expression_long_sum expression_map
+rms,32,1024,1,fused,RmsNorm,1,266240,0.00000047683716,0,8124,1,266240,expression_rms_norm
+rms,128,1024,1,separate,Expression,2,1053184,0.00000047683716,0,23304,2,1053184,expression_long_sum expression_map
+rms,128,1024,1,fused,RmsNorm,1,1052672,0.00000047683716,0,8979,1,1052672,expression_rms_norm
+rms,8,1025,4,separate,Expression,2,266628,0.00000047683716,0,15501,2,266628,expression_long_sum expression_map
+rms,8,1025,4,fused,RmsNorm,1,266500,0.00000047683716,0,8331,1,266500,expression_rms_norm
+rms,1024,128,1,separate,Expression,2,1053184,0.00000047683716,0,22869,2,1053184,expression_warp_sum expression_map
+rms,1024,128,1,fused,Expression,2,1053184,0.00000047683716,0,22618,2,1053184,expression_warp_sum expression_map
+rms,8,4097,1,separate,Expression,2,278628,0.00000047683716,0,17601,3,278628,expression_long_sum expression_join_sums expression_map
+rms,8,4097,1,fused,RmsNorm,1,278596,0.00000047683716,0,11292,1,278596,expression_rms_norm

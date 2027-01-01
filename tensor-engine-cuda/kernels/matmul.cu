@@ -859,6 +859,32 @@ __device__ __forceinline__ Acc block_sum(
     return sums[0];
 }
 
+// One block normalizes one line. Preserve the expression path's Float32
+// square, double accumulation and Float32 rounding before the scale.
+extern "C" __global__ void expression_rms_norm(
+    const float *x, const float *w, float *out, unsigned width, unsigned lines,
+    unsigned weights, unsigned x_stride, unsigned w_stride, float scale, float epsilon)
+{
+#ifdef __HIP_PLATFORM_AMD__
+    #pragma clang fp contract(off)
+#endif
+    const unsigned row = blockIdx.x / lines, line = blockIdx.x % lines;
+    x += (row * x_stride + line) * width;
+    w += (row * w_stride + line % weights) * width;
+    out += blockIdx.x * width;
+    const double sum = block_sum<double>(width, 1, 0,
+        [=](unsigned j) { return x[j] * x[j]; });
+    // The source graph rounds the product before adding epsilon.
+#ifdef __HIP_PLATFORM_AMD__
+    const float mean = (float)sum * scale;
+#else
+    const float mean = __fmul_rn((float)sum, scale);
+#endif
+    const float inv = 1.0f / sqrtf(mean + epsilon);
+    for (unsigned j = threadIdx.x; j < width; j += 256)
+        out[j] = (x[j] * inv) * w[j];
+}
+
 /// `reduce_sum` with a warp for each result.
 extern "C" __global__ void warp_reduce_sum(
     const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
