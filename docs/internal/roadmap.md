@@ -1,8 +1,9 @@
 # Roadmap
 
 The goal is one execution plan for a graph that spans the CPU and one or
-more GPUs, even when a single tensor exceeds a device budget. Today one
-session can move live values, schedule independent branches and optionally
+more locally attached GPUs, even when a single tensor exceeds a device
+budget. Today one session can move live values, schedule independent
+branches and optionally
 [tile floating-point and integer products](../../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](../backends.md) lists supported operations and types.
 
@@ -12,24 +13,45 @@ Review all four columns when changing a backend. Follow the
 
 ## v0.7.0 priorities
 
-Use the [distributed execution design](distributed-execution.md) to
-guide work on bounded execution. The next proposed PR is **Recovery and
-exchange**. ClickHouse or another host owns coordination and transport.
-The full distributed design spans multiple releases.
+Install ClickHouse with TE linked into the same binary on each machine.
+ClickHouse distributes query work between machines. Each TE instance
+schedules only its own CPU and locally attached GPUs. Local multi-GPU
+scheduling remains in scope, including data locality, transfer costs,
+per-device reservations and replanning when a device becomes unavailable.
+
+```mermaid
+flowchart TB
+    subgraph A["Machine A"]
+        CA["ClickHouse with TE"] --> A0["Local GPU 0"]
+        CA --> A1["Local GPU 1"]
+    end
+    subgraph B["Machine B"]
+        CB["ClickHouse with TE"] --> B0["Local GPU 0"]
+        CB --> B1["Local GPU 1"]
+    end
+    CA <-->|"ClickHouse query and result traffic"| CB
+```
+
+The diagram shows the scheduling boundary. The current ClickHouse CUDA
+adapter selects device 0. The [local placement test](../../tensor-engine-runtime/tests/placement_reservations.rs)
+models two GPUs on one worker with separate pools and host-device links.
+Verify execution on two physical GPUs in one machine when available.
+
+The next proposed PR is **Cache immutable blocks on device**. Track residency
+by device and keep independent budgets when a process uses several GPUs.
 
 ### Execution foundations
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
-| S | [Implemented in #247](../../benchmarks/performance/resource-graph/README.md) | Resource graph | Identify workers, devices, shared physical pools and directed links. Separate capabilities from measured costs and changing availability. Validate local and heterogeneous fixtures without RPC. |
+| S | [Implemented in #247](../../benchmarks/performance/resource-graph/README.md) | Resource graph | Describe local devices, shared physical pools and transfer paths. Separate capabilities from measured costs and availability. |
 | S | [Implemented in #248](../../benchmarks/performance/logical-stream/README.md) | Logical tasks and streaming sources and sinks | Give output ranges stable identities across retries. Bound in-flight work under both source and sink stalls. |
-| S | [Implemented in #249](../../benchmarks/performance/partition-exchange/README.md) | Partition and exchange planning | Derive row, halo and MatMul dependencies and merge partials in logical order. Compare logical and physical workers with unsplit results. |
-| S | [Implemented in #250](../../benchmarks/performance/placement-reservations/README.md) | Placement and reservations | Compare measured placement against equal splits and exhaustive search. Test atomic host leases, stale generations, competition and worker loss. |
-| S | Open | Recovery and exchange | Inject short reads, lost acknowledgements, late replies and worker loss during exchange. Check committed ranges, hashes, memory peaks and release after teardown. |
+| S | [Implemented in #249](../../benchmarks/performance/partition-exchange/README.md) | Partition and exchange planning | Derive row, halo and MatMul dependencies and merge partials in logical order. |
+| S | [Implemented in #250](../../benchmarks/performance/placement-reservations/README.md) | Placement and reservations | Use compute and transfer costs, available capacity and atomic reservations within one process. |
 
-Use the [implementation sequence](distributed-execution.md#implementation-sequence-and-evidence)
-for recovery and host integration.
-Keep hardware evidence separate from simulations.
+The multi-host SSH fixtures in #249 and #250 are historical experiments.
+They do not describe the ClickHouse integration. Future comparisons on
+Mac, black and vostro should run independently on each machine.
 
 ### Indexed storage and operator work
 
