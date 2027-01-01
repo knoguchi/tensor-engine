@@ -231,3 +231,6 @@ fn compare_weight_blocks() {
         }
     }
 }
+
+#[path = "common/resident_weights.rs"]
+mod resident;

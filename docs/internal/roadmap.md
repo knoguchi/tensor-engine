@@ -10,6 +10,32 @@ Track implementation and verification in the [backend feature matrix](../feature
 Review all four columns when changing a backend. Follow the
 [maintenance checks](writing.md#backend-feature-matrix) before marking a path verified.
 
+## v0.7.0 priorities
+
+Run indexed graph operations when the backing tensor exceeds host RAM
+and the selected working set may exceed a GPU budget. Preserve row order,
+duplicates and cancellation semantics across storage, host and device.
+Keep the portable graph as the correctness reference. Use the
+[shared protocol](#validation-protocol) and pin black to a P-core.
+The S items are ordered by dependency.
+
+| Priority | Status | Deliverable | Acceptance check |
+| --- | --- | --- | --- |
+| S | [Implemented in #246](../../benchmarks/performance/resident-weight-blocks/README.md) | Select stored weights from resident IDs | Return only distinct IDs to the host. Reuse the device inverse map, coalesce reads and compare cold, warm and failed requests with the host route. |
+| S | Open | Cache immutable blocks on device | Key entries by source, layout and block. Return only device misses to the host. Verify zero warm weight uploads, eviction, overlapping users and release on cancellation. |
+| S | Open | Pipeline storage, staging and GPU execution | Overlap bounded reads, transfers and products. Check ordering, backpressure, short reads and safe buffer reuse. |
+| S | Open | Partition oversized selections | Stream subsets smaller than the distinct set, scatter to original positions and preserve repeated IDs. Exercise physical RAM and VRAM limits. |
+| S | Open | Plan traffic across storage, host and GPU | Choose full reads, selected ranges, recomputation or retention using measured costs. Compare with exhaustive small cases and fixed policies. |
+| A | Open | Extend strided consumers | Propagate offsets and strides through more consumers. Measure avoided materializations and check aliases. |
+| A | Open | Fuse across graph submissions | Respect observations and intervening writes. Verify output lifetimes and compare launches. |
+| A | Open | Fuse multi-row stencils | Check halo and tile boundaries on independent fields and preserve old-grid reads. |
+| A | Open | Sparse CSR and COO operations | Test sparse-dense products, empty rows, unsorted indices and duplicate policies against dense references. |
+| A | Open | Native Float16 and BFloat16 computation | Distinguish storage, arithmetic and accumulation. Verify rounding, overflow and actual device placement. |
+| A | Open | Asynchronous observation points | Wait only for requested results, discard speculative work on failure and verify retry snapshots. |
+
+AMD hardware and same-host CUDA peer transfers stay on hold. Continue
+tracking simulator and physical hardware evidence separately.
+
 ## v0.6.0 priorities
 
 Use **Granite, Qwen4, the D2Q9 wind tunnel and the weather simulation**
@@ -61,13 +87,6 @@ and [validation record](validation.md#v060-release-candidate).
 | Numerical accuracy | Known exceptions | All 312 short comparisons pass. The 48 long weather failures and two Granite CUDA token differences match the reference. Keep the original tolerances and disclose the exceptions. |
 | Performance | Monitor | Qwen4 Wide 128 CUDA prefill did not reproduce the reported sustained 3–4% drop. Paired decode throughput fell 0.73–0.96% vs #240. Keep these data as the next comparison point. |
 | Compatibility | Verified before version bump | ABI 3 callers with old and current headers, new storage codes, package verification, handbook and feature matrix passed. Repeat package verification on the versioned tree before publishing. |
-
-After release, consider connecting device-resident row selection to
-storage-backed weights. [Grouped rows](../../benchmarks/performance/grouped-rows/README.md)
-can consume device IDs, while [sparse reads](../../benchmarks/performance/weight-blocks/README.md)
-require host IDs. A useful experiment would transfer only distinct misses,
-keep the inverse mapping on device and compare sparse and dense requests
-under bounded host and GPU budgets.
 
 ### Standard stress tests
 

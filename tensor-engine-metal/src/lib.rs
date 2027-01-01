@@ -72,6 +72,7 @@ pub struct Device {
     binary_upload: Pipeline,
     product_elements: Pipeline,
     product_vector: Pipeline,
+    compact_indices: Pipeline,
     selected_rows: Pipeline,
     grouped_rows: Pipeline,
     grouped_rows_simd: Option<Pipeline>,
@@ -263,6 +264,7 @@ impl Device {
             rank_one_scan: pipeline(&exact, "rank_one_scan")?,
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
+            compact_indices: pipeline(&library, "compact_indices")?,
             selected_rows: pipeline(&library, "selected_rows_f32")?,
             grouped_rows: pipeline(&library, "grouped_rows_f32")?,
             grouped_rows_simd: if simd {

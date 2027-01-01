@@ -37,6 +37,65 @@ impl tensor_engine_runtime::Device for Device {
         self.encode_rank_one_scan(shape, inputs, Some(offsets))
     }
 
+    fn compact_indices(
+        &mut self,
+        ids: &GraphBuffer,
+        count: usize,
+        blocks: usize,
+    ) -> Result<(Vec<u32>, GraphBuffer), TensorError> {
+        let args = [super::to_u32(count)?, super::to_u32(blocks)?];
+        if count == 0
+            || blocks == 0
+            || ids.len != count * 4
+            || !ids.pool.same_queue(&self.pool)
+            || !ids.buffer.offset.is_multiple_of(4)
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal weight indices",
+            ));
+        }
+        if self.compact_indices.maxTotalThreadsPerThreadgroup() < 256 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "Metal index group too large",
+            ));
+        }
+        let ranks = self.graph_buffer(ids.len)?;
+        let capacity = count.min(blocks);
+        let list = self.graph_buffer((capacity + 1) * 4)?;
+        self.queued(|device, queue| {
+            device.groups(
+                &*queue.encoder()?,
+                &device.compact_indices,
+                &[
+                    &ids.buffer,
+                    &ranks.buffer,
+                    &list.buffer,
+                    &device.invalid_index,
+                ],
+                &args,
+                1,
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        let start = crate::timeline::start();
+        let words = list.buffer.contents().cast::<u32>().as_ptr();
+        // SAFETY: list is a fresh, aligned graph allocation (not a slice).
+        // The completed dispatch wrote the count at word zero.
+        let n = unsafe { words.read() } as usize;
+        if n == 0 || n > capacity {
+            return Err(error(ErrorCode::Internal, "invalid Metal distinct count"));
+        }
+        // SAFETY: only the sorted prefix was initialized. The kernel wrote
+        // that many distinct IDs and the list is still exclusively held.
+        let unique = unsafe { std::slice::from_raw_parts(words.add(1), n) }.to_vec();
+        crate::timeline::copied(start, "down", (n + 1) * 4);
+        self.pool.download((n + 1) * 4);
+        Ok((unique, ranks))
+    }
+
     fn enqueue_update(
         &mut self,
         target: &mut std::sync::Arc<GraphBuffer>,

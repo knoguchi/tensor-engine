@@ -1672,6 +1672,59 @@ requested from the source on the successful attempt. These counters are
 independent of filesystem caching and GPU transfers. Prefer a single
 whole-bank read when most blocks are needed and seek cost dominates.
 
+### Select from resident indices
+
+Use `WeightBlocks::select_resident` when a CUDA or Metal graph already
+produced a dense UInt32 index buffer, for example from `top_k_indices`.
+For IDs `[17, 3, 17, 4]`, only the count and `[3, 4, 17]` return to the host.
+The ranks `[2, 0, 2, 1]` stay on the device. The original buffer remains
+unchanged. Pass the compact weights and these ranks to the **same** graph.
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::{BufferView, DType, TensorBatch, TensorDescriptor, TensorError};
+use tensor_engine_ir::Graph;
+use tensor_engine_runtime::{Device, DeviceSession, TileIo, WeightBlocks};
+
+// The graph declares x, bank and ids in that order and returns one product.
+// x has shape [2, 1, 1, K], the bank [E, K, N] and ids [2, 2].
+fn product<D: Device, S: TileIo>(
+    device: &mut D, bank: &mut WeightBlocks<S>, ids: &D::Buffer,
+    graph: &Graph, x: TensorBatch<'_>,
+) -> Result<Vec<Arc<D::Buffer>>, TensorError> {
+    // Four IDs. Allow 1 MiB for weights and nine UInt32 words for indices.
+    let selection = bank.select_resident(device, ids, 4, 1 << 20, 36)?;
+    let weights = TensorBatch {
+        descriptor: selection.descriptor.clone(),
+        data: selection.data(), rows: 1, is_constant: true,
+    };
+    let indices = TensorBatch {
+        descriptor: TensorDescriptor::new(DType::UInt32, [2, 2]),
+        data: BufferView::from_bytes(&[]), rows: 1, is_constant: false,
+    };
+    let inputs = [x, weights, indices];
+    let types = inputs.each_ref().map(|t| t.descriptor.clone());
+    let plan = graph.resolve(&types)?;
+    let resident = [None, None, Some(Arc::clone(&selection.indices))];
+    DeviceSession::new(device).execute_batch_resident(
+        &plan, &inputs, &resident, &[], 1, 64 << 20,
+    )
+}
+```
+
+Resolve the consumer with the compact bank descriptor and the original
+index shape. Flatten all rows when specifying the index count. For
+`P` indices and `E` blocks, allow `4 * (P + min(P, E) + 1)` additional
+device bytes during selection. Only the `4 * P` rank bytes remain
+afterwards. Count these again in the next graph's input budget, without
+adding the released scratch. Both P and E must fit in a nonzero UInt32.
+
+The selection waits for the producer before starting host I/O.
+`index_download_bytes` counts the logical readback including the count
+word. Host cache hits avoid disk reads but still require weight uploads.
+If the IDs already exist on the host, use `select` directly. Unsupported
+devices reject resident compaction without copying all IDs to the CPU.
+
 ### Reductions across tile boundaries
 
 Both streaming entry points can split a `reduce_sum` across the partition
