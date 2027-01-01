@@ -50,7 +50,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
 | Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
 | Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
-| Flat gather and map fusion | N/A | No | HW | No | Same-size checked Float32 stencil reads |
+| Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
 | Explicit rank-one scan | N/A | No | HW | No | One device kernel returning state and projections |
 | Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
 
@@ -58,6 +58,13 @@ Rewriting a graph and submitting it are separate operations. A
 `ResidentPipeline` submission does not automatically invoke every
 rewrite or expression provider. For an ordered rank-one update,
 compare `ResidentPipeline::scan_dispatches()` before and after submission.
+
+For a stencil such as `x[west[i]] + x[east[i]] - 2*x[i]`, use two
+axis-zero gathers over a flat vector and enable the GPU expression
+provider. Look for `GatherExpression` in the session profile. Returning
+a gathered vector as an additional output keeps that gather separate.
+On CUDA and ROCm, `Expressions::with_stencil(false)` disables this
+optimization while retaining pointwise fusion.
 
 ## Resident execution and memory
 

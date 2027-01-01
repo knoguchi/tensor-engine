@@ -14,13 +14,13 @@ use super::{Device, driver_error, error};
 use cudarc::driver::{
     CudaFunction, CudaModule, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
 };
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
 use tensor_engine_ir::{ResolvedGraph, ValueId};
 pub use tensor_engine_runtime::expression::{Cones, EpilogueMode};
-use tensor_engine_runtime::expression::{Expression, Kernel, transpose_product};
+use tensor_engine_runtime::expression::{Expression, Kernel, LEAVES, stencil, transpose_product};
 use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
@@ -30,6 +30,7 @@ pub(super) struct Functions {
     gemv_bias: CudaFunction,
     gemm_bias: CudaFunction,
     map: CudaFunction,
+    stencil: CudaFunction,
     chain: CudaFunction,
     warp_sum: CudaFunction,
     sum: CudaFunction,
@@ -50,6 +51,7 @@ impl Functions {
             gemm_u8: function("gemm_u8_f32")?,
             gemv_bias: function("gemv_bias")?,
             gemm_bias: function("gemm_bias")?,
+            stencil: function("expression_stencil")?,
             map: function("expression_map")?,
             chain: function("expression_chain")?,
             warp_sum: function("expression_warp_sum")?,
@@ -65,8 +67,13 @@ struct Params(Expression);
 // SAFETY: transparent wrapper over the repr(C) kernel parameters containing only numbers.
 unsafe impl DeviceRepr for Params {}
 
+#[repr(transparent)]
+struct Indices([u64; LEAVES]);
+// SAFETY: matches the array of 64-bit device addresses in StencilIndices.
+unsafe impl DeviceRepr for Indices {}
+
 enum Program {
-    Standard(Kernel),
+    Standard(Kernel, Vec<stencil::Lookup>),
     Product {
         logical: [TensorDescriptor; 2],
         output: TensorDescriptor,
@@ -78,6 +85,8 @@ enum Program {
 /// execution.
 pub struct Expressions<'a> {
     cones: &'a Cones,
+    candidates: OnceCell<Vec<bool>>,
+    stencil: bool,
     programs: RefCell<HashMap<ValueId, Program>>,
     mode: EpilogueMode,
 }
@@ -87,6 +96,8 @@ impl<'a> Expressions<'a> {
     pub fn new(cones: &'a Cones) -> Self {
         Self {
             cones,
+            candidates: OnceCell::new(),
+            stencil: true,
             programs: RefCell::default(),
             mode: EpilogueMode::Auto,
         }
@@ -94,6 +105,12 @@ impl<'a> Expressions<'a> {
     /// Override automatic selection for dense projections and UInt8 input fusion.
     pub fn with_epilogues(mut self, mode: EpilogueMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Disable folding neighbor reads while retaining elementwise fusion.
+    pub fn with_stencil(mut self, enabled: bool) -> Self {
+        self.stencil = enabled;
         self
     }
 
@@ -116,8 +133,14 @@ impl<'a> Expressions<'a> {
                 },
             )
         } else {
-            let (spec, kernel) = self.cones.select(graph, id, rows, mode)?;
-            (spec, Program::Standard(kernel))
+            let (mut spec, mut kernel) = self.cones.select(graph, id, rows, mode)?;
+            let lookups = if self.stencil && rows == 1 {
+                let candidates = self.candidates.get_or_init(|| stencil::candidates(graph));
+                stencil::fold(graph, candidates, &mut spec, &mut kernel)
+            } else {
+                Vec::new()
+            };
+            (spec, Program::Standard(kernel, lookups))
         };
         self.programs.borrow_mut().insert(id, kernel);
         Some(replacement)
@@ -193,7 +216,7 @@ impl Fusion<Device> for Expressions<'_> {
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
         let programs = self.programs.borrow();
-        let program = match programs
+        let (program, lookups) = match programs
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
@@ -233,7 +256,7 @@ impl Fusion<Device> for Expressions<'_> {
                     *transpose,
                 );
             }
-            Program::Standard(kernel) => kernel,
+            Program::Standard(kernel, lookups) => (kernel, lookups),
         };
         let program = match program {
             Kernel::UInt8MatMul => return u8_product::launch(device, op, inputs),
@@ -268,7 +291,9 @@ impl Fusion<Device> for Expressions<'_> {
             let kernels = &device.expression;
             let mut parts = None;
             let (function, count) = if !program.sums {
-                let function = if expression.is_chain() {
+                let function = if !lookups.is_empty() {
+                    &kernels.stencil
+                } else if expression.is_chain() {
                     &kernels.chain
                 } else {
                     &kernels.map
@@ -288,6 +313,16 @@ impl Fusion<Device> for Expressions<'_> {
             let failed = |e| driver_error("launch an expression", &e);
             let mut launch = stream.launch_builder(function);
             launch.arg(&expression);
+            let mut indices = Indices([0; LEAVES]);
+            if !lookups.is_empty() {
+                // Use the same deferred error as a standalone gather. No host
+                // read or stream barrier is needed between dependent kernels.
+                for lookup in lookups {
+                    indices.0[lookup.leaf] = address(inputs[lookup.indices]);
+                }
+                device.check_status = true;
+                launch.arg(&indices).arg(&mut device.status);
+            }
             if let Some(parts) = &parts {
                 launch.arg(&mut device.partial_sums).arg(parts);
             }

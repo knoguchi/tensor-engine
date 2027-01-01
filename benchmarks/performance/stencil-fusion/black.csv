@@ -1,0 +1,7 @@
+case,n,variant,fusion,graph_ops,peak_device_bytes,max_cpu_error,median_ns,cuda_launches,peak_allocated_bytes,kernel_names
+stencil,4096,separate,Expression,3,65540,0,16073,3,98304,gather_32 gather_32 expression_map
+stencil,4096,fused,GatherExpression,1,65536,0,12016,1,65536,expression_stencil
+stencil,221184,separate,Expression,3,3538948,0,29566,3,5308416,gather_32 gather_32 expression_map
+stencil,221184,fused,GatherExpression,1,3538944,0,19243,1,3538944,expression_stencil
+stencil,1048576,separate,Expression,3,16777220,0,83577,3,25165824,gather_32 gather_32 expression_map
+stencil,1048576,fused,GatherExpression,1,16777216,0,49757,1,16777216,expression_stencil
