@@ -16,7 +16,8 @@ Use **Granite, Qwen4, the D2Q9 wind tunnel and the weather simulation**
 as the four standard stress tests. Plan reuse, physical storage reuse and CUDA executable reuse now have
 separate counters. The [direct controls](../../benchmarks/stress/replay/README.md)
 and [persistent bindings](../../benchmarks/stress/bindings/README.md)
-favor replay for prepared Granite steps and both field simulations.
+favored replay for prepared Granite steps and both field simulations before
+[direct allocation reuse](../../benchmarks/stress/allocations/README.md).
 Qwen4 Wide still runs faster with direct submission. Keep replay opt-in.
 
 | Priority | Status | Deliverable | Acceptance check |
@@ -91,6 +92,12 @@ use shared matchers across Metal, CUDA and HIP. AMD hardware validation, sampled
 early exits, grid loops and multi-row stencil fusion remain open.
 
 ### Follow-up on persistent bindings
+
+The [CUDA allocation audit](../../benchmarks/stress/allocations/README.md)
+found repeated allocations in the default C graph path. Direct submission
+now recycles buffers on TE-owned streams independently of capture. Wind
+uses 24 driver allocation calls and weather uses 75 at both tested lengths.
+Granite and Qwen4 already stop allocating after initialization and warm-up.
 
 CUDA retains argument storage across successful replays. Wind kept roughly
 55% of node parameters unchanged. Weather updated every node. An executable

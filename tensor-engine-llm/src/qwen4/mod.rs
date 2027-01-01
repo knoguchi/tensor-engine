@@ -100,6 +100,12 @@ impl Session {
         self.model.weights.ops.backend.as_ref().map(|b| b.stats())
     }
 
+    /// Cumulative physical buffer allocation and reuse counters of the resident
+    /// pipeline, including earlier sequences. Driver allocations are separate.
+    pub fn pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats> {
+        self.resident.as_ref()?.pool_stats()
+    }
+
     /// Clear token history and layer states, keeping cached weights.
     pub fn reset(&mut self) {
         if let Some(r) = &mut self.resident {
