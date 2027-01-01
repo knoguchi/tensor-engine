@@ -1,0 +1,41 @@
+rows,height,width,maps,fused,median_ns,graph_steps,launches,session_peak_bytes,max_abs,gpu_kernel_ns,cuda_pool_used_bytes,cuda_pool_reserved_bytes,kernels
+2,15,17,shared,false,21253.5,5,5,12240,0.0,9056,155588,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+2,15,17,shared,true,13611.5,1,1,8160,0.0,3328,147428,33554432,expression_stencil
+2,15,17,per_row,false,21125.0,5,5,12244,0.0,7872,159668,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+2,15,17,per_row,true,13542.5,1,1,12240,0.0,3200,151508,33554432,expression_stencil
+3,16,16,shared,false,21051.5,5,5,18432,0.0,8288,161796,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+3,16,16,shared,true,13272.5,1,1,10240,0.0,3168,149508,33554432,expression_stencil
+3,16,16,per_row,false,20761.5,5,5,18436,0.0,7872,169988,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+3,16,16,per_row,true,13286.5,1,1,18432,0.0,3072,157700,33554432,expression_stencil
+5,17,257,shared,false,22413.0,5,5,524280,0.0,9984,733452,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+5,17,257,shared,true,13823.0,1,1,244664,0.0,4064,383932,33554432,expression_stencil
+5,17,257,per_row,false,22460.5,5,5,524284,0.0,9568,1013068,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+5,17,257,per_row,true,13906.5,1,1,524280,0.0,3584,663548,33554432,expression_stencil
+2,96,256,shared,false,25482.5,5,5,1179648,0.0,12768,1712132,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+2,96,256,shared,true,15134.5,1,1,786432,0.0,4864,925700,33554432,expression_stencil
+2,96,256,per_row,false,25616.0,5,5,1179652,0.0,12736,2105348,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+2,96,256,per_row,true,15210.0,1,1,1179648,0.0,4896,1318916,33554432,expression_stencil
+4,96,256,shared,false,32305.0,5,5,2359296,0.0,19840,2891780,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+4,96,256,shared,true,18138.0,1,1,1179648,0.0,7680,1318916,33554432,expression_stencil
+4,96,256,per_row,false,32239.5,5,5,2359300,0.0,19680,4071428,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+4,96,256,per_row,true,18011.5,1,1,2359296,0.0,7712,2498564,33554432,expression_stencil
+8,96,256,shared,false,46273.5,5,5,4718592,0.0,33888,5251076,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+8,96,256,shared,true,24166.5,1,1,1966080,0.0,13984,2105348,33554432,expression_stencil
+8,96,256,per_row,false,46121.0,5,5,4718596,0.0,33920,8003588,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+8,96,256,per_row,true,24220.5,1,1,4718592,0.0,14080,4857860,33554432,expression_stencil
+16,96,256,shared,false,72194.0,5,5,9437184,0.0,60576,9969668,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+16,96,256,shared,true,36065.5,1,1,3538944,0.0,26048,3678212,33554432,expression_stencil
+16,96,256,per_row,false,72187.0,5,5,9437188,0.0,60800,15867908,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+16,96,256,per_row,true,36124.0,1,1,9437184,0.0,26432,9576452,33554432,expression_stencil
+4,15,17,shared,false,20668.0,5,5,24480,0.0,7936,167828,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+4,15,17,shared,true,13558.0,1,1,12240,0.0,3328,151508,33554432,expression_stencil
+4,15,17,per_row,false,20635.5,5,5,24484,0.0,7936,180068,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+4,15,17,per_row,true,13459.5,1,1,24480,0.0,3328,163748,33554432,expression_stencil
+4,257,257,shared,false,54809.0,5,5,6340704,0.0,42816,7536756,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+4,257,257,shared,true,28585.5,1,1,3170352,0.0,18496,3309620,33554432,expression_stencil
+4,257,257,per_row,false,54831.5,5,5,6340708,0.0,42848,10707108,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+4,257,257,per_row,true,28571.0,1,1,6340704,0.0,18560,6479972,33554432,expression_stencil
+4,511,513,shared,false,160741.5,5,5,25165728,0.0,151072,29499284,33554432,gather_32 gather_32 gather_32 gather_32 expression_map
+4,511,513,shared,true,77237.0,1,1,12582864,0.0,67136,12722132,33554432,expression_stencil
+4,511,513,per_row,false,713267.5,5,5,25165732,0.0,154752,42082148,67108864,gather_32 gather_32 gather_32 gather_32 expression_map
+4,511,513,per_row,true,76547.5,1,1,25165728,0.0,66527,25304996,67108864,expression_stencil

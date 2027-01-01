@@ -2191,22 +2191,29 @@ extern "C" __global__ void expression_stencil(Expression e, StencilIndices indic
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e.count) return;
+    // Neighbor IDs are relative to one field, even for per-row maps.
+    // Compute the row once, including for partial final thread blocks.
+    const unsigned int cells = e.dims[0];
+    const unsigned int row = e.row_step ? i / cells : 0;
+    const unsigned int cell = i - row * cells;
     long long at[LEAVES];
     bool bad = false;
     #pragma unroll
     for (unsigned int l = 0; l < LEAVES; ++l) {
         if (l < e.leaves) {
             const unsigned int *map = indices.map[l];
+            const Leaf &leaf = e.leaf[l];
+            const long long base = (long long)row * leaf.row_step;
             if (map) {
-                const unsigned int j = map[i];
-                bad |= j >= e.count;
-                at[l] = j;
+                const unsigned int j = map[(size_t)row * leaf.reduce_step + cell];
+                bad |= j >= cells;
+                at[l] = base + j;
             } else {
-                at[l] = e.leaf[l].start + (long long)i * e.leaf[l].steps[0];
+                at[l] = base + leaf.start + (long long)cell * leaf.steps[0];
             }
         }
     }
-    const size_t out = e.out_start + (long long)i * e.out_steps[0];
+    const size_t out = e.out_start + (long long)row * e.row_step + (long long)cell * e.out_steps[0];
     if (bad) {
         ((float *)e.out)[out] = 0.0f;
         atomicExch(invalid, 1u);

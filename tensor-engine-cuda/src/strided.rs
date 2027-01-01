@@ -606,7 +606,7 @@ impl Device {
         Ok(out)
     }
 
-    fn validate_strided_inputs(
+    pub(super) fn validate_strided_inputs(
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<(), TensorError> {

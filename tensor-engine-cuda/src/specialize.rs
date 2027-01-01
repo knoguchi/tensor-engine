@@ -191,6 +191,8 @@ fn emit(k: &Key) -> String {
     let leaves = k.leaves as usize;
     if k.stencil != 0 {
         line!(".reg .pred invalid_index; setp.ne.u32 invalid_index,i,i;");
+        // n bounds neighbor IDs within a row, not the flattened launch.
+        line!("mov.u32 n,{}; rem.u32 j,i,n;", k.dims[0]);
     }
     // Base 8 addresses the result. Index math is in bytes throughout.
     for l in (0..leaves).chain([LEAVES]) {
@@ -210,8 +212,9 @@ fn emit(k: &Key) -> String {
         };
         line!("ld.param.u64 base{l},[e+{data}];");
         if l < LEAVES && k.stencil & (1u8 << l) != 0 {
+            let index = if k.layout[l].2 == 0 { "j" } else { "i" };
             line!(
-                "ld.param.u64 ptr,[maps+{}]; mul.wide.u32 off,i,4; add.u64 ptr,ptr,off; ld.global.u32 h,[ptr]; setp.ge.or.u32 invalid_index,h,n,invalid_index; mad.wide.u32 base{l},h,{scale},base{l};",
+                "ld.param.u64 ptr,[maps+{}]; mul.wide.u32 off,{index},4; add.u64 ptr,ptr,off; ld.global.u32 h,[ptr]; setp.ge.or.u32 invalid_index,h,n,invalid_index; mad.wide.u32 base{l},h,{scale},base{l};",
                 l * 8
             );
         } else {
@@ -234,7 +237,7 @@ fn emit(k: &Key) -> String {
             line!("mov.u32 h,i;");
         }
         for l in (0..leaves).chain([LEAVES]) {
-            if l < LEAVES && k.stencil & (1u8 << l) != 0 {
+            if ax.is_some() && l < LEAVES && k.stencil & (1u8 << l) != 0 {
                 continue;
             }
             let stride = if l == LEAVES {
