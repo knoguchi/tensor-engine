@@ -619,6 +619,22 @@ impl Device {
                 m,
                 bytes,
             } => {
+                #[cfg(not(te_rocm))]
+                if !bytes
+                    && !double
+                    && !transpose[0]
+                    && batch.count == 1
+                    && self.packed_product(
+                        inputs[0],
+                        inputs[1],
+                        out.values_mut(),
+                        [rows, k, m],
+                        [batch.a_start, batch.b_start],
+                        transpose[1],
+                    )?
+                {
+                    return Ok(());
+                }
                 // A left transpose prevents collapsing the batch into one
                 // tall GEMM. Stage each single-tile matrix in one block.
                 let one_tile = transpose[0] && batch.count > 1 && rows <= 64 && m <= 64;

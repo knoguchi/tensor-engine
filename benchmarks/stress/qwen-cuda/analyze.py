@@ -37,6 +37,10 @@ def group(k):
         in (
             "kernel",
             "Kernel2",
+            "bf16_gemv",
+            "pack_bf16",
+            "selected_column_f32",
+            "narrow_f32_gemv",
             "strided_matmul",
             "mul_mat_vec_f",
             "mul_mat_f_ids",

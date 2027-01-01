@@ -109,15 +109,15 @@ impl<D: Device> Engine<D> {
     ) -> Result<Tensor<D::Buffer>> {
         let mut b = Build::new();
         let h = c.hidden_size;
-        let mut emb = None;
+        let mut values = Vec::new();
         for (name, row, width) in lexical_rows(w, c, p, history)? {
-            let v = b.row(w, &name, row, width)?;
-            emb = Some(match emb {
-                None => v,
-                Some(prev) => b.g.concat(prev, v, 1)?,
-            });
+            values.extend_from_slice(&w.range(&name, row * width, width)?);
         }
-        let emb = b.g.transpose(emb.ok_or("empty n-grams")?, [1, 0])?;
+        let len = values.len();
+        if len == 0 {
+            return Err("empty n-grams".into());
+        }
+        let emb = b.input(values, [len, 1]);
         let x = b.resident(x);
         let k = b.matrix(w, &format!("{p}.key_proj"), emb)?;
         let v = b.matrix(w, &format!("{p}.value_proj"), emb)?;

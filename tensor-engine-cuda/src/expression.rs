@@ -7,6 +7,8 @@
 //! which only change where an element is, and computes the parts of nested
 //! `concat` directly into the result. It works on any graph.
 mod epilogue;
+#[cfg(not(te_rocm))]
+mod selected_column;
 mod u8_product;
 use super::graph::GraphBuffer;
 use super::strided::{Adders, blocks};
@@ -26,12 +28,17 @@ use tensor_engine_runtime::expression::{
 use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
+    #[cfg(not(te_rocm))]
+    selected_column: CudaFunction,
     pack: CudaFunction,
     gemv_u8: CudaFunction,
     gemm_u8: CudaFunction,
     gemv_bias: CudaFunction,
     gemm_bias: CudaFunction,
     rms_norm: CudaFunction,
+    register_map: CudaFunction,
+    register_sum: CudaFunction,
+    register_long: CudaFunction,
     map: CudaFunction,
     stencil: CudaFunction,
     chain: CudaFunction,
@@ -49,6 +56,8 @@ impl Functions {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            #[cfg(not(te_rocm))]
+            selected_column: function("selected_column_f32")?,
             pack: function("pack_rows_f32")?,
             gemv_u8: function("gemv_u8_f32")?,
             gemm_u8: function("gemm_u8_f32")?,
@@ -56,6 +65,9 @@ impl Functions {
             gemm_bias: function("gemm_bias")?,
             stencil: function("expression_stencil")?,
             rms_norm: function("expression_rms_norm")?,
+            register_map: function("expression_register_map")?,
+            register_sum: function("expression_register_sum")?,
+            register_long: function("expression_register_long_sum")?,
             map: function("expression_map")?,
             chain: function("expression_chain")?,
             warp_sum: function("expression_warp_sum")?,
@@ -64,6 +76,89 @@ impl Functions {
             join_sums: function("expression_join_sums")?,
         })
     }
+}
+
+// A register program is valid for one logical row of 32-bit leaves.
+// Match complete instruction and operand sequences. Shape and scalar
+// parameters are still supplied by each invocation.
+fn register_program(e: &Expression, sums: bool) -> Option<u32> {
+    if e.row_step != 0 || e.leaf[..e.leaves as usize].iter().any(|l| l.kind != 0) {
+        return None;
+    }
+    #[derive(Clone, Copy)]
+    enum Op {
+        Input(u8),
+        Scalar,
+        Mul(u8, u8),
+        Add(u8, u8),
+        Max(u8, u8),
+        Lt(u8, u8),
+        Exp(u8),
+        Sqrt(u8),
+        Inv(u8),
+        Abs(u8),
+    }
+    use Op::*;
+    let mut ops = [Scalar; 24];
+    let pattern = ops.get_mut(..e.steps as usize)?;
+    for (op, s) in pattern.iter_mut().zip(&e.step) {
+        *op = match s.op {
+            0 => Add(s.a, s.b),
+            1 => Mul(s.a, s.b),
+            2 => Exp(s.a),
+            3 => Sqrt(s.a),
+            4 => Inv(s.a),
+            5 if u32::from(s.a) < e.leaves => Input(s.a),
+            6 => Scalar,
+            7 => Max(s.a, s.b),
+            9 => Lt(s.a, s.b),
+            12 => Abs(s.a),
+            _ => return None,
+        };
+    }
+    // Inputs index leaves. All other operands are earlier instruction
+    // positions. Match exactly, including shared constants (same register).
+    #[rustfmt::skip]
+    let which = match (sums, &*pattern) {
+        (false, [Input(0)]) => 0,
+        (false, [Input(0), Input(1), Mul(0, 1)]) => 1,
+        (false, [Input(0), Input(1), Add(0, 1)]) => 2,
+        (false, [Input(0), Input(1), Input(2), Mul(1, 2), Add(0, 3)]) => 3,
+        (false, [
+            Input(0), Input(1), Scalar, Mul(1, 2), Scalar, Add(3, 4), Sqrt(5), Inv(6),
+            Mul(0, 7), Input(2), Scalar, Add(9, 10), Mul(8, 11),
+        ]) => 4,
+        (false, [
+            Input(0), Scalar, Input(1), Scalar, Mul(2, 3), Abs(4), Scalar, Max(5, 6),
+            Sqrt(7), Scalar, Lt(9, 4), Lt(4, 9), Scalar, Mul(11, 12), Add(10, 13),
+            Mul(8, 14), Mul(15, 12), Exp(16), Add(1, 17), Inv(18), Mul(0, 19),
+        ]) => 5,
+        (false, [
+            Input(0), Input(1), Add(0, 1), Input(2), Scalar, Scalar, Mul(3, 5), Exp(6),
+            Add(4, 7), Inv(8), Mul(3, 9), Add(2, 10),
+        ]) => 6,
+        (false, [Input(0), Scalar, Mul(0, 1)]) => 7,
+        (false, [Input(0), Scalar, Add(0, 1)]) => 8,
+        (false, [Input(0), Scalar, Scalar, Mul(0, 2), Exp(3), Add(1, 4), Inv(5), Mul(0, 6)]) => 9,
+        (false, [
+            Input(0), Scalar, Input(1), Scalar, Mul(2, 3), Exp(4), Add(1, 5), Inv(6),
+            Mul(0, 7),
+        ]) => 10,
+        (true, [Input(0), Mul(0, 0)]) => 1,
+        (true, [Input(0), Input(1), Mul(0, 1)]) => 2,
+        (true, [
+            Input(0), Scalar, Input(1), Scalar, Mul(2, 3), Exp(4), Add(1, 5), Inv(6),
+            Mul(0, 7),
+        ]) => 3,
+        (true, [
+            Input(0), Input(1), Scalar, Mul(1, 2), Scalar, Add(3, 4), Sqrt(5), Inv(6),
+            Mul(0, 7), Input(2), Scalar, Add(9, 10), Mul(8, 11), Input(3), Input(4),
+            Mul(14, 2), Add(15, 4), Sqrt(16), Inv(17), Mul(13, 18), Input(5), Add(20, 10),
+            Mul(19, 21), Mul(12, 22),
+        ]) => 6,
+        _ => return None,
+    };
+    Some(which)
 }
 
 #[repr(transparent)]
@@ -77,6 +172,8 @@ struct Indices([u64; LEAVES]);
 unsafe impl DeviceRepr for Indices {}
 
 enum Program {
+    #[cfg(not(te_rocm))]
+    Column(selected_column::Column),
     RmsNorm(RmsNorm),
     Standard(Kernel, Vec<stencil::Lookup>),
     Product {
@@ -142,6 +239,16 @@ impl<'a> Expressions<'a> {
         rows: usize,
         mode: EpilogueMode,
     ) -> Option<Replacement> {
+        #[cfg(not(te_rocm))]
+        if rows == 1
+            && mode != EpilogueMode::Separate
+            && let Some((spec, layout)) = selected_column::Column::select(graph, id)
+        {
+            self.programs
+                .borrow_mut()
+                .insert(id, Program::Column(layout));
+            return Some(spec);
+        }
         let (replacement, kernel) = if self.rms_norm
             && let Some((spec, norm)) = RmsNorm::select(graph, id)
             && norm.width > 256
@@ -248,6 +355,8 @@ impl Fusion<Device> for Expressions<'_> {
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
+            #[cfg(not(te_rocm))]
+            Program::Column(layout) => return layout.run(device, op, inputs),
             Program::RmsNorm(norm) => return launch_rms_norm(norm, device, op, inputs),
             Program::Product {
                 logical,
@@ -338,10 +447,26 @@ impl Fusion<Device> for Expressions<'_> {
                     }
                 }
             };
+            let mut register = None;
+            if lookups.is_empty()
+                && let Some(op) = register_program(&expression, program.sums)
+            {
+                if !program.sums {
+                    register = Some((&kernels.register_map, op));
+                } else if parts.is_some() && matches!(op, 1 | 2 | 6) {
+                    register = Some((&kernels.register_long, op));
+                } else if expression.reduce_len < 32 && matches!(op, 2 | 3) {
+                    register = Some((&kernels.register_sum, op));
+                }
+            }
+            let function = register.map_or(function, |(f, _)| f);
             let expression = Params(expression);
             let failed = |e| driver_error("launch an expression", &e);
             let mut launch = stream.launch_builder(function);
             launch.arg(&expression);
+            if let Some((_, op)) = &register {
+                launch.arg(op);
+            }
             let mut indices = Indices([0; LEAVES]);
             if !lookups.is_empty() {
                 // Use the same deferred error as a standalone gather. No host
@@ -539,4 +664,69 @@ fn launch_rms_norm(
     unsafe { call.launch(blocks((bytes / line_bytes) as u32)) }
         .map_err(|e| driver_error("launch RMS normalization", &e))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensor_engine_runtime::expression::Step;
+
+    #[test]
+    fn register_program_requires_exact_operands_and_layout() {
+        let mut e = Expression {
+            leaves: 3,
+            steps: 5,
+            ..Default::default()
+        };
+        for (s, (op, a, b)) in
+            e.step
+                .iter_mut()
+                .zip([(5, 0, 0), (5, 1, 0), (5, 2, 0), (1, 1, 2), (0, 0, 3)])
+        {
+            *s = Step {
+                op,
+                a,
+                b,
+                ..Default::default()
+            };
+        }
+        assert_eq!(register_program(&e, false), Some(3));
+        assert_eq!(register_program(&e, true), None);
+        e.row_step = 64;
+        assert_eq!(register_program(&e, false), None);
+        e.row_step = 0;
+        e.leaf[2].kind = 1;
+        assert_eq!(register_program(&e, false), None);
+        e.leaf[2].kind = 0;
+        e.step[3].a = 0;
+        assert_eq!(register_program(&e, false), None);
+        e.steps = 25;
+        assert_eq!(register_program(&e, false), None);
+    }
+
+    #[test]
+    fn square_and_product_reductions_read_different_leaves() {
+        let mut e = Expression {
+            leaves: 1,
+            steps: 2,
+            ..Default::default()
+        };
+        e.step[0].op = 5;
+        e.step[1].op = 1;
+        assert_eq!(register_program(&e, true), Some(1));
+        e.steps = 3;
+        e.leaves = 2;
+        e.step[1] = Step {
+            op: 5,
+            a: 1,
+            ..Default::default()
+        };
+        e.step[2] = Step {
+            op: 1,
+            b: 1,
+            ..Default::default()
+        };
+        assert_eq!(register_program(&e, true), Some(2));
+        assert_eq!(register_program(&e, false), Some(1));
+    }
 }

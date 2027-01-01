@@ -271,6 +271,8 @@ impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
+    #[cfg(not(te_rocm))]
+    pub(super) packed: Option<Box<std::sync::OnceLock<super::bf16::Weight>>>,
     identity: tensor_engine_runtime::StorageIdentity,
     words: ManuallyDrop<CudaSlice<f32>>,
     storage: Storage,
@@ -317,6 +319,8 @@ impl GraphBuffer {
         let bytes = values.len() * 4;
         Self {
             identity: Default::default(),
+            #[cfg(not(te_rocm))]
+            packed: None,
             words: ManuallyDrop::new(values),
             pending: None,
             storage: Storage::Owned,
@@ -332,6 +336,8 @@ impl GraphBuffer {
             .map_err(|e| driver_error("allocate graph output", &e))?;
         Ok(Self {
             identity: Default::default(),
+            #[cfg(not(te_rocm))]
+            packed: None,
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Owned,
@@ -368,6 +374,10 @@ impl GraphBuffer {
     }
 
     pub(crate) fn values_mut(&mut self) -> &mut CudaSlice<f32> {
+        #[cfg(not(te_rocm))]
+        {
+            self.packed = None;
+        }
         &mut self.words
     }
 
@@ -424,6 +434,8 @@ impl Device {
         let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
         Some(GraphBuffer {
             identity: Default::default(),
+            #[cfg(not(te_rocm))]
+            packed: None,
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Borrowed,
@@ -1084,6 +1096,10 @@ impl tensor_engine_runtime::Device for Device {
             Some(buffer) => buffer,
             None => self.resident_buffer(bytes.len())?,
         };
+        #[cfg(not(te_rocm))]
+        {
+            buffer.packed = None;
+        }
         if !bytes.is_empty() {
             // SAFETY: the allocation has at least `bytes.len()` bytes.
             let mut target = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
@@ -1093,6 +1109,10 @@ impl tensor_engine_runtime::Device for Device {
                 .map_err(|e| driver_error("copy to the device", &e))?;
         }
         self.finish_graph_step()?;
+        #[cfg(not(te_rocm))]
+        if self.bf16.is_some() && bytes.len() >= 32768 {
+            buffer.packed = Some(Default::default());
+        }
         Ok(buffer)
     }
 
@@ -1163,6 +1183,10 @@ impl tensor_engine_runtime::Device for Device {
             self.stream.memcpy_htod(staged, &mut dst)
         };
         sent.map_err(|e| driver_error("queue graph input", &e))?;
+        #[cfg(not(te_rocm))]
+        if self.bf16.is_some() && bytes.len() >= 32768 {
+            buffer.packed = Some(Default::default());
+        }
         Ok(buffer)
     }
 
@@ -1466,6 +1490,20 @@ impl Device {
                 m,
                 lhs_period,
             } => {
+                #[cfg(not(te_rocm))]
+                if (lhs_period == 0 || lhs_period >= rows)
+                    && self.packed_product(
+                        inputs[0],
+                        inputs[1],
+                        out,
+                        [rows, n, m],
+                        [0, 0],
+                        false,
+                    )?
+                {
+                    self.graph_kernel = Some(if rows < 32 { "NarrowGEMV" } else { "BF16" });
+                    return Ok(());
+                }
                 self.graph_kernel = Some(self.product(
                     &inputs[0].words,
                     &inputs[1].words,

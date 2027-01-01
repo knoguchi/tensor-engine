@@ -193,6 +193,57 @@ impl<D: Device> ResidentPipeline<D> {
         self.scan_dispatches
     }
 
+    /// Whether this queue accepts standalone dense scan submissions.
+    /// Unified accounting currently requires graph-owned outputs.
+    pub fn supports_scan(&self) -> bool {
+        self.ledger.is_none()
+            && self.device.supports_resident_queue()
+            && self.device.supports_rank_one_scan()
+    }
+
+    /// Enqueue an ordered scan between two graphs. Callers account for
+    /// external inputs and subsequent live outputs through set_budget,
+    /// just as for submit. The two outputs are state then projections.
+    pub fn submit_scan(
+        &mut self,
+        scan: crate::RankOneScan<'_, D::Buffer>,
+    ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
+        use tensor_engine_core::{DType, ErrorCode};
+        if !self.supports_scan() {
+            return Err(TensorError::new(
+                ErrorCode::InvalidGraph,
+                "standalone pipeline scan unsupported",
+            ));
+        }
+        let [t, b, r, c] = scan.shape;
+        let [state, _, values, ..] = crate::RankOneScan::<D::Buffer>::input_bytes(scan.shape)?;
+        let bytes = state
+            .checked_add(values)
+            .filter(|&n| n <= self.weights.available())
+            .ok_or_else(|| {
+                TensorError::new(
+                    ErrorCode::ResourceExhausted,
+                    "insufficient space for scan outputs",
+                )
+            })?;
+        self.pending = true;
+        let (next, projections) = self
+            .device
+            .enqueue_scan(scan.shape, &scan.inputs(), [0; 6])?;
+        self.scan_dispatches += 1;
+        Ok(ResidentOutputs {
+            buffers: vec![Arc::new(next), Arc::new(projections)],
+            descriptors: vec![
+                TensorDescriptor::new(DType::Float32, [b, r, c]),
+                TensorDescriptor::new(DType::Float32, [t, b, c]),
+            ],
+            resources: DeviceResources {
+                peak_bytes: bytes,
+                ..Default::default()
+            },
+        })
+    }
+
     pub fn set_budget(&mut self, bytes: usize) {
         if let Some(m) = &mut self.ledger {
             m.budget = bytes;

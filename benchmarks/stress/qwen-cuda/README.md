@@ -200,3 +200,50 @@ For the instrumented build, follow build.sh and capture.sh with trace
 name resident128 and run analyze.py on the resulting directory.
 Raw samples and Nsight Systems files are under
 `~/profiles/tensor-engine/4a75e5f-resident-batch` on black.
+
+## Compact scan and cached BF16 products
+
+The [raw trials](fast.csv) use the same two-layer Wide model, P-core 8,
+512 MiB total and fixed continuation as above. Both current modes ran in
+alternating order. Rates are tokens/s from median durations after dropping
+one cold run per process. There are 40 warm runs at 128 and 10 elsewhere.
+The reference is the saved paired llama.cpp run at 128 and saved standard
+run at 32. No llama.cpp measurements are available here for longer inputs.
+
+| Prompt | Default F32 pp / tg | BF16 cache pp / tg | llama.cpp pp / tg | llama.cpp / cached pp / tg |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 18835 / 1430 | 23607 / 1618 | 32065 / 1945 | 1.36× / 1.20× |
+| 33 | 19622 / 1429 | 23067 / 1622 | — | — |
+| 34 | 19898 / 1430 | 24207 / 1621 | — | — |
+| 128 | 57460 / 1321 | 70328 / 1478 | 97909 / 1977 | 1.39× / 1.34× |
+| 512 | 126158 / 1302 | 131762 / 1474 | — | — |
+| 1024 | 125652 / 1292 | 131595 / 1458 | — | — |
+
+The 1.5× goal at 32 and 128 requires the opt-in cache here. Each mode
+matched all 1,836 saved TE prediction IDs, including cold runs. This does
+not establish logit equality or resolve the previous discrepancy with
+llama.cpp. BF16 GEMM rounds both operands and accumulates in F32. The
+packed GEMV reads F32 activations. The example reserves 96 MiB inside the
+budget (84 MiB for weight copies and 12 MiB for scratch). Original F32
+weights remain available for fallback.
+
+The final token shares upstream work with the prefix. The terminal layer
+separates it for the query. Each eligible recurrence uses a standalone
+two-output pipeline scan, avoiding an unrolled graph and reserving two
+states independent of prompt length. Full index groups reduce together.
+The device reads selected matrix rows directly and the host sends only
+the needed embedding values during decode.
+
+[Traces](fast-trace.csv) show 283 prefill launches and 2,652 over 16
+decode steps at 128, down from 370 and 2,860. Decode uploads went from
+2,109,856 to 143,456 bytes. [GPU kernel times](fast-families.csv) show
+prefill products including packing at 659 µs and expressions at 507 µs.
+The preceding revision took 1,213 and 1,222 µs respectively.
+
+Run fast.sh from a disposable checkout with the CUDA release example at
+./opt and the same Wide fixture at ./wide. Run fast.py fast REFERENCE
+where REFERENCE contains the previous N-512-1-both.out files. The archive
+on black at ~/profiles/tensor-engine/qwen-wide-compact-scan includes
+the reference files, all new runs, both scripts and the instrumented
+resident128 trace. Use analyze.py on that directory to regenerate the
+trace tables. The capture uses TE_QWEN4_BF16_MIB=96.

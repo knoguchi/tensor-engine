@@ -120,6 +120,21 @@ fn main() -> Result<()> {
         #[cfg(all(target_os = "linux", feature = "cuda"))]
         "cuda" => {
             let gpu = tensor_engine_cuda::Device::new()?;
+            let packed = std::env::var("TE_QWEN4_BF16_MIB")
+                .ok()
+                .map(|s| s.parse::<usize>())
+                .transpose()?
+                .unwrap_or(0)
+                .checked_mul(1 << 20)
+                .ok_or("BF16 cache overflow")?;
+            let budget = budget
+                .checked_sub(packed)
+                .ok_or("BF16 cache exceeds device budget")?;
+            let gpu = if packed != 0 {
+                gpu.with_bf16_cache(packed)?
+            } else {
+                gpu
+            };
             if hybrid {
                 model.with_device(gpu, budget)
             } else {

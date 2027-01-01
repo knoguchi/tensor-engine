@@ -48,13 +48,18 @@ cargo run --release --locked -p tensor-engine-llm --features qwen4 --example qwe
 | Linux with CUDA | `--features qwen4,cuda` | `--device cuda` |
 | Linux with ROCm (experimental) | `--features qwen4,rocm` | `--device rocm` |
 
+On CUDA SM80 or newer, `TE_QWEN4_BF16_MIB=96` sets aside 96 MiB of
+the device budget for cached BF16 matrices and conversion scratch.
+Supported products accumulate in Float32. Matrix products round activations
+to BF16, while vector products retain Float32 activations. This optional
+mode can change predictions. The default uses Float32 throughout.
+
 Selecting a GPU uses `Session::with_resident_device`. Its graphs run through
 `ResidentPipeline`, which caches up to 128 structural execution plans.
-`Session::prefill_greedy` processes up to 32 prefix tokens per chunk when
-all layers before the final attention layer use linear attention and
-twice the checkpoint payload fits in half the device budget. This
-conservative estimate leaves room for activations. The last token runs
-the complete model to produce a prediction.
+`Session::prefill_greedy` batches tokens when all layers before the
+final attention layer use linear attention and twice the checkpoint
+payload fits in half the device budget. The batch size depends on the
+remaining device budget and each stage’s estimated peak storage.
 
 For other layouts and streamed weights, prefix execution remains
 sequential. It queues up to four tokens between waits for resident
