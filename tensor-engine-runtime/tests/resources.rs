@@ -181,3 +181,216 @@ fn unknown_and_rounded_transfer_costs() {
     assert_eq!(edge.transfer_ns(1), Some(333333341));
     assert!(edge.transfer_ns(u64::MAX).unwrap() > u64::MAX as u128);
 }
+
+mod partitions {
+    use super::*;
+    use tensor_engine_runtime::{
+        partition::*,
+        streaming::{Stage, Task},
+    };
+    fn task(start: u64, end: u64) -> Task {
+        Task {
+            stage: Stage {
+                execution: 1,
+                stage: 2,
+                snapshot: 3,
+            },
+            start,
+            end,
+        }
+    }
+    fn fixture() -> (ResourceGraph<&'static str>, [ResourceId; 3], Partition) {
+        let workers = [id(0, 0), id(1, 0), id(2, 0)];
+        let cpus = workers.map(|worker| {
+            let mut r = endpoint(worker, Backend::Cpu);
+            r.capabilities.push(Capability {
+                key: "dense",
+                measured_ns: None,
+            });
+            r
+        });
+        let host = workers[0];
+        let links = workers[1..].iter().flat_map(|&r| {
+            [
+                link(host, r, Transport::Network),
+                link(r, host, Transport::Network),
+            ]
+        });
+        let graph = ResourceGraph::new(8, workers.map(pool), cpus, links).unwrap();
+        (
+            graph,
+            workers,
+            Partition {
+                source: host,
+                sink: host,
+                rows: 11,
+                columns: 1,
+                element_bytes: 4,
+                split: Split::Rows {
+                    width: 1,
+                    before: 1,
+                    after: 1,
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn stencil_uses_global_halos_and_preserves_nonzero_offsets() {
+        let (graph, workers, spec) = fixture();
+        let input: Vec<i32> = (0..11).map(|x| x * x).collect();
+        let stencil =
+            |x: &[i32], i: usize| x[i.saturating_sub(1)] + 2 * x[i] + x[(i + 1).min(x.len() - 1)];
+        for t in [task(0, 11), task(2, 10), task(9, 11)] {
+            let plan = spec.plan(&graph, t, &workers, |_| "dense").unwrap();
+            assert_eq!(plan.generation(), 8);
+            assert_eq!(plan.parts().len(), 3.min((t.end - t.start) as usize));
+            let replies: Vec<_> = plan
+                .parts()
+                .iter()
+                .rev()
+                .map(|p| {
+                    let r = &p.inputs[0].region.rows;
+                    let x = &input[r.start as usize..r.end as usize];
+                    let y: Vec<_> = p
+                        .result
+                        .region
+                        .rows
+                        .clone()
+                        .map(|i| stencil(x, (i - r.start) as usize))
+                        .collect();
+                    (&p.key, y)
+                })
+                .collect();
+            let mut y = vec![0; (t.end - t.start) as usize];
+            plan.merge(
+                replies.iter().map(|(k, v)| (*k, v.as_slice())),
+                &mut y,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(
+                y,
+                (t.start..t.end)
+                    .map(|i| stencil(&input, i as usize))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn contraction_uses_logical_order_and_rejects_bad_replies_atomically() {
+        let (graph, workers, mut spec) = fixture();
+        spec.split = Split::MatMul {
+            inner: 7,
+            weights: workers[0],
+            split_k: true,
+        };
+        let plan = spec
+            .plan(&graph, task(4, 5), &workers, |_| "dense")
+            .unwrap();
+        let parts = plan.parts();
+        let [x, y, z] = [&parts[0].key, &parts[1].key, &parts[2].key];
+        assert_eq!(
+            parts
+                .iter()
+                .map(|p| p.inputs[1].region.rows.clone())
+                .collect::<Vec<_>>(),
+            [0..3, 3..5, 5..7]
+        );
+        let mut result = [99f32];
+        let mut wrong = x.clone();
+        wrong.output.stage.snapshot += 1;
+        let a = &[1e20f32][..];
+        let b = &[-1e20f32][..];
+        let c = &[3f32][..];
+        for bad in [
+            vec![(x, a)],
+            vec![(x, a), (y, b), (x, a)],
+            vec![(&wrong, a), (y, b), (z, c)],
+            vec![(x, a), (y, b), (z, &[])],
+        ] {
+            assert!(plan.merge(bad, &mut result, |a, b| a + b).is_err());
+            assert_eq!(result, [99.]);
+        }
+        plan.merge([(z, c), (y, b), (x, a)], &mut result, |a, b| a + b)
+            .unwrap();
+        assert_eq!(result, [3.]);
+    }
+
+    #[test]
+    fn placement_requires_routes_support_and_joint_headroom() {
+        let (graph, workers, mut spec) = fixture();
+        assert!(
+            spec.plan(&graph, task(0, 1), &workers, |_| "other")
+                .is_err()
+        );
+        assert!(
+            spec.plan(&graph, task(1, 1), &workers, |_| "dense")
+                .is_err()
+        );
+        spec.source = id(42, 0);
+        assert!(
+            spec.plan(&graph, task(0, 11), &workers, |_| "dense")
+                .is_err()
+        );
+        spec.source = workers[0];
+        spec.columns = 20;
+        assert!(
+            spec.plan(&graph, task(0, 11), &workers, |_| "dense")
+                .is_ok()
+        );
+        assert!(
+            spec.plan(&graph, task(0, 11), &[workers[0]; 3], |_| "dense")
+                .is_err()
+        );
+        spec.columns = u64::MAX;
+        assert!(
+            spec.plan(&graph, task(0, 11), &workers, |_| "dense")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn uneven_products_match_unsplit_for_each_axis() {
+        let (graph, workers, mut spec) = fixture();
+        spec.columns = 3;
+        let lhs = |i: u64, k: u64| i as i32 - k as i32;
+        let rhs = |k: u64, j: u64| k as i32 + 2 * j as i32;
+        let dot =
+            |i, j, range: std::ops::Range<u64>| range.map(|k| lhs(i, k) * rhs(k, j)).sum::<i32>();
+        let t = task(2, 9);
+        for split_k in [false, true] {
+            for inner in [1, 2, 7] {
+                spec.split = Split::MatMul {
+                    weights: workers[0],
+                    inner,
+                    split_k,
+                };
+                let plan = spec.plan(&graph, t, &workers, |_| "dense").unwrap();
+                let mut replies = vec![];
+                for p in plan.parts() {
+                    let (a, b) = (&p.inputs[0].region, &p.inputs[1].region);
+                    assert_eq!(a.columns, b.rows);
+                    let mut result = vec![];
+                    for i in a.rows.clone() {
+                        for j in b.columns.clone() {
+                            result.push(dot(i, j, a.columns.clone()));
+                        }
+                    }
+                    replies.push((&p.key, result));
+                }
+                let mut out = [0; 21];
+                plan.merge(
+                    replies.iter().rev().map(|(k, v)| (*k, v.as_slice())),
+                    &mut out,
+                    |x, y| x + y,
+                )
+                .unwrap();
+                for (i, &v) in out.iter().enumerate() {
+                    assert_eq!(v, dot(t.start + i as u64 / 3, i as u64 % 3, 0..inner));
+                }
+            }
+        }
+    }
+}
