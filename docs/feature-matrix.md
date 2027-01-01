@@ -74,6 +74,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Strided view reductions | N/A | HW | HW | No | [Float32 sum, maximum, minimum and product](../tensor-engine-runtime/docs/memory-management.md#reduce-a-view) on fixed-start slices and permutations. Includes Pascal via PascalExpressions. |
 | Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
 | Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
+| Multi-row stencil fusion | N/A | HW | HW | Code | Row-local indices, shared or per-row fields and maps. CUDA also supports direct PTX specialization. |
 | Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections |
 | Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
 
@@ -118,8 +119,23 @@ For a stencil such as `x[west[i]] + x[east[i]] - 2*x[i]`, use two
 axis-zero gathers over a flat vector and enable the GPU expression
 provider. Look for `GatherExpression` in the session profile. Returning
 a gathered vector as an additional output keeps that gather separate.
-On CUDA and ROCm, `Expressions::with_stencil(false)` disables this
-optimization while retaining pointwise fusion.
+For a batch of grids, flatten each grid separately. A row containing
+`H × W` cells uses indices from zero through `H × W - 1`, even when the
+device allocation holds several rows. Do not add a batch offset. Declare
+each neighbor map `shared` for a common boundary rule or `per_row` for
+independent maps. The field can also be shared. The result is stored
+separately so every neighbor reads the original field.
+
+```text
+(graph (per_row x Float32) (shared west UInt32) (per_row east UInt32)
+  (output (add (mul x -2.0)
+               (add (gather x west 0) (gather x east 0)))))
+```
+
+The source, each map and the output must cover the same number of cells
+per grid. An invalid neighbor reports `IndexOutOfRange`. On CUDA and
+ROCm, `Expressions::with_stencil(false)` disables this optimization
+while retaining pointwise fusion.
 
 For wide RMS normalization, the expression provider recognizes
 `(x * reciprocal(sqrt(reduce_sum(x*x) * scale + epsilon))) * weight`

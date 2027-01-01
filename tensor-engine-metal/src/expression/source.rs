@@ -76,7 +76,15 @@ pub(super) fn map(
         writeln!(s, "uint d{i}=pos%{}u; pos/={}u;", e.dims[i], e.dims[i]).unwrap();
     }
     for lookup in lookups {
-        writeln!(s,"uint src{0}=index{0}[tid]; if(src{0}>={1}u) {{ atomic_store_explicit(&invalid,1u,memory_order_relaxed); out[tid]=0.0f; return; }}",lookup.leaf,e.count).unwrap();
+        // Flat maps cover a whole logical row. Never let an out-of-range
+        // neighbor refer to an adjacent field in the same allocation.
+        let k = lookup.leaf;
+        let index = if single {
+            "tid".to_owned()
+        } else {
+            format!("(stride[{}] & (1u<<{k})) ? tid : d0", n + 1)
+        };
+        writeln!(s,"uint src{k}=index{k}[{index}]; if(src{k}>={}u) {{ atomic_store_explicit(&invalid,1u,memory_order_relaxed); out[tid]=0.0f; return; }}",e.count).unwrap();
     }
     let address = |start: i64, steps: &[u32], slot: usize| {
         let mut index = format!("{}ul + ulong(row)*stride[{slot}]", start);
@@ -124,7 +132,7 @@ pub(super) fn map(
                 let k = step.a as usize;
                 let leaf = &e.leaf[k];
                 let mut offset = if lookups.iter().any(|l| l.leaf == k) {
-                    format!("src{k}")
+                    format!("ulong(row)*stride[{k}] + src{k}")
                 } else {
                     address(leaf.start, &leaf.steps, k)
                 };

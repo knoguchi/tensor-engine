@@ -284,7 +284,7 @@ impl<'a> Expressions<'a> {
                 },
             )
         } else if let Some((mut spec, mut kernel)) = self.cones.select(graph, id, rows, mode) {
-            let lookups = if self.stencil && rows == 1 {
+            let lookups = if self.stencil {
                 let candidates = self.candidates.get_or_init(|| stencil::candidates(graph));
                 stencil::fold(graph, candidates, &mut spec, &mut kernel)
             } else {
@@ -484,6 +484,17 @@ impl Expressions<'_> {
             }
             Kernel::Expression(program) => program,
         };
+        if !lookups.is_empty() {
+            Device::validate_strided_inputs(op, inputs)?;
+            if inputs.iter().any(|v| !v.is_on(device))
+                || op
+                    .operands
+                    .iter()
+                    .any(|v| v.is_converted || !v.offset.is_multiple_of(4))
+            {
+                return Err(error(ErrorCode::InvalidBuffer, "invalid stencil operands"));
+            }
+        }
         #[cfg(not(te_rocm))]
         let out = if let Some(graph) = _region {
             device.region_output(graph, op)?
@@ -527,10 +538,23 @@ impl Expressions<'_> {
             {
                 leaf.data = address(inputs[index]);
                 let operand = &op.operands[index];
+                if !lookups.is_empty() {
+                    leaf.data += operand.offset as u64;
+                }
                 if op.rows > 1 && !operand.is_constant {
                     let bytes = operand.descriptor.byte_size(1)?;
                     leaf.row_step = (if leaf.kind != 0 { bytes } else { bytes / 4 }) as u32;
                 }
+            }
+            // A map never reduces. Use the otherwise idle reduction stride
+            // for the independent UInt32 map stride, keeping the launch ABI.
+            for lookup in lookups {
+                let map = &op.operands[lookup.indices];
+                expression.leaf[lookup.leaf].reduce_step = if op.rows > 1 && !map.is_constant {
+                    expression.dims[0]
+                } else {
+                    0
+                };
             }
             let kernels = &device.expression;
             let post = program.sums && expression.step[0].unused != 0;
@@ -624,7 +648,8 @@ impl Expressions<'_> {
                 let stencil = (!lookups.is_empty()).then(|| {
                     let mut indices = [0; LEAVES];
                     for lookup in lookups {
-                        indices[lookup.leaf] = address(inputs[lookup.indices]);
+                        indices[lookup.leaf] = address(inputs[lookup.indices])
+                            + op.operands[lookup.indices].offset as u64;
                     }
                     device.check_status = true;
                     (indices, device.status.device_ptr(stream).0)
@@ -658,7 +683,8 @@ impl Expressions<'_> {
                 // Use the same deferred error as a standalone gather. No host
                 // read or stream barrier is needed between dependent kernels.
                 for lookup in lookups {
-                    indices.0[lookup.leaf] = address(inputs[lookup.indices]);
+                    indices.0[lookup.leaf] =
+                        address(inputs[lookup.indices]) + op.operands[lookup.indices].offset as u64;
                 }
                 device.check_status = true;
                 launch.arg(&indices).arg(&mut device.status);

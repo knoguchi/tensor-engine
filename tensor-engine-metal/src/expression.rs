@@ -9,7 +9,7 @@ use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
 use tensor_engine_ir::{ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
     DeviceOp, Fusion, Operand, Replacement,
-    expression::{Cones, EpilogueMode, Kernel, LEAVES, RmsNorm, stencil, transpose_product},
+    expression::{Cones, EpilogueMode, Kernel, LEAVES, Part, RmsNorm, stencil, transpose_product},
     strided::{ViewMap, ViewReduction},
 };
 
@@ -25,13 +25,40 @@ enum MetalKernel {
     },
 }
 
+// A stride for each leaf and the output, plus one mask of leaf slots
+// whose neighbor maps vary by logical row. A shared field can have a
+// per-row map and vice versa. Bind both from this call, including tails.
+const MAP_ARGS: usize = LEAVES + 2;
+fn map_args(
+    op: &DeviceOp<'_>,
+    part: &Part,
+    lookups: &[stencil::Lookup],
+) -> Result<[u32; MAP_ARGS], TensorError> {
+    let e = &part.expression;
+    let n = e.leaves as usize;
+    let mut args = [0; MAP_ARGS];
+    for (i, leaf) in e.leaf[..n].iter().enumerate() {
+        let arg = &op.operands[part.inputs[i]];
+        if !arg.is_constant {
+            args[i] = (arg.descriptor.byte_size(1)? / if leaf.kind == 0 { 4 } else { 1 }) as u32;
+        }
+    }
+    args[n] = (op.output.byte_size(1)? / 4) as u32;
+    for lookup in lookups {
+        if !op.operands[lookup.indices].is_constant {
+            args[n + 1] |= 1 << lookup.leaf;
+        }
+    }
+    Ok(args)
+}
+
 // The provider already fixes graph, descriptors and leaf order. Batch
 // tails and operand sharing can still change strides between submissions.
 struct Prepared {
     slot: u64,
     rows: usize,
     shared: Vec<bool>,
-    parts: Vec<super::bindings::Dispatch<{ LEAVES + 1 }>>,
+    parts: Vec<super::bindings::Dispatch<MAP_ARGS>>,
 }
 struct Selected {
     prepared: Option<Prepared>,
@@ -126,9 +153,7 @@ impl Expressions {
         {
             return None;
         }
-        let lookups = if rows == 1
-            && let MetalKernel::Generated(program) = &mut kernel
-        {
+        let lookups = if let MetalKernel::Generated(program) = &mut kernel {
             stencil::fold(graph, &self.candidates, &mut replacement, program)
         } else {
             vec![]
@@ -418,16 +443,7 @@ impl Fusion<Device> for &Expressions {
                 let mut parts = Vec::with_capacity(program.parts.len());
                 for (part, pipeline) in program.parts.iter().zip(pipelines.iter()) {
                     let e = &part.expression;
-                    let mut args = [0u32; LEAVES + 1];
-                    for (i, leaf) in e.leaf[..e.leaves as usize].iter().enumerate() {
-                        let arg = &op.operands[part.inputs[i]];
-                        if !arg.is_constant {
-                            args[i] = (arg.descriptor.byte_size(1)?
-                                / if leaf.kind == 0 { 4 } else { 1 })
-                                as u32;
-                        }
-                    }
-                    args[e.leaves as usize] = (op.output.byte_size(1)? / 4) as u32;
+                    let args = map_args(op, part, lookups)?;
                     let count = e.count as usize * op.rows;
                     let grid = if source::parallel(e, program.sums, lookups) {
                         [pipeline.threadExecutionWidth(), count, 1]
@@ -470,22 +486,14 @@ impl Fusion<Device> for &Expressions {
         let out = device.graph_buffer(bytes)?;
         let mut buffers =
             Vec::with_capacity(LEAVES + 1 + lookups.len() + usize::from(!lookups.is_empty()));
-        let mut params = [0u32; LEAVES + 1];
         if let Kernel::Expression(program) = kernel {
             for (part, pipeline) in program.parts.iter().zip(pipelines.iter()) {
                 buffers.clear();
                 let e = &part.expression;
-                for (slot, leaf) in e.leaf[..e.leaves as usize].iter().enumerate() {
-                    let i = part.inputs[slot];
-                    let arg = &op.operands[i];
-                    params[slot] = if arg.is_constant {
-                        0
-                    } else {
-                        (arg.descriptor.byte_size(1)? / if leaf.kind == 0 { 4 } else { 1 }) as u32
-                    };
+                let params = map_args(op, part, lookups)?;
+                for &i in &part.inputs[..e.leaves as usize] {
                     buffers.push(&inputs[i].buffer);
                 }
-                params[buffers.len()] = (op.output.byte_size(1)? / 4) as u32;
                 buffers.push(&out.buffer);
                 if !lookups.is_empty() {
                     for lookup in lookups.iter() {

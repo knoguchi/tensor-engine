@@ -37,9 +37,9 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The next proposed PR is **Fuse multi-row stencils**. Preserve old-grid
-reads across tile boundaries, validate halos and compare with independent
-single-row execution.
+The next proposed PR is **Sparse CSR and COO operations**. Start with
+sparse-dense products. Define duplicate handling, index validation and
+empty-row semantics before comparing CPU and device results.
 
 A reviewer attributed 39% of Qwen4 prefill and 41% of decode kernel time
 to expressions at `2008000`. Direct PTX reduced wind tunnel time by 21.8%
@@ -78,7 +78,7 @@ and pin black to a P-core.
 | A | [Implemented in #256](../../benchmarks/performance/strided-reductions/README.md) | Extend strided consumers | Read Float32 slices and permutations in four reductions. Check aliases, returned views and materializations. |
 | A | [Implemented in #257](../../benchmarks/stress/ptx/README.md) | Specialize repeated expression plans | Opt-in CUDA driver PTX generation, bounded module reuse, Float64 sum accumulation and fallback. Compare Qwen4 and wind tunnel results, compilation and warm timing. |
 | A | [Implemented in #258](../../benchmarks/stress/submissions/README.md) | Fuse across graph submissions | Join explicitly linked graphs before dispatch. Preserve retained outputs, separate updates and observations, and pair eligible loop steps. Count actual launches in Qwen4 and wind. |
-| A | Open | Fuse multi-row stencils | Check halo and tile boundaries on independent fields and preserve old-grid reads. |
+| A | [Implemented in #259](../../benchmarks/stress/multi-row-stencils/README.md) | Fuse multi-row stencils | Independent row-local fields and index maps, checked periodic neighbors and immutable source grids. Verified 5 → 1 CUDA launches and four fewer grid allocations. |
 | A | Open | Sparse CSR and COO operations | Test sparse-dense products, empty rows, unsorted indices and duplicate policies against dense references. |
 | A | Open | Native Float16 and BFloat16 computation | Distinguish storage, arithmetic and accumulation. Verify rounding, overflow and actual device placement. |
 | A | Open | Asynchronous observation points | Wait only for requested results, discard speculative work on failure and verify retry snapshots. |
@@ -180,7 +180,7 @@ also runs on all three backends with the same resident input layout.
 and [wide RMS normalization](../../benchmarks/performance/rms-fusion/README.md)
 use shared matchers across Metal, CUDA and HIP. The [repeated region tests](../../benchmarks/performance/repeated-region/README.md)
 cover sampled observations, early exits and grid loops. Multi-row stencil
-fusion is a possible follow-up. AMD hardware validation is on hold.
+fusion is covered in v0.7.0. AMD hardware validation is on hold.
 
 ### Follow-up on persistent bindings
 
