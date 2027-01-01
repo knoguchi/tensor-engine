@@ -31,10 +31,19 @@ pub struct ResidentMemory {
     pub model_evictions: u64,
 }
 
+// Last use on the ordered device queue. A later reader moves a
+// committed root back to Tail, including reads through sibling views.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastUse {
+    Complete,
+    Prefix,
+    Tail,
+}
+
 struct Root {
     token: Weak<()>,
     bytes: usize,
-    queued: bool,
+    last: LastUse,
 }
 
 pub(super) struct Ledger<B> {
@@ -53,32 +62,39 @@ impl<B> Ledger<B> {
     }
     pub fn track(&mut self, b: &B, queued: bool) {
         let (key, token, bytes) = self.identity(b);
-        self.roots
-            .entry(key)
-            .or_insert(Root {
-                token,
-                bytes,
-                queued: false,
-            })
-            .queued |= queued;
+        let root = self.roots.entry(key).or_insert(Root {
+            token,
+            bytes,
+            last: LastUse::Complete,
+        });
+        if queued {
+            root.last = LastUse::Tail;
+        }
     }
     // A later GPU write on this same ordered queue can inherit an
     // equal-sized reservation after the last reader. The allocator orders
     // reuse. Never transfer a live root or grant this credit to a host copy.
     pub fn reuse_output(&mut self, bytes: usize) {
         let released = self.roots.iter().find_map(|(&k, r)| {
-            (r.queued && r.bytes == bytes && r.token.strong_count() == 0).then_some(k)
+            (r.last != LastUse::Complete && r.bytes == bytes && r.token.strong_count() == 0)
+                .then_some(k)
         });
         if let Some(k) = released {
             self.roots.remove(&k);
         }
     }
+    fn advance(&mut self, from: LastUse, to: LastUse) {
+        for root in self.roots.values_mut().filter(|r| r.last == from) {
+            root.last = to;
+        }
+    }
+
     pub fn collect(&mut self, finished: bool) {
         self.roots.retain(|_, r| {
             if finished {
-                r.queued = false;
+                r.last = LastUse::Complete;
             }
-            r.queued || r.token.strong_count() != 0
+            r.last != LastUse::Complete || r.token.strong_count() != 0
         });
     }
     fn snapshot(&self) -> ResidentMemory {
@@ -90,7 +106,7 @@ impl<B> Ledger<B> {
         for r in self.roots.values() {
             if r.token.strong_count() != 0 {
                 m.live_bytes += r.bytes;
-            } else if r.queued {
+            } else if r.last != LastUse::Complete {
                 m.pending_bytes += r.bytes;
             } else {
                 continue;
@@ -160,8 +176,9 @@ impl<D: Device> ResidentPipeline<D> {
             ledger.collect(false);
         }
     }
-    // Drain only when reclaiming a queued reference can prevent an
-    // eviction, or an idle model has to be released under pressure.
+    // Reclaim the unavoidable live deficit first. Dropping a cache
+    // handle cannot free a queued root before its last GPU reader.
+    // Wait only if the pending reservations still block admission.
     pub(super) fn reserve(
         &mut self,
         active: Option<u64>,
@@ -171,9 +188,37 @@ impl<D: Device> ResidentPipeline<D> {
         ledger.collect(false);
         let limit = ledger.budget.saturating_sub(need);
         if ledger.used() > limit && self.pending {
-            self.finish()?;
+            let mut live = ledger.snapshot().live_bytes;
+            while live > limit && self.weights.trim_idle(active, live - limit) {
+                ledger.collect(false);
+                live = ledger.snapshot().live_bytes;
+            }
+            if ledger.used() <= limit {
+                // The upload fits alongside prior readers. Start them now
+                // so a subsequent eviction can fence just this prefix.
+                if self.device.commit_prefix() {
+                    ledger.advance(LastUse::Tail, LastUse::Prefix);
+                }
+            } else {
+                let reclaimable: usize = ledger
+                    .roots
+                    .values()
+                    .filter(|r| r.last == LastUse::Prefix && r.token.strong_count() == 0)
+                    .map(|r| r.bytes)
+                    .sum();
+                if ledger.used() - reclaimable <= limit {
+                    self.device
+                        .wait_prefix()
+                        .inspect_err(|_| self.weights.clear())?;
+                    ledger.advance(LastUse::Prefix, LastUse::Complete);
+                    ledger.collect(false);
+                } else {
+                    self.finish()?;
+                }
+            }
+        } else {
+            self.trim_to(active, limit);
         }
-        self.trim_to(active, limit);
         let ledger = self.ledger.as_mut().unwrap();
         let used = ledger.used();
         if used > ledger.budget {
@@ -184,5 +229,34 @@ impl<D: Device> ResidentPipeline<D> {
         }
         ledger.peak = ledger.peak.max(used);
         Ok(used)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_wait_does_not_release_a_later_reader() {
+        let mut ledger = Ledger {
+            budget: 64,
+            peak: 0,
+            roots: BTreeMap::new(),
+            storage: |id: &StorageIdentity| (id, 32),
+            view: |_| false,
+        };
+        let a = StorageIdentity::default();
+        let b = StorageIdentity::default();
+        ledger.track(&a, true);
+        ledger.track(&b, true);
+        ledger.advance(LastUse::Tail, LastUse::Prefix);
+        ledger.track(&b, true);
+        drop((a, b));
+        assert_eq!(ledger.snapshot().pending_bytes, 64);
+        ledger.advance(LastUse::Prefix, LastUse::Complete);
+        ledger.collect(false);
+        assert_eq!(ledger.snapshot().pending_bytes, 32);
+        ledger.collect(true);
+        assert_eq!(ledger.snapshot().allocations, 0);
     }
 }

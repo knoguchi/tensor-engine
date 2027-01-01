@@ -207,6 +207,8 @@ fn measure_budget() {
                         }
                         drop(result);
                     }
+                    #[cfg(target_os = "macos")]
+                    tensor_engine_metal::flush_timeline();
                     if trial >= 3 {
                         println!(
                             "budget,{queued},{unified},{mib},{trial},{ns},{up},{down},{},{peak},{reserved}",

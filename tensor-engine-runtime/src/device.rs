@@ -284,6 +284,18 @@ pub trait Device {
         false
     }
 
+    /// Start queued work before a host upload under memory pressure.
+    /// Return true only when wait_prefix can fence all uses so far.
+    fn commit_prefix(&mut self) -> bool {
+        false
+    }
+
+    /// Wait for the last committed prefix. Later commands and their
+    /// resources remain pending until finish, including deferred checks.
+    fn wait_prefix(&mut self) -> Result<(), TensorError> {
+        self.finish()
+    }
+
     /// Drain queued work and report deferred errors before the session returns.
     fn finish(&mut self) -> Result<(), TensorError> {
         Ok(())

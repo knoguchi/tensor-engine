@@ -67,6 +67,10 @@ impl Queue {
         }
     }
 
+    pub fn has_open_command(&self) -> bool {
+        self.command.is_some()
+    }
+
     pub fn is_idle(&self) -> bool {
         self.command.is_none() && self.committed.is_empty()
     }
@@ -89,6 +93,10 @@ impl Queue {
                 batch.drain();
             }
         }
+        self.wait_committed()
+    }
+
+    pub fn wait_committed(&mut self) -> Result<(), TensorError> {
         let mut result = Ok(());
         for command in self.committed.drain(..) {
             let start = crate::timeline::start();

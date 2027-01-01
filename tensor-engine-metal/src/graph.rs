@@ -295,6 +295,21 @@ impl tensor_engine_runtime::Device for Device {
         }
     }
 
+    fn commit_prefix(&mut self) -> bool {
+        self.pending.borrow_mut().commit();
+        true
+    }
+
+    fn wait_prefix(&mut self) -> Result<(), TensorError> {
+        // Leave the current encoder open. Only a full wait may advance
+        // the host-write epoch or inspect the shared invalid-index flag.
+        if self.pending.borrow().has_open_command() {
+            self.pending.borrow_mut().wait_committed()
+        } else {
+            self.wait()
+        }
+    }
+
     fn finish(&mut self) -> Result<(), TensorError> {
         let result = self.wait();
         self.pool.trim(&mut self.trimmed);

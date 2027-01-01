@@ -2,6 +2,59 @@
 
 ## Shared resident memory
 
+### Queue pressure follow-up
+
+[New samples](../../benchmarks/performance/resident-pipeline/shared-pressure.csv) · [Metal timeline summaries](../../benchmarks/performance/resident-pipeline/shared-metal-trace.csv)
+
+Compare shared mode at f5b0fe0 (saved below) with the revised scheduler,
+using the same graphs, run order and 84 samples per cell. End waits at
+the end of three submissions and Each waits after every graph.
+All transfer, eviction, live peak and reservation peak counters matched
+the original shared run on both GPUs in every condition.
+
+| Wait | Budget MiB | M4 Pro Metal µs | black CUDA µs |
+|---|---:|---:|---:|
+| End | 10 | 531.37 → 380.98 (-28.3%) | 462.83 → 461.39 (-0.3%) |
+| End | 11 | 523.88 → 413.10 (-21.1%) | 463.06 → 462.43 (-0.1%) |
+| End | 12 | 228.35 → 219.12 (-4.0%) | 15.82 → 15.93 (+0.7%) |
+| End | 13 | 221.23 → 231.60 (+4.7%) | 15.86 → 15.88 (+0.1%) |
+| End | 14 | 221.85 → 219.98 (-0.8%) | 15.87 → 15.96 (+0.6%) |
+| End | 16 | 219.69 → 222.13 (+1.1%) | 15.80 → 15.96 (+1.0%) |
+| Each | 10 | 883.06 → 795.94 (-9.9%) | 462.04 → 469.03 (+1.5%) |
+| Each | 11 | 643.60 → 642.17 (-0.2%) | 468.28 → 468.20 (-0.0%) |
+| Each | 12 | 505.00 → 461.71 (-8.6%) | 26.20 → 26.35 (+0.6%) |
+| Each | 13 | 492.00 → 484.31 (-1.6%) | 26.24 → 26.27 (+0.1%) |
+| Each | 14 | 466.17 → 447.04 (-4.1%) | 26.18 → 26.40 (+0.8%) |
+| Each | 16 | 427.52 → 413.96 (-3.2%) | 26.33 → 26.56 (+0.9%) |
+
+At 10 and 11 MiB the original scheduler drained the queue before it
+tried to evict idle weights. An upload also prevented reuse of the
+previous GPU output reservation. Those choices serialized all three
+graphs. With TE_METAL_TIMELINE=1 the original 11 MiB run spent 377 µs
+waiting across three command buffers. GPU work took 65 µs and uploads
+115 µs. The manual run waited 161 µs on one command buffer with
+63 µs of GPU work and 113 µs of uploads.
+
+The revision reserves uploads separately, recycles output space in
+queue order and evicts idle weights before waiting. Metal starts the
+first graph during the second upload. If the third upload needs the
+first weight’s space, it waits for the committed commands and leaves
+the second graph open. A later reader of a shared root moves its last
+use past that boundary. CUDA uses the full completion fallback if
+eviction alone cannot release enough space.
+
+In a separate trace the revised Metal run waited twice, totaling
+225 µs at 10 MiB and 269 µs at 11 MiB (previously 351 and 377 µs).
+Trace medians use trials 4–23 to exclude the first timeline flush
+after warmup. GPU intervals can overlap waits and copies. Timings in
+the table exclude tracing. Compared with the original manual path
+(315 and 302 µs), the shared path still takes 21% and 37% longer.
+Three different 2 MiB weights plus the 4 MiB owner and 2 MiB output
+require 12 MiB to stay resident. Each tight-budget cycle still uploads
+6 MiB and evicts three models. Logical peak stays at 10 MiB.
+
+### Initial comparison at f5b0fe0
+
 [Hardware test](../../tensor-engine/tests/resident_budget.rs) · [Raw samples](../../benchmarks/performance/resident-pipeline/shared-budget.csv)
 
 Run `cargo test --release --locked -p tensor-engine --features metal --test resident_budget -- --ignored --exact measure_budget --nocapture`

@@ -190,15 +190,10 @@ impl<D: Device> ResidentPipeline<D> {
                                     == tensor_engine_ir::Cardinality::Shared
                         })
                 });
-                // Fully resident graphs can pass a released output slot to
-                // a new GPU result without a host fence. Skip aliases and
-                // repeated outputs, which do not require new allocations.
-                if self.pending
-                    && queued
-                    && rows != 0
-                    && resident.iter().flatten().count() + self.weights.buffers(Some(id)).count()
-                        == inputs.len()
-                {
+                // A cache miss needs its own upload space. It does not
+                // prevent a later GPU write from inheriting an ordered
+                // output slot. Keep host inputs in the local working set.
+                if self.pending && queued && rows != 0 {
                     let outputs = slot.graph.outputs();
                     for (i, (&v, desc)) in outputs
                         .iter()
