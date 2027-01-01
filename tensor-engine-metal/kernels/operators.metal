@@ -114,6 +114,24 @@ struct Gather {
     uint outer, len, inner, selected, x_step, index_step;
 };
 
+// A single flat vector needs only its index map. No division by
+// dynamic strides or extraction of the batch and axis coordinates.
+kernel void gather_flat_32(
+    device const uint *x [[buffer(0)]],
+    device const uint *indices [[buffer(1)]],
+    device uint *out [[buffer(2)]],
+    device atomic_uint &invalid [[buffer(3)]],
+    constant Gather &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    const uint index = indices[i];
+    if (index >= p.len) {
+        atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        return;
+    }
+    out[i] = x[index];
+}
+
 template <typename T>
 kernel void gather(
     device const T *x [[buffer(0)]],

@@ -16,6 +16,7 @@ pub(super) struct Operators {
     pub(super) wide: Pipeline,
     map: Pipeline,
     transpose: [Pipeline; 4],
+    gather_flat_32: Pipeline,
     gather_32: Pipeline,
     gather_64: Pipeline,
     gather_16: Pipeline,
@@ -56,6 +57,7 @@ impl Operators {
                 pipeline("transpose_32")?,
                 pipeline("transpose_64")?,
             ],
+            gather_flat_32: pipeline("gather_flat_32")?,
             gather_32: pipeline("gather_32")?,
             gather_64: pipeline("gather_64")?,
             gather_16: pipeline("gather_16")?,
@@ -261,6 +263,7 @@ impl Device {
                 let pipeline = match width {
                     1 => &kernels.gather_8,
                     2 => &kernels.gather_16,
+                    4 if outer == 1 && inner == 1 && op.rows == 1 => &kernels.gather_flat_32,
                     4 => &kernels.gather_32,
                     _ => &kernels.gather_64,
                 };
