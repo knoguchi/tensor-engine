@@ -1754,3 +1754,13 @@ extern "C" __global__ void resident_update(const unsigned char *base,
     else
         out[dst] = input[src];
 }
+
+// Pass the row addresses in kernel parameter space, avoiding a separate
+// device allocation and pointer-table upload.
+struct RowPointers { const float *row[256]; };
+extern "C" __global__ void pack_rows_f32(RowPointers inputs, float *out, unsigned width)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width)
+        out[(unsigned long long)blockIdx.y * width + i] = inputs.row[blockIdx.y][i];
+}

@@ -1,5 +1,6 @@
 #![doc = include_str!("../docs/graph-language.md")]
 
+mod batch;
 mod graph;
 mod infer;
 mod node;

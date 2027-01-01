@@ -6,7 +6,7 @@ use crate::{
 
 // Slices are already resolved to fixed extents. Rebuild only live operators,
 // since inserting summary inputs changes value IDs.
-fn rewrite(mut node: Node, ids: &[Option<ValueId>]) -> Option<Node> {
+pub(crate) fn rewrite(mut node: Node, ids: &[Option<ValueId>]) -> Option<Node> {
     let remap = |id: &mut ValueId| {
         *id = ids[id.index()]?;
         Some(())

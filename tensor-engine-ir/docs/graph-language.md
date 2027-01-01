@@ -228,3 +228,38 @@ shapes. Resolution checks every input descriptor, including unused ones,
 and infers the shapes needed for the outputs. A change of input shape
 requires resolution again. Values such as gather indices are checked at
 execution. Use the error code for control flow and the message for context.
+
+## Batch independent vector products
+
+Call `auto_batch()` once after resolving shapes to find independent
+Float32 products that use the same matrix value on the right. The pass
+combines vectors of shape `[K]` or `[1, K]` within each logical row.
+It preserves input order, output order and output ranks. It never combines
+a product with another that depends on it.
+
+```rust
+use tensor_engine_core::{DType, TensorDescriptor, TensorError};
+use tensor_engine_ir::Graph;
+
+fn main() -> Result<(), TensorError> {
+    let graph: Graph = "(graph (per_row x Float32) (per_row y Float32)
+        (shared w Float32) (output (matmul x w) (matmul y w)))".parse()?;
+    let inputs = [
+        TensorDescriptor::new(DType::Float32, [8]),
+        TensorDescriptor::new(DType::Float32, [8]),
+        TensorDescriptor::new(DType::Float32, [8, 4]),
+    ];
+    let original = graph.resolve(&inputs)?;
+    let batched = original.auto_batch();
+    let plan = batched.as_ref().unwrap_or(&graph).resolve(&inputs)?;
+    assert_eq!(plan.output_descriptors(), original.output_descriptors());
+    Ok(())
+}
+```
+
+Reuse the returned graph for the same shapes. Consecutive rows sliced from
+one matrix can share their source. Separate buffers need packing and may
+raise peak memory. On CUDA, `session.set_fusion(tensor_engine_cuda::PackRows)`
+combines compatible concatenations of up to 256 rows for a single logical
+row. This selects the session's fusion provider. Matrix kernels may round
+differently from individual vector products.
