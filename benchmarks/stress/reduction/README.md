@@ -14,6 +14,24 @@ both paths with the CPU across widths 7–4,097, middle-axis reductions,
 gating, repeated reads, visible outputs, cancellation and non-finite
 inputs. The runtime also checks branching and expanding broadcasts.
 
+## Intermediate storage
+
+The GPU tests above check the selected operation and actual fused
+dispatch count. For the three cases below, the original graph writes a
+Float32 sum and the fused consumer uses it directly. These byte counts
+come from the resolved sum shapes. They exclude allocator rounding and
+partial sums inside a split kernel. The measured pool peaks below track
+physical allocations separately.
+
+| Test | Sum elements across rows | Logical intermediate bytes off → on |
+| --- | ---: | ---: |
+| Inverse RMS | 3 × 5 | 60 → 0 |
+| Gated middle-axis sum | 4 × 2 × 3 | 96 → 0 |
+| Scaled field diagnostic | 1 × 5 | 20 → 0 |
+
+When the gated sum is also a graph output, both modes preserve its
+96 bytes and the test checks that the provider skips this fusion.
+
 ## Standard stress results
 
 Times are warm medians in milliseconds. The table uses the longer
