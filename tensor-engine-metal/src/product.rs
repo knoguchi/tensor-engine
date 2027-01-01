@@ -18,12 +18,12 @@ const F32: usize = size_of::<f32>();
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Product {
-    batch: Strided,
-    rows: u32,
-    k: u32,
-    m: u32,
-    period: u32,
-    transpose: [u32; 2],
+    pub(super) batch: Strided,
+    pub(super) rows: u32,
+    pub(super) k: u32,
+    pub(super) m: u32,
+    pub(super) period: u32,
+    pub(super) transpose: [u32; 2],
 }
 
 impl Product {

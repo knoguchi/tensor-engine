@@ -554,6 +554,15 @@ inline void select_top(
     for (uint i = range.x + t; i < range.y; i += 256) best = max(best, key(i));
     keys[t] = best;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // For both the partial and final argmax, reduce packed keys with
+    // the same comparison used for general TopK, including tied values.
+    if (k == 1) {
+        for (uint stride = 128; stride; stride >>= 1) {
+            if (t < stride) keys[t] = max(keys[t], keys[t + stride]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
     sort_keys(keys, 256, t);
     for (;;) {
         const ulong least = keys[k - 1];

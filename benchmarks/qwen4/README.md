@@ -3,6 +3,64 @@
 See the [Qwen4 example](../../tensor-engine-llm/examples/qwen4/README.md#measure-prompt-and-decode-speed)
 for the timing command and input format.
 
+## Resident fusion and packed weights
+
+The [M4 Pro trials](resident-metal.csv) compare the Metal build in #228
+(`c664c1e`, before the CI-only fix) with resident expression fusion,
+indexed column products and parallel reductions. The default uses
+Float32. The optional 96 MiB cache packs weights as BF16 and keeps
+activations in Float32. Both configurations use a 512 MiB device budget.
+
+| Prompt | Mode | Prefill tok/s | Decode tok/s |
+| ---: | --- | ---: | ---: |
+| 32 | Before | 6,418 | 453 |
+| 32 | Float32 | 8,821 | 760 |
+| 32 | BF16 cache | 6,670 | 826 |
+| 32 | [Saved llama.cpp Metal](metal-vector.csv) | 12,254 | 872 |
+| 128 | Before | 16,052 | 399 |
+| 128 | Float32 | 23,243 | 686 |
+| 128 | BF16 cache | 19,771 | 781 |
+| 128 | Saved llama.cpp Metal | 30,820 | 834 |
+
+Rates use median phase durations after discarding the first of every
+six runs. Each TE mode has 10 warm runs at 32 tokens and 40 at 128.
+The saved reference has five warm runs per length. Float32 has the
+fastest TE prefill at both lengths. Packing helps decode but slows
+prefill relative to Float32.
+
+Build the Qwen4 example at both revisions with
+`cargo build --locked --release -p tensor-engine-llm --example qwen4 --features qwen4,metal`
+and keep a copy of each executable. From the repository root run
+
+```sh
+python3 benchmarks/qwen4/resident_metal.py "$WIDE" "$BEFORE" "$AFTER" /tmp/metal-trials.csv
+```
+
+The two-layer synthetic Wide fixture uses a fixed 16-token continuation.
+All 17 predicted IDs per run matched the saved reference, including cold
+runs (1,020 checks per mode across 34 distinct positions). This checks
+top-1 predictions on fixed inputs. It does not establish bitwise logit
+equality or full-model performance.
+
+### ROCm correctness
+
+[PantheonSim predictions](resident-rocm.csv) on MI300X and RX 6900 XT
+matched the saved #228 CUDA BF16 predictions at all 68 positions across
+both profiles and prompt lengths. The runs used PantheonSim 0.2.3,
+ROCm 6.4.3, rocBLAS disabled and the same 512 MiB budget and 96 MiB
+cache. Simulator wall times are excluded. With the simulator configured
+as in [CI](../../ci/pantheonsim.sh), run for each profile
+
+```bash
+cargo build --locked -p tensor-engine-llm --features qwen4,rocm --example qwen4
+for n in 32 128; do
+    ids=()
+    for ((i=0; i<n+16; i++)); do ids+=($(((4+i*17)%8191))); done
+    TE_QWEN4_BF16_MIB=96 benchmarks/performance/on-black target/debug/examples/qwen4 \
+        "$WIDE" "${ids[*]}" --ids --device rocm --device-mib 512 --bench "$n" 1
+done
+```
+
 ## Layer-major prefill on Metal
 
 [Paired measurements](metal-prefill.csv) use the two-layer synthetic Wide

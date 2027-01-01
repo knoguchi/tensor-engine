@@ -105,21 +105,13 @@ fn main() -> Result<()> {
         .unwrap_or(512)
         .checked_mul(1 << 20)
         .ok_or("device budget overflow")?;
-    model = match device.as_str() {
-        "cpu" if device_mib.is_none() && !hybrid => model,
-        "cpu" => return Err("--device-mib and --hybrid require a GPU backend".into()),
-        #[cfg(target_os = "macos")]
-        "metal" => {
-            let gpu = tensor_engine_metal::Device::new()?;
-            if hybrid {
-                model.with_device(gpu, budget)
-            } else {
-                model.with_resident_device(gpu, budget)
-            }
-        }
-        #[cfg(all(target_os = "linux", feature = "cuda"))]
-        "cuda" => {
-            let gpu = tensor_engine_cuda::Device::new()?;
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(feature = "cuda", feature = "rocm"))
+    ))]
+    macro_rules! on_gpu {
+        ($gpu:expr) => {{
+            let gpu = $gpu;
             let packed = std::env::var("TE_QWEN4_BF16_MIB")
                 .ok()
                 .map(|s| s.parse::<usize>())
@@ -140,16 +132,17 @@ fn main() -> Result<()> {
             } else {
                 model.with_resident_device(gpu, budget)
             }
-        }
+        }};
+    }
+    model = match device.as_str() {
+        "cpu" if device_mib.is_none() && !hybrid => model,
+        "cpu" => return Err("--device-mib and --hybrid require a GPU backend".into()),
+        #[cfg(target_os = "macos")]
+        "metal" => on_gpu!(tensor_engine_metal::Device::new()?),
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        "cuda" => on_gpu!(tensor_engine_cuda::Device::new()?),
         #[cfg(all(target_os = "linux", feature = "rocm"))]
-        "rocm" => {
-            let gpu = tensor_engine_rocm::Device::new()?;
-            if hybrid {
-                model.with_device(gpu, budget)
-            } else {
-                model.with_resident_device(gpu, budget)
-            }
-        }
+        "rocm" => on_gpu!(tensor_engine_rocm::Device::new()?),
         _ => return Err(format!("device {device} unavailable in this build").into()),
     };
     if model.device_stats().is_some() {

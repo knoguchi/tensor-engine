@@ -1,4 +1,5 @@
 //! Compile the shared expression plan to Metal, once per resolved model shape.
+mod column;
 mod source;
 use super::{Device, GraphBuffer, Pipeline, error, ns_error, product::Product};
 use objc2_foundation::NSString;
@@ -12,6 +13,7 @@ use tensor_engine_runtime::{
 };
 
 enum MetalKernel {
+    Column([u32; 4]),
     RmsNorm(RmsNorm),
     Generated(Kernel),
     Product {
@@ -68,8 +70,14 @@ impl Expressions {
     }
 
     fn plan(&self, graph: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<Selected> {
-        let (mut replacement, mut kernel) = transpose_product(graph, id, rows)
-            .map(|(spec, logical, transpose)| (spec, MetalKernel::Product { logical, transpose }))
+        let (mut replacement, mut kernel) = (rows == 1)
+            .then(|| column::select(graph, id))
+            .flatten()
+            .or_else(|| {
+                transpose_product(graph, id, rows).map(|(spec, logical, transpose)| {
+                    (spec, MetalKernel::Product { logical, transpose })
+                })
+            })
             .or_else(|| {
                 RmsNorm::select(graph, id)
                     // Short lines do not amortize a full threadgroup and barriers.
@@ -114,13 +122,39 @@ impl Expressions {
     }
 }
 
+// A changing graph (for example a growing cache) can still reuse identical
+// Metal programs. Retain only compiled code, never the submitted tensors.
 fn compile(device: &Device, source: String) -> Result<Pipeline, TensorError> {
+    use std::collections::VecDeque;
+    thread_local! {
+        static PROGRAMS: RefCell<VecDeque<(String, Pipeline)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    PROGRAMS.with_borrow_mut(|entries| {
+        if let Some(i) = entries
+            .iter()
+            .rposition(|(s, p)| s == &source && p.device() == device.device)
+        {
+            let entry = entries.remove(i).unwrap();
+            let result = entry.1.clone();
+            entries.push_back(entry);
+            return Ok(result);
+        }
+        let result = build(device, &source)?;
+        if entries.len() == 256 {
+            entries.pop_front();
+        }
+        entries.push_back((source, result.clone()));
+        Ok(result)
+    })
+}
+
+fn build(device: &Device, source: &str) -> Result<Pipeline, TensorError> {
     let options = MTLCompileOptions::new();
     #[allow(deprecated)]
     options.setFastMathEnabled(false);
     let library = device
         .device
-        .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
+        .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
         .map_err(|e| ns_error("compile fused expression", &e))?;
     let function = library
         .newFunctionWithName(&NSString::from_str("fused"))
@@ -129,6 +163,31 @@ fn compile(device: &Device, source: String) -> Result<Pipeline, TensorError> {
         .device
         .newComputePipelineStateWithFunction_error(&function)
         .map_err(|e| ns_error("create fused pipeline", &e))
+}
+
+impl Fusion<Device> for Expressions {
+    fn select(&self, g: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+        <&Expressions as Fusion<Device>>::select(&self, g, id)
+    }
+    fn select_batch(&self, g: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<Replacement> {
+        <&Expressions as Fusion<Device>>::select_batch(&self, g, id, rows)
+    }
+    fn compute(
+        &self,
+        device: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        <&Expressions as Fusion<Device>>::compute(&self, device, op, inputs)
+    }
+    fn enqueue(
+        &self,
+        device: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        <&Expressions as Fusion<Device>>::enqueue(&self, device, op, inputs)
+    }
 }
 
 impl Fusion<Device> for &Expressions {
@@ -199,6 +258,37 @@ impl Fusion<Device> for &Expressions {
         } = &mut *s;
         let kernel = match &*kernel {
             MetalKernel::Generated(kernel) => kernel,
+            MetalKernel::Column(args) => {
+                if op.rows != 1 || op.operands.iter().any(|v| v.is_converted) {
+                    return Err(invalid());
+                }
+                if pipelines
+                    .first()
+                    .is_none_or(|p| p.device() != device.device)
+                {
+                    *pipelines = vec![compile(device, column::SOURCE.to_owned())?];
+                }
+                let pipeline = &pipelines[0];
+                let bytes = op.output.byte_size(1)?;
+                let out = device.graph_buffer(bytes)?;
+                device.queued(|d, q| {
+                    d.step(
+                        &*q.encoder()?,
+                        pipeline,
+                        &[
+                            &inputs[0].buffer,
+                            &inputs[1].buffer,
+                            &inputs[2].buffer,
+                            &out.buffer,
+                            &d.invalid_index,
+                        ],
+                        args,
+                        [pipeline.threadExecutionWidth(), bytes / 4, 1],
+                    );
+                    Ok(())
+                })?;
+                return Ok(out);
+            }
             MetalKernel::RmsNorm(norm) => return device.enqueue_rms_norm(norm, op, inputs),
             MetalKernel::Product { logical, transpose } => {
                 let operands = [0, 1].map(|i| Operand {
@@ -216,13 +306,7 @@ impl Fusion<Device> for &Expressions {
                 )
                 .ok_or_else(invalid)?;
                 let out = device.graph_buffer(op.output.byte_size(op.rows)?)?;
-                device.queued(|d, q| {
-                    d.product(
-                        q,
-                        &product,
-                        [&inputs[0].buffer, &inputs[1].buffer, &out.buffer],
-                    )
-                })?;
+                device.queued(|d, q| d.graph_product(q, &product, inputs[0], inputs[1], &out))?;
                 return Ok(out);
             }
         };
@@ -234,7 +318,12 @@ impl Fusion<Device> for &Expressions {
                 Kernel::Expression(program) => program
                     .parts
                     .iter()
-                    .map(|p| compile(device, source::map(&p.expression, program.sums, lookups)))
+                    .map(|p| {
+                        compile(
+                            device,
+                            source::map(&p.expression, program.sums, lookups, self.rows == 1),
+                        )
+                    })
                     .collect::<Result<_, _>>()?,
                 Kernel::Projection(code) => vec![compile(device, source::product(Some(*code)))?],
                 Kernel::UInt8MatMul => vec![compile(device, source::product(None))?],
@@ -273,7 +362,15 @@ impl Fusion<Device> for &Expressions {
                         pipeline,
                         &buffers,
                         &params,
-                        [e.count as usize * op.rows, 1, 1],
+                        if source::parallel(e, program.sums, lookups) {
+                            [
+                                pipeline.threadExecutionWidth(),
+                                e.count as usize * op.rows,
+                                1,
+                            ]
+                        } else {
+                            [e.count as usize * op.rows, 1, 1]
+                        },
                     );
                     Ok(())
                 })?;

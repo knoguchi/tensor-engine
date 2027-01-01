@@ -36,8 +36,8 @@ suite() {
 }
 
 if [[ $backend == rocm ]]; then
-    suite 3 tensor-engine-rocm lib
-    suite 10 tensor-engine-rocm parity codec::blocks_of_clickhouse_decode_to_their_values \
+    suite 5 tensor-engine-rocm lib
+    suite 11 tensor-engine-rocm parity codec::blocks_of_clickhouse_decode_to_their_values \
         graph_pipeline:: matmul::grouped_q81_device_feeds_graph_reduction \
         operators::chains_of_operations_are_fused selected:: types::widened_arithmetic
     suite 1 tensor-engine-llm granite rocm_granite

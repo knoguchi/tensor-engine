@@ -6,7 +6,16 @@ const PREFIX: &str = "#include <metal_stdlib>\nusing namespace metal;\n#pragma S
 
 // One output region per dispatch. Strides for the outer logical row come
 // from the current call, since per-row inputs can be bound as constants.
-pub(super) fn map(e: &Expression, sum: bool, lookups: &[super::stencil::Lookup]) -> String {
+pub(super) fn parallel(e: &Expression, sum: bool, lookups: &[super::stencil::Lookup]) -> bool {
+    sum && e.reduce_len >= 32 && lookups.is_empty()
+}
+
+pub(super) fn map(
+    e: &Expression,
+    sum: bool,
+    lookups: &[super::stencil::Lookup],
+    single: bool,
+) -> String {
     let mut s = String::from(PREFIX);
     let n = e.leaves as usize;
     for (i, leaf) in e.leaf[..n].iter().enumerate() {
@@ -31,9 +40,27 @@ pub(super) fn map(e: &Expression, sum: bool, lookups: &[super::stencil::Lookup])
         write!(s, "device atomic_uint &invalid [[buffer({stride_slot})]],").unwrap();
         stride_slot += 1;
     }
-    writeln!(s, "device float *out [[buffer({n})]], constant uint *stride [[buffer({stride_slot})]], uint tid [[thread_position_in_grid]]) {{").unwrap();
-    writeln!(s, "uint row=tid/{}u, pos=tid%{}u;", e.count, e.count).unwrap();
+    let simd = parallel(e, sum, lookups);
+    let grid = if simd {
+        "uint2 id [[thread_position_in_grid]],uint lanes [[threads_per_simdgroup]]) { uint tid=id.y;"
+    } else {
+        "uint tid [[thread_position_in_grid]]) {"
+    };
+    writeln!(
+        s,
+        "device float *out [[buffer({n})]], constant uint *stride [[buffer({stride_slot})]], {grid}"
+    )
+    .unwrap();
+    if single {
+        s.push_str("uint row=0, pos=tid;\n");
+    } else {
+        writeln!(s, "uint row=tid/{}u, pos=tid%{}u;", e.count, e.count).unwrap();
+    }
     for i in (0..e.axes as usize).rev() {
+        if i == 0 {
+            s.push_str("uint d0=pos;\n");
+            continue;
+        }
         writeln!(s, "uint d{i}=pos%{}u; pos/={}u;", e.dims[i], e.dims[i]).unwrap();
     }
     for lookup in lookups {
@@ -48,7 +75,14 @@ pub(super) fn map(e: &Expression, sum: bool, lookups: &[super::stencil::Lookup])
         }
         index
     };
-    if sum {
+    if simd {
+        writeln!(
+            s,
+            "float total=0.0f; for(uint j=id.x;j<{}u;j+=lanes) {{",
+            e.reduce_len
+        )
+        .unwrap();
+    } else if sum {
         writeln!(
             s,
             "float total=0.0f; for(uint j=0;j<{}u;++j) {{",
@@ -93,6 +127,9 @@ pub(super) fn map(e: &Expression, sum: bool, lookups: &[super::stencil::Lookup])
     let mut value = format!("r{}", e.steps - 1);
     if sum {
         writeln!(s, "total+={value}; }}").unwrap();
+        if simd {
+            s.push_str("total=simd_sum(total); if(id.x) return;\n");
+        }
         value = "total".into();
     }
     let index = address(e.out_start, &e.out_steps, n);

@@ -1,9 +1,10 @@
 # Qwen4 Wide on CUDA after resident buffer reuse
 
-The largest verified prefill opportunity is batching the entire eligible
-prefix. Decode still launches hundreds of pointwise and layout kernels
-and uploads many four-byte arguments. The recurrent update is already
-fused. This two-layer synthetic fixture cannot establish full model speed.
+The [#228 measurements](#compact-scan-and-cached-bf16-products) at 128
+tokens put llama.cpp at 1.39× TE prefill and 1.34× TE decode with
+the optional BF16 cache. The 7.58× and 3.09× gaps below describe the
+earlier buffer pool baseline. This two-layer synthetic fixture cannot
+establish full model speed.
 
 ## End-to-end measurements
 
@@ -31,7 +32,7 @@ include all runs and predictions. 10 warm samples at 32 and 40 at 128.
 The first two saved series reproduce the reported 8.74× and 4.00× gaps
 at 128. The pool build f607963 has the same tree as develop 4a75e5f.
 Comparisons to saved timings include host variability. The last four
-rows alternate execution order across eight rounds. With the current
+rows alternate execution order across eight rounds. With the pool
 build the paired gaps are 7.58× and 3.09×. One-prefix execution narrows
 the prefill gap to 3.64×. All TE greedy predictions matched each other,
 including both controls and all traces. llama.cpp agreed at 32. At 128

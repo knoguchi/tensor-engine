@@ -43,8 +43,8 @@ no compute step. A CPU fallback never counts as GPU support here.
 | --- | --- | --- | --- | --- | --- |
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
-| Cached BF16 matrix products | N/A | HW | No | No | CUDA SM80+ with cuBLAS, explicit `Device::with_bf16_cache` budget and Float32 accumulation |
-| Gathered matrix bank times column vectors | N/A | HW | No | No | CUDA Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
+| Cached BF16 matrix products | N/A | HW | HW | Sim | Separate `Device::with_bf16_cache` budget and Float32 accumulation |
+| Gathered matrix bank times column vectors | N/A | HW | HW | Sim | Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
 | MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |
 | UInt8 conversion inside MatMul | N/A | HW | HW | Code | Convert to Float32 while reading the left operand |
@@ -55,6 +55,14 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
 | Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections |
 | Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
+
+To enable cached weights, call `device.with_bf16_cache(bytes)?` before
+creating the pipeline and deduct those bytes from its memory budget.
+The cache keeps the original Float32 matrix available for fallback.
+Metal (Apple7 or newer) retains Float32 activations. CUDA (SM80 or
+newer with cuBLAS) and ROCm round activations to BF16 for packed
+matrix products and retain Float32 for matrix-vector products. These
+choices can affect rounding and predictions.
 
 Rewriting a graph and submitting it are separate operations. A
 `ResidentPipeline` submission does not automatically invoke every
@@ -103,7 +111,7 @@ to disable this fusion independently.
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
-| ResidentPipeline expression fusion | N/A | HW | No | Code | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
+| ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
 | Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
 | Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
 | Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |
@@ -142,7 +150,7 @@ and use `require_device()` to reject fallback on the supported session path.
 | --- | --- | --- | --- | --- | --- |
 | C graph execution | HW | HW | HW | Sim | [C API](../tensor-engine/docs/c-api.md#select-a-gpu) |
 | Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
-| Qwen4 inference | HW | HW | HW | Sim | Tiny fixture on ROCm, Wide on CUDA and Metal |
+| Qwen4 inference | HW | HW | HW | Sim | Tiny and Wide fixtures on CUDA, Metal and simulated ROCm |
 
 Model support does not imply that the model uses every optimization
 available on its backend. See the [LLM guide](../tensor-engine-llm/README.md)

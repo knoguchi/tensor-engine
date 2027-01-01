@@ -10,6 +10,14 @@ use tensor_engine_runtime::{
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn resident_fusion(
+        &self,
+        graph: &tensor_engine_ir::ResolvedGraph<'_>,
+        rows: usize,
+    ) -> Option<Box<dyn tensor_engine_runtime::Fusion<Self> + Send>> {
+        Some(Box::new(super::Expressions::new(graph, rows)))
+    }
+
     fn supports_rank_one_scan(&self) -> bool {
         self.scan_supported()
     }
@@ -51,6 +59,9 @@ impl tensor_engine_runtime::Device for Device {
         }
         let unique = target.owner.is_none() && std::sync::Arc::get_mut(target).is_some();
         let params = update.dispatch(unique, available)?;
+        if unique {
+            std::sync::Arc::get_mut(target).unwrap().packed = None;
+        }
         let replacement = if unique {
             None
         } else {
@@ -117,6 +128,7 @@ impl tensor_engine_runtime::Device for Device {
             len,
             pool: source.pool.clone(),
             identity: Default::default(),
+            packed: None,
             owner: Some(source.owner.as_ref().unwrap_or(source).clone()),
         })))
     }
@@ -227,7 +239,10 @@ impl tensor_engine_runtime::Device for Device {
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
         let start = crate::timeline::start();
-        let buffer = self.graph_buffer_with(data.as_slice::<i8>()?)?;
+        let mut buffer = self.graph_buffer_with(data.as_slice::<i8>()?)?;
+        if self.packed_products.is_some() && buffer.len >= 32768 {
+            buffer.packed = Some(Default::default());
+        }
         crate::timeline::copied(start, "up", buffer.len);
         self.pool.upload(buffer.len);
         Ok(buffer)
@@ -308,7 +323,7 @@ impl tensor_engine_runtime::Device for Device {
             check_lengths(op, inputs)?;
             let out = self.graph_buffer(op.output.byte_size(op.rows)?)?;
             self.queued(|device, queue| {
-                device.product(queue, &product, [buffers[0], buffers[1], &out.buffer])
+                device.graph_product(queue, &product, inputs[0], inputs[1], &out)
             })?;
             return Ok(out);
         }
@@ -453,6 +468,7 @@ impl Device {
             len,
             pool: self.pool.clone(),
             identity: Default::default(),
+            packed: None,
             owner: None,
         }
     }

@@ -26,6 +26,7 @@ mod expression;
 mod graph;
 pub use expression::Expressions;
 mod operators;
+mod packed;
 mod product;
 mod queue;
 mod scan;
@@ -67,6 +68,7 @@ pub struct Device {
     binary_upload: Pipeline,
     product_elements: Pipeline,
     product_vector: Pipeline,
+    packed_products: Option<packed::Cache>,
     copy_slice: Pipeline,
     resident_update: Pipeline,
     rank_one_scan: Pipeline,
@@ -229,6 +231,7 @@ impl Device {
             rank_one_scan: pipeline(&exact, "rank_one_scan")?,
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
+            packed_products: None,
             byte_products,
             operators,
             invalid_index,
