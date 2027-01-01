@@ -285,6 +285,38 @@ mod tests {
         check_device(tensor_engine_cuda::Device::new)
     }
 
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_region_replay_uses_current_tokens_and_state() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let mut direct = Session::open(&root, 1 << 20)?
+            .with_resident_device(tensor_engine_cuda::Device::new()?, 1 << 20);
+        let mut replay = Session::open(&root, 1 << 20)?.with_resident_device(
+            tensor_engine_cuda::Device::new()?.with_region_replay(),
+            1 << 20,
+        );
+        // Change token bindings at the same shape, then change the shape
+        // and return to the first sequence after resetting the KV cache.
+        let a = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        let mut b = a;
+        b.reverse();
+        for ids in [&a[..], &b, &b[..5], &a] {
+            direct.reset();
+            replay.reset();
+            assert_eq!(direct.prefill_greedy(ids)?, replay.prefill_greedy(ids)?);
+            for &token in ids.iter().take(5) {
+                let expected = direct.step(token, true)?.unwrap();
+                let actual = replay.step(token, true)?.unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+        assert_eq!(direct.device_stats().unwrap().regions, Default::default());
+        let stats = replay.device_stats().unwrap().regions;
+        assert!(stats.captures > 0 && stats.replays > 0, "{stats:?}");
+        Ok(())
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn check_device<D: tensor_engine_runtime::Device + 'static>(
         new: impl Fn() -> std::result::Result<D, tensor_engine_core::TensorError>,

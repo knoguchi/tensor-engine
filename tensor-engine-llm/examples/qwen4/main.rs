@@ -12,6 +12,7 @@ fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize) 
     if prompt == 0 || prompt >= input.len() || repeats == 0 {
         return Err("expected a nonempty prompt, continuation and positive repeat count".into());
     }
+    let trace = std::env::var_os("TE_QWEN4_TRACE_REGIONS").is_some();
     let mut timings = Vec::with_capacity(input.len() - prompt + 1);
     for _ in 0..repeats {
         model.reset();
@@ -22,6 +23,19 @@ fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize) 
             let start = Instant::now();
             let next = model.step_greedy(id)?;
             timings.push((start.elapsed(), next));
+        }
+        if trace && let Some(stats) = model.device_stats() {
+            eprintln!(
+                "regions {} {} {} {} {} {}",
+                stats.regions.captures,
+                stats.regions.replays,
+                stats.regions.invalidations,
+                stats.plan_hits,
+                stats.device_graphs,
+                stats
+                    .peak_pool_bytes
+                    .ok_or("missing resident pool statistics")?,
+            );
         }
         for (elapsed, id) in timings.drain(..) {
             println!("{} {id}", elapsed.as_nanos());
@@ -56,7 +70,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: qwen4 MODEL PROMPT [--tokens N] [--cache-mib N] [--device cpu|metal|cuda|rocm] [--device-mib N] [--hybrid] [--ids] [--logits FILE] [--bench PROMPT_LENGTH REPEATS]")?;
+        .ok_or("usage: qwen4 MODEL PROMPT [--tokens N] [--cache-mib N] [--device cpu|metal|cuda|rocm] [--device-mib N] [--hybrid] [--cuda-replay] [--ids] [--logits FILE] [--bench PROMPT_LENGTH REPEATS]")?;
     let root = Path::new(&path);
     let prompt = args.next().ok_or("missing prompt")?;
     let mut tokens = None;
@@ -66,6 +80,7 @@ fn main() -> Result<()> {
     let mut device = String::from("cpu");
     let mut device_mib = None;
     let mut hybrid = false;
+    let mut replay = false;
     let mut bench = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -90,8 +105,12 @@ fn main() -> Result<()> {
             "--logits" => logits = Some(args.next().ok_or("missing logits file")?),
             "--ids" => ids = true,
             "--hybrid" => hybrid = true,
+            "--cuda-replay" => replay = true,
             _ => return Err(format!("unknown flag {flag}").into()),
         }
+    }
+    if replay && (device != "cuda" || hybrid) {
+        return Err("--cuda-replay requires resident CUDA execution".into());
     }
     if bench.is_some() && (!ids || logits.is_some() || tokens.is_some()) {
         return Err("--bench requires --ids and excludes --tokens and --logits".into());
@@ -140,7 +159,14 @@ fn main() -> Result<()> {
         #[cfg(target_os = "macos")]
         "metal" => on_gpu!(tensor_engine_metal::Device::new()?),
         #[cfg(all(target_os = "linux", feature = "cuda"))]
-        "cuda" => on_gpu!(tensor_engine_cuda::Device::new()?),
+        "cuda" => {
+            let gpu = tensor_engine_cuda::Device::new()?;
+            on_gpu!(if replay {
+                gpu.with_region_replay()
+            } else {
+                gpu
+            })
+        }
         #[cfg(all(target_os = "linux", feature = "rocm"))]
         "rocm" => on_gpu!(tensor_engine_rocm::Device::new()?),
         _ => return Err(format!("device {device} unavailable in this build").into()),

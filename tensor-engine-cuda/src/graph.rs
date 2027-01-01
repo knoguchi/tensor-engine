@@ -737,6 +737,42 @@ impl Device {
 
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
+    #[cfg(not(te_rocm))]
+    fn region_stats(&self) -> tensor_engine_runtime::RegionStats {
+        self.regions.as_ref().map(|r| r.stats).unwrap_or_default()
+    }
+    #[cfg(not(te_rocm))]
+    fn region_replay_enabled(&self) -> bool {
+        self.regions.is_some() && self.recording.is_none() && self.graph_outputs.is_empty()
+    }
+    #[cfg(not(te_rocm))]
+    fn stage_region(
+        &mut self,
+        graph: u64,
+        op: &DeviceOp<'_>,
+        inputs: &[Arc<GraphBuffer>],
+    ) -> Result<Option<Arc<GraphBuffer>>, TensorError> {
+        self.stage_dense(graph, op, inputs)
+    }
+    #[cfg(not(te_rocm))]
+    fn flush_region(&mut self) -> Result<(), TensorError> {
+        if let Some(r) = &mut self.regions {
+            r.flush(&self.stream)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(te_rocm))]
+    fn forget_regions(&mut self, graph: u64) {
+        if let Some(r) = &mut self.regions {
+            r.forget(graph);
+        }
+    }
+    #[cfg(not(te_rocm))]
+    fn discard_region(&mut self) {
+        if let Some(r) = &mut self.regions {
+            r.discard();
+        }
+    }
 
     fn resident_fusion(
         &self,

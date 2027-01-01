@@ -92,6 +92,15 @@ impl<D: Device> Fusion<D> for Borrowed<'_, D> {
         self.0.select_batch(graph, id, rows)
     }
 
+    fn stage_region(
+        &self,
+        device: &mut D,
+        graph: u64,
+        op: &DeviceOp<'_>,
+        inputs: &[Arc<D::Buffer>],
+    ) -> Result<Option<Arc<D::Buffer>>, TensorError> {
+        self.0.stage_region(device, graph, op, inputs)
+    }
     fn compute(
         &self,
         device: &mut D,
@@ -266,6 +275,10 @@ impl<D: Device> ResidentPipeline<D> {
             None => self.weights.bytes(),
         }
     }
+    /// Actual backend command reuse, independent of structural plan hits.
+    pub fn region_stats(&self) -> super::RegionStats {
+        self.device.region_stats()
+    }
     pub fn plan_hits(&self) -> u64 {
         self.plans.hits()
     }
@@ -339,6 +352,7 @@ impl<D: Device> ResidentPipeline<D> {
             old => {
                 if let Some(old) = old {
                     self.plans.forget(old.graph.identity());
+                    self.device.forget_regions(old.graph.identity());
                 }
                 Slot {
                     id,
@@ -495,6 +509,7 @@ impl<D: Device> ResidentPipeline<D> {
             Ok(out)
         });
         if result.is_err() {
+            self.device.forget_regions(slot.graph.identity());
             self.plans.forget(slot.graph.identity());
             let _ = self.finish();
             self.weights.clear();
@@ -502,6 +517,7 @@ impl<D: Device> ResidentPipeline<D> {
             if self.slots.len() == self.capacity {
                 let old = self.slots.pop_front().unwrap();
                 self.plans.forget(old.graph.identity());
+                self.device.forget_regions(old.graph.identity());
             }
             self.slots.push_back(slot);
         }

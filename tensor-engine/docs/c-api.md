@@ -157,6 +157,16 @@ selection leaves the previous device and cache intact. A successful change
 waits for the current graph and drops the previous cache. Device selection
 applies to the whole process. Concurrent GPU calls take turns.
 
+On CUDA, set `TE_CUDA_REGION_REPLAY=1` before `te_gpu_set_device` to let
+the runtime capture and replay eligible graph regions. The default is
+direct submission. Caller-owned streams selected by `te_gpu_set_stream`
+use direct submission. For diagnostics, set `TE_CUDA_REGION_TRACE=1`.
+When a model that used the GPU is released, stderr reports cumulative
+captures, replays and invalidations for the selected device immediately
+before discarding that model’s graphs. For a group of models released
+together, read the first record to exclude teardown. Selecting a new
+device resets these counters.
+
 A model with shared inputs can keep them resident until model release or
 eviction. A step such as Float64 square root on Metal can run on the CPU
 and transfer the values it needs. See [graph placement](../../docs/backends.md#verified-graph-placement).

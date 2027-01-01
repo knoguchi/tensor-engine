@@ -73,11 +73,46 @@ pub struct ResidentPoolStats {
     pub peak_reserved_bytes: usize,
 }
 
+/// Executable graph counters. The first launch counts as a capture only.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionStats {
+    pub captures: u64,
+    pub replays: u64,
+    pub invalidations: u64,
+}
+
 /// Backend for [execute_on]. Calls are synchronous except for explicit
 /// queue submission. Buffers own their allocations, including on error.
 /// Treat inputs as immutable.
 pub trait Device {
     type Buffer;
+
+    fn region_stats(&self) -> RegionStats {
+        RegionStats::default()
+    }
+    fn region_replay_enabled(&self) -> bool {
+        false
+    }
+
+    /// Queue a compatible operation. Hold all arguments until flush. A
+    /// declined operation must not submit work or modify the region.
+    fn stage_region(
+        &mut self,
+        _graph: u64,
+        _op: &DeviceOp<'_>,
+        _inputs: &[Arc<Self::Buffer>],
+    ) -> Result<Option<Arc<Self::Buffer>>, TensorError> {
+        Ok(None)
+    }
+
+    /// Submit queued work before an observation or incompatible operation.
+    fn flush_region(&mut self) -> Result<(), TensorError> {
+        Ok(())
+    }
+    /// Abandon a partially prepared region on failure.
+    fn discard_region(&mut self) {}
+    /// Release executables when the pipeline forgets the defining graph.
+    fn forget_regions(&mut self, _graph: u64) {}
 
     /// Build a deterministic fusion provider for one resident graph shape.
     /// The provider must not retain input data or device buffers. Pipelines
@@ -386,6 +421,17 @@ pub struct Replacement {
 /// for the bound graph and resolved shapes. The runtime can decline them
 /// before pruning, e.g. for small budgets or inputs restricted to the host.
 pub trait Fusion<D: Device> {
+    /// See [Device::stage_region]. Custom extensions default to a boundary.
+    fn stage_region(
+        &self,
+        _device: &mut D,
+        _graph: u64,
+        _op: &DeviceOp<'_>,
+        _inputs: &[Arc<D::Buffer>],
+    ) -> Result<Option<Arc<D::Buffer>>, TensorError> {
+        Ok(None)
+    }
+
     fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement>;
 
     /// Opt in to batches of multiple logical rows. Existing kernels only
@@ -1245,6 +1291,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.choice = None;
         self.resources = Default::default();
         let result = run(self);
+        if result.is_err() {
+            self.device.discard_region();
+        }
         // Also drain after a failed submission. Keep the first error and
         // invalidate cached weights on a deferred execution failure.
         let result = if budget > 0
@@ -1627,6 +1676,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             Vec::new()
         };
         let device = &mut *self.device;
+        // A region owns operands until launch. Charge last-use buffers
+        // even after logical placement releases them, and close the region
+        // before any operation that could observe or reuse that memory.
+        let regions = device.region_replay_enabled()
+            && self.profile.is_none()
+            && schedule.is_none()
+            && uploads.is_empty()
+            && transfer.is_none()
+            && self.binary_upload.is_none();
+        let mut retained = 0usize;
+        let mut staged = 0usize;
         let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
         for (position, original) in ir.nodes().enumerate() {
             if let Some(query) = &self.query {
@@ -1685,6 +1745,19 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     )
                     .map(|victims| (victims, workspace))
             });
+            if staged != 0
+                && (staged >= 32
+                    || scan.is_some()
+                    || victims
+                        .as_ref()
+                        .is_none_or(|(v, w)| !v.is_empty() || *w != 0)
+                    || reads.iter().any(|&v| placement.get(v).is_none())
+                    || retained.saturating_add(plan.byte_len[id.index()]) > placement.remaining())
+            {
+                device.flush_region()?;
+                staged = 0;
+                retained = 0;
+            }
             let mut compute_elapsed = None;
             let mut on_device = victims.is_some();
             let mut shared_cpu_rows = 0;
@@ -1740,83 +1813,110 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         }
                     }
                 }
-                let buffers: Vec<_> = bindings()
-                    .map(|value| {
-                        let input = plan.converted(value).unwrap_or(value);
-                        &**placement
-                            .get(plan.storage[input.index()])
-                            .expect("resident operand")
-                    })
-                    .collect();
-                let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
-                let kernel_start = start.map(|_| Instant::now());
-                let mut result = if let Some(&(_, state, shape)) = scan {
-                    let offsets = std::array::from_fn(|i| op.operands[i].offset);
-                    let (next, projections) = device.enqueue_scan(shape, &buffers, offsets)?;
-                    placement.insert(state, Arc::new(next));
-                    self.scan_dispatches += 1;
-                    projections
-                } else if fused.is_some() {
-                    let fusion = self.fusion.as_ref().unwrap();
-                    if self.profile.is_some() {
-                        fusion.compute(device, &op, &buffers)?
-                    } else {
-                        fusion.enqueue(device, &op, &buffers)?
-                    }
-                } else if self.profile.is_some() {
-                    device.compute(&op, &buffers)?
-                } else {
-                    device.enqueue(&op, &buffers)?
+                let get = |value| {
+                    let input = plan.converted(value).unwrap_or(value);
+                    placement
+                        .get(plan.storage[input.index()])
+                        .expect("resident operand")
                 };
-                compute_elapsed = kernel_start.map(|t| t.elapsed());
-                drop(held);
-                if prefetch.get(id.index()) == Some(&true)
-                    && plan.byte_len[id.index()] <= self.prefetch_limit
-                    && device.prefetch(&mut result, self.prefetch_limit)?
-                {
-                    placement.stats.prefetched_bytes += plan.byte_len[id.index()];
-                }
-                if let Some(Some(next)) = uploads.get(id.index()) {
-                    let mut free = placement.remaining() - plan.byte_len[id.index()] - workspace;
-                    let mut staging = self.input_prefetch_limit;
-                    for &owner in &next.reads {
-                        let Node::Input { index } = *ir.node(owner) else {
-                            continue;
-                        };
-                        let bytes = plan.byte_len[owner.index()];
-                        if placement.get(owner).is_some() || bytes == 0 || bytes > staging {
-                            continue;
+                let queued = if regions && scan.is_none() && workspace == 0 {
+                    let args: Vec<_> = bindings().map(|v| Arc::clone(get(v))).collect();
+                    if fused.is_some() {
+                        self.fusion.as_ref().unwrap().stage_region(
+                            device,
+                            ir.identity(),
+                            &op,
+                            &args,
+                        )?
+                    } else {
+                        device.stage_region(ir.identity(), &op, &args)?
+                    }
+                } else {
+                    None
+                };
+                if let Some(buffer) = queued {
+                    let _pins = hold(Space::Device, retained);
+                    staged += 1;
+                    placement.insert(id, buffer);
+                    placement.account_workspace(retained);
+                } else {
+                    if staged != 0 {
+                        device.flush_region()?;
+                        staged = 0;
+                        retained = 0;
+                    }
+                    let buffers: Vec<_> = bindings().map(|v| &**get(v)).collect();
+                    let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
+                    let kernel_start = start.map(|_| Instant::now());
+                    let mut result = if let Some(&(_, state, shape)) = scan {
+                        let offsets = std::array::from_fn(|i| op.operands[i].offset);
+                        let (next, projections) = device.enqueue_scan(shape, &buffers, offsets)?;
+                        placement.insert(state, Arc::new(next));
+                        self.scan_dispatches += 1;
+                        projections
+                    } else if fused.is_some() {
+                        let fusion = self.fusion.as_ref().unwrap();
+                        if self.profile.is_some() {
+                            fusion.compute(device, &op, &buffers)?
+                        } else {
+                            fusion.enqueue(device, &op, &buffers)?
                         }
-                        if bytes > free {
-                            free += placement.make_input_room(
-                                next,
-                                bytes - free,
-                                id,
-                                &reads,
-                                position,
-                                |v| weight_key(v).is_some(),
-                                |v| host.available(v),
-                                plan,
-                            );
-                        }
-                        if bytes <= free
-                            && let Some(buffer) = device
-                                .prefetch_input(inputs[index].data, self.input_prefetch_limit)?
-                        {
-                            free -= bytes;
-                            staging -= bytes;
-                            uploaded += bytes;
-                            placement.stats.prefetched_input_bytes += bytes;
-                            if weight_key(owner).is_some() {
-                                placement.insert_kept(owner, Arc::new(buffer));
-                            } else {
-                                placement.insert(owner, Arc::new(buffer));
+                    } else if self.profile.is_some() {
+                        device.compute(&op, &buffers)?
+                    } else {
+                        device.enqueue(&op, &buffers)?
+                    };
+                    compute_elapsed = kernel_start.map(|t| t.elapsed());
+                    drop(held);
+                    if prefetch.get(id.index()) == Some(&true)
+                        && plan.byte_len[id.index()] <= self.prefetch_limit
+                        && device.prefetch(&mut result, self.prefetch_limit)?
+                    {
+                        placement.stats.prefetched_bytes += plan.byte_len[id.index()];
+                    }
+                    if let Some(Some(next)) = uploads.get(id.index()) {
+                        let mut free =
+                            placement.remaining() - plan.byte_len[id.index()] - workspace;
+                        let mut staging = self.input_prefetch_limit;
+                        for &owner in &next.reads {
+                            let Node::Input { index } = *ir.node(owner) else {
+                                continue;
+                            };
+                            let bytes = plan.byte_len[owner.index()];
+                            if placement.get(owner).is_some() || bytes == 0 || bytes > staging {
+                                continue;
+                            }
+                            if bytes > free {
+                                free += placement.make_input_room(
+                                    next,
+                                    bytes - free,
+                                    id,
+                                    &reads,
+                                    position,
+                                    |v| weight_key(v).is_some(),
+                                    |v| host.available(v),
+                                    plan,
+                                );
+                            }
+                            if bytes <= free
+                                && let Some(buffer) = device
+                                    .prefetch_input(inputs[index].data, self.input_prefetch_limit)?
+                            {
+                                free -= bytes;
+                                staging -= bytes;
+                                uploaded += bytes;
+                                placement.stats.prefetched_input_bytes += bytes;
+                                if weight_key(owner).is_some() {
+                                    placement.insert_kept(owner, Arc::new(buffer));
+                                } else {
+                                    placement.insert(owner, Arc::new(buffer));
+                                }
                             }
                         }
                     }
+                    placement.insert(id, Arc::new(result));
+                    placement.account_workspace(workspace);
                 }
-                placement.insert(id, Arc::new(result));
-                placement.account_workspace(workspace);
             } else if device_only {
                 return Err(TensorError::new(
                     ErrorCode::ResourceExhausted,
@@ -1979,7 +2079,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     if weight_key(owner).is_some() {
                         continue;
                     }
-                    placement.remove(owner);
+                    if placement.remove(owner).is_some() && staged != 0 {
+                        retained += plan.byte_len[owner.index()];
+                    }
                     if !transfer.as_ref().is_some_and(|t| t.boundary[owner.index()]) {
                         host.release(owner, &mut pool);
                     }
@@ -2003,6 +2105,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     downloaded,
                 });
             }
+        }
+        if staged != 0 {
+            device.flush_region()?;
         }
         let mut copies = hold(Space::Device, 0);
         if let Some(resident) = resident {

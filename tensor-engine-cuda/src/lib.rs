@@ -26,6 +26,8 @@ pub use codec::{Decoder, EncodedBlock};
 mod expression;
 mod graph;
 mod graph_pipeline;
+#[cfg(not(te_rocm))]
+mod region;
 pub use graph_pipeline::{GraphBatch, GraphPipeline, RowGraphs};
 mod grouped;
 mod grouped_graph;
@@ -87,6 +89,8 @@ pub struct Device {
     bf16: Option<bf16::Policy>,
     kernel_f32: CudaFunction,
     graph_scratch: graph::Scratch,
+    #[cfg(not(te_rocm))]
+    regions: Option<region::Regions>,
     graph_pool: Option<graph::pool::Pool>,
     graph_upload: graph::Upload,
     tile_pipeline: Option<tile_pipeline::Pipeline>,
@@ -469,6 +473,8 @@ impl Device {
             stream,
             graph_scratch: Default::default(),
             graph_pool: None,
+            #[cfg(not(te_rocm))]
+            regions: None,
             graph_upload: Default::default(),
             tile_pipeline: None,
             graph_readback: Default::default(),

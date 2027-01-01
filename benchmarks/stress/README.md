@@ -1,5 +1,7 @@
 # Shared runtime benchmarks
 
+See [automatic CUDA region replay](replay/README.md) for a direct comparison on all four workloads.
+
 Start with the [Metal component probes](metal/README.md) or the short stage
 runner below. The [baseline](baseline/timings.csv) covers the four application
 paths before the Metal component changes. It uses develop a2dbb0b

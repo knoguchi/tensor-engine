@@ -8,6 +8,7 @@ BACKENDS = ("CPU", "CUDA", "Metal", "ROCm")
 SUPPORTED = {"HW", "Sim", "Code"}
 # Each entry names all required hooks for one user-visible implementation.
 HOOKS = {
+    "Automatic CUDA graph regions": "region_replay_enabled stage_region flush_region discard_region forget_regions region_stats",
     "ResidentPipeline expression fusion": "resident_fusion",
     "Automatic rank-one scan": "supports_rank_one_scan enqueue_scan",
     "Contiguous slice views": "shares_resident_slice resident_slice",

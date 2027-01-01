@@ -345,6 +345,42 @@ impl Fusion<Device> for Expressions<'_> {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
+        self.submit_expression(device, op, inputs, false)
+    }
+
+    #[cfg(not(te_rocm))]
+    fn stage_region(
+        &self,
+        device: &mut Device,
+        graph: u64,
+        op: &DeviceOp<'_>,
+        inputs: &[Arc<GraphBuffer>],
+    ) -> Result<Option<Arc<GraphBuffer>>, TensorError> {
+        if device.regions.is_none()
+            || inputs.iter().any(|b| !b.is_on(device))
+            || !matches!(
+                self.programs.borrow().get(&op.id),
+                Some(Program::Standard(Kernel::Expression(_), _))
+            )
+        {
+            return Ok(None);
+        }
+        let refs: Vec<_> = inputs.iter().map(AsRef::as_ref).collect();
+        let out = self.submit_expression(device, op, &refs, true)?;
+        Ok(Some(
+            device.regions.as_mut().unwrap().pin(graph, op, inputs, out),
+        ))
+    }
+}
+
+impl Expressions<'_> {
+    fn submit_expression(
+        &self,
+        device: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        _defer: bool,
+    ) -> Result<GraphBuffer, TensorError> {
         let programs = self.programs.borrow();
         let (program, lookups) = match programs
             .get(&op.id)
@@ -454,6 +490,40 @@ impl Fusion<Device> for Expressions<'_> {
                 }
             }
             let function = register.map_or(function, |(f, _)| f);
+            #[cfg(not(te_rocm))]
+            if _defer {
+                let stencil = (!lookups.is_empty()).then(|| {
+                    let mut indices = [0; LEAVES];
+                    for lookup in lookups {
+                        indices[lookup.leaf] = address(inputs[lookup.indices]);
+                    }
+                    device.check_status = true;
+                    (indices, device.status.device_ptr(stream).0)
+                });
+                let partial = parts.map(|n| (device.partial_sums.device_ptr(stream).0, n));
+                let queue = device.regions.as_mut().unwrap();
+                queue.expression(
+                    function,
+                    count,
+                    expression,
+                    register.map(|(_, code)| code),
+                    stencil,
+                    partial,
+                );
+                if let Some((_, n)) = partial
+                    && n > 1
+                {
+                    queue.expression(
+                        &kernels.join_sums,
+                        expression.count,
+                        expression,
+                        None,
+                        None,
+                        partial,
+                    );
+                }
+                continue;
+            }
             let expression = Params(expression);
             let failed = |e| driver_error("launch an expression", &e);
             let mut launch = stream.launch_builder(function);

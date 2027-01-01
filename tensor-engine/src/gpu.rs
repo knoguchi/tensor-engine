@@ -11,7 +11,9 @@ use tensor_engine_core::{
     BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
 use tensor_engine_ir::ResolvedGraph;
-use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, rows_per_batch};
+use tensor_engine_runtime::{
+    Device as _, DeviceSession, EvictionPolicy, ModelCache, rows_per_batch,
+};
 
 pub(crate) fn read(buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
     buffer.read(data)
@@ -33,6 +35,21 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
+    pub fn open(ordinal: usize) -> Result<Self, TensorError> {
+        let products = CachedDevice::with_ordinal(ordinal)?;
+        // Only capture on streams we own. External stream selection goes
+        // directly through new(), without opting into capture.
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        let products = {
+            let mut products = products;
+            if std::env::var_os("TE_CUDA_REGION_REPLAY").as_deref() == Some("1".as_ref()) {
+                products.device_mut().enable_region_replay();
+            }
+            products
+        };
+        Ok(Self::new(products))
+    }
+
     pub fn new(products: CachedDevice) -> Self {
         Self {
             products,
@@ -48,7 +65,18 @@ impl Gpu {
 
     pub fn release(&mut self, model: u64) {
         self.weights.release(model);
-        self.cones.remove(&model);
+        let Some((identity, _)) = self.cones.remove(&model) else {
+            return;
+        };
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        if std::env::var_os("TE_CUDA_REGION_TRACE").as_deref() == Some("1".as_ref()) {
+            let stats = self.products.device_mut().region_stats();
+            eprintln!(
+                "cuda_regions,model={model},captures={},replays={},invalidations={}",
+                stats.captures, stats.replays, stats.invalidations
+            );
+        }
+        self.products.device_mut().forget_regions(identity);
     }
 
     pub fn execute(
@@ -114,6 +142,7 @@ impl Gpu {
             .entry(model)
             .or_insert_with(|| (identity, Cones::new(graph.graph())));
         if *key != identity {
+            self.products.device_mut().forget_regions(*key);
             *cones = Cones::new(graph.graph());
             *key = identity;
         }
