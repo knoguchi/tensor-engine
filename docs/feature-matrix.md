@@ -179,7 +179,7 @@ The [ClickHouse CUDA integration](clickhouse/gpu.md) selects local device 0.
 | Input prefetch | N/A | HW | Code | Code | Metal can fill shared memory while earlier work runs |
 | Output prefetch | N/A | HW | No | Code | Device-to-host staging before a CPU consumer |
 | Metal dispatch plan and binding reuse | N/A | No | HW | No | Opt in with `Device::with_persistent_bindings()`. Dense Float32 elementwise kernels and fused expression programs reuse dispatch geometry, scalar parameters and idle buffer slots. Metal still encodes each dispatch. |
-| Automatic CUDA graph regions | N/A | HW | No | No | Opt in with `Device::with_region_replay()`. Dense Float32 elementwise and compatible fused expressions can share a region. Replay retains kernel arguments and prefers the same idle buffer slots. See `Device::binding_stats()`. |
+| Automatic CUDA graph regions | N/A | HW | No | No | Opt in with `Device::with_region_replay()`. Dense Float32 elementwise and compatible fused expressions can share a region. Replay orders idle buffers of equal size by allocation age and skips the node update pass when all arguments match. See `Device::binding_stats()`. |
 | Fixed-shape graph capture and replay | N/A | HW | No | Sim | `GraphPipeline` with compatible bindings |
 
 A cached plan does not imply captured GPU commands or reused physical

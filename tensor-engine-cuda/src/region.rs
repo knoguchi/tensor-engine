@@ -33,6 +33,7 @@ struct Batch {
     steps: usize,
     used: usize,
     compatible: bool,
+    dirty: bool,
     // Only the in-flight batch owns buffers. Cached commands carry address
     // values for comparison, never allocation ownership.
     pins: Vec<Arc<GraphBuffer>>,
@@ -182,12 +183,21 @@ impl Executable {
     fn launch(
         &mut self,
         commands: &mut [Command],
+        dirty: bool,
         bindings: &mut BindingStats,
     ) -> Result<(), TensorError> {
         let building = self.exec.is_null();
+        if !building {
+            bindings.reused += commands.len() as u64;
+            // Binding already compared all addresses and scalar parameters.
+            // Skip the second walk entirely when nothing needs patching.
+            if !dirty {
+                debug_assert!(commands.iter().all(|c| !c.dirty));
+                return self.enqueue();
+            }
+        }
         for (i, c) in commands.iter_mut().enumerate() {
             if !building {
-                bindings.reused += 1;
                 if !c.dirty {
                     continue;
                 }
@@ -242,9 +252,13 @@ impl Executable {
                     0,
                 ))?;
             }
-            checked(sys::cuGraphLaunch(self.exec, self.stream.cu_stream()))?;
-            Ok(())
         }
+        self.enqueue()
+    }
+    fn enqueue(&self) -> Result<(), TensorError> {
+        // SAFETY: launch only after instantiation and successful updates.
+        // The batch pins all current arguments on this stream.
+        checked(unsafe { sys::cuGraphLaunch(self.exec, self.stream.cu_stream()) })
     }
 }
 
@@ -320,6 +334,7 @@ impl Regions {
             used,
             steps,
             compatible,
+            dirty,
             mut pins,
         } = std::mem::take(&mut self.pending);
         let matches = compatible && entry.commands.len() == used && entry.shapes.len() == steps;
@@ -333,11 +348,11 @@ impl Regions {
             if capture {
                 entry.executable = Some(Executable::new(stream)?);
             }
-            entry
-                .executable
-                .as_mut()
-                .unwrap()
-                .launch(&mut entry.commands, &mut self.bindings)?;
+            entry.executable.as_mut().unwrap().launch(
+                &mut entry.commands,
+                dirty,
+                &mut self.bindings,
+            )?;
             if capture {
                 self.stats.captures += 1;
             } else {
@@ -430,6 +445,7 @@ impl Regions {
             cmd.dirty |= leaf.data != addr;
             leaf.data = addr;
         }
+        batch.dirty |= cmd.dirty;
         batch.used += 1;
         true
     }
@@ -457,6 +473,8 @@ impl Regions {
             (*code, *lookup, *sums) = (op, stencil, parts);
             cmd.dirty = true;
         }
+        let dirty = cmd.dirty;
+        self.pending.dirty |= dirty;
     }
 }
 
@@ -465,6 +483,9 @@ impl Device {
     /// the second compatible submission and replay from the third onwards.
     pub fn enable_region_replay(&mut self) {
         self.regions.get_or_insert_with(Default::default);
+        if let Some(pool) = &self.graph_pool {
+            pool.prefer_stable_order();
+        }
     }
     /// Enable automatic regions before moving this device into a pipeline.
     pub fn with_region_replay(mut self) -> Self {
@@ -487,11 +508,7 @@ impl Device {
     ) -> Result<GraphBuffer, TensorError> {
         self.regions.as_mut().unwrap().start(graph, op.id.index());
         if let Some(pool) = &self.graph_pool {
-            pool.allocate_slot(
-                &self.stream,
-                op.output.byte_size(op.rows)?,
-                Some((graph, op.id.index())),
-            )
+            pool.allocate(&self.stream, op.output.byte_size(op.rows)?)
         } else {
             self.graph_output(op)
         }
@@ -543,6 +560,19 @@ impl Device {
             cmd.args = Args::Dense(p, d);
             cmd.dirty = true;
         }
+        let dirty = cmd.dirty;
+        regions.pending.dirty |= dirty;
         Ok(Some(regions.pin(graph, op, inputs, out)))
+    }
+}
+
+impl Drop for Regions {
+    fn drop(&mut self) {
+        if std::env::var_os("TE_CUDA_BINDING_STATS").is_some() {
+            eprintln!(
+                "cuda_bindings reused={} updated={}",
+                self.bindings.reused, self.bindings.updated
+            );
+        }
     }
 }

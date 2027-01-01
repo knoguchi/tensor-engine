@@ -1178,9 +1178,12 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn set_resident_pool_limit(&mut self, bytes: Option<usize>) {
-        self.graph_pool
-            .get_or_insert_with(Default::default)
-            .set_limit(bytes);
+        let pool = self.graph_pool.get_or_insert_with(Default::default);
+        pool.set_limit(bytes);
+        #[cfg(not(te_rocm))]
+        if self.regions.is_some() {
+            pool.prefer_stable_order();
+        }
     }
 
     fn resident_pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats> {

@@ -1233,11 +1233,13 @@ executable, and later compatible calls reuse it. Keep the same graph or
 pipeline slot across calls. Changing buffer addresses is supported. A new
 region shape or kernel sequence can require rebuilding.
 
-With a finite budget, the CUDA pool prefers an idle allocation of the
-same size previously assigned to that graph value. A retained output or
-view keeps its allocation unavailable. Pressure can reclaim idle slots.
-Cached arguments do not keep buffers alive. The runtime patches nodes
-whose bindings change before launching the graph.
+With replay enabled and a finite budget, the CUDA pool picks the oldest
+available allocation of the exact requested size. Repeated regions can
+reuse the same addresses even when buffers return in a different order.
+A retained output or view keeps its allocation unavailable. Pressure can
+reclaim idle slots. Cached arguments do not keep buffers alive. The runtime
+checks arguments during binding and patches only changed nodes. If all
+arguments match, it launches the graph without a second pass over nodes.
 
 Read `tensor_engine_cuda::Device::binding_stats()` for the number of
 kernel argument blocks reused on replays. The `updated` count is the

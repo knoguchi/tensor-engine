@@ -20,6 +20,7 @@ Review all four columns when changing a backend. Follow the
 | S | [Implemented](validation.md#qwen4-shared-projections) | Apply shared-input batching to Qwen4 resident graphs | Cache ordered weight banks, preserve plans across equivalent memory budgets and check predictions against #263 on Metal and CUDA. |
 | S | [Implemented](../../benchmarks/stress/qwen-routing/README.md) | Keep Qwen4 prefill routing on device | Two grouped products per Wide prompt on Metal and CUDA. Verify route order and only 17 token IDs downloaded per sequence. Track cold layout conversion and Metal decode variability. |
 | S | [Implemented](../../benchmarks/stress/qwen-plans/README.md) | Reuse plans with dynamic indices | Bind current indices and model weights to cached shape and execution plans. Metal and CUDA checked repeated IDs, changed shapes, out-of-range IDs, retry and Qwen4 predictions against #266. |
+| S | [Implemented](../../benchmarks/stress/qwen-replay/README.md) | Reduce CUDA Graph argument updates and replay overhead | Stable allocation order cut Qwen4 Wide node updates by 96–98% on CUDA. Paired throughput rose 0.38–1.10% with identical predictions and replay counts. |
 
 ## v0.7.0 priorities
 
@@ -115,7 +116,8 @@ separate counters. The [direct controls](../../benchmarks/stress/replay/README.m
 and [persistent bindings](../../benchmarks/stress/bindings/README.md)
 favored replay for prepared Granite steps and both field simulations before
 [direct allocation reuse](../../benchmarks/stress/allocations/README.md).
-Qwen4 Wide still runs faster with direct submission. Keep replay opt-in.
+The latest [Qwen4 Wide comparison](../../benchmarks/stress/qwen-replay/README.md)
+slightly favors replay. Keep replay opt-in until gains hold across workloads.
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
