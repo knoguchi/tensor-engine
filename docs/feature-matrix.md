@@ -62,6 +62,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Group rows by device-resident indices | N/A | HW | HW | Code | Float32 row vectors times a shared matrix bank selected by UInt32 IDs. Preserves choice order and repeated IDs. |
 | Gathered matrix bank times column vectors | N/A | HW | HW | Sim | Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
 | Direct PTX expression specialization | N/A | HW | No | No | [Opt in](../tensor-engine-cuda/README.md#specialize-repeated-expressions) on full CUDA for maps, checked stencils and thread or warp sums. Per-device cache, no NVRTC. |
+| Cross-submission fusion | HW | HW | HW | Code | [Compose linked graphs before dispatch](../tensor-engine-runtime/docs/memory-management.md#joining-graph-submissions). CPU loop state and observations, CUDA Qwen4 and paired loop steps, Metal pointwise pair. |
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
 | MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |
 | UInt8 conversion inside MatMul | N/A | HW | HW | Code | Convert to Float32 while reading the left operand |

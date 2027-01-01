@@ -25,6 +25,26 @@ pub(super) trait Resident {
         greedy: Option<&mut u32>,
     ) -> Result<Option<Vec<f32>>>;
 }
+struct Residual<'a, B> {
+    previous: &'a Tensor<B>,
+    gain: &'a Tensor<B>,
+}
+impl<B> Residual<'_, B> {
+    fn build(&self, b: &mut Build<B>, y: Id) -> Result<Id> {
+        let prev = b.resident(self.previous);
+        let y = match self.previous.desc.shape.as_slice() {
+            [_, h] => b.shape(y, &[1, *h])?,
+            [t, _, h] => {
+                let y = b.g.transpose(y, [1, 0])?;
+                b.shape(y, &[*t, 1, *h])?
+            }
+            _ => return Err("invalid residual shape".into()),
+        };
+        let gain = b.resident(self.gain);
+        let update = b.g.binary(Mul, y, gain)?;
+        Ok(b.g.binary(Add, prev, update)?)
+    }
+}
 struct Layer<B> {
     ple: Option<Tensor<B>>,
     conv: Option<Tensor<B>>,
@@ -225,9 +245,15 @@ impl<D: Device> Engine<D> {
         for kind in ["attn", "mlp"] {
             let name = format!("{root}.{kind}_hyper_connection");
             let [z, gain] = e.mix(w, c, &name, &x)?;
-            let y = if kind == "mlp" {
-                e.moe(w, c, &format!("{root}.mlp"), &z)?
-            } else {
+            let residual = Residual {
+                previous: &x,
+                gain: &gain,
+            };
+            if kind == "mlp" {
+                x = e.moe(w, c, &format!("{root}.mlp"), &z, residual)?;
+                continue;
+            }
+            let y = {
                 match c.layer_types[i].as_str() {
                     "linear_attention" => {
                         e.linear(w, c, &format!("{root}.linear_attn"), &z, state)?
@@ -239,12 +265,8 @@ impl<D: Device> Engine<D> {
                 }
             };
             let mut b = Build::new();
-            let residual = b.resident(&x);
             let y = b.resident(&y);
-            let y = b.shape(y, &[1, c.hidden_size])?;
-            let gain = b.resident(&gain);
-            let update = b.g.binary(Mul, y, gain)?;
-            let sum = b.g.binary(Add, residual, update)?;
+            let sum = residual.build(&mut b, y)?;
             [x] = e.run("residual", b, [sum])?;
         }
         Ok(x)
@@ -344,6 +366,7 @@ impl<D: Device> Engine<D> {
         c: &Config,
         p: &str,
         x: &Tensor<D::Buffer>,
+        residual: Residual<'_, D::Buffer>,
     ) -> Result<Tensor<D::Buffer>> {
         let k = c.num_experts_per_tok;
         let mut b = Build::new();
@@ -431,7 +454,7 @@ impl<D: Device> Engine<D> {
             }
             total.ok_or("no experts")?
         };
-        self.shared_expert(w, p, x, &total)
+        self.shared_expert(w, p, x, &total, residual)
     }
 
     fn shared_expert(
@@ -440,6 +463,7 @@ impl<D: Device> Engine<D> {
         p: &str,
         x: &Tensor<D::Buffer>,
         total: &Tensor<D::Buffer>,
+        residual: Residual<'_, D::Buffer>,
     ) -> Result<Tensor<D::Buffer>> {
         let mut b = Build::new();
         let x = b.resident(x);
@@ -453,7 +477,11 @@ impl<D: Device> Engine<D> {
         let gain = b.sigmoid(gain)?;
         let extra = b.g.binary(Mul, value, gain)?;
         let y = b.g.binary(Add, y, extra)?;
-        let [out] = self.run(&name, b, [y])?;
-        Ok(out)
+        let next = if residual.previous.desc.shape.len() == 3 {
+            "prefix.residual"
+        } else {
+            "residual"
+        };
+        self.run_then(&name, b, y, next, |b, y| residual.build(b, y))
     }
 }

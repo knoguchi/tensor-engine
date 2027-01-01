@@ -521,6 +521,8 @@ fn read_one(tensor: &te_tensor, what: &str) -> Result<u32, TensorError> {
     Ok(u32::from_ne_bytes(bytes))
 }
 
+mod pair;
+
 fn run_loop(
     model: &te_model,
     repeat: &Loop,
@@ -563,6 +565,7 @@ fn run_loop(
         .map(|&index| Collected::new(&first.output_descriptors()[index]))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut pair = None;
     if can_batch && repeat.until.is_none() && limit > 1 {
         let types: Vec<_> = first
             .graph()
@@ -572,21 +575,32 @@ fn run_loop(
             .collect();
         // Keep a single specialization, including a negative decision.
         // Release the lock before execution and device acquisition.
-        let graph = {
+        let fuse = std::env::var_os("TE_SUBMISSION_FUSION").as_deref() == Some("1".as_ref());
+        let (graph, paired) = {
             let mut cache = model.loop_plan.lock().unwrap_or_else(|p| p.into_inner());
             if cache
                 .as_ref()
-                .is_none_or(|p| p.limit != limit || p.types != types)
+                .is_none_or(|p| p.limit != limit || p.types != types || p.fuse != fuse)
             {
+                let mut graph = first.batch_loop(repeat, limit);
+                let paired = graph.is_none() && fuse;
+                if paired {
+                    graph = pair::plan(&first, repeat, limit, &types);
+                }
                 *cache = Some(crate::model::LoopPlan {
                     types: types.clone(),
                     limit,
-                    graph: first.batch_loop(repeat, limit).map(std::sync::Arc::new),
+                    fuse,
+                    paired,
+                    graph: graph.map(std::sync::Arc::new),
                 });
             }
-            cache.as_ref().and_then(|p| p.graph.clone())
+            let plan = cache.as_ref().unwrap();
+            (plan.graph.clone(), plan.paired)
         };
-        if let Some(graph) = graph {
+        if paired {
+            pair = graph.map(|graph| (graph, types));
+        } else if let Some(graph) = graph {
             let plan = graph.resolve(&types)?;
             let step: Vec<_> = values.iter().map(|v| &**v).collect();
             let results = run_resolved(model, &step, &plan)?;
@@ -598,13 +612,26 @@ fn run_loop(
             return collected.into_iter().map(Collected::finish).collect();
         }
     }
-    for tick in 1..=limit {
+    // A pair has the same state, input bindings and output order as
+    // the original body. Only its second step can be observed.
+    let paired = pair
+        .as_ref()
+        .map(|(g, types)| g.resolve(types))
+        .transpose()?;
+    let width = if paired.is_some() { 2 } else { 1 };
+    for batch in 1..=limit / width {
+        let tick = batch * width;
         if is_cancelled() {
             return Err(TensorError::new(ErrorCode::Cancelled, "cancelled"));
         }
         let step: Vec<&te_tensor> = values.iter().map(|value| &**value).collect();
         let output_count = model.graph.outputs().len() as u64;
-        let results: Vec<_> = (run(model, &step, output_count)?.into_iter())
+        let results = match &paired {
+            Some(plan) => run_resolved(model, &step, plan)?,
+            None => run(model, &step, output_count)?,
+        };
+        let results: Vec<_> = results
+            .into_iter()
             .map(|result| Kept::new(result).map(Rc::new))
             .collect::<Result<_, _>>()?;
         if let Some(index) = repeat.until

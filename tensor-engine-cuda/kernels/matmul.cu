@@ -2115,6 +2115,13 @@ extern "C" __global__ void expression_register_map(Expression e, unsigned op)
         out[p.out] = p.read(e, 0) * (1.f/(e.step[1].constant+expf(p.read(e, 1)*e.step[3].constant)));
         break;
     }
+    case 11: {
+        ExprPosition<5> p(e, i);
+        const float gate = 1.f / (e.step[3].constant + expf(p.read(e, 3) * e.step[5].constant));
+        const float value = p.read(e, 1) + expr_mul(p.read(e, 2), gate);
+        out[p.out] = p.read(e, 0) + expr_mul(value, p.read(e, 4));
+        break;
+    }
     }
 }
 

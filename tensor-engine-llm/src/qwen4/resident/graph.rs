@@ -24,6 +24,7 @@ pub(super) struct Engine<D: Device> {
     pub budget: usize,
     live: Rc<Cell<usize>>,
     pub stats: DeviceStats,
+    join_submissions: bool,
 }
 impl<D: Device> Engine<D> {
     pub fn new(device: D, budget: usize) -> Self {
@@ -34,6 +35,7 @@ impl<D: Device> Engine<D> {
             budget,
             live: Default::default(),
             stats: Default::default(),
+            join_submissions: std::env::var("TE_SUBMISSION_FUSION").as_deref() == Ok("1"),
         }
     }
     pub fn live_bytes(&self) -> usize {
@@ -45,7 +47,58 @@ impl<D: Device> Engine<D> {
         b: Build<D::Buffer>,
         outputs: [Id; N],
     ) -> Result<[Tensor<D::Buffer>; N]> {
-        let graph = b.g.finish(outputs.to_vec())?;
+        let mut b = b;
+        let graph = std::mem::take(&mut b.g).finish(outputs.to_vec())?;
+        self.dispatch(name, b, graph)
+    }
+
+    // A private, single-use result can stay in the joint graph. Append
+    // consumer bindings after all producer inputs to keep weight slots stable.
+    pub fn run_then(
+        &mut self,
+        name: &str,
+        mut producer: Build<D::Buffer>,
+        output: Id,
+        next: &str,
+        consumer: impl FnOnce(&mut Build<D::Buffer>, Id) -> Result<Id>,
+    ) -> Result<Tensor<D::Buffer>> {
+        let mut b = Build::new();
+        if !self.join_submissions {
+            let [value] = self.run(name, producer, [output])?;
+            let edge = b.resident(&value);
+            let y = consumer(&mut b, edge)?;
+            let [result] = self.run(next, b, [y])?;
+            return Ok(result);
+        }
+        let edge = b.g.input(
+            TensorType::new(DType::Float32, ShapeConstraint::Unknown),
+            Cardinality::PerRow,
+        );
+        let y = consumer(&mut b, edge)?;
+        let graph = b.g.finish([y])?;
+        let mut links = vec![None; graph.inputs().len()];
+        links[0] = Some(0);
+        let fused = std::mem::take(&mut producer.g)
+            .finish([output])?
+            .fuse_submissions(&graph, &links, &[])?;
+        if b.host.iter().any(|h| h.constant) {
+            return Err("joined consumer must not introduce cached weights".into());
+        }
+        producer.desc.extend(b.desc);
+        producer.host.extend(b.host);
+        producer.buffers.extend(b.buffers);
+        // Prefill and decode use the same producer weights. The consumer
+        // contributes only resident operands, so preserve the cache identity.
+        let [result] = self.dispatch(name, producer, fused)?;
+        Ok(result)
+    }
+
+    fn dispatch<const N: usize>(
+        &mut self,
+        name: &str,
+        b: Build<D::Buffer>,
+        graph: tensor_engine_ir::Graph,
+    ) -> Result<[Tensor<D::Buffer>; N]> {
         let args: Vec<_> = b
             .desc
             .iter()

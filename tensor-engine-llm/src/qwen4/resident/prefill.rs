@@ -180,19 +180,18 @@ impl<D: Device> Sequence<D> {
                 let gain = b.g.transpose(gain, [1, 0])?;
                 let gain = b.shape(gain, &[t, n, 1])?;
                 let [mix, gain] = e.run(&format!("{p}.prefix"), b, [mix, gain])?;
-                let y = if kind == "attn" {
-                    e.linear_batch(w, c, &format!("{root}.linear_attn"), &mix, state)?
-                } else {
-                    e.expert_batch(w, c, &format!("{root}.mlp"), &mix)?
+                let residual = Residual {
+                    previous: &x,
+                    gain: &gain,
                 };
+                if kind == "mlp" {
+                    x = e.expert_batch(w, c, &format!("{root}.mlp"), &mix, residual)?;
+                    continue;
+                }
+                let y = e.linear_batch(w, c, &format!("{root}.linear_attn"), &mix, state)?;
                 let mut b = Build::new();
-                let prev = b.resident(&x);
                 let y = b.resident(&y);
-                let y = b.g.transpose(y, [1, 0])?;
-                let y = b.shape(y, &[t, 1, h])?;
-                let gain = b.resident(&gain);
-                let update = b.g.binary(Mul, y, gain)?;
-                let sum = b.g.binary(Add, prev, update)?;
+                let sum = residual.build(&mut b, y)?;
                 [x] = e.run("prefix.residual", b, [sum])?;
             }
         }
@@ -436,6 +435,7 @@ impl<D: Device> Engine<D> {
         c: &Config,
         p: &str,
         x: &Tensor<D::Buffer>,
+        residual: Residual<'_, D::Buffer>,
     ) -> Result<Tensor<D::Buffer>> {
         let (t, k, h) = (x.desc.shape[1], c.num_experts_per_tok, c.hidden_size);
         let mut b = Build::new();
@@ -519,7 +519,7 @@ impl<D: Device> Engine<D> {
         // Keep the shared expert's weight slots independent of the
         // number of selected experts.
         let [total] = self.run(&format!("{p}.prefix.groups"), b, [y])?;
-        self.shared_expert(w, p, x, &total)
+        self.shared_expert(w, p, x, &total, residual)
     }
 }
 
