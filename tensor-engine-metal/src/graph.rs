@@ -8,6 +8,10 @@ use tensor_engine_runtime::{
 };
 
 impl tensor_engine_runtime::Device for Device {
+    fn grouped_row_dispatches(&self) -> Option<u64> {
+        Some(Device::grouped_row_dispatches(self))
+    }
+
     type Buffer = GraphBuffer;
 
     fn resident_fusion(

@@ -95,6 +95,12 @@ pub trait Device {
         None
     }
 
+    /// Grouped row kernels issued by this backend. None means the backend
+    /// does not offer resident grouped row products.
+    fn grouped_row_dispatches(&self) -> Option<u64> {
+        None
+    }
+
     fn region_stats(&self) -> RegionStats {
         RegionStats::default()
     }

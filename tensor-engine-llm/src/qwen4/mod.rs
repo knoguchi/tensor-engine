@@ -337,7 +337,10 @@ mod tests {
         // chunk. Compare every continuation logit with sequential execution.
         let mut batched = Session::open(&root, 1 << 20)?;
         batched.model.weights.combine = true;
-        let mut batched = batched.with_resident_device(new()?, 1 << 20);
+        let gpu = new()?;
+        let routes = gpu.grouped_row_dispatches().is_some()
+            && std::env::var("TE_QWEN4_DEVICE_ROUTES").as_deref() != Ok("0");
+        let mut batched = batched.with_resident_device(gpu, 1 << 20);
         // Exercise both the original per-matrix bindings and packed banks
         // without changing a process-wide environment variable during tests.
         let mut sequential = Session::open(&root, 1 << 20)?;
@@ -345,7 +348,12 @@ mod tests {
         let mut sequential = sequential.with_resident_device(new()?, 1 << 20);
         for len in [3, 5, 34, 8] {
             let ids: Vec<u32> = (0..len).map(|i| (i * 17 + 4) % 64).collect();
+            let before = batched.device_stats().unwrap().downloaded_bytes;
             let predicted = batched.prefill_greedy(&ids)?;
+            if routes {
+                // Only the predicted token crosses the device boundary.
+                assert_eq!(batched.device_stats().unwrap().downloaded_bytes - before, 4);
+            }
             for &id in &ids[..ids.len() - 1] {
                 sequential.step(id, false)?;
             }
@@ -360,6 +368,9 @@ mod tests {
             batched.device_stats().unwrap().device_graphs
                 < sequential.device_stats().unwrap().device_graphs
         );
+        if routes {
+            assert!(batched.device_stats().unwrap().grouped_dispatches >= 2);
+        }
         assert_eq!(sequential.device_stats().unwrap().products_saved, 0);
         assert!(batched.device_stats().unwrap().products_saved > 0);
         let mut too_small = Session::open(&root, 0)?.with_resident_device(new()?, 1);
@@ -411,7 +422,9 @@ mod tests {
                     session.device_stats().unwrap().downloaded_bytes - stats.downloaded_bytes,
                     // Batching includes the final token in the first layer.
                     // Only the streamed path also reads selectors in decode.
-                    if selectors == 0 {
+                    if selectors == 0 && routes {
+                        8 * 4
+                    } else if selectors == 0 {
                         (12 * 2 + 8) * 4
                     } else {
                         (11 * 2 + 8 * selectors + 8) * 4

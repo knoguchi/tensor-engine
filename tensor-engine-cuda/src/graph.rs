@@ -755,6 +755,10 @@ impl Device {
 }
 
 impl tensor_engine_runtime::Device for Device {
+    fn grouped_row_dispatches(&self) -> Option<u64> {
+        Some(Device::grouped_row_dispatches(self))
+    }
+
     #[cfg(not(te_rocm))]
     fn projection_dispatch_cost(&self) -> Option<(usize, usize)> {
         // See benchmarks/performance/shared-input-products/dispatch.py.

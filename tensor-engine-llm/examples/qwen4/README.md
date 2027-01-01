@@ -107,11 +107,18 @@ columns. The graph preserves the order of recurrent updates and appends
 the final layer’s KV and index entries in chunks. Earlier prompt tokens
 skip the final layer’s query, attention result and expert computation.
 
-During batched expert execution, the host reads one UInt32 expert ID
-per token and selected expert, groups the routes and uploads the row
-permutations. Activations, routing probabilities and weights stay on
-the GPU. Sequential steps gather from the resident expert bank when it
-fits. Otherwise they download expert IDs to load selected file ranges.
+On CUDA and Metal, batched prefill passes TopK IDs directly to two
+grouped matrix products. Both preserve token and choice order. The host
+weight cache stores transposed expert banks for this path within its
+existing budget. The first use pays for layout conversion. A small cache
+can require repacking. Each chunk supports up to 65,535 routes.
+
+`DeviceStats::grouped_dispatches` counts encoded grouped kernels.
+Small groups may use direct per-row kernels on the same device.
+Set `TE_QWEN4_DEVICE_ROUTES=0` before attaching the GPU to group routes
+on the host. Backends without resident grouped products use this fallback.
+Sequential steps gather from the resident expert bank when it fits.
+Otherwise they download expert IDs to load selected file ranges.
 The CLI reports logical transfers, cache reuse and live state bytes.
 On CUDA, Metal and ROCm, `DeviceStats::scan_dispatches` counts fused
 rank-one scans in the resident path. Each eligible prefix chunk uses

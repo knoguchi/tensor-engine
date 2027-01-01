@@ -8,6 +8,7 @@ BACKENDS = ("CPU", "CUDA", "Metal", "ROCm")
 SUPPORTED = {"HW", "Sim", "Code"}
 # Each entry names all required hooks for one user-visible implementation.
 HOOKS = {
+    "Qwen4 device-resident prefill routing": "grouped_row_dispatches",
     "Resident index compaction for storage": "compact_indices",
     "Partition oversized selections": "selection_bytes pack_rows scatter_rows",
     "Immutable weight block cache": "lookup_blocks weight_bank write_blocks",
