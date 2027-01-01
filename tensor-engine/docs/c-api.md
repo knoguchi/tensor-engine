@@ -157,6 +157,17 @@ selection leaves the previous device and cache intact. A successful change
 waits for the current graph and drops the previous cache. Device selection
 applies to the whole process. Concurrent GPU calls take turns.
 
+On Metal, set `TE_METAL_BINDINGS=1` before `te_gpu_set_device` to reuse
+dispatch plans and prefer prior buffer slots for eligible graph values.
+Idle graph buffers can survive intervening model calls within the pool
+limit. Releasing the final model trims idle buffers.
+Set `TE_METAL_BINDING_TRACE=1` to print cumulative device counters on
+model release and device teardown. The teardown record uses the maximum
+UInt64 model ID. `allocations` and `peak_bytes` describe the graph buffer
+pool. `builds`, `hits` and `slot_hits` count new dispatch plans, repeated
+uses and successful matches to the prior physical slot. Read the latest
+record for a device instead of summing records.
+
 On CUDA, set `TE_CUDA_REGION_REPLAY=1` before `te_gpu_set_device` to let
 the runtime capture and replay eligible graph regions. The default is
 direct submission. Caller-owned streams selected by `te_gpu_set_stream`

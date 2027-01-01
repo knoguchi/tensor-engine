@@ -121,6 +121,7 @@ impl tensor_engine_runtime::Device for Device {
             return Ok(Some(ResidentSlice::Copy(out)));
         }
         Ok(Some(ResidentSlice::View(GraphBuffer {
+            slot: None,
             buffer: SharedBuffer {
                 raw: source.buffer.raw.clone(),
                 offset,
@@ -346,7 +347,6 @@ impl tensor_engine_runtime::Device for Device {
                 rhs,
             } => {
                 let bytes = op.output.byte_size(op.rows)?;
-                let out = self.graph_buffer(bytes)?;
                 let params = [
                     code as u32,
                     width,
@@ -355,6 +355,26 @@ impl tensor_engine_runtime::Device for Device {
                     rhs.width,
                     rhs.stride,
                 ];
+                if self.bindings.enabled {
+                    let (slot, dispatch) =
+                        self.bindings
+                            .dense(&self.elementwise, op.id.index(), params, bytes / 4);
+                    let out = self.slot_buffer(bytes, Some(slot))?;
+                    self.queued(|d, q| {
+                        d.prepared_step(
+                            q,
+                            &d.elementwise,
+                            &[
+                                buffers[0],
+                                buffers.get(1).unwrap_or(&buffers[0]),
+                                &out.buffer,
+                            ],
+                            &dispatch,
+                        )
+                    })?;
+                    return Ok(out);
+                }
+                let out = self.graph_buffer(bytes)?;
                 self.queued(|device, queue| {
                     device.step(
                         &*queue.encoder()?,
@@ -434,11 +454,20 @@ impl Device {
 
     /// For the result of an operation.
     pub(super) fn graph_buffer(&self, len: usize) -> Result<GraphBuffer, TensorError> {
-        let (buffer, fresh) = match self.pool.take(len, false) {
+        self.slot_buffer(len, None)
+    }
+    pub(super) fn slot_buffer(
+        &self,
+        len: usize,
+        slot: Option<u64>,
+    ) -> Result<GraphBuffer, TensorError> {
+        let (buffer, fresh) = match self.pool.take_slot(len, false, slot) {
             Some(buffer) => (buffer, false),
             None => (self.empty_buffer(len)?, true),
         };
-        Ok(self.graph_value(buffer, len, fresh))
+        let mut value = self.graph_value(buffer, len, fresh);
+        value.slot = slot;
+        Ok(value)
     }
 
     fn graph_buffer_with<T: Copy>(&self, values: &[T]) -> Result<GraphBuffer, TensorError> {
@@ -464,6 +493,7 @@ impl Device {
     fn graph_value(&self, buffer: SharedBuffer, len: usize, fresh: bool) -> GraphBuffer {
         self.pool.allocate(len, fresh.then(|| buffer.length()));
         GraphBuffer {
+            slot: None,
             buffer,
             len,
             pool: self.pool.clone(),

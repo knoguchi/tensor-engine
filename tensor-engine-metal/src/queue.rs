@@ -148,6 +148,7 @@ impl Drop for Queue {
 }
 
 struct Free {
+    slot: Option<u64>,
     capacity: usize,
     buffer: SharedBuffer,
     /// `Memory::finished` when it was released.
@@ -159,6 +160,7 @@ struct Free {
 struct Memory {
     // Sorted by capacity, then by release epoch within a size.
     free: Vec<Free>,
+    slot_hits: u64,
     limit: Option<usize>,
     stats: tensor_engine_runtime::ResidentPoolStats,
     transfers: crate::transfer::Transfers,
@@ -210,6 +212,9 @@ impl Pool {
         m.make_room(0);
     }
 
+    pub fn slot_hits(&self) -> u64 {
+        self.memory().slot_hits
+    }
     pub fn stats_physical(&self) -> tensor_engine_runtime::ResidentPoolStats {
         self.memory().stats
     }
@@ -251,6 +256,14 @@ impl Pool {
     /// The smallest free buffer that fits and wastes at most a quarter. The
     /// GPU may still use it for earlier operations, unless `for_host`.
     pub fn take(&self, bytes: usize, for_host: bool) -> Option<SharedBuffer> {
+        self.take_slot(bytes, for_host, None)
+    }
+    pub fn take_slot(
+        &self,
+        bytes: usize,
+        for_host: bool,
+        slot: Option<u64>,
+    ) -> Option<SharedBuffer> {
         let mut memory = self.memory();
         let finished = memory.finished;
         let limit = bytes.saturating_add(bytes / 4);
@@ -265,6 +278,14 @@ impl Pool {
             let capacity = entry.capacity;
             let end = index + free[index..].partition_point(|f| f.capacity == capacity);
             if !for_host {
+                // Preserve capacity order and the host-write epoch rule.
+                // Only idle GPU destinations compete for a prior binding.
+                if let Some(key) = slot
+                    && let Some(i) = free[index..end].iter().rposition(|f| f.slot == Some(key))
+                {
+                    memory.slot_hits += 1;
+                    return Some(memory.reuse(index + i));
+                }
                 return Some(memory.reuse(end - 1));
             }
             if entry.released < finished {
@@ -303,6 +324,7 @@ impl Pool {
 
 /// A Metal allocation owned by the runtime for one graph value.
 pub struct GraphBuffer {
+    pub(super) slot: Option<u64>,
     pub(super) packed: Option<Box<std::sync::OnceLock<super::packed::Weight>>>,
     pub(super) identity: tensor_engine_runtime::StorageIdentity,
     pub(super) buffer: SharedBuffer,
@@ -336,6 +358,7 @@ impl Drop for GraphBuffer {
         memory.free.insert(
             index,
             Free {
+                slot: self.slot,
                 capacity,
                 buffer: self.buffer.clone(),
                 released,

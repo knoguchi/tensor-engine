@@ -64,8 +64,13 @@ fn main() -> Result<()> {
                 trial(n, run, |t| Ok(model.batch(&[(1, t)])?[0]))?;
                 let s = model.stats();
                 eprintln!(
-                    "buffer_bytes={} input_bytes={} output_bytes={} weight_bytes={} dispatches={}",
-                    s.buffer_bytes, s.input_bytes, s.output_bytes, s.weight_bytes, s.dispatches
+                    "buffer_bytes={} input_bytes={} output_bytes={} weight_bytes={} dispatches={} allocations={}",
+                    s.buffer_bytes,
+                    s.input_bytes,
+                    s.output_bytes,
+                    s.weight_bytes,
+                    s.dispatches,
+                    model.buffer_allocations()
                 );
                 assert!(model.cancel(1));
             }

@@ -17,6 +17,8 @@
 
 #![cfg(target_os = "macos")]
 
+mod bindings;
+pub use bindings::BindingStats;
 mod bytes;
 mod codec;
 mod costs;
@@ -84,6 +86,7 @@ pub struct Device {
     scratch: Scratch,
     /// Operations of graphs.
     pending: RefCell<Queue>,
+    bindings: bindings::Cache,
     pool: Pool,
     dispatches: std::cell::Cell<u64>,
     mps_products: std::cell::Cell<u64>,
@@ -239,6 +242,7 @@ impl Device {
             pending: RefCell::new(Queue::new(queue.clone())),
             queue,
             scratch: Scratch::default(),
+            bindings: bindings::Cache::new(),
             pool: Pool::default(),
             dispatches: std::cell::Cell::new(0),
             mps_products: std::cell::Cell::new(0),
@@ -395,6 +399,20 @@ impl Device {
         for (slot, &value) in destination.iter_mut().zip(computed) {
             slot.write(value);
         }
+        Ok(())
+    }
+
+    fn prepared_step<const N: usize>(
+        &self,
+        q: &mut Queue,
+        pipeline: &Pipeline,
+        buffers: &[&SharedBuffer],
+        dispatch: &bindings::Dispatch<N>,
+    ) -> Result<(), TensorError> {
+        let encoder = q.encoder()?;
+        Self::bind(&encoder, pipeline, buffers, &dispatch.args);
+        self.dispatches.set(self.dispatches.get() + 1);
+        encoder.dispatchThreads_threadsPerThreadgroup(dispatch.grid, dispatch.group);
         Ok(())
     }
 

@@ -22,7 +22,16 @@ enum MetalKernel {
     },
 }
 
+// The provider already fixes graph, descriptors and leaf order. Batch
+// tails and operand sharing can still change strides between submissions.
+struct Prepared {
+    slot: u64,
+    rows: usize,
+    shared: Vec<bool>,
+    parts: Vec<super::bindings::Dispatch<{ LEAVES + 1 }>>,
+}
 struct Selected {
+    prepared: Option<Prepared>,
     replacement: Replacement,
     kernel: MetalKernel,
     input_types: Vec<TensorDescriptor>,
@@ -33,7 +42,7 @@ struct Selected {
 
 /// Cache for one immutable graph. Register a reference with
 /// `DeviceSession::set_fusion`. Recreate it when `matches` returns false.
-/// This keeps only the latest shape for each model in the C API.
+/// The C API keeps each shape with its own structural and dispatch plans.
 pub struct Expressions {
     cones: Cones,
     candidates: Vec<bool>,
@@ -112,6 +121,7 @@ impl Expressions {
             return None;
         }
         Some(Selected {
+            prepared: None,
             replacement,
             kernel,
             input_types,
@@ -252,6 +262,7 @@ impl Fusion<Device> for &Expressions {
         super::graph::check_lengths(op, inputs)?;
         let Selected {
             kernel,
+            prepared,
             pipelines,
             lookups,
             ..
@@ -314,6 +325,7 @@ impl Fusion<Device> for &Expressions {
             .first()
             .is_none_or(|p| p.device() != device.device)
         {
+            *prepared = None;
             *pipelines = match kernel {
                 Kernel::Expression(program) => program
                     .parts
@@ -330,6 +342,71 @@ impl Fusion<Device> for &Expressions {
             };
         }
         let bytes = op.output.byte_size(op.rows)?;
+        if device.bindings.enabled
+            && let Kernel::Expression(program) = kernel
+        {
+            let plan = if let Some(plan) = prepared.as_ref().filter(|p| {
+                p.rows == op.rows
+                    && p.shared
+                        .iter()
+                        .copied()
+                        .eq(op.operands.iter().map(|a| a.is_constant))
+            }) {
+                device.bindings.hit();
+                plan
+            } else {
+                let mut parts = Vec::with_capacity(program.parts.len());
+                for (part, pipeline) in program.parts.iter().zip(pipelines.iter()) {
+                    let e = &part.expression;
+                    let mut args = [0u32; LEAVES + 1];
+                    for (i, leaf) in e.leaf[..e.leaves as usize].iter().enumerate() {
+                        let arg = &op.operands[part.inputs[i]];
+                        if !arg.is_constant {
+                            args[i] = (arg.descriptor.byte_size(1)?
+                                / if leaf.kind == 0 { 4 } else { 1 })
+                                as u32;
+                        }
+                    }
+                    args[e.leaves as usize] = (op.output.byte_size(1)? / 4) as u32;
+                    let count = e.count as usize * op.rows;
+                    let grid = if source::parallel(e, program.sums, lookups) {
+                        [pipeline.threadExecutionWidth(), count, 1]
+                    } else {
+                        [count, 1, 1]
+                    };
+                    parts.push(super::bindings::Dispatch::new(pipeline, args, grid));
+                }
+                prepared.insert(Prepared {
+                    slot: device.bindings.build(),
+                    rows: op.rows,
+                    shared: op.operands.iter().map(|a| a.is_constant).collect(),
+                    parts,
+                })
+            };
+            let out = device.slot_buffer(bytes, Some(plan.slot))?;
+            for ((part, pipeline), dispatch) in
+                program.parts.iter().zip(pipelines.iter()).zip(&plan.parts)
+            {
+                // Resolve live handles and slice offsets anew. Each lookup
+                // corresponds to one leaf, plus a shared invalid-index flag.
+                let mut buffers = [&out.buffer; 2 * LEAVES + 2];
+                let n = part.expression.leaves as usize;
+                for (b, &i) in buffers[..n].iter_mut().zip(&part.inputs) {
+                    *b = &inputs[i].buffer;
+                }
+                let mut len = n + 1;
+                if !lookups.is_empty() {
+                    for lookup in lookups.iter() {
+                        buffers[len] = &inputs[lookup.indices].buffer;
+                        len += 1;
+                    }
+                    buffers[len] = &device.invalid_index;
+                    len += 1;
+                }
+                device.queued(|d, q| d.prepared_step(q, pipeline, &buffers[..len], dispatch))?;
+            }
+            return Ok(out);
+        }
         let out = device.graph_buffer(bytes)?;
         let mut buffers =
             Vec::with_capacity(LEAVES + 1 + lookups.len() + usize::from(!lookups.is_empty()));

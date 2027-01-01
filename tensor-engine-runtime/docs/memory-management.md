@@ -1029,6 +1029,21 @@ With the original `ResidentPipeline::new` constructor, continue subtracting
 caller-owned live outputs manually with `set_budget`. In this mode
 `memory()` returns `None`.
 
+On Metal, use `tensor_engine_metal::Device::new()?.with_persistent_bindings()`
+before creating a session or pipeline. For fused execution, reuse the
+same `Expressions` provider or enable `ResidentPipeline::with_fusion()`.
+The provider retains dispatch plans for compatible expression parts,
+including strides, scalar parameters and threadgroup sizes. A change
+in batch length or operand sharing recomputes these parameters. Dense
+Float32 elementwise kernels also reuse matching dispatch plans.
+
+Every dispatch still binds the current buffers and view offsets. Only
+idle buffers can return to a slot, so a retained output remains valid.
+Inspect `Device::binding_stats()` for plan builds, hits and physical slot
+hits. Compare with `resident_pool_stats()` to measure new allocations.
+These counters describe different resources. A plan hit may need a new
+output buffer.
+
 To enable automatic CUDA graph regions, call
 `tensor_engine_cuda::Device::new()?.with_region_replay()` before constructing
 a session or pipeline. For fused expressions also call
