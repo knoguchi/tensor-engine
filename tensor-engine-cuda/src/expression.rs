@@ -587,6 +587,27 @@ impl Expressions<'_> {
                 }
             }
             let function = register.map_or(function, |(f, _)| f);
+            #[cfg(not(te_rocm))]
+            let function = if device.specialization.enabled && parts.is_none() {
+                let stencil = lookups.iter().fold(0u8, |mask, l| mask | (1 << l.leaf));
+                let warp = program.sums
+                    && matches!(
+                        Adders::select(expression.count, expression.reduce_len),
+                        Adders::Warp
+                    );
+                if let Some(compiled) =
+                    device
+                        .specialization
+                        .select(stream, &expression, program.sums, warp, stencil)
+                {
+                    register = None;
+                    compiled
+                } else {
+                    function
+                }
+            } else {
+                function
+            };
             // Count both stages of split reductions, including queued nodes.
             if post {
                 device.reduction_dispatches += 1 + u64::from(parts.is_some_and(|n| n > 1));

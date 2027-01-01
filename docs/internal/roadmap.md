@@ -37,14 +37,17 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The next proposed PR is **Specialize repeated expression plans**. A
-reviewer's Qwen4 BF16 trace at `2008000` attributed 570 of 1,453 µs of
-prefill kernel time and 214 of 517 µs of decode to expression kernels.
-These are summed kernel durations. Isolate interpreter overhead from
-memory traffic and accumulation before estimating end-to-end gains.
-Keep the generic evaluator available for cold plans and unsupported devices.
-Follow up on projections sharing an input, device-side expert grouping
-in Qwen4 prefill and replay argument binding as separate experiments.
+The next proposed PR is **Fuse across graph submissions**. Preserve
+observation boundaries, intervening writes and the lifetimes of aliases.
+Compare the number of launches and warm and cold latency with separate
+submissions. Keep expression specialization independently switchable.
+
+A reviewer attributed 39% of Qwen4 prefill and 41% of decode kernel time
+to expressions at `2008000`. Direct PTX reduced wind tunnel time by 21.8%
+but had little effect on Wide throughput. Measure projections sharing an
+input, device-side expert grouping and replay argument binding separately
+before attributing more wall time to interpretation. Keep NVRTC out of
+the process due to the ClickHouse startup failure recorded in `f128e61`.
 
 ### Execution foundations
 
@@ -74,7 +77,7 @@ and pin black to a P-core.
 | S | [Implemented](../../benchmarks/performance/partition-selections/README.md) | Partition oversized selections | Stream distinct weights once and restore repeated rows on device. Verified on a 1 TiB sparse source with bounded staging and device weights. The selected payload exceeded the configured budgets, not physical RAM or VRAM. |
 | S | [Implemented](../../benchmarks/performance/weight-traffic/README.md) | Plan traffic across storage, host and GPU | Price full reads, selected ranges, regeneration and retention per request. Compared with exhaustive cold-device cases and fixed policies on three GPUs. The predicted winner can differ from minimum elapsed time, especially on full replacement. |
 | A | [Implemented in #256](../../benchmarks/performance/strided-reductions/README.md) | Extend strided consumers | Read Float32 slices and permutations in four reductions. Check aliases, returned views and materializations. |
-| A | Open | Specialize repeated expression plans | Compare cached compiled CUDA expressions with interpretation. Include compile cost, cache reuse, fallback, FP64 accumulation, numeric parity and warm timing on Qwen4 and a non-LLM workload. |
+| A | [Implemented in #257](../../benchmarks/stress/ptx/README.md) | Specialize repeated expression plans | Opt-in CUDA driver PTX generation, bounded module reuse, Float64 sum accumulation and fallback. Compare Qwen4 and wind tunnel results, compilation and warm timing. |
 | A | Open | Fuse across graph submissions | Respect observations and intervening writes. Verify output lifetimes and compare launches. |
 | A | Open | Fuse multi-row stencils | Check halo and tile boundaries on independent fields and preserve old-grid reads. |
 | A | Open | Sparse CSR and COO operations | Test sparse-dense products, empty rows, unsorted indices and duplicate policies against dense references. |
