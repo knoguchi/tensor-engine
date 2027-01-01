@@ -1,7 +1,7 @@
 //! Sparse access to immutable banks. Source offsets are relative to one TileIo slot.
 mod device;
 use crate::{Device, Pool, Scratch, TileIo};
-pub use device::{DeviceWeightBlocks, ResidentWeights};
+pub use device::{DeviceWeightBlocks, ResidentWeights, WeightPipelineStats};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tensor_engine_core::{
@@ -47,15 +47,21 @@ impl<I> std::fmt::Debug for SelectedWeights<I> {
 /// axis-zero slice is one block. Create a new instance when changing the source,
 /// its contents or its layout. Pass host or device IDs.
 pub struct WeightBlocks<S> {
+    descriptor: TensorDescriptor,
+    block: usize,
+    held: Held,
+    store: Store<S>,
+}
+
+// Only this state follows the reader thread. Memory counters stay local.
+struct Store<S> {
     source: S,
     input: usize,
-    descriptor: TensorDescriptor,
     block: usize,
     capacity: usize,
     cached: BTreeMap<u32, (u64, Box<[u8]>)>,
     lru: BTreeSet<(u64, u32)>,
     clock: u64,
-    held: Held,
 }
 
 impl<S: TileIo> WeightBlocks<S> {
@@ -79,60 +85,34 @@ impl<S: TileIo> WeightBlocks<S> {
         }
         let block = total / descriptor.shape[0];
         Ok(Self {
-            source,
-            input,
             descriptor,
             block,
-            capacity: cache_budget / block,
-            cached: BTreeMap::new(),
-            lru: BTreeSet::new(),
-            clock: 0,
             held: hold(Space::Host, 0),
+            store: Store {
+                source,
+                input,
+                block,
+                capacity: cache_budget / block,
+                cached: BTreeMap::new(),
+                lru: BTreeSet::new(),
+                clock: 0,
+            },
         })
     }
 
     pub fn cached_bytes(&self) -> usize {
-        self.cached.len() * self.block
+        self.store.cached.len() * self.block
     }
 
     pub fn clear(&mut self) {
-        self.cached.clear();
-        self.lru.clear();
-        self.clock = 0;
+        self.store.cached.clear();
+        self.store.lru.clear();
+        self.store.clock = 0;
         self.held.resize(0);
     }
 
     fn check_cancel(&self) -> Result<(), TensorError> {
-        if self.source.cancelled() {
-            return Err(TensorError::new(
-                ErrorCode::Cancelled,
-                "weight selection cancelled",
-            ));
-        }
-        Ok(())
-    }
-
-    fn retain(&mut self, id: u32, bytes: &[u8]) -> Result<(), TensorError> {
-        if self.capacity == 0 {
-            return Ok(());
-        }
-        // Reuse the victim allocation so insertion never needs a spare cache slot.
-        let mut data = if self.cached.len() == self.capacity {
-            let (_, victim) = self.lru.pop_first().unwrap();
-            self.cached.remove(&victim).unwrap().1
-        } else {
-            let mut v = Vec::new();
-            v.try_reserve_exact(self.block)
-                .map_err(|e| TensorError::new(ErrorCode::ResourceExhausted, e.to_string()))?;
-            v.resize(self.block, 0);
-            v.into_boxed_slice()
-        };
-        data.copy_from_slice(bytes);
-        self.clock += 1;
-        self.cached.insert(id, (self.clock, data));
-        self.lru.insert((self.clock, id));
-        self.held.resize(self.cached_bytes());
-        Ok(())
+        self.store.check_cancel()
     }
 
     /// Read each distinct miss once in ascending ID order. Validate all IDs
@@ -240,6 +220,64 @@ impl<S: TileIo> WeightBlocks<S> {
         let count = ids.len();
         let mut descriptor = self.descriptor.clone();
         descriptor.shape[0] = count;
+        let (data, hits) = self.store.stage(ids, &mut self.held)?;
+        let read_bytes = (count - hits) * self.block;
+        Ok(SelectedWeights {
+            descriptor,
+            indices,
+            index_device_bytes,
+            index_download_bytes: if index_device_bytes == 0 {
+                0
+            } else {
+                4 * (count + 1)
+            },
+            read_bytes,
+            hits,
+            data,
+        })
+    }
+}
+
+impl<S: TileIo> Store<S> {
+    fn check_cancel(&self) -> Result<(), TensorError> {
+        if self.source.cancelled() {
+            return Err(TensorError::new(
+                ErrorCode::Cancelled,
+                "weight selection cancelled",
+            ));
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, held: &mut Held, id: u32, bytes: &[u8]) -> Result<(), TensorError> {
+        if self.capacity == 0 {
+            return Ok(());
+        }
+        // Reuse the victim allocation so insertion never needs a spare cache slot.
+        let mut data = if self.cached.len() == self.capacity {
+            let (_, victim) = self.lru.pop_first().unwrap();
+            self.cached.remove(&victim).unwrap().1
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(self.block)
+                .map_err(|e| TensorError::new(ErrorCode::ResourceExhausted, e.to_string()))?;
+            v.resize(self.block, 0);
+            v.into_boxed_slice()
+        };
+        data.copy_from_slice(bytes);
+        self.clock += 1;
+        self.cached.insert(id, (self.clock, data));
+        self.lru.insert((self.clock, id));
+        held.resize(self.cached.len() * self.block);
+        Ok(())
+    }
+
+    fn stage(
+        &mut self,
+        ids: impl ExactSizeIterator<Item = u32>,
+        held: &mut Held,
+    ) -> Result<(Scratch, usize), TensorError> {
+        let count = ids.len();
         let block = self.block;
         let size = block * count;
         let mut hits = 0;
@@ -274,24 +312,12 @@ impl<S: TileIo> WeightBlocks<S> {
                 self.source.read(self.input, offset, run)?;
                 // A failed range read publishes none of its bytes.
                 for (i, slot) in run.chunks_exact(block).enumerate() {
-                    self.retain((offset / block + i) as u32, slot)?;
+                    self.retain(held, (offset / block + i) as u32, slot)?;
                 }
             }
             self.check_cancel()
         })?;
-        Ok(SelectedWeights {
-            descriptor,
-            indices,
-            index_device_bytes,
-            index_download_bytes: if index_device_bytes == 0 {
-                0
-            } else {
-                4 * (count + 1)
-            },
-            read_bytes: size - hits * block,
-            hits,
-            data,
-        })
+        Ok((data, hits))
     }
 }
 

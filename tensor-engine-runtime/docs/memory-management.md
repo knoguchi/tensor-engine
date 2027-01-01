@@ -1916,6 +1916,52 @@ index byte counters. `allocated_bytes()` includes vacant slots and
 slots before retry. Cancellation does not publish incomplete updates.
 Use `clear()` to release the bank and retain the host cache.
 
+### Pipeline weight requests
+
+Use `DeviceWeightBlocks::pipeline` when a sequence of resident ID buffers
+is ready and selections change between products. Supply an iterator of
+`(&ids, count)` pairs. The source must implement `TileIo + Send`. Only the
+local reader accesses storage. GPU work and callbacks run on the calling
+thread.
+
+```rust
+use tensor_engine_core::TensorError;
+use tensor_engine_runtime::{Device, DeviceWeightBlocks, ResidentWeights,
+                            TileIo, WeightPipelineStats};
+
+fn run<D: Device, S: TileIo + Send>(
+    cache: &mut DeviceWeightBlocks<'_, S, D>,
+    inputs: &[D::Buffer],
+    mut product: impl FnMut(&mut D, ResidentWeights<D::Buffer>) -> Result<(), TensorError>,
+) -> Result<WeightPipelineStats, TensorError> {
+    // Eight slots, 512 IDs per input, up to 512 KiB of missing weights.
+    let workspace = 4 * (2 * 512 + 4 * 8 + 2);
+    cache.pipeline(inputs.iter().map(|ids| (ids, 512)), 512 * 1024,
+                   workspace, &mut product)
+}
+```
+
+The first selection runs synchronously. During each callback the reader can
+stage one following selection. It starts only for a lookahead miss. The
+pipeline waits for the callback and device completion before overwriting any
+slot. Release the bank inside the callback. No second GPU bank is allocated.
+For a sequence of full hits, ordinary `select` avoids lookahead overhead.
+
+Budget one staging payload, the host cache, and the resident bank separately.
+For up to `P` IDs per request and `C` slots, allow `4 * (2 * P + 4 * C + 2)`
+bytes of device workspace. This includes two rank buffers. Input buffers,
+product scratch and outputs are extra. Each request must fit individually.
+
+A failed read stops the stream before its callback. A callback error drains
+submitted work and joins the reader. Earlier callbacks can already have
+published outputs. Track the last successful output and resume there with
+the first unfinished request. Complete immutable blocks may remain cached.
+
+`WeightPipelineStats::overlap` measures the portion of background staging
+inside the preceding callback and device completion interval. Divide by
+`staging` only when it is nonzero. This host measurement includes submission
+and output handling. It cannot isolate simultaneous GPU kernel and DMA time.
+
 ### Reductions across tile boundaries
 
 Both streaming entry points can split a `reduce_sum` across the partition
