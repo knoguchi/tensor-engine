@@ -70,9 +70,14 @@ struct Sequence<D: Device> {
     history: Vec<u32>,
     engine: Engine<D>,
 }
-pub(super) fn new<D: Device + 'static>(device: D, budget: usize, n: usize) -> Box<dyn Resident> {
+pub(super) fn new<D: Device + 'static>(
+    device: D,
+    budget: usize,
+    n: usize,
+    combine: bool,
+) -> Box<dyn Resident> {
     Box::new(Sequence {
-        engine: Engine::new(device, budget),
+        engine: Engine::new(device, budget, combine),
         layers: (0..n).map(|_| Layer::empty()).collect(),
         history: vec![],
     })
@@ -202,8 +207,8 @@ impl<D: Device> Sequence<D> {
             if !scores && i + 1 == c.num_hidden_layers {
                 let mut b = Build::new();
                 let name = format!("{root}.attn_hyper_connection");
-                let (mixed, _) = b.mix(w, c, &name, &x)?;
-                let [z] = e.run(&name, b, [mixed])?;
+                let (mixed, _) = b.mix(w, c, &name, &x, false)?;
+                let [z] = e.run(&format!("{name}.mix_only"), b, [mixed])?;
                 match c.layer_types[i].as_str() {
                     "linear_attention" => {
                         e.linear(w, c, &format!("{root}.linear_attn"), &z, state)?;
@@ -280,7 +285,7 @@ impl<D: Device> Engine<D> {
     ) -> Result<Option<Vec<f32>>> {
         let e = self;
         let mut b = Build::new();
-        let (mixed, _) = b.mix(w, c, "hyper_connection_mixer", &x)?;
+        let (mixed, _) = b.mix(w, c, "hyper_connection_mixer", &x, false)?;
         let [hidden] = e.run("final", b, [mixed])?;
         let mut tiles = Vec::new();
         for start in (0..c.vocab_size).step_by(4096) {
@@ -326,13 +331,20 @@ impl<D: Device> Engine<D> {
     }
 }
 impl<B> Build<B> {
-    fn mix(&mut self, w: &mut Weights, c: &Config, p: &str, x: &Tensor<B>) -> Result<(Id, Id)> {
+    fn mix(
+        &mut self,
+        w: &mut Weights,
+        c: &Config,
+        p: &str,
+        x: &Tensor<B>,
+        inject: bool,
+    ) -> Result<(Id, Option<Id>)> {
         let h = c.hidden_size;
         let n = c.hc_count;
         let x = self.resident(x);
         let z = self.rms(w, &format!("{p}.hc_norm"), x, h, c.rms_norm_eps, true)?;
         let flat = self.shape(z, &[h * n, 1])?;
-        let low = self.matrix(w, &format!("{p}.input_mix_weight_down"), flat)?;
+        let (low, gain) = self.mix_inputs(w, p, flat, inject)?;
         let low = scale(&mut self.g, low, 1. / n as f64)?;
         let low = self.silu(low)?;
         let weights = self.matrix(w, &format!("{p}.input_mix_weight_up"), low)?;
@@ -341,7 +353,25 @@ impl<B> Build<B> {
         let mixed = self.g.binary(Mul, z, weights)?;
         let mixed = self.g.reduce_sum(mixed, 0)?;
         let mixed = scale(&mut self.g, mixed, 1. / n as f64)?;
-        Ok((self.shape(mixed, &[h, 1])?, flat))
+        Ok((self.shape(mixed, &[h, 1])?, gain))
+    }
+    fn mix_inputs(
+        &mut self,
+        w: &mut Weights,
+        p: &str,
+        flat: Id,
+        inject: bool,
+    ) -> Result<(Id, Option<Id>)> {
+        if inject {
+            let [low, gain] =
+                self.projections(w, p, ["input_mix_weight_down", "block_inject_weight"], flat)?;
+            Ok((low, Some(gain)))
+        } else {
+            Ok((
+                self.matrix(w, &format!("{p}.input_mix_weight_down"), flat)?,
+                None,
+            ))
+        }
     }
 }
 impl<D: Device> Engine<D> {
@@ -353,8 +383,8 @@ impl<D: Device> Engine<D> {
         x: &Tensor<D::Buffer>,
     ) -> Result<[Tensor<D::Buffer>; 2]> {
         let mut b = Build::new();
-        let (mixed, z) = b.mix(w, c, p, x)?;
-        let gains = b.matrix(w, &format!("{p}.block_inject_weight"), z)?;
+        let (mixed, gains) = b.mix(w, c, p, x, true)?;
+        let gains = gains.ok_or("missing injection")?;
         let gains = scale(&mut b.g, gains, 1. / c.hc_count as f64)?;
         let gains = b.sigmoid(gains)?;
         let gains = scale(&mut b.g, gains, 2.)?;
@@ -469,8 +499,7 @@ impl<D: Device> Engine<D> {
         let x = b.resident(x);
         let y = b.resident(total);
         let name = format!("{p}.shared_expert");
-        let gate = b.matrix(w, &format!("{name}.gate_proj"), x)?;
-        let up = b.matrix(w, &format!("{name}.up_proj"), x)?;
+        let [gate, up] = b.projections(w, &name, ["gate_proj", "up_proj"], x)?;
         let hidden = Op::SiluMul { gate, up }.lower(&mut b.g)?;
         let value = b.matrix(w, &format!("{name}.down_proj"), hidden)?;
         let gain = b.matrix(w, &format!("{name}_gate"), x)?;

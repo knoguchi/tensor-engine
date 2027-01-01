@@ -165,8 +165,7 @@ impl<D: Device> Engine<D> {
         let q = b.shape(q, &[h, 1, d])?;
         let key = b.shape(key, &[h, d, 1])?;
         let v = b.shape(v, &[h, 1, n])?;
-        let a = b.matrix(w, &format!("{p}.in_proj_a"), x)?;
-        let beta = b.matrix(w, &format!("{p}.in_proj_b"), x)?;
+        let [a, beta] = b.projections(w, p, ["in_proj_a", "in_proj_b"], x)?;
         let bias = b.constant(w.get(&format!("{p}.dt_bias"))?, [h, 1]);
         let log = b.constant(w.get(&format!("{p}.A_log"))?, [h, 1]);
         let a = b.g.binary(Add, a, bias)?;

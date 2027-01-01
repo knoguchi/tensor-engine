@@ -1,0 +1,9 @@
+device,prompt,phase,short263,control_sessions,control263,current,vs_control_pct,vs_short_pct
+mac-metal,32,prefill,8896.612,10,8662.89,9969.75,15.09,12.06
+mac-metal,32,decode,729.51,10,760.34,864.74,13.73,18.54
+mac-metal,128,prefill,15648.4,12,25270.12,30169.11,19.39,92.79
+mac-metal,128,decode,493.42,12,716.51,847.08,18.22,71.67
+black-cuda,32,prefill,17770.216,4,17961.33,20079.59,11.79,13.0
+black-cuda,32,decode,1358.984,4,1360.93,1586.15,16.55,16.72
+black-cuda,128,prefill,55623.25,16,56308.31,62067.74,10.23,11.59
+black-cuda,128,decode,1273.725,16,1304.19,1504.22,15.34,18.1

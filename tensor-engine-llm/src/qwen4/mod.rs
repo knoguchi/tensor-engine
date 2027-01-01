@@ -88,6 +88,7 @@ impl Session {
             device,
             budget,
             self.model.c.num_hidden_layers,
+            self.model.weights.combine,
         ));
         self
     }
@@ -334,8 +335,14 @@ mod tests {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         // Nonempty initial state, partial index groups and a second
         // chunk. Compare every continuation logit with sequential execution.
-        let mut batched = Session::open(&root, 1 << 20)?.with_resident_device(new()?, 1 << 20);
-        let mut sequential = Session::open(&root, 1 << 20)?.with_resident_device(new()?, 1 << 20);
+        let mut batched = Session::open(&root, 1 << 20)?;
+        batched.model.weights.combine = true;
+        let mut batched = batched.with_resident_device(new()?, 1 << 20);
+        // Exercise both the original per-matrix bindings and packed banks
+        // without changing a process-wide environment variable during tests.
+        let mut sequential = Session::open(&root, 1 << 20)?;
+        sequential.model.weights.combine = false;
+        let mut sequential = sequential.with_resident_device(new()?, 1 << 20);
         for len in [3, 5, 34, 8] {
             let ids: Vec<u32> = (0..len).map(|i| (i * 17 + 4) % 64).collect();
             let predicted = batched.prefill_greedy(&ids)?;
@@ -353,6 +360,8 @@ mod tests {
             batched.device_stats().unwrap().device_graphs
                 < sequential.device_stats().unwrap().device_graphs
         );
+        assert_eq!(sequential.device_stats().unwrap().products_saved, 0);
+        assert!(batched.device_stats().unwrap().products_saved > 0);
         let mut too_small = Session::open(&root, 0)?.with_resident_device(new()?, 1);
         assert!(too_small.step(4, true).is_err());
         for (budget, strict) in [

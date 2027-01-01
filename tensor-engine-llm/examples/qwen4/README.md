@@ -63,6 +63,14 @@ final attention layer use linear attention and twice the checkpoint
 payload fits in half the device budget. The batch size depends on the
 remaining device budget and each stage’s estimated peak storage.
 
+Resident execution offers paired projections to the shared-input planner.
+The host weight cache holds adjacent rows in projection order when the
+bank fits. The planner can still keep the products separate based on the
+device budget, estimated traffic and downstream operations. Inspect
+`DeviceStats::products_saved` and `combined_graphs` for cumulative counts.
+Set `TE_QWEN4_PROJECTIONS=0` before opening a session to use individual
+weights and disable projection batching.
+
 Use `--device cuda --cuda-replay` to let the CUDA backend reuse commands
 for stable regions in the resident pipeline. Inspect
 `Session::device_stats().unwrap().regions` to distinguish captures, replays

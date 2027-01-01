@@ -51,10 +51,11 @@ struct Expansion {
 pub(super) struct Variant {
     source: Arc<Graph>,
     types: Vec<TensorDescriptor>,
-    constants: Vec<bool>,
+    bindings: Vec<(bool, bool)>,
     rows: usize,
     limits: Limits,
     stats: BatchStats,
+    available: std::ops::RangeInclusive<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,12 @@ struct Cost {
     copies: usize,
 }
 
+// Resident-only arguments use empty host views. Cache the distinction
+// because only host-backed constants are candidates for the weight cache.
+fn binding(input: &TensorBatch<'_>) -> (bool, bool) {
+    (input.is_constant, input.data.byte_len() != 0)
+}
+
 // Charge each storage owner once through its last consumer. The shared
 // ledger already reserves resident input roots. Exported views keep their complete owner alive.
 fn cost(
@@ -98,7 +105,11 @@ fn cost(
             let bytes = p.byte_len[i];
             live = live.checked_add(bytes)?;
             c.peak = c.peak.max(live);
-            if let Some(slot) = free.get_mut(p.last_use[i]) {
+            // Host-backed immutable weights remain pinned for the entire submission.
+            // Scheduling their last consumer earlier cannot free them.
+            if !matches!(node, Node::Input { index } if binding(&inputs[*index]) == (true,true))
+                && let Some(slot) = free.get_mut(p.last_use[i])
+            {
                 *slot = slot.checked_add(bytes)?;
             }
             match *node {
@@ -171,6 +182,7 @@ fn choose(
     rows: usize,
     limits: Limits,
     stats: &mut BatchStats,
+    available: &mut std::ops::RangeInclusive<usize>,
 ) -> Option<Graph> {
     stats.decision = BatchDecision::NoIndependentProducts;
     stats.width = 1;
@@ -210,6 +222,12 @@ fn choose(
             if projections {
                 workspace = workspace.max(c.packed);
             }
+            // All feasibility decisions are invariant within this interval.
+            *available = if c.peak <= limits.available {
+                (*available.start()).max(c.peak)..=*available.end()
+            } else {
+                *available.start()..=(*available.end()).min(c.peak - 1)
+            };
             if limits.workspace == 0 || c.peak > limits.available || workspace > limits.workspace {
                 if best.is_none() {
                     stats.decision = BatchDecision::Budget;
@@ -338,11 +356,13 @@ impl<D: Device> ResidentPipeline<D> {
                 && s.variant.as_ref().is_some_and(|v| {
                     v.rows == rows
                         && v.types == types
-                        && v.constants
-                            .iter()
-                            .copied()
-                            .eq(inputs.iter().map(|x| x.is_constant))
-                        && v.limits == limits
+                        && v.bindings.iter().copied().eq(inputs.iter().map(binding))
+                        && v.available.contains(&limit)
+                        && v.limits
+                            == (Limits {
+                                available: v.limits.available,
+                                ..limits
+                            })
                         && (Arc::ptr_eq(&v.source, &source) || equivalent(&v.source, &source))
                 })
         }) {
@@ -361,16 +381,26 @@ impl<D: Device> ResidentPipeline<D> {
             builds: batch.stats.builds + 1,
             ..Default::default()
         };
-        let graph = choose(&resolved, types, inputs, rows, limits, &mut stats)
-            .map_or_else(|| source.clone(), Arc::new);
+        let mut available = 0..=usize::MAX;
+        let graph = choose(
+            &resolved,
+            types,
+            inputs,
+            rows,
+            limits,
+            &mut stats,
+            &mut available,
+        )
+        .map_or_else(|| source.clone(), Arc::new);
         batch.stats = stats;
         Ok(Slot {
             id,
             graph,
             variant: Some(Box::new(Variant {
                 source,
+                available,
                 types: types.to_vec(),
-                constants: inputs.iter().map(|x| x.is_constant).collect(),
+                bindings: inputs.iter().map(binding).collect(),
                 rows,
                 limits,
                 stats,
@@ -485,6 +515,7 @@ mod tests {
                 unified: false,
             },
             &mut stats,
+            &mut (0..=usize::MAX),
         );
         assert_eq!(
             selected.is_some(),

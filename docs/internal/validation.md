@@ -1,5 +1,14 @@
 # Cross-platform validation
 
+## Qwen4 shared projections
+
+[Wide measurements and reproduction](../../benchmarks/stress/qwen-projections/README.md)
+cover Metal on M4 Pro and CUDA on RTX 4070 Ti SUPER. Tests on the tiny
+checkpoint compare combined prefill with uncombined sequential execution,
+including continuation logits, resets and tight budgets. The resident batch
+tests exercise both a one-byte budget change and a change that forces
+a narrower group.
+
 ## Shared-input matrix products
 
 The [projection tests](../../tensor-engine/tests/shared_input_products.rs)
