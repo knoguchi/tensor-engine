@@ -7,6 +7,7 @@ use tensor_engine_ir::{BinaryOp::*, Dim, GraphBuilder, UnaryOp::*, ValueId as Id
 use tensor_engine_runtime::Device;
 mod attention;
 mod graph;
+mod prefill;
 mod recurrent;
 use graph::{Build, Engine, Tensor};
 
@@ -62,6 +63,15 @@ impl<D: Device> Resident for Sequence<D> {
         self.layers.fill_with(Layer::empty)
     }
     fn prefill(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<()> {
+        if self.can_batch(w, c, ids) {
+            for chunk in ids.chunks(32) {
+                let result = self.batch(w, c, chunk);
+                let finished = self.engine.device.finish();
+                result?;
+                finished?;
+            }
+            return Ok(());
+        }
         // Bound in-flight host uploads. A streamed model can replace a
         // device's worth of weights in one step, so drain it per token.
         let chunk = if w.total.saturating_mul(2) <= self.engine.budget as u64 {
@@ -366,9 +376,19 @@ impl<D: Device> Engine<D> {
             }
             total.ok_or("no experts")?
         };
+        self.shared_expert(w, p, x, &total)
+    }
+
+    fn shared_expert(
+        &mut self,
+        w: &mut Weights,
+        p: &str,
+        x: &Tensor<D::Buffer>,
+        total: &Tensor<D::Buffer>,
+    ) -> Result<Tensor<D::Buffer>> {
         let mut b = Build::new();
         let x = b.resident(x);
-        let y = b.resident(&total);
+        let y = b.resident(total);
         let name = format!("{p}.shared_expert");
         let gate = b.matrix(w, &format!("{name}.gate_proj"), x)?;
         let up = b.matrix(w, &format!("{name}.up_proj"), x)?;

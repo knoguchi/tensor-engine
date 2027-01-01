@@ -98,6 +98,25 @@ impl GraphBuilder {
         self.operator(Node::Concat { lhs, rhs, axis })
     }
 
+    /// Concatenate values in order with a balanced tree of ordinary
+    /// concatenations. Each input is copied at most ceil(log2(n)) times.
+    /// One input passes through unchanged. An empty list has no shape.
+    pub fn concat_many(&mut self, inputs: &[ValueId], axis: usize) -> Result<ValueId, TensorError> {
+        match inputs {
+            [] => Err(TensorError::new(
+                ErrorCode::InvalidGraph,
+                "empty concatenation",
+            )),
+            &[value] => Ok(value),
+            _ => {
+                let (a, b) = inputs.split_at(inputs.len() / 2);
+                let left = self.concat_many(a, axis)?;
+                let right = self.concat_many(b, axis)?;
+                self.concat(left, right, axis)
+            }
+        }
+    }
+
     pub fn slice(
         &mut self,
         input: ValueId,

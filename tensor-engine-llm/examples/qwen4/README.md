@@ -7,8 +7,8 @@ handles the prompt and greedy generation. Only the independent correctness
 check uses llama.cpp.
 
 **Experimental.** The small synthetic checkpoint below has been tested
-against llama.cpp on CPU and Metal. The Linux CUDA and experimental
-ROCm paths have been cross-checked with Cargo only. The full 35B model
+against llama.cpp on CPU and Metal. The small checkpoint also passes the resident execution tests on Linux CUDA.
+ROCm has not been validated on physical hardware. The full 35B model
 has not been run on a machine with less RAM than the checkpoint.
 
 ## Run the small example
@@ -50,10 +50,16 @@ cargo run --release --locked -p tensor-engine-llm --features qwen4 --example qwe
 
 Selecting a GPU uses `Session::with_resident_device`. Its graphs run through
 `ResidentPipeline`, which caches up to 128 structural execution plans.
-On Metal, `Session::prefill_greedy` queues up to four prefix tokens before
-waiting when the estimated model fits. Streamed weights and individual
-steps drain the queue per token. Readbacks also wait for queued operations.
-The pipeline checks for deferred errors at each of these boundaries.
+`Session::prefill_greedy` processes up to 32 prefix tokens per chunk when
+all layers before the final attention layer use linear attention and
+twice the checkpoint payload fits in half the device budget. This
+conservative estimate leaves room for activations. The last token runs
+the complete model to produce a prediction.
+
+For other layouts and streamed weights, prefix execution remains
+sequential. It queues up to four tokens between waits for resident
+weights and drains after each token for streamed weights. All paths
+check for deferred device errors and reset the sequence on failure.
 With a device attached, `Session::device_stats` reports plan reuse in
 `DeviceStats::plan_hits`. A missing kernel or insufficient
 device memory fails the step and resets the sequence. The default device
@@ -69,24 +75,23 @@ budget is 512 MiB. Increase it for larger models or longer contexts.
 | Output | GPU vocabulary projection and greedy top-1 selection |
 
 The GPU retains KV, pooled keys, convolution histories and recurrent state
-between tokens. The host handles tokenization, n-gram addresses, rotary
-position tables, file I/O and graph submission. Prompt tokens still execute
-in sequence. When only the final prediction is needed, earlier tokens
-skip the last layer's expert computation. A final indexed attention layer
-also skips its query and attention output while updating KV and the index.
-Appending KV still copies the growing cache on the device.
+between tokens. For layer-major prefill the host packs token and n-gram
+rows from the checkpoint. Projections run as matrix products on token
+columns. The graph preserves the order of recurrent updates and appends
+the final layer’s KV and index entries in chunks. Earlier prompt tokens
+skip the final layer’s query, attention result and expert computation.
 
-When the estimated Float32 model size fits, the GPU gathers selected
-experts from a complete layer bank. Otherwise the host reads back only
-the selected expert IDs to load their weights. Device weight cache hits
-avoid uploads, but the graph still takes host weight buffers. The CLI
-reports logical transfers, cache reuse and live state bytes.
+During batched expert execution, the host reads one UInt32 expert ID
+per token and selected expert, groups the routes and uploads the row
+permutations. Activations, routing probabilities and weights stay on
+the GPU. Sequential steps gather from the resident expert bank when it
+fits. Otherwise they download expert IDs to load selected file ranges.
+The CLI reports logical transfers, cache reuse and live state bytes.
 
-For example, the 1 MiB fixture run with `--tokens 8` downloaded 32 bytes
-on Metal, one token ID per step. `--logits` explicitly downloads every
-score instead. To allow CPU fallback use `--hybrid`, which selects the
-portable `Session::with_device` path with host sequence state. A zero
-device budget forces CPU execution in that mode.
+`--logits` runs sequentially and downloads every score. To allow CPU
+fallback use `--hybrid`, which selects the portable
+`Session::with_device` path with host sequence state. A zero device
+budget forces CPU execution in that mode.
 
 On Linux, run the hardware regression with the corresponding feature
 and test filter. It checks resident and streamed experts, transfer counts,
