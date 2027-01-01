@@ -1,5 +1,6 @@
 //! Compile the shared expression plan to Metal, once per resolved model shape.
 mod source;
+mod stencil;
 use super::{Device, GraphBuffer, Pipeline, error, ns_error, product::Product};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLLibrary};
@@ -12,6 +13,7 @@ use tensor_engine_runtime::{
 };
 
 enum MetalKernel {
+    RmsNorm(super::operators::RmsNorm),
     Generated(Kernel),
     Product {
         logical: [TensorDescriptor; 2],
@@ -72,6 +74,7 @@ struct Selected {
     input_types: Vec<TensorDescriptor>,
     output: TensorDescriptor,
     pipelines: Vec<Pipeline>,
+    lookups: Vec<stencil::Lookup>,
 }
 
 /// Cache for one immutable graph. Register a reference with
@@ -79,6 +82,7 @@ struct Selected {
 /// This keeps only the latest shape for each model in the C API.
 pub struct Expressions {
     cones: Cones,
+    candidates: Vec<bool>,
     shapes: Vec<Option<TensorDescriptor>>,
     rows: usize,
     selections: Vec<OnceCell<Option<RefCell<Selected>>>>,
@@ -89,6 +93,7 @@ impl Expressions {
         let ir = graph.graph();
         Self {
             cones: Cones::new(ir),
+            candidates: stencil::candidates(graph),
             shapes: ir
                 .inputs()
                 .iter()
@@ -111,11 +116,21 @@ impl Expressions {
     }
 
     fn plan(&self, graph: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<Selected> {
-        let (replacement, kernel) = transpose_product(graph, id, rows).or_else(|| {
-            self.cones
-                .select(graph, id, rows, EpilogueMode::Auto)
-                .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
-        })?;
+        let (mut replacement, mut kernel) = transpose_product(graph, id, rows)
+            .or_else(|| {
+                super::operators::RmsNorm::select(graph, id)
+                    .map(|(r, p)| (r, MetalKernel::RmsNorm(p)))
+            })
+            .or_else(|| {
+                self.cones
+                    .select(graph, id, rows, EpilogueMode::Auto)
+                    .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
+            })?;
+        let lookups = if rows == 1 {
+            stencil::fold(graph, &self.candidates, &mut replacement, &mut kernel)
+        } else {
+            vec![]
+        };
         let output = graph.descriptor(id)?.clone();
         let input_types = replacement
             .inputs
@@ -137,6 +152,7 @@ impl Expressions {
             input_types,
             output,
             pipelines: Vec::new(),
+            lookups,
         })
     }
 }
@@ -219,10 +235,14 @@ impl Fusion<Device> for &Expressions {
         }
         super::graph::check_lengths(op, inputs)?;
         let Selected {
-            kernel, pipelines, ..
+            kernel,
+            pipelines,
+            lookups,
+            ..
         } = &mut *s;
         let kernel = match &*kernel {
             MetalKernel::Generated(kernel) => kernel,
+            MetalKernel::RmsNorm(norm) => return norm.enqueue(device, op, inputs),
             MetalKernel::Product { logical, transpose } => {
                 let operands = [0, 1].map(|i| Operand {
                     descriptor: &logical[i],
@@ -257,7 +277,7 @@ impl Fusion<Device> for &Expressions {
                 Kernel::Expression(program) => program
                     .parts
                     .iter()
-                    .map(|p| compile(device, source::map(&p.expression, program.sums)))
+                    .map(|p| compile(device, source::map(&p.expression, program.sums, lookups)))
                     .collect::<Result<_, _>>()?,
                 Kernel::Projection(code) => vec![compile(device, source::product(Some(*code)))?],
                 Kernel::UInt8MatMul => vec![compile(device, source::product(None))?],
@@ -265,7 +285,8 @@ impl Fusion<Device> for &Expressions {
         }
         let bytes = op.output.byte_size(op.rows)?;
         let out = device.graph_buffer(bytes)?;
-        let mut buffers = Vec::with_capacity(LEAVES + 1);
+        let mut buffers =
+            Vec::with_capacity(LEAVES + 1 + lookups.len() + usize::from(!lookups.is_empty()));
         let mut params = [0u32; LEAVES + 1];
         if let Kernel::Expression(program) = kernel {
             for (part, pipeline) in program.parts.iter().zip(pipelines.iter()) {
@@ -283,6 +304,12 @@ impl Fusion<Device> for &Expressions {
                 }
                 params[buffers.len()] = (op.output.byte_size(1)? / 4) as u32;
                 buffers.push(&out.buffer);
+                if !lookups.is_empty() {
+                    for lookup in lookups.iter() {
+                        buffers.push(&inputs[lookup.indices].buffer);
+                    }
+                    buffers.push(&device.invalid_index);
+                }
                 device.queued(|d, q| {
                     d.step(
                         &*q.encoder()?,

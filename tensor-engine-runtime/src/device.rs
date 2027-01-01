@@ -61,6 +61,17 @@ pub enum ResidentSlice<B> {
     Copy(B),
 }
 
+/// Backend graph-buffer capacities, including allocations held across calls.
+/// Independent of the logical storage ledger and plan hit counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResidentPoolStats {
+    pub allocations: u64,
+    pub reuses: u64,
+    pub reserved_bytes: usize,
+    pub free_bytes: usize,
+    pub peak_reserved_bytes: usize,
+}
+
 /// Backend for [execute_on]. Calls are synchronous except for explicit
 /// queue submission. Buffers own their allocations, including on error.
 /// Treat inputs as immutable.
@@ -300,6 +311,15 @@ pub trait Device {
     /// and report errors from the whole chain at the next finish.
     fn supports_resident_queue(&self) -> bool {
         false
+    }
+
+    /// Retain idle scratch across submissions within the given total graph
+    /// buffer capacity. None restores the backend's normal recycling policy.
+    /// Trimming must never invalidate outstanding views or queued commands.
+    fn set_resident_pool_limit(&mut self, _bytes: Option<usize>) {}
+
+    fn resident_pool_stats(&self) -> Option<ResidentPoolStats> {
+        None
     }
 
     /// Start queued work before a host upload under memory pressure.

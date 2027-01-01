@@ -102,6 +102,14 @@ impl tensor_engine_runtime::Device for Device {
         })))
     }
 
+    fn set_resident_pool_limit(&mut self, bytes: Option<usize>) {
+        self.pool.set_limit(bytes);
+    }
+
+    fn resident_pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats> {
+        Some(self.pool.stats_physical())
+    }
+
     fn supports_resident_queue(&self) -> bool {
         true
     }
@@ -392,16 +400,16 @@ impl Device {
 
     /// For the result of an operation.
     pub(super) fn graph_buffer(&self, len: usize) -> Result<GraphBuffer, TensorError> {
-        let buffer = match self.pool.take(len, false) {
-            Some(buffer) => buffer,
-            None => self.empty_buffer(len)?,
+        let (buffer, fresh) = match self.pool.take(len, false) {
+            Some(buffer) => (buffer, false),
+            None => (self.empty_buffer(len)?, true),
         };
-        Ok(self.graph_value(buffer, len))
+        Ok(self.graph_value(buffer, len, fresh))
     }
 
     fn graph_buffer_with<T: Copy>(&self, values: &[T]) -> Result<GraphBuffer, TensorError> {
         let len = size_of_val(values);
-        let buffer = match self.pool.take(len, !self.pending.borrow().is_idle()) {
+        let (buffer, fresh) = match self.pool.take(len, !self.pending.borrow().is_idle()) {
             Some(buffer) => {
                 // SAFETY: the buffer has at least `len` bytes, and the GPU
                 // has finished the operations that used it.
@@ -412,15 +420,15 @@ impl Device {
                         values.len(),
                     );
                 }
-                buffer
+                (buffer, false)
             }
-            None => self.buffer_with(values)?,
+            None => (self.buffer_with(values)?, true),
         };
-        Ok(self.graph_value(buffer, len))
+        Ok(self.graph_value(buffer, len, fresh))
     }
 
-    fn graph_value(&self, buffer: SharedBuffer, len: usize) -> GraphBuffer {
-        self.pool.allocate(len);
+    fn graph_value(&self, buffer: SharedBuffer, len: usize, fresh: bool) -> GraphBuffer {
+        self.pool.allocate(len, fresh.then(|| buffer.length()));
         GraphBuffer {
             buffer,
             len,

@@ -1,0 +1,9 @@
+trace,event,count,total_ns,bytes
+mac-metal-qwen-128-trace,down,63,9251,3252
+mac-metal-qwen-128-trace,gpu,4314,153066684,0
+mac-metal-qwen-128-trace,up,1498,18778631,312000236
+mac-metal-qwen-128-trace,wait,75,50917916,0
+mac-metal-qwen-32-trace,down,54,9084,948
+mac-metal-qwen-32-trace,gpu,3243,128058790,0
+mac-metal-qwen-32-trace,up,1180,20820032,291682540
+mac-metal-qwen-32-trace,wait,57,51147042,0

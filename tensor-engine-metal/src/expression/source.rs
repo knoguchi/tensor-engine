@@ -6,7 +6,7 @@ const PREFIX: &str = "#include <metal_stdlib>\nusing namespace metal;\n#pragma S
 
 // One output region per dispatch. Strides for the outer logical row come
 // from the current call, since per-row inputs can be bound as constants.
-pub(super) fn map(e: &Expression, sum: bool) -> String {
+pub(super) fn map(e: &Expression, sum: bool, lookups: &[super::stencil::Lookup]) -> String {
     let mut s = String::from(PREFIX);
     let n = e.leaves as usize;
     for (i, leaf) in e.leaf[..n].iter().enumerate() {
@@ -17,11 +17,27 @@ pub(super) fn map(e: &Expression, sum: bool) -> String {
         };
         write!(s, "device const {ty} *in{i} [[buffer({i})]],").unwrap();
     }
-    let stride_slot = n + 1;
+    let mut stride_slot = n + 1;
+    for lookup in lookups {
+        write!(
+            s,
+            "device const uint *index{} [[buffer({stride_slot})]],",
+            lookup.leaf
+        )
+        .unwrap();
+        stride_slot += 1;
+    }
+    if !lookups.is_empty() {
+        write!(s, "device atomic_uint &invalid [[buffer({stride_slot})]],").unwrap();
+        stride_slot += 1;
+    }
     writeln!(s, "device float *out [[buffer({n})]], constant uint *stride [[buffer({stride_slot})]], uint tid [[thread_position_in_grid]]) {{").unwrap();
     writeln!(s, "uint row=tid/{}u, pos=tid%{}u;", e.count, e.count).unwrap();
     for i in (0..e.axes as usize).rev() {
         writeln!(s, "uint d{i}=pos%{}u; pos/={}u;", e.dims[i], e.dims[i]).unwrap();
+    }
+    for lookup in lookups {
+        writeln!(s,"uint src{0}=index{0}[tid]; if(src{0}>={1}u) {{ atomic_store_explicit(&invalid,1u,memory_order_relaxed); out[tid]=0.0f; return; }}",lookup.leaf,e.count).unwrap();
     }
     let address = |start: i64, steps: &[u32], slot: usize| {
         let mut index = format!("{}ul + ulong(row)*stride[{slot}]", start);
@@ -52,7 +68,11 @@ pub(super) fn map(e: &Expression, sum: bool) -> String {
             5 => {
                 let k = step.a as usize;
                 let leaf = &e.leaf[k];
-                let mut offset = address(leaf.start, &leaf.steps, k);
+                let mut offset = if lookups.iter().any(|l| l.leaf == k) {
+                    format!("src{k}")
+                } else {
+                    address(leaf.start, &leaf.steps, k)
+                };
                 if sum {
                     write!(offset, " + j*{}u", leaf.reduce_step).unwrap();
                 }

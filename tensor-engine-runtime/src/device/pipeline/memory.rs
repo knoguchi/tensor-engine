@@ -152,6 +152,8 @@ impl<D: Device> ResidentPipeline<D> {
         // ModelCache still chooses victims. Its logical sum can count
         // several slots for one root, so only the ledger sets the limit.
         let mut p = Self::new(device, usize::MAX, policy, capacity);
+        p.device
+            .set_resident_pool_limit(Self::pool_limit(budget, capacity));
         p.ledger = Some(Ledger {
             budget,
             peak: 0,

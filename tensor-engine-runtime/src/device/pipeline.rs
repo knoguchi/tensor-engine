@@ -109,7 +109,8 @@ pub struct ResidentPipeline<D: Device> {
 impl<D: Device> ResidentPipeline<D> {
     /// Keep up to `capacity` plans across all graph IDs and shapes.
     /// Zero disables plan caching. Budget excludes caller-owned live tensors.
-    pub fn new(device: D, budget: usize, policy: EvictionPolicy, capacity: usize) -> Self {
+    pub fn new(mut device: D, budget: usize, policy: EvictionPolicy, capacity: usize) -> Self {
+        device.set_resident_pool_limit(Self::pool_limit(budget, capacity));
         Self {
             device,
             weights: ModelCache::new(budget, policy),
@@ -119,6 +120,16 @@ impl<D: Device> ResidentPipeline<D> {
             pending: false,
             ledger: None,
         }
+    }
+
+    // Unlimited logical budgets must not create an unbounded scratch cache.
+    fn pool_limit(bytes: usize, capacity: usize) -> Option<usize> {
+        (capacity != 0 && bytes != usize::MAX).then_some(bytes)
+    }
+
+    /// Physical allocations for graph buffers, when exposed by the backend.
+    pub fn pool_stats(&self) -> Option<super::ResidentPoolStats> {
+        self.device.resident_pool_stats()
     }
 
     pub fn set_budget(&mut self, bytes: usize) {
@@ -131,6 +142,8 @@ impl<D: Device> ResidentPipeline<D> {
         } else {
             self.weights.set_budget(bytes);
         }
+        self.device
+            .set_resident_pool_limit(Self::pool_limit(bytes, self.capacity));
     }
     pub fn model_evictions(&self) -> u64 {
         self.weights.evictions()
@@ -384,6 +397,9 @@ impl<D: Device> ResidentPipeline<D> {
 impl<D: Device> Drop for ResidentPipeline<D> {
     fn drop(&mut self) {
         let _ = self.finish();
+        // Exported views may outlive this queue. Do not let those handles
+        // retain idle scratch or return more buffers to a retired pool.
+        self.device.set_resident_pool_limit(Some(0));
     }
 }
 
