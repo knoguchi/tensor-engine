@@ -48,10 +48,12 @@ cargo run --release --locked -p tensor-engine-llm --features qwen4 --example qwe
 | Linux with CUDA | `--features qwen4,cuda` | `--device cuda` |
 | Linux with ROCm (experimental) | `--features qwen4,rocm` | `--device rocm` |
 
-On CUDA SM80 or newer, `TE_QWEN4_BF16_MIB=96` sets aside 96 MiB of
-the device budget for cached BF16 matrices and conversion scratch.
-Supported products accumulate in Float32. Matrix products round activations
-to BF16, while vector products retain Float32 activations. This optional
+On CUDA (SM80+ with cuBLAS), Metal (Apple7+) and ROCm, set
+`TE_QWEN4_BF16_MIB=96` to reserve 96 MiB within the device budget
+for cached BF16 weights and any conversion scratch. Supported products
+accumulate in Float32. Metal keeps activations in Float32. CUDA and
+ROCm use BF16 activations for packed matrix products and Float32
+activations for matrix-vector products. This optional
 mode can change predictions. The default uses Float32 throughout.
 
 Selecting a GPU uses `Session::with_resident_device`. Its graphs run through

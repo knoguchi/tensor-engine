@@ -2090,7 +2090,6 @@ extern "C" __global__ void rank_one_scan_f32(
     }
 }
 
-#ifndef __HIPCC__
 // Round to nearest even while preserving NaN payload classification.
 extern "C" __global__ void pack_bf16(const float *src, unsigned short *dst,
                                     unsigned long long start, unsigned count) {
@@ -2143,9 +2142,7 @@ extern "C" __global__ void bf16_gemv(
     for (int d=16; d; d>>=1) accum += __shfl_down_sync(0xffffffff, accum, d);
     if (threadIdx.x == 0) out[r] = accum;
 }
-#endif
 
-#ifndef __HIPCC__
 extern "C" __global__ void selected_column_f32(
     const float *bank, const float *indices, const float *vectors, float *out,
     unsigned *invalid, unsigned matrices, unsigned rows, unsigned k, unsigned step) {
@@ -2169,4 +2166,3 @@ extern "C" __global__ void selected_column_f32(
     for (int d=16; d; d>>=1) sum+=__shfl_down_sync(0xffffffff,sum,d);
     if (!threadIdx.x) out[dst]=sum;
 }
-#endif

@@ -619,7 +619,6 @@ impl Device {
                 m,
                 bytes,
             } => {
-                #[cfg(not(te_rocm))]
                 if !bytes
                     && !double
                     && !transpose[0]

@@ -29,6 +29,8 @@ HOOKS = {
 # Separate entry points outside the Device trait. These checks only flag
 # source drift. They cannot promote a backend to Sim or HW.
 SYMBOLS = {
+    "Cached BF16 matrix products": ("bf16.rs", "pub fn with_bf16_cache("),
+    "Gathered matrix bank times column vectors": ("expression.rs", "Column("),
     "MatMul with bias and activation": ("expression.rs", "Kernel::Projection("),
     "UInt8 conversion inside MatMul": ("expression.rs", "Kernel::UInt8MatMul"),
     "Packed row concatenation": ("expression.rs", "pub struct PackRows"),
@@ -117,6 +119,8 @@ def check(rows):
         source = ROOT / crate / ("shared" if backend == "ROCm" else "") / "src"
         path = source / "graph.rs"
         for name, (file, symbol) in SYMBOLS.items():
+            if backend == "Metal" and file == "bf16.rs":
+                file = "packed.rs"
             src = source / file
             found = src.is_file() and symbol in src.read_text()
             if name not in rows or found != (rows[name][backend] in SUPPORTED):

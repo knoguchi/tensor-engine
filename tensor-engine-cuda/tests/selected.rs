@@ -10,7 +10,7 @@ use tensor_engine_ir::{Cardinality, GraphBuilder, ShapeConstraint, TensorType};
 use tensor_engine_runtime::DeviceSession;
 
 #[test]
-#[ignore = "requires a CUDA GPU"]
+#[ignore = "requires CUDA or HIP"]
 fn selected_vectors_repeated_indices_and_budget_boundary() {
     let mut g = GraphBuilder::new();
     let mut input = |dtype, cardinality| {
@@ -116,9 +116,8 @@ fn selected_vectors_repeated_indices_and_budget_boundary() {
     }
 }
 
-#[cfg(not(te_rocm))]
 #[test]
-#[ignore = "requires a CUDA GPU"]
+#[ignore = "requires CUDA or HIP"]
 fn selected_columns_match_cpu_and_check_indices() {
     use tensor_engine_cuda::{Cones, Expressions};
     let mut g = GraphBuilder::new();

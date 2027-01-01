@@ -127,7 +127,7 @@ fn preserve_observable_gathers() {
             ])
             .unwrap();
         let cache = Expressions::new(&g, rows);
-        (&cache)
+        cache
             .select_batch(&g, graph.outputs()[0], rows)
             .is_some_and(|s| s.name == "GatherExpression")
     };

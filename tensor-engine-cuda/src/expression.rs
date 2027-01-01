@@ -7,7 +7,6 @@
 //! which only change where an element is, and computes the parts of nested
 //! `concat` directly into the result. It works on any graph.
 mod epilogue;
-#[cfg(not(te_rocm))]
 mod selected_column;
 mod u8_product;
 use super::graph::GraphBuffer;
@@ -28,7 +27,6 @@ use tensor_engine_runtime::expression::{
 use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
-    #[cfg(not(te_rocm))]
     selected_column: CudaFunction,
     pack: CudaFunction,
     gemv_u8: CudaFunction,
@@ -56,7 +54,6 @@ impl Functions {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
-            #[cfg(not(te_rocm))]
             selected_column: function("selected_column_f32")?,
             pack: function("pack_rows_f32")?,
             gemv_u8: function("gemv_u8_f32")?,
@@ -172,7 +169,6 @@ struct Indices([u64; LEAVES]);
 unsafe impl DeviceRepr for Indices {}
 
 enum Program {
-    #[cfg(not(te_rocm))]
     Column(selected_column::Column),
     RmsNorm(RmsNorm),
     Standard(Kernel, Vec<stencil::Lookup>),
@@ -239,7 +235,6 @@ impl<'a> Expressions<'a> {
         rows: usize,
         mode: EpilogueMode,
     ) -> Option<Replacement> {
-        #[cfg(not(te_rocm))]
         if rows == 1
             && mode != EpilogueMode::Separate
             && let Some((spec, layout)) = selected_column::Column::select(graph, id)
@@ -355,7 +350,6 @@ impl Fusion<Device> for Expressions<'_> {
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
-            #[cfg(not(te_rocm))]
             Program::Column(layout) => return layout.run(device, op, inputs),
             Program::RmsNorm(norm) => return launch_rms_norm(norm, device, op, inputs),
             Program::Product {
