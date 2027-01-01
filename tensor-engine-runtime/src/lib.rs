@@ -22,6 +22,7 @@ pub use row_batch::RowBatch;
 mod scan;
 pub use scan::RankOneScan;
 mod scratch;
+pub mod streaming;
 pub mod strided;
 mod tiles;
 mod weight_blocks;
