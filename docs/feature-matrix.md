@@ -50,6 +50,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Eliminate redundant graph operations | HW | HW | HW | Code | Call `ResolvedGraph::optimized()` once per input signature to share identical expressions and simplify transposes, slices and reshapes. |
 | Shared-input matrix rewrite | HW | Code | Code | Code | Explicit `ResolvedGraph::shared_input_products` for plain Float32 matrices |
 | Qwen4 resident shared projections | N/A | HW | HW | Code | Float32 weight banks for hyper-connection, recurrent, key/value and shared expert products. Check `DeviceStats::products_saved` for actual selection. |
+| Qwen4 device-resident prefill routing | N/A | HW | HW | Code | Grouped Float32 gate/up and down products use GPU TopK indices. Streamed decode can still download file selectors. |
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
 | Fetch selected weight blocks from storage | HW | HW | HW | Code | Host-side `WeightBlocks::select` compacts immutable axis-zero slices and remaps host IDs before upload. Separate staging and cache budgets. |

@@ -206,6 +206,11 @@ impl<D: Device> ResidentPipeline<D> {
         self.device.resident_pool_stats()
     }
 
+    /// Encoded grouped products, excluding direct per-row kernels.
+    pub fn grouped_row_dispatches(&self) -> Option<u64> {
+        self.device.grouped_row_dispatches()
+    }
+
     /// Number of fused rank-one scans submitted by successful graphs.
     pub fn scan_dispatches(&self) -> u64 {
         self.scan_dispatches

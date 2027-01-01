@@ -84,7 +84,12 @@ impl<D: Device> Sequence<D> {
             }
         }
         stage(0, &[h, kv, kv, index, index]);
-        Ok(batch.rows())
+        // GroupedRows uses a 16-bit route count. Split at token boundaries.
+        let rows = batch.rows();
+        if self.engine.device_routes && (1..=u16::MAX as usize).contains(&c.num_experts_per_tok) {
+            return Ok(rows.min(u16::MAX as usize / c.num_experts_per_tok));
+        }
+        Ok(rows)
     }
 
     pub(super) fn batch(
@@ -449,6 +454,40 @@ impl<D: Device> Engine<D> {
             let inv = b.g.unary(Reciprocal, sum)?;
             shares = b.g.binary(Mul, shares, inv)?;
         }
+        let gu = format!("{p}.experts.gate_up_proj");
+        let down = format!("{p}.experts.down_proj");
+        let [experts, width, hidden] = *w.shape(&gu)? else {
+            return Err("expected packed experts".into());
+        };
+        let mid = width / 2;
+        if experts != c.num_experts
+            || hidden != h
+            || width != 2 * mid
+            || w.shape(&down)? != [experts, h, mid]
+        {
+            return Err("bad expert shape".into());
+        }
+        // Keep the route tensor in the graph. Both products restore
+        // [token, choice] order, including repeated choices across tokens.
+        if self.device_routes && t.checked_mul(k).is_some_and(|n| u16::try_from(n).is_ok()) {
+            let bank = b.constant(w.transposed_bank(&gu)?, [experts, h, width]);
+            let output = b.constant(w.transposed_bank(&down)?, [experts, mid, h]);
+            let tokens = b.g.transpose(input, [1, 0])?;
+            let tokens = b.shape(tokens, &[t, 1, 1, h])?;
+            let pair = b.g.grouped_matmul(tokens, bank, ids)?;
+            let gate = b.g.slice(pair, 3, 0, mid)?;
+            let up = b.g.slice(pair, 3, mid, mid)?;
+            let hidden = Op::SiluMul { gate, up }.lower(&mut b.g)?;
+            let values = b.g.grouped_matmul(hidden, output, ids)?;
+            let values = b.shape(values, &[t, k, h])?;
+            let shares = b.shape(shares, &[t, k, 1])?;
+            let weighted = b.g.binary(Mul, values, shares)?;
+            let sum = b.g.reduce_sum(weighted, 1)?;
+            let sum = b.shape(sum, &[t, h])?;
+            let sum = b.g.transpose(sum, [1, 0])?;
+            let [total] = self.run(&format!("{p}.prefix.resident_groups"), b, [sum])?;
+            return self.shared_expert(w, p, x, &total, residual);
+        }
         let [ids, shares] = self.run(&format!("{p}.prefix.route"), b, [ids, shares])?;
         // Only routing metadata crosses the boundary. The activations,
         // scores and expert bank stay resident.
@@ -464,19 +503,6 @@ impl<D: Device> Engine<D> {
                 .get_mut(id as usize)
                 .ok_or("invalid device route")?
                 .push(rank);
-        }
-        let gu = format!("{p}.experts.gate_up_proj");
-        let down = format!("{p}.experts.down_proj");
-        let [experts, width, hidden] = *w.shape(&gu)? else {
-            return Err("expected packed experts".into());
-        };
-        let mid = width / 2;
-        if experts != c.num_experts
-            || hidden != h
-            || width != 2 * mid
-            || w.shape(&down)? != [experts, h, mid]
-        {
-            return Err("bad expert shape".into());
         }
         let mut b = Build::new();
         let features = b.resident(x);

@@ -1,0 +1,5 @@
+device,prompt,cold_265_ms,cold_ms
+mac-metal,32,67.924,71.957
+mac-metal,128,66.346,71.693
+black-cuda,32,122.857,129.431
+black-cuda,128,121.848,130.931

@@ -25,6 +25,7 @@ pub(super) struct Engine<D: Device> {
     live: Rc<Cell<usize>>,
     pub stats: DeviceStats,
     join_submissions: bool,
+    pub device_routes: bool,
 }
 impl<D: Device> Engine<D> {
     pub fn new(device: D, budget: usize, combine: bool) -> Self {
@@ -34,11 +35,13 @@ impl<D: Device> Engine<D> {
             device = device.with_batch_stages();
         }
         Self {
-            device,
             slots: Default::default(),
             budget,
             live: Default::default(),
             stats: Default::default(),
+            device_routes: device.grouped_row_dispatches().is_some()
+                && std::env::var("TE_QWEN4_DEVICE_ROUTES").as_deref() != Ok("0"),
+            device,
             join_submissions: std::env::var("TE_SUBMISSION_FUSION").as_deref() == Ok("1"),
         }
     }

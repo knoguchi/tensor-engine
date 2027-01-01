@@ -142,6 +142,11 @@ impl<D: Device> Resident for Sequence<D> {
                 .pool_stats()
                 .map(|s| s.peak_reserved_bytes),
             scan_dispatches: self.engine.device.scan_dispatches(),
+            grouped_dispatches: self
+                .engine
+                .device
+                .grouped_row_dispatches()
+                .unwrap_or_default(),
             resident_bytes: self.engine.live_bytes(),
             ..self.engine.stats
         }

@@ -23,6 +23,7 @@ struct Tensor {
 enum Key {
     Range(String, usize, usize),
     Bank(Vec<String>),
+    Transposed(String),
 }
 pub struct Weights {
     pub ops: ops::Executor,
@@ -178,9 +179,40 @@ impl Weights {
     pub fn bank(&mut self, names: Vec<String>, count: usize) -> Result<Rc<Vec<f32>>> {
         self.cached(Key::Bank(names), count)
     }
+    // Checkpoint expert matrices are [E,N,K]. Grouped row products
+    // use [E,K,N]. Charge the packed copy to the same bounded LRU.
+    pub fn transposed_bank(&mut self, name: &str) -> Result<Rc<Vec<f32>>> {
+        let len = self.shape(name)?.iter().product();
+        self.cached(Key::Transposed(name.into()), len)
+    }
     fn load(&mut self, key: &Key, count: usize) -> Result<Vec<f32>> {
         match key {
             Key::Range(name, start, n) => self.decode(name, *start, *n),
+            Key::Transposed(name) => {
+                let &[e, n, k] = self.shape(name)? else {
+                    return Err("expected rank-three bank".into());
+                };
+                let source = self
+                    .cache
+                    .get(&Key::Range(name.clone(), 0, count))
+                    .map(|(_, data)| data.clone());
+                let mut data = vec![0.; count];
+                for i in 0..e {
+                    let start = i * n * k;
+                    let decoded;
+                    let matrix = if let Some(bank) = &source {
+                        &bank[start..start + n * k]
+                    } else {
+                        decoded = self.decode(name, start, n * k)?;
+                        &decoded[..]
+                    };
+                    // Keep a tile of source and destination cache lines hot.
+                    // Writing an entire strided column at once thrashes the
+                    // cache for power-of-two feature sizes.
+                    transpose_matrix(matrix, &mut data[start..start + n * k], n, k);
+                }
+                Ok(data)
+            }
             Key::Bank(names) => {
                 let mut data = Vec::with_capacity(count);
                 for name in names {
@@ -199,6 +231,13 @@ impl Weights {
             return Ok(data.clone());
         }
         let size = count.checked_mul(4).ok_or("weight size overflow")?;
+        // On a cold prefix, retain the original bank for subsequent decode
+        // when both layouts fit. Reserve space for the transpose afterwards.
+        if let Key::Transposed(name) = &key
+            && size <= self.limit / 2
+        {
+            self.get(name)?;
+        }
         if size <= self.limit {
             while self.used > self.limit - size {
                 let oldest = self
@@ -241,9 +280,58 @@ impl Weights {
     }
 }
 
+fn transpose_matrix(src: &[f32], dst: &mut [f32], rows: usize, cols: usize) {
+    const TILE: usize = 32;
+    for (block, input) in src.chunks(TILE.saturating_mul(cols)).enumerate() {
+        let row = block * TILE;
+        for (tile, output) in dst.chunks_mut(TILE.saturating_mul(rows)).enumerate() {
+            let col = tile * TILE;
+            let width = output.len() / rows;
+            for (i, source) in input.chunks_exact(cols).enumerate() {
+                for (j, &v) in source[col..col + width].iter().enumerate() {
+                    output[j * rows + row + i] = v;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transpose_includes_partial_tiles() {
+        let src: Vec<_> = (0..35 * 67).map(|i| i as f32).collect();
+        let mut dst = vec![0.; src.len()];
+        transpose_matrix(&src, &mut dst, 35, 67);
+        for (i, v) in src.iter().enumerate() {
+            assert_eq!(dst[(i % 67) * 35 + i / 67], *v);
+        }
+    }
+
+    #[test]
+    fn transposed_experts_preserve_order_and_reuse_decode_weights() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let name = "layers.0.mlp.experts.gate_up_proj";
+        let mut w = Weights::open(&root, 1 << 20)?;
+        let &[e, n, k] = w.shape(name)? else { panic!() };
+        let packed = w.transposed_bank(name)?;
+        let read = w.bytes;
+        let original = w.get(name)?;
+        assert_eq!(w.bytes, read);
+        assert!(Rc::ptr_eq(&packed, &w.transposed_bank(name)?));
+        for i in 0..e {
+            for j in 0..n {
+                for l in 0..k {
+                    assert_eq!(packed[(i * k + l) * n + j], original[(i * n + j) * k + l]);
+                }
+            }
+        }
+        let mut bounded = Weights::open(&root, 4 * e * n * k)?;
+        assert_eq!(bounded.transposed_bank(name)?, packed);
+        assert_eq!(bounded.peak, 4 * e * n * k);
+        Ok(())
+    }
     #[test]
     fn ordered_bank_reuses_one_cache_entry() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
