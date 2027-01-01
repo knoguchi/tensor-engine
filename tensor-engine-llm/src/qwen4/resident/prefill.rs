@@ -299,7 +299,7 @@ impl<B> Build<B> {
 }
 
 impl<D: Device> Engine<D> {
-    fn expert_batch(
+    pub(super) fn expert_batch(
         &mut self,
         w: &mut Weights,
         c: &Config,
@@ -319,22 +319,6 @@ impl<D: Device> Engine<D> {
             let inv = b.g.unary(Reciprocal, sum)?;
             shares = b.g.binary(Mul, shares, inv)?;
         }
-        let [ids, shares] = self.run(&format!("{p}.prefix.route"), b, [ids, shares])?;
-        // Only routing metadata crosses the boundary. The activations,
-        // scores and expert bank stay resident.
-        let mut selected = vec![0u32; t * k];
-        self.device.download_output(
-            &ids.buffer,
-            &mut MutableBufferView::from_slice(&mut selected),
-        )?;
-        self.stats.downloaded_bytes += selected.len() * 4;
-        let mut groups = vec![vec![]; c.num_experts];
-        for (rank, id) in selected.into_iter().enumerate() {
-            groups
-                .get_mut(id as usize)
-                .ok_or("invalid device route")?
-                .push(rank);
-        }
         let gu = format!("{p}.experts.gate_up_proj");
         let down = format!("{p}.experts.down_proj");
         let [experts, width, hidden] = *w.shape(&gu)? else {
@@ -348,46 +332,22 @@ impl<D: Device> Engine<D> {
         {
             return Err("bad expert shape".into());
         }
-        let mut b = Build::new();
-        let features = b.resident(x);
-        let tokens = b.g.transpose(features, [1, 0])?;
-        let bank = b.constant(w.get(&gu)?, [experts, width, h]);
-        let output = b.constant(w.get(&down)?, [experts, h, mid]);
-        let mut inverse = vec![0; t * k];
-        let mut pos = 0;
-        let mut results = vec![];
-        for (id, ranks) in groups.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
-            let mut rows = vec![];
-            for &rank in ranks {
-                inverse[rank] = pos;
-                pos += 1;
-                rows.push((rank / k) as u32);
-            }
-            let rows = b.ids(rows);
-            let input = b.g.gather(tokens, rows, 0)?;
-            let input = b.g.transpose(input, [1, 0])?;
-            let pair = b.token(bank, id, &[width, h])?;
-            let down = b.token(output, id, &[h, mid])?;
-            let pair = b.g.matmul(pair, input)?;
-            let gate = b.g.slice(pair, 0, 0, mid)?;
-            let up = b.g.slice(pair, 0, mid, mid)?;
-            let hidden = Op::SiluMul { gate, up }.lower(&mut b.g)?;
-            let value = b.g.matmul(down, hidden)?;
-            results.push(b.g.transpose(value, [1, 0])?);
-        }
-        let joined = b.g.concat_many(&results, 0)?;
-        let inverse = b.ids(inverse);
-        let y = b.g.gather(joined, inverse, 0)?;
+        let bank = b.constant(w.transposed_bank(&gu)?, [experts, h, width]);
+        let output = b.constant(w.transposed_bank(&down)?, [experts, mid, h]);
+        let tokens = b.g.transpose(input, [1, 0])?;
+        let rows = b.shape(tokens, &[t, 1, 1, h])?;
+        let pair = b.g.grouped_matmul(rows, bank, ids)?;
+        let gate = b.g.slice(pair, 3, 0, mid)?;
+        let up = b.g.slice(pair, 3, mid, mid)?;
+        let hidden = Op::SiluMul { gate, up }.lower(&mut b.g)?;
+        let y = b.g.grouped_matmul(hidden, output, ids)?;
         let y = b.shape(y, &[t, k, h])?;
-        let shares = b.resident(&shares);
         let shares = b.shape(shares, &[t, k, 1])?;
         let y = b.g.binary(Mul, y, shares)?;
         let y = b.g.reduce_sum(y, 1)?;
         let y = b.shape(y, &[t, h])?;
         let y = b.g.transpose(y, [1, 0])?;
-        // Keep the shared expert's weight slots independent of the
-        // number of selected experts.
-        let [total] = self.run(&format!("{p}.prefix.groups"), b, [y])?;
+        let [total] = self.run(&format!("{p}.groups"), b, [y])?;
         self.shared_expert(w, p, x, &total)
     }
 }

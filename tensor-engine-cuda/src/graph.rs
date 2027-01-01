@@ -8,6 +8,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_ir::ValueId;
+use tensor_engine_runtime::GroupedRows as Selected;
 use tensor_engine_runtime::strided::Call;
 use tensor_engine_runtime::{
     DeviceOp,
@@ -1201,60 +1202,6 @@ impl tensor_engine_runtime::Device for Device {
     }
 }
 
-struct Selected {
-    pairs: u32,
-    matrices: u32,
-    choices: u32,
-    k: u32,
-    n: u32,
-    broadcast: u32,
-}
-
-impl Selected {
-    // A single logical batch contains a vector per token or per choice.
-    pub(super) fn select(op: &DeviceOp<'_>) -> Option<Self> {
-        use tensor_engine_core::DType::{Float32, UInt32};
-        let [x, bank, ids] = op.operands else {
-            return None;
-        };
-        if !matches!(op.node, tensor_engine_ir::Node::MatMul { .. })
-            || op.rows != 1
-            || !bank.is_constant
-            || op.operands.iter().any(|v| v.offset != 0)
-            || [x, bank, ids].map(|v| v.descriptor.plain()) != [Float32, Float32, UInt32].map(Some)
-            || op.output.dtype != Float32
-        {
-            return None;
-        }
-        let &[tokens, choices] = ids.descriptor.shape.as_slice() else {
-            return None;
-        };
-        let &[matrices, k, n] = bank.descriptor.shape.as_slice() else {
-            return None;
-        };
-        let broadcast = x.descriptor.shape == [tokens, 1, 1, k];
-        if (!broadcast && x.descriptor.shape != [tokens, choices, 1, k])
-            || op.output.shape != [tokens, choices, 1, n]
-            || [tokens, choices, matrices, k, n].contains(&0)
-        {
-            return None;
-        }
-        for v in op.operands {
-            v.descriptor.byte_size(1).ok()?;
-        }
-        op.output.byte_size(1).ok()?;
-        let pairs = u16::try_from(tokens.checked_mul(choices)?).ok()?;
-        Some(Self {
-            pairs: pairs.into(),
-            matrices: matrices.try_into().ok()?,
-            choices: choices.try_into().ok()?,
-            k: k.try_into().ok()?,
-            n: n.try_into().ok()?,
-            broadcast: broadcast.into(),
-        })
-    }
-}
-
 impl Device {
     fn selected_product(
         &mut self,
@@ -1282,6 +1229,29 @@ impl Device {
             .memset_zeros(out.values_mut())
             .map_err(|e| driver_error("zero selected product", &e))?;
         self.check_status = true;
+        if dims.pairs > dims.choices && dims.matrices <= 65535 {
+            let cfg = LaunchConfig {
+                grid_dim: (dims.n.div_ceil(32), dims.matrices, dims.pairs.div_ceil(32)),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut launch = self.stream.launch_builder(&self.grouped_rows);
+            launch
+                .arg(inputs[0].values())
+                .arg(inputs[1].values())
+                .arg(inputs[2].values())
+                .arg(out.values_mut())
+                .arg(&mut self.status)
+                .arg(&dims.matrices)
+                .arg(&dims.choices)
+                .arg(&dims.k)
+                .arg(&dims.n)
+                .arg(&dims.broadcast)
+                .arg(&dims.pairs);
+            // SAFETY: checked buffers, disjoint row tiles and guarded group IDs.
+            unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch grouped rows", &e))?;
+            return Ok(out);
+        }
         let cfg = LaunchConfig {
             grid_dim: (dims.n.div_ceil(32), dims.pairs, 1),
             block_dim: (32, 8, 1),

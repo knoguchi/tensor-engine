@@ -65,6 +65,8 @@ pub struct Device {
     binary_upload: Pipeline,
     product_elements: Pipeline,
     product_vector: Pipeline,
+    grouped_rows: Pipeline,
+    grouped_rows_simd: Option<Pipeline>,
     copy_slice: Pipeline,
     resident_update: Pipeline,
     transpose_product: Option<[Pipeline; 3]>,
@@ -222,6 +224,14 @@ impl Device {
             product_elements: pipeline(&library, "product_elements")?,
             resident_update: pipeline(&library, "resident_update")?,
             copy_slice: pipeline(&library, "copy_slice")?,
+            grouped_rows_simd: if simd {
+                let p = pipeline(&library, "grouped_rows_simd")?;
+                (p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= 256)
+                    .then_some(p)
+            } else {
+                None
+            },
+            grouped_rows: pipeline(&library, "grouped_rows_f32")?,
             product_vector: pipeline(&library, "product_vector")?,
             byte_products,
             operators,

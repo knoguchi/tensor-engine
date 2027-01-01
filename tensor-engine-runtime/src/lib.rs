@@ -6,6 +6,8 @@ mod buffer;
 mod cost;
 pub mod dense;
 mod device;
+mod grouped_rows;
+pub use grouped_rows::GroupedRows;
 pub mod expression;
 mod model_cache;
 mod packed;

@@ -19,7 +19,7 @@ struct Tensor {
     shape: Vec<usize>,
     dtype: String,
 }
-type Key = (String, usize, usize);
+type Key = (String, usize, usize, bool);
 pub struct Weights {
     pub ops: ops::Executor,
     files: Vec<File>,
@@ -157,8 +157,23 @@ impl Weights {
         self.range(name, 0, self.shape(name)?.iter().product())
     }
     pub fn range(&mut self, name: &str, start: usize, count: usize) -> Result<Rc<Vec<f32>>> {
+        self.load_range(name, start, count, false)
+    }
+
+    /// Store a bank of [N,K] matrices in [K,N] layout once per cache fill.
+    pub fn transposed_bank(&mut self, name: &str) -> Result<Rc<Vec<f32>>> {
+        self.load_range(name, 0, self.shape(name)?.iter().product(), true)
+    }
+
+    fn load_range(
+        &mut self,
+        name: &str,
+        start: usize,
+        count: usize,
+        transpose: bool,
+    ) -> Result<Rc<Vec<f32>>> {
         self.clock += 1;
-        let key = (name.to_owned(), start, count);
+        let key = (name.to_owned(), start, count, transpose);
         if let Some((age, data)) = self.cache.get_mut(&key) {
             *age = self.clock;
             return Ok(data.clone());
@@ -192,6 +207,22 @@ impl Weights {
                 .map(|b| f32::from_le_bytes(*b))
                 .collect(),
             _ => return Err(format!("expected BF16 or F32 for {name}").into()),
+        };
+        let data = if transpose {
+            let &[_, n, k] = self.shape(name)? else {
+                return Err("expected matrix bank".into());
+            };
+            let mut packed = vec![0.; count];
+            for (a, b) in data.chunks_exact(n * k).zip(packed.chunks_exact_mut(k * n)) {
+                for i in 0..n {
+                    for j in 0..k {
+                        b[j * n + i] = a[i * k + j];
+                    }
+                }
+            }
+            packed
+        } else {
+            data
         };
         let data = Rc::new(data);
         if size <= self.limit {

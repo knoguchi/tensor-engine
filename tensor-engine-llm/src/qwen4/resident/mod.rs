@@ -290,6 +290,10 @@ impl<D: Device> Engine<D> {
         p: &str,
         x: &Tensor<D::Buffer>,
     ) -> Result<Tensor<D::Buffer>> {
+        // The same graph and packed bank handle a single decode token.
+        if w.total.saturating_mul(2) <= self.budget.saturating_sub(self.live_bytes()) as u64 {
+            return self.expert_batch(w, c, p, x);
+        }
         let k = c.num_experts_per_tok;
         let mut b = Build::new();
         let input = b.resident(x);
@@ -318,31 +322,8 @@ impl<D: Device> Engine<D> {
             return Err("bad expert shape".into());
         }
         let stride = mid * h;
-        // When the decoded model fits, follow Granite's device gather path.
-        // For out-of-core decoding read back only the k file selectors.
-        let total = if w.total.saturating_mul(2)
-            <= self.budget.saturating_sub(self.live_bytes()) as u64
-        {
-            let mut b = Build::new();
-            let pair = b.constant(w.get(&gu)?, [experts, width, h]);
-            let down = b.constant(w.get(&down)?, [experts, h, mid]);
-            let x = b.resident(x);
-            let ids = b.resident(&indices);
-            let shares = b.resident(&shares);
-            let pair = b.g.gather(pair, ids, 0)?;
-            let down = b.g.gather(down, ids, 0)?;
-            let projected = b.g.matmul(pair, x)?;
-            let gate = b.g.slice(projected, 1, 0, mid)?;
-            let up = b.g.slice(projected, 1, mid, mid)?;
-            let hidden = Op::SiluMul { gate, up }.lower(&mut b.g)?;
-            let values = b.g.matmul(down, hidden)?;
-            let shares = b.shape(shares, &[k, 1, 1])?;
-            let weighted = b.g.binary(Mul, values, shares)?;
-            let sum = b.g.reduce_sum(weighted, 0)?;
-            let sum = b.shape(sum, &[h, 1])?;
-            let [sum] = self.run(&format!("{p}.bank"), b, [sum])?;
-            sum
-        } else {
+        // Only out-of-core execution needs the file selectors on the host.
+        let total = {
             let mut selected = vec![0u32; k];
             self.device.download_output(
                 &indices.buffer,

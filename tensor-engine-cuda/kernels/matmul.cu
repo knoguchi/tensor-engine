@@ -1764,3 +1764,65 @@ extern "C" __global__ void pack_rows_f32(RowPointers inputs, float *out, unsigne
     if (i < width)
         out[(unsigned long long)blockIdx.y * width + i] = inputs.row[blockIdx.y][i];
 }
+
+extern "C" __global__ void grouped_rows_f32(
+    const float *x, const float *bank, const unsigned *ids, float *out,
+    unsigned *invalid, unsigned matrices, unsigned choices, unsigned k,
+    unsigned n, unsigned broadcast, unsigned pairs)
+{
+    const unsigned tid = threadIdx.x, tile = blockIdx.x;
+    const unsigned group = blockIdx.y, first = blockIdx.z * 32;
+
+    // Each block handles one matrix and a disjoint window of routes.
+    // Compact matching rows locally and scatter back to the original IDs.
+    __shared__ uint selected[32], ranks[32], count;
+    __shared__ float partials[4][256];
+    uint slot = first + tid;
+    if (tid < 32 && slot < pairs) {
+        uint id = ids[slot];
+        selected[tid] = id;
+        if (id >= matrices && group == 0) {
+            atomicExch(invalid, 1u);
+            for (size_t c = tile * 32; c < n && c - tile * 32 < 32; ++c)
+                out[size_t(slot) * n + c] = 0;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint used = 0;
+        for (uint i = 0; i < min(32u, pairs - first); ++i)
+            if (selected[i] == group) ranks[used++] = first + i;
+        count = used;
+    }
+    __syncthreads();
+    const uint lane = tid % 32, stripe = tid / 32, col = tile * 32 + lane;
+    for (uint start = 0; start < count; start += 4) {
+        uint rows = min(count-start, 4u);
+        size_t base[4];
+        #pragma unroll
+        for (uint r=0; r<4; ++r) {
+            uint rank = ranks[start + min(r, rows-1)];
+            base[r] = size_t(broadcast ? rank / choices : rank) * k;
+        }
+        float sums[4] = {};
+        if (col < n) {
+            // Reuse each weight across four rows. Duplicate the last
+            // valid row in a short tile and suppress its extra stores.
+            #pragma unroll 4
+            for (size_t j = stripe; j < k; j += 8) {
+                float weight = bank[(size_t(group)*k+j)*n+col];
+                #pragma unroll
+                for (uint r=0; r<4; ++r) sums[r] += x[base[r]+j] * weight;
+            }
+        }
+        for (uint r=0; r<4; ++r) partials[r][tid] = sums[r];
+        __syncthreads();
+        if (stripe < rows && col < n) {
+            float sum = partials[stripe][lane];
+            #pragma unroll
+            for (uint i=1; i<8; ++i) sum += partials[stripe][lane+32*i];
+            out[size_t(ranks[start+stripe])*n+col] = sum;
+        }
+        __syncthreads();
+    }
+}
