@@ -347,6 +347,7 @@ mod tests {
             if strict {
                 assert!(stats.resident_bytes > 0);
                 assert!(stats.plan_hits > 0);
+                assert!(stats.scan_dispatches > 0);
                 let selectors = if budget == 1 << 20 { 0 } else { 4 };
                 assert_eq!(stats.downloaded_bytes, 12 * (64 + selectors) * 4);
                 session.reset();

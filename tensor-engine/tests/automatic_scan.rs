@@ -1,14 +1,22 @@
 //! Exercise automatic scan recognition through the ordinary resident graph API.
-#![cfg(target_os = "macos")]
+#![cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(feature = "cuda", feature = "rocm"))
+))]
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
     TensorError,
 };
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+use tensor_engine_cuda::Device;
 use tensor_engine_ir::{
     BinaryOp::{Add, Mul},
     Cardinality, Dim, Graph, GraphBuilder, ShapeConstraint, TensorType, ValueId,
 };
+#[cfg(target_os = "macos")]
 use tensor_engine_metal::Device;
+#[cfg(all(target_os = "linux", feature = "rocm", not(feature = "cuda")))]
+use tensor_engine_rocm::Device;
 use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline, execute};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -184,9 +192,15 @@ fn check(p: &mut ResidentPipeline<Device>, shape: [usize; 4], case: Case, seed: 
 }
 
 #[test]
+#[cfg_attr(target_os = "linux", ignore = "requires CUDA or HIP")]
 fn replay_rebinds_all_inputs_and_returns_both_outputs() {
     let mut p = ResidentPipeline::new(Device::new().unwrap(), 1 << 26, EvictionPolicy::Lru, 4);
-    for shape in [[1, 2, 17, 11], [3, 2, 17, 11], [4, 2, 32, 13]] {
+    for shape in [
+        [1, 2, 17, 11],
+        [3, 2, 17, 11],
+        [4, 2, 32, 13],
+        [3, 2, 128, 7],
+    ] {
         check(&mut p, shape, Case::Scan, 1);
         let hits = p.plan_hits();
         check(&mut p, shape, Case::Scan, 2);
@@ -195,6 +209,7 @@ fn replay_rebinds_all_inputs_and_returns_both_outputs() {
 }
 
 #[test]
+#[cfg_attr(target_os = "linux", ignore = "requires CUDA or HIP")]
 fn near_misses_do_not_replay_a_scan_from_the_same_slot() {
     let mut p = ResidentPipeline::new(Device::new().unwrap(), 1 << 26, EvictionPolicy::Lru, 4);
     check(&mut p, [3, 2, 129, 11], Case::Scan, 1);

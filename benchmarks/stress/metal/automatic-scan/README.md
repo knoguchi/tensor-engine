@@ -15,7 +15,7 @@ to execute the original graph.
 The [shared protocol](../../README.md) uses one cold run and five warm
 [trials](trials.csv) per prompt, with 16 fixed decode inputs. All 34
 [predictions](predictions.csv) matched saved Metal and CPU. This checks
-greedy IDs, not bitwise logits. The [graph tests](../../../../tensor-engine-metal/tests/automatic_scan.rs)
+greedy IDs, not bitwise logits. The [graph tests](../../../../tensor-engine/tests/automatic_scan.rs)
 compare the full state and projections to the CPU with absolute error below
 2e-6 on small fixtures. [Device counters](counters.csv) were unchanged.
 

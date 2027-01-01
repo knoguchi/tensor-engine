@@ -2,8 +2,8 @@
 
 Choose a row for the **execution path** you need. A backend can run a
 graph without accelerating every operation in it. For example, all four
-can express a rank-one state update, but only Metal currently fuses the
-whole recurrence into one kernel.
+can express a rank-one state update. CUDA, Metal and ROCm can fuse
+the recurrence in a resident graph. Metal also offers a standalone API.
 
 | Status | Meaning |
 | --- | --- |
@@ -52,18 +52,18 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Transposed right operand in MatMul | N/A | No | HW | No | Fuse the explicit graph transpose with the product |
 | Flat gather and map fusion | N/A | No | HW | No | Same-size checked Float32 stencil reads |
 | Explicit rank-one scan | N/A | No | HW | No | One device kernel returning state and projections |
-| Automatic rank-one scan | N/A | No | HW | No | Single logical row, Float32, 1–128 state rows, final state exported |
+| Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
 
 Rewriting a graph and submitting it are separate operations. A
 `ResidentPipeline` submission does not automatically invoke every
-rewrite or expression provider. For the [Metal scan](../tensor-engine-metal/README.md),
-compare `scan_dispatches()` before and after submission.
+rewrite or expression provider. For an ordered rank-one update,
+compare `ResidentPipeline::scan_dispatches()` before and after submission.
 
 ## Resident execution and memory
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
-| Resident plan reuse | N/A | HW | HW | Code | Same graph and compatible input metadata |
+| Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
 | Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
 | Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |
 | Partial resident updates | N/A | HW | HW | Code | Preserve live aliases |
@@ -101,7 +101,7 @@ and use `require_device()` to reject fallback on the supported session path.
 | --- | --- | --- | --- | --- | --- |
 | C graph execution | HW | HW | HW | Sim | [C API](../tensor-engine/docs/c-api.md#select-a-gpu) |
 | Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
-| Qwen4 inference | HW | HW | HW | Code | CPU reference or GPU resident pipeline |
+| Qwen4 inference | HW | HW | HW | Sim | Tiny fixture on ROCm, Wide on CUDA and Metal |
 
 Model support does not imply that the model uses every optimization
 available on its backend. See the [LLM guide](../tensor-engine-llm/README.md)

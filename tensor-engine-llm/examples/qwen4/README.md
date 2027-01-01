@@ -87,6 +87,10 @@ permutations. Activations, routing probabilities and weights stay on
 the GPU. Sequential steps gather from the resident expert bank when it
 fits. Otherwise they download expert IDs to load selected file ranges.
 The CLI reports logical transfers, cache reuse and live state bytes.
+On CUDA, Metal and ROCm, `DeviceStats::scan_dispatches` counts fused
+rank-one scans in the resident path. Each eligible prefix chunk uses
+one dispatch, as does each single-step update. The count includes
+replayed plans and accumulates across sequence resets.
 
 `--logits` runs sequentially and downloads every score. To allow CPU
 fallback use `--hybrid`, which selects the portable
