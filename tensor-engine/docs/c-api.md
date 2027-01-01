@@ -163,7 +163,10 @@ direct submission. Caller-owned streams selected by `te_gpu_set_stream`
 use direct submission. For diagnostics, set `TE_CUDA_REGION_TRACE=1`.
 When a model that used the GPU is released, stderr reports cumulative
 captures, replays and invalidations for the selected device immediately
-before discarding that model’s graphs. For a group of models released
+before discarding that model’s graphs. The trace also reports kernel
+argument blocks reused on replay (`reused`) and how many required a
+node update (`updated`). Releasing the last such model trims the idle
+buffer pool. For a group of models released
 together, read the first record to exclude teardown. Selecting a new
 device resets these counters.
 

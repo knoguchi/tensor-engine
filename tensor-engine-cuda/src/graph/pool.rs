@@ -10,12 +10,19 @@ use tensor_engine_runtime::ResidentPoolStats;
 #[derive(Default)]
 pub(crate) struct Pool(Arc<Mutex<Memory>>);
 
-pub(super) struct Lease(Weak<Mutex<Memory>>);
+// Each slot is a preference, never a reference to a live allocation.
+// Only the final owner can put an allocation back on this free list.
+type Slot = Option<(u64, usize)>;
+pub(super) struct Lease(Weak<Mutex<Memory>>, Slot);
+struct Idle {
+    words: CudaSlice<f32>,
+    slot: Slot,
+}
 
 #[derive(Default)]
 struct Memory {
     // Ascending capacity. Pop the largest idle allocation under pressure.
-    free: Vec<CudaSlice<f32>>,
+    free: Vec<Idle>,
     limit: usize,
     stats: ResidentPoolStats,
 }
@@ -23,7 +30,9 @@ struct Memory {
 impl Memory {
     fn trim(&mut self, incoming: usize) {
         while self.stats.reserved_bytes > self.limit.saturating_sub(incoming) {
-            let Some(words) = self.free.pop() else { break };
+            let Some(Idle { words, .. }) = self.free.pop() else {
+                break;
+            };
             self.stats.free_bytes -= words.num_bytes();
             self.stats.reserved_bytes -= words.num_bytes();
             crate::prepare_to_free(words.stream());
@@ -48,6 +57,15 @@ impl Pool {
         stream: &Arc<CudaStream>,
         bytes: usize,
     ) -> Result<GraphBuffer, TensorError> {
+        self.allocate_slot(stream, bytes, None)
+    }
+
+    pub(crate) fn allocate_slot(
+        &self,
+        stream: &Arc<CudaStream>,
+        bytes: usize,
+        slot: Slot,
+    ) -> Result<GraphBuffer, TensorError> {
         let size = bytes.div_ceil(4).max(1).checked_mul(4).ok_or_else(|| {
             super::error(
                 super::ErrorCode::SizeOverflow,
@@ -55,14 +73,22 @@ impl Pool {
             )
         })?;
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let end = m.free.partition_point(|b| b.num_bytes() <= size);
-        let mut buffer = if end > 0 && m.free[end - 1].num_bytes() == size {
+        let end = m.free.partition_point(|b| b.words.num_bytes() <= size);
+        let mut buffer = if end > 0 && m.free[end - 1].words.num_bytes() == size {
             // A hit skips stream.alloc, including its context binding.
             stream
                 .context()
                 .bind_to_thread()
                 .map_err(|e| super::driver_error("bind resident buffer context", &e))?;
-            let words = m.free.remove(end - 1);
+            // Prefer the previous binding, then a general scratch buffer.
+            // Unrelated operations can still reclaim idle slots under pressure.
+            let first = m.free[..end].partition_point(|b| b.words.num_bytes() < size);
+            let candidates = &m.free[first..end];
+            let index = slot
+                .and_then(|id| candidates.iter().rposition(|b| b.slot == Some(id)))
+                .or_else(|| candidates.iter().rposition(|b| b.slot.is_none()))
+                .map_or(end - 1, |i| first + i);
+            let words = m.free.remove(index).words;
             debug_assert!(Arc::ptr_eq(words.stream(), stream));
             // Re-establish exclusive stream access even for raw-address
             // kernels. CUDA waits on prior tracked reads without a host wait.
@@ -85,7 +111,7 @@ impl Pool {
             new
         };
         buffer.bytes = bytes;
-        buffer.storage = Storage::Pooled(Lease(Arc::downgrade(&self.0)));
+        buffer.storage = Storage::Pooled(Lease(Arc::downgrade(&self.0), slot));
         Ok(buffer)
     }
 }
@@ -103,8 +129,14 @@ impl Lease {
         // on this same stream, and Drop fenced any independent readback.
         let end = m
             .free
-            .partition_point(|b| b.num_bytes() <= words.num_bytes());
+            .partition_point(|b| b.words.num_bytes() <= words.num_bytes());
         m.stats.free_bytes += words.num_bytes();
-        m.free.insert(end, words);
+        m.free.insert(
+            end,
+            Idle {
+                words,
+                slot: self.1,
+            },
+        );
     }
 }

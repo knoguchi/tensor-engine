@@ -14,11 +14,10 @@ Review all four columns when changing a backend. Follow the
 
 Use **Granite, Qwen4, the D2Q9 wind tunnel and the weather simulation**
 as the four standard stress tests. Plan reuse, physical storage reuse and CUDA executable reuse now have
-separate counters. The [four-workload comparison](../../benchmarks/stress/replay/README.md)
-shows a benefit for prepared Granite steps over direct launches. The
-general regions currently cost more than direct submission. Keep them
-opt-in. Prioritize larger repeated regions with stable bindings over
-launch-level tuning.
+separate counters. The [direct controls](../../benchmarks/stress/replay/README.md)
+and [persistent bindings](../../benchmarks/stress/bindings/README.md)
+favor replay for prepared Granite steps and both field simulations.
+Qwen4 Wide still runs faster with direct submission. Keep replay opt-in.
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
@@ -30,7 +29,8 @@ launch-level tuning.
 | S | [Baseline recorded](../../benchmarks/stress/README.md) | Establish comparable traces for all four workloads | Save the [baseline and correctness checks](#validation-protocol) for the current revision. Distinguish selected optimizations from executed work. |
 | S | [Implemented in #227](../../benchmarks/stress/qwen-cuda/README.md) | Reuse physical buffers in resident graph sequences | Start with Qwen4 decode and weather stages. After warm-up, reuse scratch for stable shapes. Account for retained outputs, views and in-flight users under #213. Test cancellation, retry and budget cuts. |
 | S | [Implemented for CUDA](../../benchmarks/stress/replay/README.md) | Replay stable regions around dynamic work | Detect compatible runs in DeviceSession and ResidentPipeline. Check changed bindings, indices, shapes, memory pressure and deferred errors. Report executable counters independently of plan hits. |
-| A | Open | Plan persistent bindings across repeated regions | Move argument construction and placement out of steady-state replay where safe. Compare with direct submission and current region replay. Check equivalent Metal plan and buffer reuse and keep snapshots live. |
+| A | [Implemented for CUDA](../../benchmarks/stress/bindings/README.md) | Plan persistent bindings across repeated regions | Prefer prior physical slots, retain kernel arguments, rebind changes and preserve live snapshots under pressure. |
+| A | Open | Check equivalent Metal plan and buffer reuse | Measure persistent scratch and argument reuse across repeated regions. Validate retained outputs and pressure fallback. |
 | A | Open | Fuse elementwise operations across compatible reductions | Cover normalization, gated sums and field diagnostics. Preserve axes, accumulator type, shared outputs and exceptional values. Compare launches and intermediate bytes with fusion disabled. |
 | A | Open | Carry state through repeated graph regions | Define ordered scan semantics for state, per-step inputs and sampled outputs. Compare sequential updates with a fused rank-one update and a grid loop. Preserve observation order, alias safety and early exits. |
 | A | [Implemented in #216](../../benchmarks/performance/auto-batch/README.md) | Batch independent Float32 vector projections | Compare dependency levels, result order, packing, launches and peak live bytes on Metal and CUDA. |
@@ -93,15 +93,15 @@ early exits, grid loops and multi-row stencil fusion remain open.
 
 ### Follow-up on persistent bindings
 
-Use Qwen4 decode and the weather stage sequence to separate three effects.
-Run the same graph and inputs with cached plans alone, then add persistent
-scratch with direct submission, then enable replay where supported. Record
-allocations and reserved bytes per step after warm-up. Require zero new
-scratch allocations for repeated eligible shapes at full budget. Report
-growing state and caller-owned outputs separately. Under pressure, verify
-that fallback preserves results and respects the budget. Use Granite
-prepared direct versus replay as a control and wind checkpoints to catch
-overwrites of retained outputs.
+CUDA retains argument storage across successful replays. Wind kept roughly
+55% of node parameters unchanged. Weather updated every node. An executable
+hit alone does not establish that the addresses stayed stable.
+
+For Metal, use Qwen4 decode and the weather stage sequence to separate
+plan reuse from physical reuse. Compare cached plans alone with persistent
+scratch and report allocations and reserved bytes after warm-up. Track
+growing state and caller-owned outputs separately. Use wind checkpoints
+to detect overwritten snapshots, including under memory pressure.
 
 ### Validation protocol
 

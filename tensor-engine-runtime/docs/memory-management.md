@@ -1046,6 +1046,16 @@ executable, and later compatible calls reuse it. Keep the same graph or
 pipeline slot across calls. Changing buffer addresses is supported. A new
 region shape or kernel sequence can require rebuilding.
 
+With a finite budget, the CUDA pool prefers an idle allocation of the
+same size previously assigned to that graph value. A retained output or
+view keeps its allocation unavailable. Pressure can reclaim idle slots.
+Cached arguments do not keep buffers alive. The runtime patches nodes
+whose bindings change before launching the graph.
+
+Read `tensor_engine_cuda::Device::binding_stats()` for the number of
+kernel argument blocks reused on replays. The `updated` count is the
+subset that required a CUDA node update. Both counters are cumulative.
+
 Read `ResidentPipeline::region_stats()` for cumulative captures, replays
 and invalidations. The first launch counts only as a capture. Plan hits
 count a different resource. The CUDA device caches at most 256 region

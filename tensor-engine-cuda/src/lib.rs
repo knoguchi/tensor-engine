@@ -29,6 +29,8 @@ mod graph_pipeline;
 #[cfg(not(te_rocm))]
 mod region;
 pub use graph_pipeline::{GraphBatch, GraphPipeline, RowGraphs};
+#[cfg(not(te_rocm))]
+pub use region::BindingStats;
 mod grouped;
 mod grouped_graph;
 pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};

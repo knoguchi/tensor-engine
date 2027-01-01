@@ -71,12 +71,20 @@ impl Gpu {
         #[cfg(all(feature = "cuda", not(feature = "rocm")))]
         if std::env::var_os("TE_CUDA_REGION_TRACE").as_deref() == Some("1".as_ref()) {
             let stats = self.products.device_mut().region_stats();
+            let bindings = self.products.device_mut().binding_stats();
             eprintln!(
-                "cuda_regions,model={model},captures={},replays={},invalidations={}",
-                stats.captures, stats.replays, stats.invalidations
+                "cuda_regions,model={model},captures={},replays={},invalidations={},reused={},updated={}",
+                stats.captures,
+                stats.replays,
+                stats.invalidations,
+                bindings.reused,
+                bindings.updated
             );
         }
         self.products.device_mut().forget_regions(identity);
+        if self.cones.is_empty() && self.products.device_mut().region_replay_enabled() {
+            self.products.device_mut().set_resident_pool_limit(Some(0));
+        }
     }
 
     pub fn execute(
