@@ -54,3 +54,55 @@ fn compact_sparse_view_after_invalid_input() {
         .unwrap();
     assert_eq!(values, [4, 2, 0, 1, 0, 3, 2]);
 }
+
+#[test]
+fn pack_and_scatter_preserve_rows_and_only_download_count() {
+    let mut gpu = Device::new().unwrap();
+    gpu.trace_graph_memory();
+    let ranks: Vec<u32> = (0..517).map(|i| i % 7).collect();
+    let values: Vec<u32> = (0..517 * 3).map(|i| 0x7fc00000 + i).collect();
+    let ids = Backend::upload(&mut gpu, BufferView::from_slice(&ranks)).unwrap();
+    let input = Backend::upload(&mut gpu, BufferView::from_slice(&values)).unwrap();
+    let mut out = gpu.weight_bank(values.len() * 4).unwrap();
+    let expected = ranks.iter().filter(|&&id| (2..5).contains(&id)).count();
+    let before = gpu.graph_memory();
+    let (n, packed, local, positions) = gpu.pack_rows(&input, &ids, ranks.len(), 2..5).unwrap();
+    assert_eq!(n, expected);
+    assert_eq!(gpu.selection_bytes(&packed), Some(n * 12));
+    assert_eq!(gpu.selection_bytes(&positions), Some(n * 4));
+    gpu.scatter_rows(&mut out, &positions, &packed, n).unwrap();
+    let after = gpu.graph_memory();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (0, 4));
+
+    let mut actual = vec![0u32; values.len()];
+    gpu.download_output(&out, &mut MutableBufferView::from_slice(&mut actual))
+        .unwrap();
+    for (i, &id) in ranks.iter().enumerate() {
+        let range = 3 * i..3 * i + 3;
+        if (2..5).contains(&id) {
+            assert_eq!(actual[range.clone()], values[range]);
+        } else {
+            assert_eq!(actual[range], [0; 3]);
+        }
+    }
+    let mut bad: Vec<_> = (0..n as u32).collect();
+    bad[n - 1] = ranks.len() as u32;
+    let invalid = Backend::upload(&mut gpu, BufferView::from_slice(&bad)).unwrap();
+    let mut result = gpu.weight_bank(ranks.len() * 4).unwrap();
+    assert_eq!(
+        gpu.scatter_rows(&mut result, &invalid, &local, n)
+            .unwrap_err()
+            .code(),
+        ErrorCode::IndexOutOfRange
+    );
+    gpu.scatter_rows(&mut result, &positions, &local, n)
+        .unwrap();
+    let mut actual = vec![0u32; ranks.len()];
+    gpu.download_output(&result, &mut MutableBufferView::from_slice(&mut actual))
+        .unwrap();
+    for (i, &id) in ranks.iter().enumerate() {
+        if (2..5).contains(&id) {
+            assert_eq!(actual[i], id - 2);
+        }
+    }
+}

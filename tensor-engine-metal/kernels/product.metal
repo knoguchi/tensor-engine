@@ -343,3 +343,53 @@ kernel void lookup_blocks(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// A single workgroup builds a bounded list of row positions. A position
+// occurs once, even when many rows select the same weight.
+kernel void window_positions(
+    device const uint *ranks [[buffer(0)]], device uint *list [[buffer(1)]],
+    constant uint *p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint count;
+    if (tid == 0) atomic_store_explicit(&count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ulong i = tid; i < p[0]; i += 256) {
+        uint rank = ranks[i];
+        if (rank >= p[1] && rank < p[2]) {
+            uint dest = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
+            list[1ul + dest] = uint(i);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) list[0] = atomic_load_explicit(&count, memory_order_relaxed);
+}
+
+// Copy words without interpreting their scalar type. All three outputs
+// use the same compact row order, which need not be stable across runs.
+kernel void pack_rows(
+    device const uint *features [[buffer(0)]], device const uint *ranks [[buffer(1)]],
+    device const uint *list [[buffer(2)]], device uint *packed [[buffer(3)]],
+    device uint *local_ranks [[buffer(4)]], device uint *positions [[buffer(5)]],
+    constant uint2 &p [[buffer(6)]], uint2 at [[thread_position_in_grid]])
+{
+    uint source = list[1ul + at.y];
+    if (at.x == 0) {
+        positions[at.y] = source;
+        local_ranks[at.y] = ranks[source] - p.y;
+    }
+    packed[ulong(at.y) * p.x + at.x] = features[ulong(source) * p.x + at.x];
+}
+
+kernel void scatter_rows(
+    device const uint *positions [[buffer(0)]], device const uint *values [[buffer(1)]],
+    device atomic_uint *out [[buffer(2)]], device atomic_uint &invalid [[buffer(3)]],
+    constant uint2 &p [[buffer(4)]], uint2 at [[thread_position_in_grid]])
+{
+    uint dest = positions[at.y];
+    if (dest >= p.y) {
+        atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        return;
+    }
+    atomic_store_explicit(&out[ulong(dest) * p.x + at.x],
+                          values[ulong(at.y) * p.x + at.x], memory_order_relaxed);
+}

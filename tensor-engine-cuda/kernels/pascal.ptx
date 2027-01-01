@@ -380,3 +380,126 @@ emit:
     @p bra rank_row;
     ret;
 }
+
+// One ticket for each row whose compact rank falls in [first, end_rank).
+// A rank may repeat. The positions, not the ranks, identify unique rows.
+.visible .entry pascal_window_positions(
+    .param .u64 ranks, .param .u64 positions, .param .u64 count,
+    .param .u32 rows, .param .u32 first, .param .u32 end_rank
+) {
+    .reg .pred p;
+    .reg .u32 tid, block, size, i, n, lo, hi, key, index, one;
+    .reg .u64 ptr, off;
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mad.lo.u32 i, block, size, tid;
+    ld.param.u32 n, [rows];
+    setp.ge.u32 p, i, n;
+    @p ret;
+    ld.param.u64 ptr, [ranks];
+    mul.wide.u32 off, i, 4;
+    add.u64 ptr, ptr, off;
+    ld.global.u32 key, [ptr];
+    ld.param.u32 lo, [first];
+    ld.param.u32 hi, [end_rank];
+    setp.lt.u32 p, key, lo;
+    @p ret;
+    setp.ge.u32 p, key, hi;
+    @p ret;
+    ld.param.u64 ptr, [count];
+    mov.u32 one, 1;
+    atom.global.add.u32 index, [ptr], one;
+    ld.param.u64 ptr, [positions];
+    mul.wide.u32 off, index, 4;
+    add.u64 ptr, ptr, off;
+    st.global.u32 [ptr], i;
+    ret;
+}
+
+// The first lane of each row also copies its position and rebases its rank.
+.visible .entry pascal_pack_rows(
+    .param .u64 features, .param .u64 ranks, .param .u64 selected,
+    .param .u64 packed_features, .param .u64 packed_ranks, .param .u64 positions,
+    .param .u32 first, .param .u32 words, .param .u32 width
+) {
+    .reg .pred p;
+    .reg .u32 tid, block, size, i, len, stride, row, col, source, value, key, lo;
+    .reg .u64 ptr, row_off, off;
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mad.lo.u32 i, block, size, tid;
+    ld.param.u32 len, [words];
+    setp.ge.u32 p, i, len;
+    @p ret;
+    ld.param.u32 stride, [width];
+    div.u32 row, i, stride;
+    rem.u32 col, i, stride;
+    mul.wide.u32 row_off, row, 4;
+    ld.param.u64 ptr, [selected];
+    add.u64 ptr, ptr, row_off;
+    ld.global.u32 source, [ptr];
+    setp.ne.u32 p, col, 0;
+    @p bra copy_feature;
+    ld.param.u64 ptr, [positions];
+    add.u64 ptr, ptr, row_off;
+    st.global.u32 [ptr], source;
+    ld.param.u64 ptr, [ranks];
+    mul.wide.u32 off, source, 4;
+    add.u64 ptr, ptr, off;
+    ld.global.u32 key, [ptr];
+    ld.param.u32 lo, [first];
+    sub.u32 key, key, lo;
+    ld.param.u64 ptr, [packed_ranks];
+    add.u64 ptr, ptr, row_off;
+    st.global.u32 [ptr], key;
+copy_feature:
+    mad.lo.u32 source, source, stride, col;
+    mul.wide.u32 off, source, 4;
+    ld.param.u64 ptr, [features];
+    add.u64 ptr, ptr, off;
+    ld.global.u32 value, [ptr];
+    mul.wide.u32 off, i, 4;
+    ld.param.u64 ptr, [packed_features];
+    add.u64 ptr, ptr, off;
+    st.global.u32 [ptr], value;
+    ret;
+}
+
+// Restore original order without reading positions back to the CPU.
+.visible .entry pascal_scatter_rows(
+    .param .u64 dst, .param .u64 positions, .param .u64 values,
+    .param .u32 rows, .param .u32 words, .param .u32 width
+) {
+    .reg .pred p;
+    .reg .u32 tid, block, size, i, len, stride, row, col, dest, bound, value;
+    .reg .u64 ptr, off;
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mad.lo.u32 i, block, size, tid;
+    ld.param.u32 len, [words];
+    setp.ge.u32 p, i, len;
+    @p ret;
+    ld.param.u32 stride, [width];
+    div.u32 row, i, stride;
+    rem.u32 col, i, stride;
+    ld.param.u64 ptr, [positions];
+    mul.wide.u32 off, row, 4;
+    add.u64 ptr, ptr, off;
+    ld.global.u32 dest, [ptr];
+    ld.param.u32 bound, [rows];
+    setp.ge.u32 p, dest, bound;
+    @p ret;
+    ld.param.u64 ptr, [values];
+    mul.wide.u32 off, i, 4;
+    add.u64 ptr, ptr, off;
+    ld.global.u32 value, [ptr];
+    mad.lo.u32 dest, dest, stride, col;
+    mul.wide.u32 off, dest, 4;
+    ld.param.u64 ptr, [dst];
+    add.u64 ptr, ptr, off;
+    atom.global.exch.b32 tid, [ptr], value;
+    ret;
+}

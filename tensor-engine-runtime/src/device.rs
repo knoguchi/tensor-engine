@@ -164,6 +164,43 @@ pub trait Device {
         ))
     }
 
+    /// Logical payload length for validating local row selection buffers.
+    fn selection_bytes(&self, _buffer: &Self::Buffer) -> Option<usize> {
+        None
+    }
+
+    /// Pack every row whose rank lies in the half-open window. Return the
+    /// count, packed features, ranks relative to the window and original row
+    /// positions. Only the count crosses to the host. Rows contain whole words.
+    #[allow(clippy::type_complexity)]
+    fn pack_rows(
+        &mut self,
+        _features: &Self::Buffer,
+        _ranks: &Self::Buffer,
+        _rows: usize,
+        _window: std::ops::Range<u32>,
+    ) -> Result<(usize, Self::Buffer, Self::Buffer, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "resident row packing unsupported",
+        ))
+    }
+
+    /// Restore rows using the distinct, in-bounds positions from pack_rows.
+    /// Values have a fixed row width in 32-bit words.
+    fn scatter_rows(
+        &mut self,
+        _output: &mut Self::Buffer,
+        _positions: &Self::Buffer,
+        _values: &Self::Buffer,
+        _count: usize,
+    ) -> Result<(), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "resident row scatter unsupported",
+        ))
+    }
+
     /// Resolve resident UInt32 IDs to physical cache slots. Return only
     /// (missing block, destination slot) pairs, the distinct count and device
     /// ranks. Protect all hits before assigning misses in circular order.

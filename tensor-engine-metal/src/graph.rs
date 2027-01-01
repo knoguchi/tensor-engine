@@ -177,6 +177,138 @@ impl tensor_engine_runtime::Device for Device {
         Ok((result, total as usize, ranks))
     }
 
+    fn selection_bytes(&self, buffer: &GraphBuffer) -> Option<usize> {
+        buffer.pool.same_queue(&self.pool).then_some(buffer.len)
+    }
+
+    fn pack_rows(
+        &mut self,
+        features: &GraphBuffer,
+        ranks: &GraphBuffer,
+        rows: usize,
+        window: std::ops::Range<u32>,
+    ) -> Result<(usize, GraphBuffer, GraphBuffer, GraphBuffer), TensorError> {
+        let args = [super::to_u32(rows)?, window.start, window.end];
+        if rows == 0
+            || window.is_empty()
+            || ranks.len != rows * 4
+            || features.len == 0
+            || !features.len.is_multiple_of(rows * 4)
+            || [features, ranks]
+                .iter()
+                .any(|b| !b.pool.same_queue(&self.pool) || !b.buffer.offset.is_multiple_of(4))
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal row selection",
+            ));
+        }
+        if self.window_positions.maxTotalThreadsPerThreadgroup() < 256 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "Metal row selection group too large",
+            ));
+        }
+        let row_bytes = features.len / rows;
+        let params = [super::to_u32(row_bytes / 4)?, window.start];
+        let list = self.graph_buffer(ranks.len + 4)?;
+        self.queued(|device, queue| {
+            device.groups(
+                &*queue.encoder()?,
+                &device.window_positions,
+                &[&ranks.buffer, &list.buffer],
+                &args,
+                1,
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        let start = crate::timeline::start();
+        // SAFETY: the completed dispatch always writes the first aligned
+        // word. The remaining row positions stay on the device.
+        let count = unsafe { list.buffer.contents().cast::<u32>().as_ptr().read() } as usize;
+        crate::timeline::copied(start, "down", 4);
+        self.pool.download(4);
+        if count == 0 || count > rows {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "empty or invalid Metal row selection",
+            ));
+        }
+        let packed = self.graph_buffer(count * row_bytes)?;
+        let local = self.graph_buffer(count * 4)?;
+        let positions = self.graph_buffer(count * 4)?;
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.pack_rows,
+                &[
+                    &features.buffer,
+                    &ranks.buffer,
+                    &list.buffer,
+                    &packed.buffer,
+                    &local.buffer,
+                    &positions.buffer,
+                ],
+                &params,
+                [row_bytes / 4, count, 1],
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        Ok((count, packed, local, positions))
+    }
+
+    fn scatter_rows(
+        &mut self,
+        output: &mut GraphBuffer,
+        positions: &GraphBuffer,
+        values: &GraphBuffer,
+        count: usize,
+    ) -> Result<(), TensorError> {
+        super::to_u32(count)?;
+        if count == 0
+            || positions.len != count * 4
+            || values.len == 0
+            || !values.len.is_multiple_of(count * 4)
+            || output.owner.is_some()
+            || output.len < values.len
+            || [&*output, positions, values]
+                .iter()
+                .any(|b| !b.pool.same_queue(&self.pool) || !b.buffer.offset.is_multiple_of(4))
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid Metal row scatter"));
+        }
+        let row_bytes = values.len / count;
+        if !output.len.is_multiple_of(row_bytes) {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "misaligned Metal row scatter",
+            ));
+        }
+        let args = [
+            super::to_u32(row_bytes / 4)?,
+            super::to_u32(output.len / row_bytes)?,
+        ];
+        output.packed = None;
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.scatter_rows,
+                &[
+                    &positions.buffer,
+                    &values.buffer,
+                    &output.buffer,
+                    &device.invalid_index,
+                ],
+                &args,
+                [row_bytes / 4, count, 1],
+            );
+            Ok(())
+        })?;
+        self.wait()
+    }
+
     fn weight_bank(&mut self, bytes: usize) -> Result<GraphBuffer, TensorError> {
         if bytes == 0 {
             return Err(error(ErrorCode::InvalidBuffer, "empty Metal weight bank"));

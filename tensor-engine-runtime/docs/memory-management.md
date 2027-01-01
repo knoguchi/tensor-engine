@@ -1962,6 +1962,59 @@ inside the preceding callback and device completion interval. Divide by
 `staging` only when it is nonzero. This host measurement includes submission
 and output handling. It cannot isolate simultaneous GPU kernel and DMA time.
 
+### Partition oversized selections
+
+Use `WeightBlocks::partition_resident` when the selected weights do not
+fit as one bank but the input and output rows fit on the device. Each
+resident UInt32 ID selects one block for one feature row. Input and output
+row widths must be positive multiples of four bytes. The callback can
+change the width. It must process rows independently and preserve their
+order within each call.
+
+For IDs `[7, 2, 7, 4]` and two slots, the first call uses blocks 2 and 4.
+The second uses block 7 for **both** matching feature rows. Packing order
+can vary on the GPU. The final resident output always has rows in the
+original order. The host receives sorted distinct IDs and a count per
+partition. Positions and local ranks stay on the GPU.
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::TensorError;
+use tensor_engine_runtime::{Device, PartitionBudget, PartitionStats,
+                            TileIo, WeightBlocks, WeightPartition};
+
+fn run<D: Device, S: TileIo>(
+    source: &mut WeightBlocks<S>, gpu: &mut D,
+    x: Arc<D::Buffer>, ids: &D::Buffer,
+    product: impl FnMut(&mut D, WeightPartition<D::Buffer>)
+        -> Result<Arc<D::Buffer>, TensorError>,
+) -> Result<(Arc<D::Buffer>, PartitionStats), TensorError> {
+    // 513 rows of 128 Float32 features, 128 Float32 outputs per row.
+    // Four 128 by 128 Float32 matrices fit at once.
+    let budget = PartitionBudget {
+        device_weights: 256 * 1024,
+        host_staging: 256 * 1024,
+        device_workspace: 1024 * 1024,
+    };
+    source.partition_resident(gpu, x, ids, 513, 128 * 4, budget, product)
+}
+```
+
+Bind the callback's `features`, `bank` and `indices` to the consumer.
+Use `rows` and `descriptor` for the current partition. Return one dense
+device buffer and release all partition inputs. The runtime drains each
+call and checks the output size before publishing the final result.
+Retry the request after an error. The host cache can retain complete reads.
+
+The smaller of the two weight limits determines the number of whole
+blocks per call. Device workspace covers compaction, ranks, positions,
+packed features and partial outputs. A conservative bound allows for skew
+in ID frequencies. Original inputs, final output, any host cache and
+consumer-private scratch are separate. The reported device peak includes
+original inputs and final output. For repeated selections that fit, prefer
+the persistent cache. This one-shot path uploads each distinct weight once
+per request. It skips packing and scatter when all requested weights fit.
+
 ### Reductions across tile boundaries
 
 Both streaming entry points can split a `reduce_sum` across the partition

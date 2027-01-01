@@ -30,7 +30,8 @@ mod weight_blocks;
 #[cfg(unix)]
 pub use weight_blocks::WeightFile;
 pub use weight_blocks::{
-    DeviceWeightBlocks, ResidentWeights, SelectedWeights, WeightBlocks, WeightPipelineStats,
+    DeviceWeightBlocks, PartitionBudget, PartitionStats, ResidentWeights, SelectedWeights,
+    WeightBlocks, WeightPartition, WeightPipelineStats,
 };
 mod worker;
 pub use tiles::Tiles as MatmulTiles;
