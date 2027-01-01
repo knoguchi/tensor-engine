@@ -44,6 +44,7 @@ pub struct MetalGranite {
     free: Vec<u32>,
     sequences: HashMap<u64, Sequence>,
     stats: MetalStats,
+    allocations: usize,
     kv: Buffer,
     meta: Buffer,
     x: Buffer,
@@ -167,11 +168,13 @@ impl MetalGranite {
             kernels.insert(name, pipeline);
         }
         let mut bytes = 0;
+        let mut allocations = 0;
         let mut alloc = |n| {
             let b = device
                 .newBufferWithLength_options(n, MTLResourceOptions::StorageModeShared)
                 .ok_or_else(|| Error::other("Metal allocation failed"))?;
             bytes += b.length();
+            allocations += 1;
             Ok::<_, Error>(b)
         };
         let mut weights = HashMap::new();
@@ -225,9 +228,16 @@ impl MetalGranite {
             free: (0..pages as u32).rev().collect(),
             sequences: HashMap::new(),
             stats,
+            allocations,
         };
         result.stats.buffer_bytes = bytes;
         Ok(result)
+    }
+
+    /// Shared Metal buffers allocated for this model, including KV and scratch.
+    /// All are created at load time and remain live until the model is dropped.
+    pub fn buffer_allocations(&self) -> usize {
+        self.allocations
     }
 
     pub fn stats(&self) -> MetalStats {

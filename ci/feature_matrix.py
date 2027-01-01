@@ -30,6 +30,10 @@ HOOKS = {
 # Separate entry points outside the Device trait. These checks only flag
 # source drift. They cannot promote a backend to Sim or HW.
 SYMBOLS = {
+    "Metal dispatch plan and binding reuse": (
+        "bindings.rs",
+        "pub fn with_persistent_bindings(",
+    ),
     "Cached BF16 matrix products": ("bf16.rs", "pub fn with_bf16_cache("),
     "Gathered matrix bank times column vectors": ("expression.rs", "Column("),
     "MatMul with bias and activation": ("expression.rs", "Kernel::Projection("),

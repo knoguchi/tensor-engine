@@ -122,6 +122,7 @@ to disable this fusion independently.
 | Binary operation during upload | N/A | HW | HW | Code | Reuse an upload slot with a resident operand |
 | Input prefetch | N/A | HW | Code | Code | Metal can fill shared memory while earlier work runs |
 | Output prefetch | N/A | HW | No | Code | Device-to-host staging before a CPU consumer |
+| Metal dispatch plan and binding reuse | N/A | No | HW | No | Opt in with `Device::with_persistent_bindings()`. Dense Float32 elementwise kernels and fused expression programs reuse dispatch geometry, scalar parameters and idle buffer slots. Metal still encodes each dispatch. |
 | Automatic CUDA graph regions | N/A | HW | No | No | Opt in with `Device::with_region_replay()`. Dense Float32 elementwise and compatible fused expressions can share a region. Replay retains kernel arguments and prefers the same idle buffer slots. See `Device::binding_stats()`. |
 | Fixed-shape graph capture and replay | N/A | HW | No | Sim | `GraphPipeline` with compatible bindings |
 

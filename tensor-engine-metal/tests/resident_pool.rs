@@ -141,3 +141,65 @@ fn cancelled_outputs_become_reusable_only_after_completion() {
     cycle(&mut p, &[128], 7);
     assert_eq!(p.pool_stats().unwrap().allocations, stats.allocations);
 }
+
+#[test]
+fn prepared_dispatches_refresh_live_buffers_and_batch_tails() {
+    use std::sync::Arc;
+    use tensor_engine_metal::Expressions;
+    use tensor_engine_runtime::{Device as Backend, DeviceSession};
+    for fused in [false, true] {
+        let graph: tensor_engine_ir::Graph =
+            "(graph (per_row x Float32) (output (mul (add x x) x)))"
+                .parse()
+                .unwrap();
+        let mut gpu = Device::new().unwrap().with_persistent_bindings();
+        gpu.set_resident_pool_limit(Some(8192));
+        let g = graph
+            .resolve(&[TensorDescriptor::new(DType::Float32, [32])])
+            .unwrap();
+        let cache = Expressions::new(&g, 3);
+        let mut saved = None;
+        let mut warm = 0;
+        for (i, rows) in [3, 3, 3, 1, 3].into_iter().enumerate() {
+            let v = (i + 1) as f32;
+            let data = vec![v; 32 * rows];
+            let mut x = input(&data);
+            x.descriptor = TensorDescriptor::new(DType::Float32, [32]);
+            x.rows = rows;
+            #[allow(clippy::arc_with_non_send_sync)]
+            let resident = Arc::new(Backend::upload(&mut gpu, x.data).unwrap());
+            let mut session = DeviceSession::new(&mut gpu);
+            if fused {
+                session.set_fusion(&cache);
+            }
+            let out = session
+                .execute_batch_resident(&g, &[x], &[Some(resident.clone())], &[], rows, 8192)
+                .unwrap();
+            drop(session);
+            let mut actual = vec![0f32; data.len()];
+            gpu.download_output(&out[0], &mut MutableBufferView::from_slice(&mut actual))
+                .unwrap();
+            assert_eq!(actual, vec![2. * v * v; data.len()]);
+            if i == 0 {
+                warm = gpu.resident_pool_stats().unwrap().allocations;
+            }
+            if i == 1 {
+                assert_eq!(gpu.resident_pool_stats().unwrap().allocations, warm);
+                let stats = gpu.binding_stats();
+                let count = if fused { 1 } else { 2 };
+                assert_eq!((stats.builds, stats.hits), (count, count));
+                assert!(stats.slot_hits > 0);
+                saved = Some(out[0].clone());
+            }
+        }
+        gpu.set_resident_pool_limit(Some(0));
+        let mut actual = [0f32; 96];
+        gpu.download_output(
+            &saved.unwrap(),
+            &mut MutableBufferView::from_slice(&mut actual),
+        )
+        .unwrap();
+        assert_eq!(actual, [8.; 96]);
+        assert_eq!(gpu.resident_pool_stats().unwrap().reserved_bytes, 0);
+    }
+}

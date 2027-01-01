@@ -10,7 +10,7 @@ use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_metal::Expressions;
 pub(crate) use tensor_engine_metal::GraphBuffer;
 use tensor_engine_metal::{Device, DeviceMatrix};
-use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, PlanCache};
+use tensor_engine_runtime::{Device as _, DeviceSession, EvictionPolicy, ModelCache, PlanCache};
 
 const LIMIT: usize = 4 << 30;
 
@@ -83,6 +83,12 @@ impl Gpu {
         tensor_engine_metal::flush_timeline();
         self.weights.release(model);
         let entry = self.expressions.remove(&model);
+        if entry.is_some() {
+            self.device.trace_bindings(model);
+            if self.expressions.is_empty() && self.device.persistent_bindings_enabled() {
+                self.device.set_resident_pool_limit(Some(0));
+            }
+        }
         if let Some((calls, dispatches, products)) =
             self.trace.as_mut().and_then(|t| t.remove(&model))
         {
@@ -130,6 +136,15 @@ impl Gpu {
         keys: &[Option<[u8; 16]>],
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
+        // The C device owns the graph pool across models. A finite limit
+        // lets idle scratch survive intervening stages until pressure or
+        // the last model release. Cached graph weights already use this
+        // pool, while the standalone product matrix is allocated separately.
+        if self.device.persistent_bindings_enabled() {
+            let matrix = self.matrix.as_ref().map_or(0, |m| m.2);
+            self.device
+                .set_resident_pool_limit(Some(LIMIT.saturating_sub(matrix)));
+        }
         let rows = inputs.first().map_or(1, |input| input.rows);
         let model_plans = self.expressions.entry(model).or_default();
         let (expressions, plans) = model_plans.select(graph, rows);
@@ -243,6 +258,7 @@ mod tests {
                 .parse()
                 .unwrap();
         let mut gpu = Gpu::open(0).unwrap();
+        gpu.device = gpu.device.with_persistent_bindings();
         for (width, rows) in [(7, 1), (17, 2), (7, 1), (17, 2)] {
             let ty = TensorDescriptor::new(DType::Float32, [width]);
             let g = graph.resolve(std::slice::from_ref(&ty)).unwrap();
@@ -271,7 +287,13 @@ mod tests {
             }
         }
         assert_eq!(gpu.expressions[&1].hits, 2);
+        let stats = gpu.device.binding_stats();
+        assert_eq!((stats.builds, stats.hits), (2, 2));
+        let pool = gpu.device.resident_pool_stats().unwrap();
+        assert_eq!(pool.allocations, 4);
+        assert!(pool.free_bytes > 0);
         gpu.release(1);
+        assert_eq!(gpu.device.resident_pool_stats().unwrap().reserved_bytes, 0);
         assert!(gpu.expressions.is_empty());
     }
 }
