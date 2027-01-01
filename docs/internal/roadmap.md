@@ -12,12 +12,30 @@ Review all four columns when changing a backend. Follow the
 
 ## v0.7.0 priorities
 
-Run indexed graph operations when the backing tensor exceeds host RAM
-and the selected working set may exceed a GPU budget. Preserve row order,
-duplicates and cancellation semantics across storage, host and device.
-Keep the portable graph as the correctness reference. Use the
-[shared protocol](#validation-protocol) and pin black to a P-core.
-The S items are ordered by dependency.
+Use the [distributed execution design](distributed-execution.md) to
+guide work on bounded execution. The next proposed PR is **Resource
+graph**. Start with local and simulated resources. ClickHouse or another
+host owns coordination and transport. The full distributed design spans
+multiple releases.
+
+### Execution foundations
+
+| Priority | Status | Deliverable | Acceptance check |
+| --- | --- | --- | --- |
+| S | Open | Resource graph | Identify workers, devices, shared physical pools and directed links. Separate capabilities from measured costs and changing availability. Validate local and heterogeneous fixtures without RPC. |
+| S | Open | Logical tasks and streaming sources and sinks | Give output ranges stable identities across retries. Bound in-flight work under both source and sink stalls. |
+| S | Open | Partition and exchange planning | Derive tile dependencies and partial merges. Check multiple logical workers against a single-worker reference. |
+
+Use the [implementation sequence](distributed-execution.md#implementation-sequence-and-evidence)
+for later distributed placement, reservations, recovery and host integration.
+Keep hardware evidence separate from simulations.
+
+### Indexed storage and operator work
+
+Use the storage path to test each new execution contract. Preserve row order,
+duplicates and cancellation semantics. Keep the portable graph as the
+correctness reference. Follow the [shared protocol](#validation-protocol)
+and pin black to a P-core.
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
