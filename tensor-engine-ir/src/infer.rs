@@ -34,6 +34,22 @@ pub(crate) fn infer_type(node: &Node, operands: &[&TensorType]) -> Result<Tensor
                 check_known_rank("left", operands[0], 1)?;
                 check_known_rank("right", operands[1], 2)?;
             }
+            if let Node::Scatter { axis, .. } = node {
+                let rank = [0, 2]
+                    .into_iter()
+                    .find_map(|i| match &operands[i].shape {
+                        ShapeConstraint::Fixed(s) => Some(s.len()),
+                        ShapeConstraint::Unknown => None,
+                    })
+                    .unwrap_or(MAX_RANK);
+                let known = |i: usize| match &operands[i].shape {
+                    ShapeConstraint::Fixed(s) => s.iter().copied().map(Some).collect::<Vec<_>>(),
+                    ShapeConstraint::Unknown => vec![None; if i == 1 { 1 } else { rank }],
+                };
+                crate::partial::scatter(*axis, &known(0), &known(1), &known(2)).ok_or_else(
+                    || TensorError::new(ErrorCode::ShapeMismatch, "invalid scatter shapes"),
+                )?;
+            }
             if let Node::Conv2d { params, .. } = node {
                 // Even with one dynamic input, reject impossible ranks and groups.
                 let known = |ty: &TensorType, rank| match &ty.shape {
@@ -189,6 +205,15 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
             }
             Ok(DType::UInt32)
         }
+        Node::Scatter { .. } => {
+            if operands != [DType::Float32, DType::UInt32, DType::Float32] {
+                return Err(TensorError::new(
+                    ErrorCode::DTypeMismatch,
+                    "scatter requires Float32 data, UInt32 indices and Float32 updates",
+                ));
+            }
+            Ok(DType::Float32)
+        }
         Node::Gather { .. } => {
             if operands[1] != DType::UInt32 {
                 return Err(TensorError::new(
@@ -281,6 +306,20 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
                 return Err(mismatch());
             }
             Ok(permutation.iter().map(|&axis| operands[0][axis]).collect())
+        }
+        Node::Scatter { axis, .. } => {
+            let mut expected = operands[0].to_vec();
+            let &[count] = operands[1] else {
+                return Err(mismatch());
+            };
+            if expected.contains(&0) || count == 0 {
+                return Err(mismatch());
+            }
+            *expected.get_mut(*axis).ok_or_else(mismatch)? = count;
+            if expected != operands[2] {
+                return Err(mismatch());
+            }
+            Ok(operands[0].to_vec())
         }
         Node::Gather { axis, .. } => {
             if *axis >= operands[0].len() {

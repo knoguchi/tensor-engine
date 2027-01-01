@@ -110,6 +110,37 @@ kernel void strided_map(
     }
 }
 
+// One thread owns each destination. Matching updates are applied in source
+// order, even on collisions. Invalid indices never match a destination.
+struct ScatterParams {
+    uint count, len, inner, selected, x_step, index_step, update_step, add, row_size;
+};
+
+kernel void scatter_f32(
+    device const float *x [[buffer(0)]],
+    device const uint *indices [[buffer(1)]],
+    device const float *updates [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant ScatterParams &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= p.count) return;
+    const ulong row = i / p.row_size;
+    const uint offset = i % p.row_size;
+    const uint position = offset / p.inner;
+    const uint dest = position % p.len;
+    const ulong outer = position / p.len;
+    const ulong first = row * p.update_step + outer * p.selected * p.inner + offset % p.inner;
+    float value = x[row * p.x_step + offset];
+    for (uint j = 0; j < p.selected; ++j) {
+        if (indices[row * p.index_step + j] == dest) {
+            const float v = updates[first + (ulong)j * p.inner];
+            value = p.add ? value + v : v;
+        }
+    }
+    out[i] = value;
+}
+
 struct Gather {
     uint outer, len, inner, selected, x_step, index_step;
 };

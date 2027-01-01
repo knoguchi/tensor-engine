@@ -34,6 +34,7 @@ pub(super) struct Functions {
     top_k_f64: CudaFunction,
     sum_partial: CudaFunction,
     contains: CudaFunction,
+    scatter: CudaFunction,
     conv2d: CudaFunction,
     dequantize_q8: CudaFunction,
     decode_half: CudaFunction,
@@ -89,6 +90,7 @@ impl Functions {
             top_k_f64: function("top_k_f64")?,
             sum_partial: function("sum_partial")?,
             contains: function("set_contains")?,
+            scatter: function("scatter_f32")?,
             conv2d: function("conv2d_f32")?,
             dequantize_q8: function("dequantize_q8")?,
             decode_half: function("decode_half_storage")?,
@@ -139,6 +141,12 @@ unsafe impl DeviceRepr for Wide {}
 
 // SAFETY: plain integers, with the layout of the C struct.
 unsafe impl DeviceRepr for Space {}
+
+#[repr(transparent)]
+struct Scatter([u32; 9]);
+
+// SAFETY: the nine unsigned fields of ScatterParams in matmul.cu.
+unsafe impl DeviceRepr for Scatter {}
 
 #[repr(transparent)]
 struct Convolution([u32; 20]);
@@ -668,6 +676,24 @@ impl Device {
                     .arg(&set_step)
                     .arg(&query_step);
                 // SAFETY: checked UInt32 rows, with zero steps for shared inputs.
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::Scatter(params) => {
+                self.graph_kernel = Some(if params[7] == 0 {
+                    "Scatter"
+                } else {
+                    "ScatterAdd"
+                });
+                let shape = Scatter(params);
+                let mut launch = stream.launch_builder(&functions.scatter);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[1].values())
+                    .arg(inputs[2].values())
+                    .arg(out.values_mut())
+                    .arg(&shape);
+                // SAFETY: Call validates the three input shapes and row strides.
+                // Indices are compared to a valid coordinate, never dereferenced.
                 launched(unsafe { launch.launch(threads(count)) })?;
             }
             Call::Conv2d(params) => {

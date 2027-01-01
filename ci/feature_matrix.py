@@ -35,6 +35,7 @@ SYMBOLS = {
         "bindings.rs",
         "pub fn with_persistent_bindings(",
     ),
+    "Scatter and scatter-add": ("strided.rs", "Call::Scatter("),
     "Convolution": ("strided.rs", "Call::Conv2d("),
     "Float16 and BFloat16 storage": ("strided.rs", "Call::HalfMatMul"),
     "Cached BF16 matrix products": ("bf16.rs", "pub fn with_bf16_cache("),

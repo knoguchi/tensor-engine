@@ -182,6 +182,9 @@ impl Wide {
 pub enum Call {
     /// Direct convolution. ABI shared by CUDA and Metal, see conv2d below.
     Conv2d([u32; 20]),
+    /// Total, axis length, inner span, index count, three operand row strides,
+    /// accumulation flag and output row length. Shared operands have stride zero.
+    Scatter([u32; 9]),
     /// Stored elements repeat when a shared tensor supplies multiple rows.
     HalfDecode {
         count: u32,
@@ -810,6 +813,38 @@ impl Call {
             }
             (Node::Unary { op: code, .. }, [a]) if op.output.dtype.is_float() => {
                 map(unary_code(*code)?.into(), batched(a), start(a)?, None)
+            }
+            (Node::Scatter { axis, add, .. }, [x, ids, updates])
+                if op.output.plain() == Some(DType::Float32)
+                    && x.descriptor == op.output
+                    && plain(1) == Some(DType::UInt32)
+                    && plain(2) == Some(DType::Float32)
+                    && op.operands.iter().all(|v| v.offset == 0 && !v.is_converted) =>
+            {
+                let &[n] = ids.descriptor.shape.as_slice() else {
+                    return None;
+                };
+                let len = *shape.get(*axis)?;
+                if n == 0
+                    || updates.descriptor.shape.len() != rank
+                    || !shape.iter().enumerate().all(|(i, &d)| {
+                        updates.descriptor.shape[i] == if i == *axis { n } else { d }
+                    })
+                {
+                    return None;
+                }
+                // select_precision already checked all element counts fit u32.
+                Some(Self::Scatter([
+                    elements(op.output, op.rows) as u32,
+                    len as u32,
+                    shape[axis + 1..].iter().product::<usize>() as u32,
+                    n as u32,
+                    row_step(x) as u32,
+                    row_step(ids) as u32,
+                    row_step(updates) as u32,
+                    u32::from(*add),
+                    elements(op.output, 1) as u32,
+                ]))
             }
             (Node::Conv2d { params, .. }, _) => conv2d(op, params),
             (Node::Contains { .. }, [set, input]) if whole(0) && whole(1) => Some(Self::Contains {

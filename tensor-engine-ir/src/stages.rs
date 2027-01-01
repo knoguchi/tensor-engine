@@ -24,6 +24,16 @@ pub(crate) fn rewrite(mut node: Node, ids: &[Option<ValueId>]) -> Option<Node> {
             remap(input)?;
             remap(filter)?;
         }
+        Node::Scatter {
+            input,
+            indices,
+            updates,
+            ..
+        } => {
+            remap(input)?;
+            remap(indices)?;
+            remap(updates)?;
+        }
         Node::Gather { input, indices, .. } => {
             remap(input)?;
             remap(indices)?;

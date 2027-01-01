@@ -937,6 +937,34 @@ extern "C" __global__ void tiled_matmul_8(
     }
 }
 
+// One thread owns each destination. Matching updates are applied in source
+// order, even on collisions. Invalid indices never match a destination.
+struct ScatterParams {
+    unsigned count, len, inner, selected, x_step, index_step, update_step, add, row_size;
+};
+
+extern "C" __global__ void scatter_f32(
+    const float *x, const unsigned *indices, const float *updates, float *out,
+    ScatterParams p)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.count) return;
+    const size_t row = i / p.row_size;
+    const unsigned offset = i % p.row_size;
+    const unsigned position = offset / p.inner;
+    const unsigned dest = position % p.len;
+    const size_t outer = position / p.len;
+    const size_t first = row * p.update_step + outer * p.selected * p.inner + offset % p.inner;
+    float value = x[row * p.x_step + offset];
+    for (unsigned j = 0; j < p.selected; ++j) {
+        if (indices[row * p.index_step + j] == dest) {
+            const float v = updates[first + (size_t)j * p.inner];
+            value = p.add ? value + v : v;
+        }
+    }
+    out[i] = value;
+}
+
 template <typename T>
 __device__ __forceinline__ void gather_positions(
     const T *x, const unsigned int *indices, T *out, unsigned int *invalid,
