@@ -207,5 +207,8 @@ Keep the existing single-device path as the control.
 
 The runtime now exposes resource snapshots, ordered streaming and
 per-task partition plans. The [three-host fixture](../../benchmarks/performance/partition-exchange/README.md)
-uses explicit placements and host-owned SSH pipes. Automatic placement,
-distributed reservations and durable recovery remain follow-up work.
+uses explicit placements and host-owned SSH pipes. The
+[measured planner](../../benchmarks/performance/placement-reservations/README.md)
+selects contiguous shares and admits them under one host authority.
+Independent remote reservation authorities and durable recovery remain
+follow-up work.

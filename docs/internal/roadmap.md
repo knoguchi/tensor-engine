@@ -13,9 +13,9 @@ Review all four columns when changing a backend. Follow the
 ## v0.7.0 priorities
 
 Use the [distributed execution design](distributed-execution.md) to
-guide work on bounded execution. The next proposed PR is **Placement and
-reservations**. ClickHouse or another host owns coordination and transport. The full distributed design spans
-multiple releases.
+guide work on bounded execution. The next proposed PR is **Recovery and
+exchange**. ClickHouse or another host owns coordination and transport.
+The full distributed design spans multiple releases.
 
 ### Execution foundations
 
@@ -24,10 +24,11 @@ multiple releases.
 | S | [Implemented in #247](../../benchmarks/performance/resource-graph/README.md) | Resource graph | Identify workers, devices, shared physical pools and directed links. Separate capabilities from measured costs and changing availability. Validate local and heterogeneous fixtures without RPC. |
 | S | [Implemented in #248](../../benchmarks/performance/logical-stream/README.md) | Logical tasks and streaming sources and sinks | Give output ranges stable identities across retries. Bound in-flight work under both source and sink stalls. |
 | S | [Implemented in #249](../../benchmarks/performance/partition-exchange/README.md) | Partition and exchange planning | Derive row, halo and MatMul dependencies and merge partials in logical order. Compare logical and physical workers with unsplit results. |
-| S | Open | Placement and reservations | Select workers using transfer and compute costs. Compare small placements with exhaustive search. Reject stale generations, competing reservations and device loss. |
+| S | [Implemented in #250](../../benchmarks/performance/placement-reservations/README.md) | Placement and reservations | Compare measured placement against equal splits and exhaustive search. Test atomic host leases, stale generations, competition and worker loss. |
+| S | Open | Recovery and exchange | Inject short reads, lost acknowledgements, late replies and worker loss during exchange. Check committed ranges, hashes, memory peaks and release after teardown. |
 
 Use the [implementation sequence](distributed-execution.md#implementation-sequence-and-evidence)
-for later distributed placement, reservations, recovery and host integration.
+for recovery and host integration.
 Keep hardware evidence separate from simulations.
 
 ### Indexed storage and operator work
