@@ -18,6 +18,8 @@ cd tensor-engine
 cargo build --release -p tensor-engine
 ```
 
+For GPU builds see [Select a GPU](docs/c-api.md#select-a-gpu) for feature and linker flags.
+
 This makes the static library `target/release/libtensor_engine.a`. The header is
 [`tensor-engine/include/tensor_engine.h`](https://github.com/knoguchi/tensor-engine/blob/develop/tensor-engine/include/tensor_engine.h).
 
@@ -25,7 +27,7 @@ To expose the C functions through an existing Rust library, add the dependency a
 
 ```toml
 [dependencies]
-tensor-engine = "0.4"
+tensor-engine = "0.5"
 ```
 
 ```rust
@@ -125,7 +127,7 @@ cc -I tensor-engine/include classifier.c target/release/libtensor_engine.a -lpth
 | `te_model_release` | frees the model |
 | `te_matmul_on_device` | queues a product between tensors in device memory |
 | `te_model_check_on_device`, `te_model_execute_on_device` | check for and run a graph between buffers in device memory |
-| `te_gpu_set_device` | selects the CUDA device for products with shared inputs, or the CPU with a negative index |
+| `te_gpu_set_device` | selects a CUDA ordinal on Linux, the default Metal device (0) on macOS, or CPU with a negative index |
 | `te_decode`, `te_decode_on_device` | decode blocks of the column codecs `ALP` and `T64` |
 | `te_decode_scratch_bytes` | returns the scratch memory that `te_decode_on_device` needs |
 | `te_last_call_memory`, `te_device_constant_bytes` | return the working memory of the last call, and what stays on the device |

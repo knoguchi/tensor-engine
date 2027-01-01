@@ -1,0 +1,19 @@
+diff --git a/tensor-engine-llm/examples/qwen4/main.rs b/tensor-engine-llm/examples/qwen4/main.rs
+index 08343bf..e34c71a 100644
+--- a/tensor-engine-llm/examples/qwen4/main.rs
++++ b/tensor-engine-llm/examples/qwen4/main.rs
+@@ -21,10 +21,14 @@ fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize)
+         }
+         let next = model.step_greedy(input[prompt - 1])?;
+         timings.push((start.elapsed(), next));
++        tensor_engine_metal::flush_timeline();
++        eprintln!("boundary");
+         for &id in &input[prompt..] {
+             let start = Instant::now();
+             let next = model.step_greedy(id)?;
+             timings.push((start.elapsed(), next));
++            tensor_engine_metal::flush_timeline();
++            eprintln!("boundary");
+         }
+         for (elapsed, id) in timings.drain(..) {
+             println!("{} {id}", elapsed.as_nanos());

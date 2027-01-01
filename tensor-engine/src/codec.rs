@@ -83,7 +83,7 @@ pub unsafe extern "C" fn te_decode(
 }
 
 /// The bytes of device memory that `te_decode_on_device` needs for `blocks`,
-/// of which it does not read the memory that they point to. 0 on failure, and without CUDA support.
+/// of which it does not read the memory that they point to. 0 on failure, and without CUDA or ROCm support.
 ///
 /// # Safety
 ///
@@ -146,14 +146,14 @@ pub unsafe extern "C" fn te_decode_on_device(
     unsafe { report(&outcome, error) }
 }
 
-#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 mod device {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex};
 
+    use crate::accelerator::{Decoder, EncodedBlock};
     use tensor_engine_core::{DType, TensorError};
-    use tensor_engine_cuda::{Decoder, EncodedBlock};
 
     use super::super::size;
     use super::te_encoded_block;
@@ -205,7 +205,7 @@ mod device {
     }
 }
 
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+#[cfg(not(all(any(feature = "cuda", feature = "rocm"), target_os = "linux")))]
 mod device {
     use std::ffi::c_void;
 

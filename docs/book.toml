@@ -1,6 +1,6 @@
 [book]
 title = "Tensor Engine"
-description = "A guide to batched tensor computation in Rust, C and C++ on CPU, CUDA and Metal."
+description = "A guide to batched tensor computation in Rust, C and C++ on CPU, CUDA, ROCm and Metal."
 language = "en"
 src = "src"
 

@@ -1,24 +1,24 @@
 # Apply a graph to real data
 
-## Filter a rain grid
+## Filter a grid
 
 Imagine a table with one row per observation time and region. ClickHouse
 can select the latest grid in each region. A tensor expression can then
 compute a local average at every interior cell. For a small reproducible
-example, use two **synthetic** grids with rainfall intensity in mm/h.
+example, use two **synthetic** grids of pixel values.
 
 ```sql
 SET allow_experimental_fixed_array_type = 1, fuse_tensor_functions = 1;
 
-CREATE TABLE radar
+CREATE TABLE images
 (
     region String,
     observed_at DateTime('UTC'),
-    rain FixedArray(4, 4, Float32)
+    pixels FixedArray(4, 4, Float32)
 )
 ENGINE = MergeTree ORDER BY (region, observed_at);
 
-INSERT INTO radar VALUES
+INSERT INTO images VALUES
     ('west', '2025-04-30 23:02:00',
      [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]),
     ('west', '2025-05-01 00:02:00',
@@ -26,10 +26,10 @@ INSERT INTO radar VALUES
 
 SELECT region,
        einsum('ijkl,kl->ij',
-              arraySlidingWindows(rain, [3, 3]),
+              arraySlidingWindows(pixels, [3, 3]),
               [[1,1,1],[1,1,1],[1,1,1]]::FixedArray(3, 3, Float32)
        ) AS totals
-FROM radar
+FROM images
 WHERE region = 'west'
 ORDER BY observed_at DESC LIMIT 1;
 ```
@@ -51,43 +51,14 @@ it. The windows move one cell at a time without padding. Place
 `EXPLAIN` before the SELECT to inspect the translation. Overlapping
 windows can duplicate values in intermediate tensors.
 
-For [NOAA MRMS](https://registry.opendata.aws/noaa-mrms-pds/), decode
-GRIB2 before inserting data. Preserve the UTC time, grid origin, spacing,
-scan direction and missing-data mask. A missing observation should not
-become dry weather. For tiled input, read a one-cell border around each
-tile for this filter and keep only its interior.
-
-This filter describes **one observation**. A one-hour forecast needs
-a prediction rule and observations one hour later for evaluation. Start
-by using the latest observation as the prediction. Join predictions to
-later observations by region, cell and timestamp in ClickHouse. Compare
-more complex models against that baseline on held-out dates.
+For tiled input, read a one-cell border around each tile and keep only
+its interior.
 
 The tested plan for the filter contained the following operations.
 
 ```text
 gather × 2 → (reshape → transpose) × 2 → reshape → matmul → reshape
 ```
-
-## Score a one-hour persistence forecast
-
-Use the same two frames. Take the previous top-left cell as the forecast
-for that cell one hour later. This deliberately small example shows how
-to align the target in SQL even if observations are missing.
-
-```sql
-SELECT a.region, a.observed_at AS issued_at,
-       a.rain[1][1] AS forecast, b.rain[1][1] AS actual,
-       abs(actual - forecast) AS absolute_error
-FROM radar AS a
-INNER JOIN radar AS b
-    ON a.region = b.region
-   AND a.observed_at + INTERVAL 1 HOUR = b.observed_at;
-```
-
-The only matching pair gives forecast 0, actual 1 and absolute error 1
-mm/h. Use a unique observation per region and time. An inner join omits
-unmatched targets, so report coverage alongside error on real data.
 
 ## Run Granite
 
@@ -109,11 +80,8 @@ SELECT llm_detokenize(
 ```
 
 Expect one text column. The exact answer depends on the loaded model.
-This optional example follows the companion project and was not run in
-the benchmark. Its [generation query](https://github.com/knoguchi/clickhouse-llm/blob/tensor-run/sql/tensor.sql)
+The [generation query](https://github.com/knoguchi/clickhouse-llm/blob/tensor-run/sql/tensor.sql)
 uses a recursive CTE. Each iteration
 passes the attention history (the KV cache) to the next step. The
 weights can be shared, while each sequence needs its own history.
-The [recorded ClickHouse trace](../../benchmarks/performance/clickhouse_llm/README.md)
-shows how that choice affects transfers. Compare it with a
-[loop inside the graph](graphs.md#run-a-loop).
+You can also keep state in a [loop inside the graph](graphs.md#run-a-loop).

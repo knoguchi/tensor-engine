@@ -9,9 +9,7 @@ temporary storage for intermediate results and releases it before returning.
 Create a shared `QueryQueue::new(devices, total_bytes, max_waiting)`
 for one GPU. Each device provides an exclusive execution slot. On CUDA,
 provide separate streams for independent execution. Keep external streams
-alive until all borrowers and the queue are dropped. The
-[benchmark example](../../benchmarks/performance/README.md#gpu-query-queue)
-shows how to create two such slots.
+alive until all borrowers and the queue are dropped.
 
 1. Create a single-use handle with `queue.query()`. It holds no reservation.
 2. Call `query.execute(graph, inputs, outputs, budget)` on a request thread.
@@ -292,8 +290,6 @@ available.
 
 Float64 and 8-bit panels use synchronous transfers even with
 `set_k_pipeline(true)`. There is no calibrated CPU row split for K tiling.
-See the [comparison with CPU
-fallback](../../benchmarks/performance/README.md#streaming-quantized-weights).
 
 ### Integer products along K
 
@@ -310,8 +306,7 @@ once into the original output type. Readback therefore costs 24 bytes per
 result, independent of panel count. When no panel fits, the runtime uses
 the ordinary CPU product.
 
-Integer transfers are synchronous. Enable this path for capacity after
-checking the [comparison with CPU fallback](../../benchmarks/performance/README.md#integer-products-across-k-panels).
+Integer transfers are synchronous.
 Short products can take longer than the CPU path.
 
 ### Double buffering K panels
@@ -333,8 +328,6 @@ Pinned buffers are cached by the CUDA device and grow to the largest
 requested slot lengths. A full-width product can use close to the device
 budget again in pinned host RAM, in addition to caller inputs. Column
 tiles also stage the output. Allow for these allocations separately.
-The [measurement report](../../benchmarks/performance/README.md#overlapping-k-panel-transfers)
-shows when staging costs outweighed overlap.
 
 ### Automatic K panel selection
 
@@ -346,8 +339,7 @@ Call `set_k_pipeline_auto()` to restore it. Incomplete calibration, a
 tie or a backend declining the pipeline retains synchronous execution.
 `session.resources().k_pipelines` counts products that used both slots.
 
-Supply machine-specific nanoseconds from the
-[calibration example](../../benchmarks/performance/README.md#automatic-k-panel-scheduling).
+Calibrate these costs in nanoseconds on the target machine.
 
 - `CostModel::k_panel_upload` records pageable upload including allocation
   and release. Use the lower quartile.
@@ -388,9 +380,7 @@ count observed at entry. The counter excludes unrelated processes,
 separate models and other types of GPU work.
 
 Without these additional measurements, the original single-session
-calibration applies with zero allocation charge. See the
-[measurements](../../benchmarks/performance/README.md#pinned-memory-and-concurrent-k-panels)
-for an example of allocation moving to a later call.
+calibration applies with zero allocation charge.
 
 ### Overlapping tile transfers
 
@@ -416,8 +406,7 @@ device retains copy streams and pinned host staging at the largest size
 used per slot. This host memory is outside the GPU budget. Whole-width
 outputs download directly to their destination.
 
-Use the [pipeline comparison](../../benchmarks/performance/README.md#overlapping-tiled-matmul-transfers)
-to check whether the extra kernel submissions pay off for your shapes.
+Measure the extra kernel submissions with your own shapes.
 
 ### Sharing rows with the CPU
 
@@ -538,7 +527,7 @@ capacity-based placement, the default. Fill the model once with
 `operation` for each measured row count and pair of input and output
 widths. Supply CPU and resident device wall times in nanoseconds. Use
 `upload` and `download` for blocking costs by byte count. The placement
-example in tensor-engine-cuda reads a table converted from the #81 JSON.
+example in tensor-engine-cuda reads a calibration table.
 
 The runtime computes a minimum cut before executing the graph. Each
 operation can run on CPU or device. Its cost includes the operation time
@@ -568,7 +557,27 @@ bytes uploaded again after eviction in this call. Peak includes retained
 inputs, outputs and declared workspace. Allocator pools, driver overhead
 and other sessions are outside the budget. Errors clear the counters.
 
-The calibrated subset covers dense Float32 row vectors with Add, Mul,
+Float64 profiles use `CostModel::float64_operation` with a separate
+`Float64Op` table. For elementwise add, subtract and multiply, give
+`[output_elements, 1, 1]`. For matrix products use `[M, K, N]` with
+batch count folded into M. For sum, min, max and product use
+`[outer, axis_length, inner]`. Include logical rows in outer. A scalar
+literal has zero compute cost and participates in the same copy accounting.
+
+The planner interpolates elementwise times and directional copy times
+linearly by size. For unmeasured matrix products and reductions, it
+chooses the nearest dimensions by squared log ratios, then scales both
+times by the work ratio. Contiguous and strided reductions use separate
+samples. Missing operation families and unsupported views revert to
+capacity-based placement. Estimates outside the measured range can be
+inaccurate, especially for skinny products and broadcast operands.
+
+With `float64_fence`, one auxiliary vertex charges a completion wait
+if any Float64 step uses the GPU. Eviction simulation includes the same
+charge. This approximates one queue drain per graph. Multiple CPU/GPU
+transitions can require additional waits.
+
+The Float32 calibration covers dense Float32 row vectors with Add, Mul,
 Exp, last-axis Sum, Softmax and a shared matrix right operand for MatMul.
 Missing operation shapes or required transfer sizes cause the entire call
 to use the existing policy. Resident-output calls, forced host inputs,
@@ -711,7 +720,6 @@ evictions. If a refreshed search lacks required prices, execution returns
 `InputMismatch`. Use ordinary execution as the fallback. Read
 `joint_stats()` after execution for the latest decisions and
 `resources().matched_weight_bytes` for the initial hits.
-See [measurements with and without plan reuse](../../benchmarks/performance/README.md#resident-weights-in-joint-search).
 
 For each subset of priced replacements, the storage plan removes absorbed
 operations and recalculates last readers. A minimum cut charges each
@@ -729,8 +737,7 @@ and single changes from those extremes. Check `JointStats::complete`
 on the returned statistics before claiming model optimality.
 `JointSearch::Exhaustive` enumerates every feasible placement of each
 legal layout in graph order for up to 16 operation and fusion decisions.
-Both modes use the same ledger and price table. See the
-[CUDA validation](../../benchmarks/performance/README.md#joint-placement-and-fusion).
+Both modes use the same ledger and price table.
 
 #### Discover and reuse fusion candidates
 
@@ -960,6 +967,29 @@ the outputs and clears cached weights. A zero budget skips the queue.
 Profiling uses synchronous `compute` so one node cannot inherit the
 execution time of earlier submissions.
 
+### Chaining resident graphs
+
+Use `ResidentPipeline::new(device, budget, policy, capacity)` for a series
+of strict device-only graphs. Submit a graph with a stable numeric ID,
+input batches, optional device buffers, immutable content keys, row count
+and working set. Pass a returned buffer directly to a later submission
+on the same pipeline. Subtract caller-owned live outputs from the budget
+with `set_budget` before the next submission.
+
+On Metal, submissions stay ordered on the device. Call `finish()` at a
+logical boundary such as the end of a token. `download_output` also drains
+the queue before host access. On any error, discard outputs since the
+last successful boundary. A failed submission or deferred execution
+error invalidates retained weights. Drop drains pending work but cannot
+report errors. Other backends retain per-graph synchronization by default.
+
+The pipeline keeps one structural plan per ID and evicts the least
+recently used entry at capacity. Zero disables reuse. Rebuilding the same
+graph can hit the cache. Nodes, scalar bits, output order, input descriptors,
+constant flags and row count must still match. Shape resolution, resource
+checks and placement run on every submission. The unfused storage plan
+does not depend on the remaining budget. Use `plan_hits()` to measure reuse.
+
 ### Independent branches
 
 Enable `session.set_branch_overlap(true)` for host-output calls with
@@ -1041,8 +1071,7 @@ the budget. Only a strictly shorter predicted time changes the order.
 times in nanoseconds. These exclude planning overhead. The estimates use
 exact Float32 operation samples and interpolated transfer costs. Missing
 samples, fused plans, MatMul tiling and the separate row-tile consumer
-retain the ordinary policy. The [CUDA comparison](../../benchmarks/performance/README.md#critical-path-branch-scheduling)
-includes planning and shows both gains and regressions.
+retain the ordinary policy.
 
 ### Prefetching host inputs
 
@@ -1067,8 +1096,7 @@ The previous kernel can continue during that wait. Uploads themselves
 are serialized. A backend can decline before submitting any work.
 
 `prefetched_input_bytes` in `DeviceResources` and `StreamStats` is a
-subset of `uploaded_bytes`. See the [paired CUDA trials](../../benchmarks/performance/README.md#host-input-prefetch)
-for the difference between early bytes and actual overlap.
+subset of `uploaded_bytes`. Prefetching alone does not guarantee overlap.
 
 ### Overlapping row tiles
 
@@ -1102,7 +1130,7 @@ streaming. Both switches default to off.
 `StreamStats` aggregates evictions, spills and reloads across all tiles.
 `consumer_tiles` counts handoffs. `concurrent_time` measures the intersection
 of each producer call with the previous CPU consumption interval, including
-copies and host overhead. See the [CUDA comparison](../../benchmarks/performance/README.md#overlapping-producer-and-consumer-tiles).
+copies and host overhead.
 
 ## Register fused device kernels
 
@@ -1257,8 +1285,7 @@ later pass. Vector softmax reads the source for maximum, shifted sum
 and normalized output. Shared weights must fit with a minimum tile
 unless the IR can turn them into matching row strips. An unsupported
 split or insufficient budget returns `ResourceExhausted`. The caller
-never has to allocate the full input as a fallback. See the
-[measurements](../../benchmarks/performance/README.md#streaming-beyond-host-memory).
+never has to allocate the full input as a fallback.
 
 ### Storage-backed shared weights
 
@@ -1281,8 +1308,7 @@ weight or publishes an incomplete sum.
 
 Cancellation is cooperative between reads. A blocking read or submitted
 device operation may finish first. Discard any completed row batches on
-failure and start a new call at row zero. See the
-[storage comparison](../../benchmarks/performance/README.md#shared-weights-from-storage).
+failure and start a new call at row zero.
 
 ### Reductions across tile boundaries
 
@@ -1300,14 +1326,12 @@ reads a completed sum.
   Float64 and rounds once to Float32. The internal buffer uses two UInt64
   planes, 16 bytes per lane on every backend. Its second plane holds zero
   for a Float64 partial or the scale bits for a compensated pair.
-* Float64 sums retain Float64 partials. Metal runs these on CPU.
+* Float64 sums retain Float64 partials. Metal uses software binary64 for the tile sums.
   Minimum, maximum and product keep their previous floating-point merge.
   Floating-point order can still affect results, including overflow and
   underflow. Widening does not guarantee bitwise equality across all splits.
 
 The planner charges partials and accumulators to the host budget.
-[Measurements](../../benchmarks/performance/README.md#precision-across-sum-tiles)
-compare identical budgets and identical split points.
 
 A final vector softmax writes shifted exponentials to the caller's
 output. The planner also exports a maximum and shifted sum for each

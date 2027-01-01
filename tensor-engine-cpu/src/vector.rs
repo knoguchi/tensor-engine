@@ -56,7 +56,13 @@ impl Simd {
             #[cfg(target_arch = "x86_64")]
             Simd::Avx512 => Simd::Avx2.is_available() && is_x86_feature_detected!("avx512f"),
             #[cfg(target_arch = "aarch64")]
-            Simd::Neon => std::arch::is_aarch64_feature_detected!("neon"),
+            Simd::Neon => {
+                #[cfg(test)]
+                if crate::arm64::mask_neon() {
+                    return false;
+                }
+                std::arch::is_aarch64_feature_detected!("neon")
+            }
         }
     }
 
@@ -391,6 +397,8 @@ pub(crate) mod neon {
             #[target_feature(enable = "neon")]
             #[inline]
             fn $mul_add(x: $t, y: $t, sum: $t) -> $t {
+                #[cfg(test)]
+                crate::arm64::neon();
                 $fused(sum, x, y)
             }
         };

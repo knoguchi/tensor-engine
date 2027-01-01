@@ -1,5 +1,11 @@
 //! Synchronous execution with a single optional device and CPU fallback.
 mod admission;
+mod preflight;
+pub use preflight::{BackendPlan, BackendStep, Fallback};
+mod pipeline;
+pub use pipeline::{ResidentOutputs, ResidentPipeline};
+mod replay;
+pub use replay::PlanCache;
 pub(crate) mod inputs;
 mod shared;
 mod stream;
@@ -227,6 +233,13 @@ pub trait Device {
         _out: &mut [u8],
     ) -> Result<Option<usize>, TensorError> {
         Ok(None)
+    }
+
+    /// Opt in to ordered submission across resident graphs. The device must
+    /// retain queued resources, protect pending reads against host overwrites
+    /// and report errors from the whole chain at the next finish.
+    fn supports_resident_queue(&self) -> bool {
+        false
     }
 
     /// Drain queued work and report deferred errors before the session returns.
@@ -512,6 +525,7 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
                 None,
                 self.rows,
                 self.budget,
+                false,
                 None,
             )
         })
@@ -534,6 +548,8 @@ pub struct DeviceSession<'d, D: Device> {
     shared_aliases: Option<Vec<(ValueId, ValueId)>>,
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
+    pipeline: bool,
+    replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
     pub(super) age: Option<u32>,
@@ -566,6 +582,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         Self {
             device,
             fusion: None,
+            pipeline: false,
+            replay: None,
             shared_aliases: None,
             query: None,
             cache,
@@ -609,7 +627,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
 
     /// Install optional replacement kernels for subsequent executions.
     pub fn set_fusion(&mut self, fusion: impl Fusion<D> + 'd) {
+        self.replay = None;
         self.fusion = Some(Box::new(fusion));
+    }
+
+    /// Reuse the most recent plan across sessions with the same device and
+    /// fixed fusion policy. Use a separate cache for each provider and reset
+    /// it when changing policy. Calibrated and host-pinned plans bypass it.
+    pub fn set_plan_cache(&mut self, cache: &'d mut PlanCache) {
+        self.replay = Some(cache);
     }
 
     /// Keep these graph input positions on the host on subsequent calls.
@@ -1079,7 +1105,10 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let result = run(self);
         // Also drain after a failed submission. Keep the first error and
         // invalidate cached weights on a deferred execution failure.
-        let result = if budget > 0 && self.profile.is_none() {
+        let result = if budget > 0
+            && self.profile.is_none()
+            && !(self.pipeline && self.device.supports_resident_queue())
+        {
             result.and(self.device.finish())
         } else {
             result
@@ -1161,15 +1190,30 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             self.resources.matched_weight_bytes = self.cache.bytes;
             return super::execute(graph, inputs, outputs);
         }
-        let mut plan = self.build_plan(
-            graph,
-            inputs,
+        let mode = replay::Mode {
+            graph: ir.identity(),
             rows,
-            budget,
-            resident.is_some(),
-            regions,
-            choice,
-        )?;
+            // Pipeline sessions have no fusion provider. The structural
+            // plan is independent of free bytes. Reprice placement every call.
+            budget: if self.pipeline { 0 } else { budget },
+            resident: resident.is_some(),
+            converts: self.device.converts_matrices(),
+            fused: self.fusion.is_some(),
+        };
+        let cacheable = self.replay.is_some()
+            && self.costs.is_none()
+            && self.host_inputs.is_empty()
+            && self.shared_aliases.is_none()
+            && regions.is_none()
+            && choice.is_none();
+        let mut plan = if cacheable {
+            match self.replay.as_mut().and_then(|c| c.take(mode, inputs)) {
+                Some(tables) => tables.bind(graph),
+                None => self.build_plan(graph, inputs, rows, budget, mode.resident, None, None)?,
+            }
+        } else {
+            self.build_plan(graph, inputs, rows, budget, mode.resident, regions, choice)?
+        };
         // Collapse equal immutable inputs and all their views before computing readers.
         if let Some(aliases) = &self.shared_aliases {
             for &(alias, source) in aliases {
@@ -1183,9 +1227,16 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             }
         }
         self.choice = choice;
-        self.run_plan(
-            &plan, inputs, cache_keys, outputs, resident, rows, budget, None,
-        )
+        let result = self.run_plan(
+            &plan, inputs, cache_keys, outputs, resident, rows, budget, false, None,
+        );
+        if cacheable
+            && result.is_ok()
+            && let Some(cache) = self.replay.as_mut()
+        {
+            cache.store(mode, inputs, plan.bind(()));
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1242,13 +1293,14 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         resident: Option<Resident<'_, D::Buffer>>,
         rows: usize,
         budget: usize,
+        strict: bool,
         mut transfer: Option<&mut stream::Handoff<'_>>,
     ) -> Result<(), TensorError> {
         let graph = plan.graph;
         let ir = graph.graph();
         let cpu = self.choice == Some(FusionChoice::Cpu);
         let on_device = resident.as_ref().map_or(&[][..], |r| r.inputs);
-        let device_only = resident.as_ref().is_some_and(|r| r.device_only);
+        let device_only = strict || resident.as_ref().is_some_and(|r| r.device_only);
         let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         let mut host = State::new(graph, inputs, &[], None, None, rows);
         host.is_on_device = on_device.iter().map(Option::is_some).collect();
@@ -1346,18 +1398,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 if plan.fused.get(id.index()).is_some_and(Option::is_some) {
                     return Ok(Some(0));
                 }
-                let (selection, converted) = selection_of(plan, node).unzip();
-                let values = selection
-                    .into_iter()
-                    .flatten()
-                    .chain(node.operands().filter(|_| selection.is_none()));
-                let operands = operands_of(graph, plan, inputs, values, converted.flatten());
-                let op = operation(graph, id, &operands, rows)?;
-                Ok(if selection.is_some() {
-                    self.device.selected_workspace(&op)
-                } else {
-                    self.device.workspace(&op)
-                })
+                kernel_workspace(self.device, plan, inputs, id, node, rows)
             };
         let mut prefetch = Vec::new();
         let schedule = if self.branch_overlap
@@ -1924,6 +1965,29 @@ pub fn rows_per_batch<D: Device>(
     Ok(Some(part))
 }
 
+fn kernel_workspace<D: Device>(
+    device: &D,
+    plan: &Plan<'_>,
+    inputs: &[TensorBatch<'_>],
+    id: ValueId,
+    node: &Node,
+    rows: usize,
+) -> Result<Option<usize>, TensorError> {
+    let graph = plan.graph;
+    let (selection, converted) = selection_of(plan, node).unzip();
+    let values = selection
+        .into_iter()
+        .flatten()
+        .chain(node.operands().filter(|_| selection.is_none()));
+    let operands = operands_of(graph, plan, inputs, values, converted.flatten());
+    let op = operation(graph, id, &operands, rows)?;
+    Ok(if selection.is_some() {
+        device.selected_workspace(&op)
+    } else {
+        device.workspace(&op)
+    })
+}
+
 fn supports<D: Device>(
     device: &D,
     graph: &ResolvedGraph<'_>,
@@ -1936,15 +2000,7 @@ fn supports<D: Device>(
         if !ir.is_required(id) || plan.skip[id.index()] {
             continue;
         }
-        let (selection, converted) = selection_of(&plan, node).unzip();
-        let values = (selection.into_iter().flatten())
-            .chain(node.operands().filter(|_| selection.is_none()));
-        let operands = operands_of(graph, &plan, inputs, values, converted.flatten());
-        let op = operation(graph, id, &operands, rows)?;
-        let workspace = match selection {
-            Some(_) => device.selected_workspace(&op),
-            None => device.workspace(&op),
-        };
+        let workspace = kernel_workspace(device, &plan, inputs, id, node, rows)?;
         if workspace.is_none() {
             return Ok(false);
         }

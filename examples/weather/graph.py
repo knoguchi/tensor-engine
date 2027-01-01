@@ -91,12 +91,13 @@ class Graph:
 
 
 class Runner:
-    def __init__(self, graph, state, gpu=False):
+    def __init__(self, graph, state, gpu=False, *, constants=()):
         self.gpu = gpu
         self.graph = graph
         self.lib = c.CDLL(str(Path("bridge.so").resolve()))
         self.lib.te_model_release.restype = None
-        self.lib.load_graph.restype = c.c_void_p
+        self.lib.te_tensor_release.restype = None
+        self.lib.load_weather_graph.restype = c.c_void_p
         self.error = c.create_string_buffer(256)
         self.peak = (c.c_uint64 * 2)()
         # te_model_load borrows shared inputs until release.
@@ -111,16 +112,27 @@ class Runner:
             ):
                 raise ValueError("invalid neighbor map")
         source = graph.source
+        self.fields = [k for k in graph.fields if k not in constants]
+        self.constants = []
+        for k in graph.fields:
+            if k in constants:
+                self.check_field(state[k])
+                self.constants.append(state[k])
+                source = source.replace(
+                    f"(per_row {k} Float32)", f"(shared {k} Float32)"
+                )
         for name in graph.maps:
             source = source.replace(
                 f"(per_row {name} UInt32)", f"(shared {name} UInt32)"
             )
-        data = (c.c_void_p * len(maps))(*(a.ctypes.data for a in maps))
+        shared = self.constants + maps
+        data = (c.c_void_p * len(shared))(*(a.ctypes.data for a in shared))
         self.model = c.c_void_p(
-            self.lib.load_graph(
+            self.lib.load_weather_graph(
                 source.encode(),
                 gpu,
                 c.c_uint64(maps[0].size),
+                len(self.constants),
                 len(maps),
                 data,
                 self.error,
@@ -134,19 +146,47 @@ class Runner:
             self.lib.te_model_release(self.model)
             self.model = None
 
+    def check_field(self, a):
+        if (
+            a.shape != self.shape
+            or a.dtype != np.float32
+            or not a.flags.c_contiguous
+            or not a.flags.aligned
+        ):
+            raise ValueError("invalid Float32 field")
+
+    def resident(self, state, read=None):
+        if not self.model or not self.gpu:
+            raise RuntimeError("requires an open GPU model")
+        args = [state[k] for k in self.fields]
+        inputs = (c.c_void_p * len(args))(*(a.ptr for a in args))
+        outputs = (c.c_void_p * len(self.graph.outputs))()
+        dst = np.empty(self.shape, dtype=np.float32) if read is not None else None
+        if self.lib.resident_step_with_read(
+            self.model,
+            len(args),
+            len(outputs),
+            inputs,
+            outputs,
+            read.ptr if read is not None else None,
+            c.c_void_p(dst.ctypes.data) if dst is not None else None,
+            c.c_uint64(dst.nbytes if dst is not None else 0),
+            self.peak,
+            self.error,
+        ):
+            raise RuntimeError(self.error.value)
+        if read is not None:
+            read.host = dst
+        result = {k: Field(self, ptr) for k, ptr in zip(self.graph.outputs, outputs)}
+        if not self.peak[1]:
+            raise RuntimeError("GPU fallback")
+        return result
+
     def __call__(self, state):
         graph = self.graph
-        args = [state[k] for k in graph.fields]
-        shape = self.shape
-        for i, a in enumerate(args):
-            dtype = np.float32
-            if (
-                a.shape != shape
-                or a.dtype != dtype
-                or not a.flags.c_contiguous
-                or not a.flags.aligned
-            ):
-                raise ValueError(f"bad buffer {i}")
+        args = [state[k] for k in self.fields]
+        for a in args:
+            self.check_field(a)
         if not self.model:
             raise RuntimeError("runner closed")
         outputs = [np.empty_like(args[0]) for _ in graph.outputs]
@@ -157,7 +197,7 @@ class Runner:
         if self.lib.step(
             self.model,
             c.c_uint64(args[0].size),
-            len(graph.fields),
+            len(args),
             len(outputs),
             ptrs(args),
             ptrs(outputs),
@@ -168,3 +208,41 @@ class Runner:
         if self.gpu and not self.peak[1]:
             raise RuntimeError("GPU fallback")
         return dict(zip(graph.outputs, outputs))
+
+
+class Field:
+    # Immutable opaque tensor. A step's base state and its first RK inputs
+    # can share the same handle. The last Python owner releases it.
+    def __init__(self, runner, ptr):
+        self.runner = runner
+        self.ptr = c.c_void_p(ptr)
+        self.host = None
+
+    @classmethod
+    def create(cls, runner, array):
+        runner.check_field(array)
+        ptr = c.c_void_p()
+        if runner.lib.field(
+            c.c_uint64(array.size),
+            c.c_void_p(array.ctypes.data),
+            c.byref(ptr),
+            runner.error,
+        ):
+            raise RuntimeError(runner.error.value)
+        return cls(runner, ptr.value)
+
+    def read(self):
+        if self.host is None:
+            a = np.empty(self.runner.shape, dtype=np.float32)
+            if self.runner.lib.te_tensor_read(
+                self.ptr,
+                c.c_void_p(a.ctypes.data),
+                c.c_uint64(a.nbytes),
+                self.runner.error,
+            ):
+                raise RuntimeError(self.runner.error.value)
+            self.host = a
+        return self.host
+
+    def __del__(self):
+        self.runner.lib.te_tensor_release(self.ptr)

@@ -98,7 +98,7 @@ impl te_model {
         self.input_count() - self.repeat.as_ref().map_or(0, |repeat| repeat.states.len())
     }
 
-    fn check_no_loop(&self) -> Result<(), TensorError> {
+    pub(crate) fn check_no_loop(&self) -> Result<(), TensorError> {
         match self.repeat {
             None => Ok(()),
             Some(_) => Err(TensorError::new(

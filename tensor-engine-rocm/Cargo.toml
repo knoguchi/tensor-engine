@@ -1,0 +1,23 @@
+[package]
+name = "tensor-engine-rocm"
+description = "AMD ROCm backend for dense tensor products and graphs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libloading = "0.9"
+tensor-engine-core.workspace = true
+tensor-engine-ir.workspace = true
+tensor-engine-runtime.workspace = true
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tensor-engine-core.workspace = true
+
+[dev-dependencies]
+tensor-engine-cpu.workspace = true

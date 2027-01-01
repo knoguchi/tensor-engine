@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 
 use tensor_engine_core::{DType, ErrorCode, TensorDescriptor};
 use tensor_engine_cuda::{Device, GraphBatch, GraphPipeline};

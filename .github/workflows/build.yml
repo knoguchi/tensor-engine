@@ -43,6 +43,64 @@ jobs:
           CC: clang
           CXX: clang++
 
+  cpu-report:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Record CPU outputs
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          TE_CPU_REPORT="$PWD/${{ matrix.arch }}.tsv" cargo test --release --locked -p tensor-engine-runtime --test cross_arch
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cpu-report-${{ matrix.arch }}
+          path: ${{ matrix.arch }}.tsv
+          if-no-files-found: error
+
+  cross-arch:
+    needs: cpu-report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: cpu-report-*
+          path: reports
+          merge-multiple: true
+      - run: python3 -B ci/test_cross_arch.py reports/aarch64.tsv
+      - run: python3 ci/cross_arch.py reports/aarch64.tsv reports/x86_64.tsv
+
+  arm64-kernels:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Verify native ARM64 dispatch and exact results
+        run: bash ci/arm64-kernels.sh native
+      - name: Install QEMU user mode
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+      - name: Verify NEON without DotProd
+        run: bash ci/arm64-kernels.sh cortex-a53
+      - name: Verify NEON with DotProd
+        run: bash ci/arm64-kernels.sh max
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm64-kernel-results
+          path: target/arm64/*.log
+          if-no-files-found: error
+
   # The macOS runners have a Metal GPU. The tests compare it with the CPU.
   # Runs only on request: a macOS runner has stalled on pull requests, and the
   # Metal tests were run on Apple hardware before merging.
@@ -55,7 +113,7 @@ jobs:
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - run: cargo clippy -p tensor-engine-metal --all-targets --locked -- -D warnings
       - run: cargo test -p tensor-engine-metal --locked
-      - run: cargo test --locked -p tensor-engine --test gpu_graph
+      - run: cargo test --locked -p tensor-engine --features metal -- --include-ignored --test-threads=1
 
   # The runners have either Intel or AMD processors, and not always the same
   # ones. An emulator makes sure that every x86-64 kernel is tested.
@@ -98,7 +156,7 @@ jobs:
           grep -F "kernels: $KERNELS" "$RUNNER_TEMP/log"
 
   build:
-    needs: [test, x86-kernels]
+    needs: [test, x86-kernels, arm64-kernels, cross-arch]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

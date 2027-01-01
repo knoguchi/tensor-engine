@@ -5,9 +5,8 @@
 # Guide
 
 - [Getting started](getting-started.md)
-- [Architecture](architecture.md)
 - [Choosing a backend](backends.md)
-- [v0.4.0 cross-platform validation](validation.md)
+- [Performance and memory](performance.md)
 
 # Embedding
 
@@ -24,6 +23,7 @@
 
 # Reference
 
+- [Architecture](architecture.md)
 - [Tensor semantics](../tensor-engine-core/docs/tensor-semantics.md)
 - [Graph language](../tensor-engine-ir/docs/graph-language.md)
 - [Memory management](../tensor-engine-runtime/docs/memory-management.md)
@@ -36,31 +36,13 @@
 - [Graph IR](../tensor-engine-ir/README.md)
 - [CPU](../tensor-engine-cpu/README.md)
 - [CUDA](../tensor-engine-cuda/README.md)
+- [ROCm](../tensor-engine-rocm/README.md)
 - [Metal](../tensor-engine-metal/README.md)
 
 # Examples
 
 - [Standalone Tensor Engine](../examples/README.md)
-  - [Wind tunnel on CUDA](../examples/lbm/README.md)
-  - [Moist convection and rainfall](../examples/weather/README.md)
+  - [Wind tunnel](../examples/lbm/README.md)
 - [ClickHouse integration examples](../examples/clickhouse.md)
   - [Wind tunnel in SQL](../examples/lbm/clickhouse.md)
-  - [Rainfall nowcast in SQL](../examples/mrms/README.md)
-
-# Performance
-
-- [Evaluation plan](../benchmarks/performance/README.md)
-- [Granite inference in ClickHouse](../benchmarks/performance/clickhouse_llm/README.md)
-- [CUDA memory budget](../benchmarks/cuda-budget/README.md)
-- [Runtime optimization](../benchmarks/scaling/README.md)
-
-# Language models
-
 - [Granite inference](../tensor-engine-llm/README.md)
-- [Benchmark against llama.cpp](../benchmarks/granite/README.md)
-- [Metal and CUDA expert split](../benchmarks/granite/history/hybrid/README.md)
-
-# Development
-
-- [Roadmap](roadmap.md)
-- [Writing documentation](writing.md)

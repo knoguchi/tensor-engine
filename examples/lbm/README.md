@@ -1,4 +1,4 @@
-# Wind tunnel on CUDA
+# Wind tunnel
 
 Watch the flow from left to right. Blue marks clockwise rotation and orange
 marks counterclockwise rotation. White streaks follow passive tracers in
@@ -32,6 +32,18 @@ The driver interpolates each surface and rotates the section around its
 quarter chord. These low-speed 2D runs at Re 800 cannot predict the stall
 angle, lift or cruise behavior of a full-scale aircraft.
 
+## Check the simulation on macOS
+
+With Rust, a C compiler and NumPy, run from the repository root.
+The GPU flag selects the default Metal device in this build.
+
+```sh
+cargo build --release --locked -p tensor-engine --features metal
+cd examples/lbm
+./build.sh
+python3 check.py --gpu --steps-only
+```
+
 ## Reproduce the runs
 
 Use Linux with CUDA, Rust, a C compiler, Python 3.12, FFmpeg with libx264,
@@ -60,14 +72,12 @@ embeds half-width copies. The colors show the out-of-plane velocity curl
 multiplied by length / speed, clipped at ±2 for the cylinder and ±6 for the
 airfoils. Tracers use four substeps per frame with bilinear velocity sampling.
 
-| Case | Grid | Length in cells | Speed | Steps | Sample interval | Elapsed on black |
-|---|---|---:|---:|---:|---:|---:|
-| Cylinder | 448 × 240 | 18 | 0.075 | 28,000 | 40 | 8.28 s |
-| B737B 0° | 768 × 384 | 96 | 0.070 | 32,000 | 50 | 20.55 s |
-| B737B 10° | 768 × 384 | 96 | 0.070 | 32,000 | 50 | 20.28 s |
-| B737B 20° | 768 × 384 | 96 | 0.070 | 32,000 | 50 | 20.24 s |
-
-Single runs include initialization, sampling and field writes. Rendering is separate.
+| Case | Grid | Length in cells | Speed | Steps | Sample interval |
+|---|---|---:|---:|---:|---: |
+| Cylinder | 448 × 240 | 18 | 0.075 | 28,000 | 40 |
+| B737B 0° | 768 × 384 | 96 | 0.070 | 32,000 | 50 |
+| B737B 10° | 768 × 384 | 96 | 0.070 | 32,000 | 50 |
+| B737B 20° | 768 × 384 | 96 | 0.070 | 32,000 | 50 |
 
 ## How one step works
 
@@ -88,7 +98,7 @@ and reads it back only for samples. No CFD-specific TE operators are needed.
 ## Follow one population through the code
 
 With the bridge built, run `python trace_step.py` in examples/lbm. Use
-`--gpu` to run the same step on CUDA. [The trace](trace_step.py) writes
+`--gpu` to run the same step on the selected GPU. [The trace](trace_step.py) writes
 the actual TE graph to step.te and a self-contained query to step.sql.
 The tiny example uses U = 0.05, length = 1 and Re = 0.5 to make the
 relaxation rate easy to follow. It tests indexing and arithmetic.

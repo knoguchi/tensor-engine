@@ -5,6 +5,7 @@ struct Q81Tile {
 };
 static_assert(sizeof(Q81Tile) == 66*sizeof(unsigned));
 
+#ifndef __HIP_PLATFORM_AMD__
 #if __CUDA_ARCH__ >= 800
 // Resolve scattered route addresses once, before entering the pipeline.
 struct GroupSources {
@@ -269,3 +270,4 @@ __device__ __forceinline__ void grouped_mmq(
     float *scratch = reinterpret_cast<float *>(&stages[async_copy ? (k/64)%2 : 0])+warp*256;
     Output::store(tile, r, col, n, sum, scratch, out);
 }
+#endif

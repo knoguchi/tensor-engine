@@ -1,4 +1,4 @@
-//! Run identical graph fixtures on the local CPU and GPU. See docs/validation.md.
+//! Run identical graph fixtures on the local CPU and GPU. See docs/internal/validation.md.
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "cuda"))))]
 fn main() {
     eprintln!("Run on macOS or Linux with --features cuda");

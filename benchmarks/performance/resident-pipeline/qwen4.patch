@@ -1,0 +1,126 @@
+diff --git a/tensor-engine-llm/src/qwen4/resident/graph.rs b/tensor-engine-llm/src/qwen4/resident/graph.rs
+index 0ec59c2..3691e05 100644
+--- a/tensor-engine-llm/src/qwen4/resident/graph.rs
++++ b/tensor-engine-llm/src/qwen4/resident/graph.rs
+@@ -4,7 +4,7 @@ use super::*;
+ use std::{cell::Cell, rc::Rc, sync::Arc};
+ use tensor_engine_core::{BufferView, TensorBatch, TensorDescriptor};
+ use tensor_engine_ir::{Cardinality, ShapeConstraint, TensorType};
+-use tensor_engine_runtime::{EvictionPolicy, ModelCache};
++use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+
+ pub(super) struct Tensor<B> {
+     pub desc: TensorDescriptor,
+@@ -19,8 +19,7 @@ impl<B> Drop for Tensor<B> {
+ }
+
+ pub(super) struct Engine<D: Device> {
+-    pub device: D,
+-    pool: ModelCache<D::Buffer>,
++    pub device: ResidentPipeline<D>,
+     slots: std::collections::HashMap<String, u64>,
+     pub budget: usize,
+     live: Rc<Cell<usize>>,
+@@ -29,8 +28,7 @@ pub(super) struct Engine<D: Device> {
+ impl<D: Device> Engine<D> {
+     pub fn new(device: D, budget: usize) -> Self {
+         Self {
+-            device,
+-            pool: ModelCache::new(budget, EvictionPolicy::SecondChance),
++            device: ResidentPipeline::new(device, budget, EvictionPolicy::SecondChance, 128),
+             slots: Default::default(),
+             budget,
+             live: Default::default(),
+@@ -47,7 +45,6 @@ impl<D: Device> Engine<D> {
+         outputs: [Id; N],
+     ) -> Result<[Tensor<D::Buffer>; N]> {
+         let graph = b.g.finish(outputs.to_vec())?;
+-        let resolved = graph.resolve(&b.desc)?;
+         let args: Vec<_> = b
+             .desc
+             .iter()
+@@ -77,7 +74,7 @@ impl<D: Device> Engine<D> {
+             .budget
+             .checked_sub(self.live.get())
+             .ok_or("resident state exceeds device budget")?;
+-        self.pool.set_budget(remaining);
++        self.device.set_budget(remaining);
+         // Leave space for intermediate activations in addition to weights.
+         let reserve = args
+             .iter()
+@@ -85,20 +82,16 @@ impl<D: Device> Engine<D> {
+             .map(|t| t.data.byte_len())
+             .sum::<usize>()
+             .saturating_add(remaining.min(16 << 20).min(remaining / 4));
+-        let (buffers, stats) = self
+-            .pool
+-            .with_session(&mut self.device, slot, reserve, |s, available| {
+-                let result =
+-                    s.execute_batch_resident(&resolved, &args, &b.buffers, &keys, 1, available)?;
+-                Ok((result, s.resources()))
+-            })
+-            .map_err(|e| format!("{name}: {e}"))?;
++        let out = self
++            .device
++            .submit(slot, graph, &args, &b.buffers, &keys, 1, reserve)?;
++        let stats = out.resources;
+         self.stats.device_graphs += 1;
+         self.stats.uploaded_bytes += stats.uploaded_bytes;
+         self.stats.matched_weight_bytes += stats.matched_weight_bytes;
+         self.stats.downloaded_bytes += stats.downloaded_bytes;
+         let mut values = Vec::new();
+-        for (buffer, desc) in buffers.into_iter().zip(resolved.output_descriptors()) {
++        for (buffer, desc) in out.buffers.into_iter().zip(&out.descriptors) {
+             let bytes = desc.byte_size(1)?;
+             let live = self
+                 .live
+@@ -112,12 +105,12 @@ impl<D: Device> Engine<D> {
+                 live: self.live.clone(),
+             });
+         }
+-        self.pool.set_budget(
++        self.device.set_budget(
+             self.budget
+                 .checked_sub(self.live.get())
+                 .ok_or("device outputs exceed budget")?,
+         );
+-        self.stats.cached_bytes = self.pool.bytes();
++        self.stats.cached_bytes = self.device.cached_bytes();
+         values
+             .try_into()
+             .map_err(|_| "unexpected device output count".into())
+diff --git a/tensor-engine-llm/src/qwen4/resident/mod.rs b/tensor-engine-llm/src/qwen4/resident/mod.rs
+index 922de7e..1d9789a 100644
+--- a/tensor-engine-llm/src/qwen4/resident/mod.rs
++++ b/tensor-engine-llm/src/qwen4/resident/mod.rs
+@@ -61,6 +61,7 @@ impl<D: Device> Resident for Sequence<D> {
+         self.layers.fill_with(Layer::empty)
+     }
+     fn stats(&self) -> DeviceStats {
++        eprintln!("plan_hits={}", self.engine.device.plan_hits());
+         DeviceStats {
+             resident_bytes: self.engine.live_bytes(),
+             ..self.engine.stats
+@@ -73,6 +74,22 @@ impl<D: Device> Resident for Sequence<D> {
+         token: u32,
+         scores: bool,
+         greedy: Option<&mut u32>,
++    ) -> Result<Option<Vec<f32>>> {
++        let result = self.append_token(w, c, token, scores, greedy);
++        let finished = self.engine.device.finish();
++        let output = result?;
++        finished?;
++        Ok(output)
++    }
++}
++impl<D: Device> Sequence<D> {
++    fn append_token(
++        &mut self,
++        w: &mut Weights,
++        c: &Config,
++        token: u32,
++        scores: bool,
++        greedy: Option<&mut u32>,
+     ) -> Result<Option<Vec<f32>>> {
+         let pos = self.history.len();
+         if pos >= c.max_position_embeddings || token as usize >= c.vocab_size {

@@ -1,5 +1,5 @@
 use super::*;
-use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut, sys};
+use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
 use std::time::Instant;
 
 // Run explicitly with TE_IO_BENCH=time or trace. An ordinary test run
@@ -7,7 +7,7 @@ use std::time::Instant;
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn device_io_sweep() {
-    let _selection = CUDA_SELECTION.lock().unwrap();
+    let _selection = GPU_SELECTION.lock().unwrap();
     // SAFETY: a null error pointer is allowed.
     assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
@@ -75,14 +75,16 @@ fn device_io_sweep() {
                         );
                     }
                 } else if mode == "trace" {
+                    #[cfg(not(feature = "rocm"))]
                     // SAFETY: the stream's primary context is current.
                     unsafe {
-                        sys::cuProfilerStart().result().unwrap();
+                        cudarc::driver::sys::cuProfilerStart().result().unwrap();
                     }
                     run();
+                    #[cfg(not(feature = "rocm"))]
                     // SAFETY: ends this call's capture range.
                     unsafe {
-                        sys::cuProfilerStop().result().unwrap();
+                        cudarc::driver::sys::cuProfilerStop().result().unwrap();
                     }
                 }
             }
@@ -112,7 +114,7 @@ fn device_io_sweep() {
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn duplicate_and_reshaped_outputs() {
-    let _selection = CUDA_SELECTION.lock().unwrap();
+    let _selection = GPU_SELECTION.lock().unwrap();
     // SAFETY: a null error pointer is allowed.
     assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
@@ -170,7 +172,7 @@ fn duplicate_and_reshaped_outputs() {
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn double_shared_input_on_device() {
-    let _selection = CUDA_SELECTION.lock().unwrap();
+    let _selection = GPU_SELECTION.lock().unwrap();
     // SAFETY: a null error pointer is allowed.
     assert_eq!(unsafe { te_gpu_set_device(0, null_mut()) }, 0);
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();

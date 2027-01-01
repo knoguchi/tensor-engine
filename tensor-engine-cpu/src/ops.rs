@@ -297,6 +297,8 @@ fn mul_values<T: crate::widen::Arithmetic>(
 }
 
 binary! {
+    /// Floating-point difference.
+    sub => |x: T, y| x - y;
     /// The larger element. If one is NaN, the other one.
     max => |x: T, y| x.larger(y);
     /// The smaller element. If one is NaN, the other one.

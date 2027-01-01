@@ -1,6 +1,6 @@
 //! The runtime with the cached CUDA device, against the CPU. Needs a CUDA GPU.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 
 use tensor_engine_core::{
     BufferView, DType, MatmulAccelerator, MutableBufferView, TensorBatch, TensorBatchOutput,
@@ -325,7 +325,15 @@ fn dense_graph_dispatch_respects_shape_and_budget() {
     let weights: Vec<f32> = (0..k * n).map(|i| (i % 11) as f32 - 5.).collect();
     for (rows, constant, kernel) in [
         (1, false, "GEMV"),
-        (13, false, "cuBLAS_SGEMM"),
+        (
+            13,
+            false,
+            if cfg!(te_rocm) {
+                "rocblas_sgemm"
+            } else {
+                "cuBLAS_SGEMM"
+            },
+        ),
         (13, true, "MatMul"),
     ] {
         let stored = if constant { 1 } else { rows };

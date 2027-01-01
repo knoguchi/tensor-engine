@@ -68,9 +68,10 @@ the probabilities.
 | [cpu](../tensor-engine-cpu/docs/cpu-execution.md) | Numeric kernels, CPU dispatch and column decoders | core |
 | [runtime](../tensor-engine-runtime/docs/memory-management.md) | Input binding, storage planning, operator execution | core, ir, cpu |
 | [cuda](../tensor-engine-cuda/README.md) | NVIDIA kernels, matrix cache and column decoder | core, ir, runtime on Linux |
+| [rocm](../tensor-engine-rocm/README.md) | Experimental AMD GPU kernels | core, ir, runtime on Linux |
 | [metal](../tensor-engine-metal/README.md) | Apple GPU kernels | core, runtime on macOS |
-| [llm](../tensor-engine-llm/README.md) | Model operations, Granite graphs and sequence state | core, ir, runtime, optional cuda on Linux |
-| [C ABI](../tensor-engine/docs/c-api.md) | Host pointers, model handles and status codes | core, ir, cpu, runtime, optional cuda on Linux |
+| [llm](../tensor-engine-llm/README.md) | Model operations, Granite graphs and sequence state | core, ir, runtime, optional cuda on Linux or metal on macOS |
+| [C ABI](../tensor-engine/docs/c-api.md) | Host pointers, model handles and status codes | core, ir, cpu, runtime, optional cuda or rocm on Linux or metal on macOS |
 
 The IR has no dependency on a device or a database. The runtime calls CPU
 kernels directly and accepts GPU implementations through its `Device` trait. The
@@ -88,10 +89,9 @@ to keep it:
 
 - **Loop in the graph.** A [loop](../tensor-engine-ir/docs/graph-language.md#loops)
   runs all steps in one call of `te_model_run`. The cache is a state of the loop
-  and stays in the engine, on the GPU if there is one. This is the faster way.
+  and can stay on the GPU when placement and memory allow.
 - **Loop in the host.** Make the cache a graph input and the updated cache an
   output. The host decides whether to run another step and which cache to use.
 
 See the [graph loop](clickhouse/graphs.md#run-a-loop) and the
 [recursive SQL example](clickhouse/applications.md#run-granite).
-[The roadmap](roadmap.md) lists experiments.

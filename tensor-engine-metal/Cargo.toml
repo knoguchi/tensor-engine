@@ -13,13 +13,13 @@ objc2-foundation = "0.3"
 objc2-metal = "0.3"
 objc2-metal-performance-shaders = "0.3"
 tensor-engine-runtime.workspace = true
+tensor-engine-ir.workspace = true
 
 [dependencies]
 tensor-engine-core.workspace = true
 
 [dev-dependencies]
 tensor-engine-cpu.workspace = true
-tensor-engine-ir.workspace = true
 
 [lints]
 workspace = true

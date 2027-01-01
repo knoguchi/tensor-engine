@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 //! Decodes blocks that ClickHouse wrote in device memory, compared with the CPU.
 #[path = "../../tensor-engine-cpu/tests/data/mod.rs"]
 mod data;

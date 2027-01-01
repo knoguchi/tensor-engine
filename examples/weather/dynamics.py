@@ -55,7 +55,7 @@ def initial(shape, dx, dz, bubble=True):
     return {k: v.astype("f") if v.dtype != np.uint32 else v for k, v in a.items()}
 
 
-def stage(dt, dx, dz, *, upwind=False):
+def stage(dt, dx, dz, *, upwind=False, horizontal_self_upwind=False):
     g = Graph(
         " ".join(STATE + BASE) + " background basegas basepi basep top bottom",
         "west east south north below above",
@@ -135,7 +135,8 @@ def stage(dt, dx, dz, *, upwind=False):
         accel = accel / mean(density, face)
         for d, (lo, hi, h) in enumerate(axes):
             adv = s if axis == d else mean(center[d], face)
-            if upwind:
+            # Diagnostic control: change only u du/dx and v dv/dy.
+            if upwind or (horizontal_self_upwind and axis == d and axis < 2):
                 # Donor-cell advection for sharp wind shear in analyzed fields.
                 # The lower wall is impermeable with free tangential slip.
                 left = previous(s, lo) if axis == 2 else s.at(lo)

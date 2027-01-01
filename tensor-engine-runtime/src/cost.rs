@@ -1,4 +1,6 @@
 //! Placement of recorded operations by minimum s-t cut.
+mod double;
+pub use double::Float64Op;
 mod joint;
 mod panels;
 use crate::{Device, DeviceOp, Operand, Plan, placement::Placement};
@@ -29,6 +31,7 @@ type SharingKey = MatmulWorkload;
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
+    double: double::DoubleCosts,
     panels: panels::PanelCosts,
     active_tiles: AtomicUsize,
     active_mix: Mutex<Vec<SharingKey>>,
@@ -708,6 +711,9 @@ impl CostModel {
     }
 
     pub(super) fn lookup(&self, op: &DeviceOp<'_>) -> Option<(u64, u64)> {
+        if op.output.dtype == DType::Float64 {
+            return self.double.lookup(op);
+        }
         let [n] = *op.output.shape.as_slice() else {
             return None;
         };
@@ -770,10 +776,20 @@ impl CostModel {
             .filter(|(id, _)| ir.is_required(*id) && !plan.skip[id.index()])
         {
             let i = id.index();
-            let rows = inputs.first()?.rows;
-            if ir.cardinality(id) == Cardinality::Shared {
-                return None;
-            }
+            let rows = if ir.cardinality(id) == Cardinality::Shared {
+                if !matches!(
+                    node,
+                    Node::Scalar {
+                        dtype: DType::Float64,
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+                1
+            } else {
+                inputs.first()?.rows
+            };
             let mut operands = Vec::new();
             for v in node.operands() {
                 let owner = plan.storage[v.index()];
@@ -857,6 +873,16 @@ impl CostModel {
         }
         Some(decisions)
     }
+    // Float64 profiles sample a transfer curve. Preserve exact-only
+    // lookup for existing Float32 models.
+    fn copy_price(table: &BTreeMap<usize, u64>, plan: &Plan<'_>, id: ValueId) -> Option<u64> {
+        let bytes = plan.byte_len[id.index()];
+        table.get(&bytes).copied().or_else(|| {
+            (!table.is_empty() && plan.graph.descriptor(id)?.dtype == DType::Float64)
+                .then(|| copy_ns(table, bytes).round() as u64)
+        })
+    }
+
     fn transfer_edges<B>(
         &self,
         plan: &Plan<'_>,
@@ -866,6 +892,14 @@ impl CostModel {
     ) -> Option<()> {
         let ir = plan.graph.graph();
         let n = readers.len();
+        // The auxiliary vertex is forced onto the GPU side by any
+        // device-side Float64 producer. Charge the wait only once.
+        let fence = (self.double.fence > 0).then(|| {
+            let id = cut.0.len();
+            cut.0.push(Vec::new());
+            cut.edge(HOST, id, self.double.fence.into());
+            id
+        });
         for &out in ir.outputs() {
             readers[plan.storage[out.index()].index()].push(HOST);
         }
@@ -882,19 +916,32 @@ impl CostModel {
             } else {
                 i + 2
             };
+            if let Some(fence) = fence
+                && producer != HOST
+                && plan.graph.descriptor(id)?.dtype == DType::Float64
+            {
+                cut.edge(fence, producer, INF);
+            }
             // One auxiliary vertex per direction charges each *owner*
             // once even when the value fans out through multiple views.
             let up = n + 2 + i;
             let down = 2 * n + 2 + i;
-            let bytes = plan.byte_len[i];
             if readers[i].iter().any(|&r| r != HOST) {
-                cut.edge(producer, up, (*self.uploads.get(&bytes)?).into());
+                cut.edge(
+                    producer,
+                    up,
+                    Self::copy_price(&self.uploads, plan, id)?.into(),
+                );
                 for &r in &readers[i] {
                     cut.edge(up, r, INF);
                 }
             }
             if producer != HOST {
-                cut.edge(down, producer, (*self.downloads.get(&bytes)?).into());
+                cut.edge(
+                    down,
+                    producer,
+                    Self::copy_price(&self.downloads, plan, id)?.into(),
+                );
                 for &r in &readers[i] {
                     cut.edge(r, down, INF);
                 }
@@ -919,7 +966,18 @@ impl CostModel {
             .nodes()
             .map(|(_, node)| matches!(node, Node::Input { .. }))
             .collect();
-        let mut cost = 0u128;
+        let mut cost = if self.double.fence > 0
+            && steps.iter().any(|s| {
+                choices[s.id.index()]
+                    && plan
+                        .graph
+                        .descriptor(s.id)
+                        .is_some_and(|d| d.dtype == DType::Float64)
+            }) {
+            self.double.fence as u128
+        } else {
+            0
+        };
         for step in steps {
             let i = step.id.index();
             if choices[i] {
@@ -931,14 +989,14 @@ impl CostModel {
                 for v in victims {
                     let j = v.index();
                     if !local[j] {
-                        cost += u128::from(*self.downloads.get(&plan.byte_len[j])?);
+                        cost += u128::from(Self::copy_price(&self.downloads, plan, v)?);
                         local[j] = true;
                     }
                     state.remove(v);
                 }
                 for &v in &step.reads {
                     if state.get(v).is_none() {
-                        cost += u128::from(*self.uploads.get(&plan.byte_len[v.index()])?);
+                        cost += u128::from(Self::copy_price(&self.uploads, plan, v)?);
                         state.insert(v, ());
                     }
                 }
@@ -948,7 +1006,7 @@ impl CostModel {
                 for &v in &step.reads {
                     let j = v.index();
                     if !local[j] {
-                        cost += u128::from(*self.downloads.get(&plan.byte_len[j])?);
+                        cost += u128::from(Self::copy_price(&self.downloads, plan, v)?);
                         local[j] = true;
                     }
                 }
@@ -961,10 +1019,11 @@ impl CostModel {
                 }
             }
         }
-        for &v in ir.outputs() {
-            let j = plan.storage[v.index()].index();
+        for &output in ir.outputs() {
+            let v = plan.storage[output.index()];
+            let j = v.index();
             if !local[j] {
-                cost += u128::from(*self.downloads.get(&plan.byte_len[j])?);
+                cost += u128::from(Self::copy_price(&self.downloads, plan, v)?);
                 local[j] = true;
             }
         }

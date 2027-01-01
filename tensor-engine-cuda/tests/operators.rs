@@ -1,6 +1,6 @@
 //! Every operator on the GPU against the CPU, for shapes, types and offsets
 //! that the dense kernels do not cover.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 
 use tensor_engine_core::{
     BufferView, DType, Encoding, ErrorCode, MutableBufferView, Q8Block, TensorBatch,

@@ -1,6 +1,6 @@
 //! Conversions and operators that move elements, for every type that the GPU
 //! has, against the CPU.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", te_rocm))]
 
 use tensor_engine_core::{
     BufferView, DType, MutableBufferView, TensorBatch, TensorBatchOutput, TensorDescriptor,
@@ -448,4 +448,11 @@ fn operator_coverage() {
     let mut device = Device::new().unwrap();
     coverage::direct(&device);
     coverage::matrix(&mut device, true);
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn large_top_k() {
+    let mut device = Device::new().unwrap();
+    coverage::top_k(&mut device, true);
 }
