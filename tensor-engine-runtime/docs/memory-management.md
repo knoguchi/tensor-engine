@@ -2015,6 +2015,64 @@ original inputs and final output. For repeated selections that fit, prefer
 the persistent cache. This one-shot path uploads each distinct weight once
 per request. It skips packing and scatter when all requested weights fit.
 
+### Choose a weight traffic policy
+
+Use `DeviceWeightBlocks::execute_traffic` for a row-independent consumer
+when storage, host staging and GPU memory have different costs. Bind the
+source with `on_device` and keep that cache across requests. The consumer
+uses the same inputs and output contract as `partition_resident`. Supply
+one resident UInt32 ID per feature row.
+
+| Policy | Work performed |
+| --- | --- |
+| `Auto` | Choose a feasible policy using measured costs and current cache contents. |
+| `Full` | Read and upload the entire bank once. Both staging and weight budgets must fit the bank. |
+| `Selected` | Read missing ranges through the host LRU, upload distinct blocks and partition if necessary. |
+| `Regenerate` | Fill selected blocks with a caller-provided host function, then upload them. |
+| `Retain` | Keep a GPU bank and patch misses. All distinct blocks must fit. Staging covers misses only. |
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::TensorError;
+use tensor_engine_runtime::{Device, DeviceWeightBlocks, TileIo, TrafficCosts,
+    TrafficPolicy, TrafficStats, WeightPartition};
+
+fn run<D: Device, S: TileIo>(
+    cache: &mut DeviceWeightBlocks<'_, S, D>,
+    features: Arc<D::Buffer>, ids: Arc<D::Buffer>, measured: TrafficCosts,
+    product: impl FnMut(&mut D, WeightPartition<D::Buffer>)
+        -> Result<Arc<D::Buffer>, TensorError>,
+) -> Result<(Arc<D::Buffer>, TrafficStats), TensorError> {
+    // 257 rows, 128 Float32 output values per row. No generator available.
+    cache.execute_traffic(features, ids, 257, 128 * 4, 512 * 1024, 1 << 20,
+                          TrafficPolicy::Auto, measured, None, product)
+}
+```
+
+Calibrate `TrafficCosts` independently for each storage source, device,
+block size and product shape. Measure median time in nanoseconds for
+one and several consecutive blocks. Use the slope as the per-block
+cost and the nonnegative intercept as the startup cost for reads and
+uploads separately. Measure directory lookup, ID compaction, an extra
+product and block generation separately. Pass `None` when regeneration
+is unavailable. A generator must reproduce the exact immutable bytes
+for the requested block or return an error.
+
+The planner prices the current request. It favors retention on ties.
+On a populated bank it can finish the decision after lookup if filling
+misses costs no more than a lower bound for compacting and uploading a
+fresh bank. Only retention preserves the device cache. Other policies
+release it before materializing their weights. Release outstanding
+bank handles first. A fixed mode returns an error if it cannot run.
+
+Inspect `TrafficStats::policy`, `device_hits`, `regenerated` and
+`execution`. The estimate covers variable work at the decision point.
+It excludes completed planning work and the common product. For transfer
+bytes, sum `index_upload_bytes`, `execution.index_download_bytes` and
+`execution.weight_upload_bytes`. Add output downloads separately if
+needed. The weight budget excludes features, final output, transient
+workspace and consumer scratch.
+
 ### Reductions across tile boundaries
 
 Both streaming entry points can split a `reduce_sum` across the partition

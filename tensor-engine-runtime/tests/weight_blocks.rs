@@ -233,6 +233,16 @@ impl tensor_engine_runtime::Device for Routes {
     fn weight_bank(&mut self, len: usize) -> Result<Vec<u32>, TensorError> {
         Ok(vec![0; len / 4])
     }
+    fn write_blocks(
+        &mut self,
+        bank: &mut Vec<u32>,
+        offset: usize,
+        data: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        let v = self.upload(data)?;
+        bank[offset / 3..offset / 3 + v.len()].copy_from_slice(&v);
+        Ok(())
+    }
     fn upload(&mut self, data: BufferView<'_>) -> Result<Vec<u32>, TensorError> {
         // Each mock block contains three bytes. Model one weight by its first byte.
         Ok(data
@@ -682,4 +692,105 @@ fn partition_checks_budgets_errors_and_order_before_publishing() {
         assert_eq!(stats.weight_upload_bytes, 9);
         assert!(stats.workspace_peak_bytes <= budget.device_workspace);
     }
+}
+
+#[test]
+fn traffic_matches_exhaustive_fixed_policy_execution() {
+    use tensor_engine_runtime::{TrafficCosts, TrafficPolicy::*};
+    let mut cases = 0;
+    let mut winners = vec![];
+    for a in 0..6 {
+        for b in a + 1..7 {
+            for c in b + 1..8 {
+                let keys = [a, b, c];
+                let ids = Arc::new(vec![b, a, b, c]);
+                for mask in 0..8 {
+                    for slots in [1, 2, 3, 8] {
+                        for (start, regen) in [(4, 2), (4, 80), (100, 500)] {
+                            let costs = TrafficCosts {
+                                read_start_ns: start,
+                                read_block_ns: 5,
+                                upload_start_ns: 3,
+                                upload_block_ns: 2,
+                                lookup_ns: 7,
+                                compact_ns: 10,
+                                extra_partition_ns: 11,
+                                generate_block_ns: regen,
+                            };
+                            let mut best = u128::MAX;
+                            for policy in [Selected, Retain, Full, Regenerate, Auto] {
+                                let (mut source, trace) = bank(24);
+                                for (i, &id) in keys.iter().enumerate() {
+                                    if mask & (1 << i) != 0 {
+                                        source.select(&[id], 3).unwrap();
+                                    }
+                                }
+                                trace.reads.take();
+                                let mut gpu = Routes {
+                                    unique: keys.to_vec(),
+                                    flushes: 0,
+                                };
+                                let mut cache = source.on_device(&mut gpu, slots * 3).unwrap();
+                                let mut rebuild = |id: u32, data: &mut [u8]| {
+                                    data.fill((id * 3) as u8);
+                                    Ok(())
+                                };
+                                let result = cache.execute_traffic(
+                                    Arc::new(vec![10, 20, 30, 40]),
+                                    ids.clone(),
+                                    4,
+                                    4,
+                                    slots * 3,
+                                    256,
+                                    policy,
+                                    costs,
+                                    Some(&mut rebuild),
+                                    |_, p| {
+                                        Ok(Arc::new(
+                                            p.features
+                                                .iter()
+                                                .zip(p.indices.iter())
+                                                .map(|(&x, &i)| x + p.bank[i as usize])
+                                                .collect(),
+                                        ))
+                                    },
+                                );
+                                if (policy == Full && slots < 8) || (policy == Retain && slots < 3)
+                                {
+                                    assert_eq!(
+                                        result.unwrap_err().code(),
+                                        ErrorCode::ResourceExhausted
+                                    );
+                                    continue;
+                                }
+                                let (out, stats) = result.unwrap();
+                                assert_eq!(*out, [10 + b * 3, 20 + a * 3, 30 + b * 3, 40 + c * 3]);
+                                // Price actual read spans independently of the planner's predictions.
+                                let spans = trace.reads.take();
+                                let calls = stats.execution.partitions as u64;
+                                let observed = spans.len() as u64 * start
+                                    + spans.iter().map(|r| r.1 / 3).sum::<usize>() as u64 * 5
+                                    + (stats.execution.weight_upload_bytes / 3) as u64 * 2
+                                    + 3 * calls
+                                    + (calls - 1) * 11
+                                    + stats.regenerated as u64 * regen;
+                                assert_eq!(stats.estimated_ns, observed as u128);
+                                if policy == Auto {
+                                    assert_eq!(stats.estimated_ns, best);
+                                    if !winners.contains(&stats.policy) {
+                                        winners.push(stats.policy);
+                                    }
+                                    cases += 1;
+                                } else {
+                                    best = best.min(observed as u128);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 5376);
+    assert_eq!(winners.len(), 4);
 }
