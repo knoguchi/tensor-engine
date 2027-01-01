@@ -14,6 +14,12 @@ flowchart LR
     C --> D["ClickHouse<br/>count by region"]
 ```
 
+Install the ClickHouse binary with Tensor Engine linked in on each server.
+ClickHouse distributes SQL work between servers. Each Tensor Engine instance
+uses only the CPU and GPUs attached to its own server. GPU indices are
+local to that server. The current [CUDA integration](clickhouse/gpu.md)
+selects device 0.
+
 ## Verify the installation
 
 These examples target the experimental

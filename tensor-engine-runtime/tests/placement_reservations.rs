@@ -287,3 +287,90 @@ fn contraction_grid_includes_tail_and_respects_memory() {
             .all(|p| p.bytes().unwrap() <= 128)
     );
 }
+
+#[test]
+fn one_host_splits_between_two_local_gpus_and_replans_under_pressure() {
+    // One process, one CPU endpoint and two independent local VRAM pools.
+    let host = id(0);
+    let worker = host.worker;
+    let [cpu, fast, slow] = [0, 1, 2].map(|local| ResourceId { worker, local });
+    let pools = [0, 1, 2].map(|local| MemoryPool {
+        id: PoolId { worker, local },
+        capacity: 96,
+        budget: 96,
+        live: 0,
+        reserved: 0,
+        evictable: 0,
+    });
+    let resources = [cpu, fast, slow].map(|device| Resource {
+        id: device,
+        pool: pools[device.local as usize].id,
+        backend: if device == cpu {
+            Backend::Cpu
+        } else {
+            Backend::Cuda
+        },
+        available: true,
+        queue_ns: 0,
+        capabilities: if device == cpu {
+            vec![]
+        } else {
+            (1..=12)
+                .map(|m| Capability {
+                    key: m,
+                    measured_ns: NonZeroU64::new(m * if device == fast { 10 } else { 28 }),
+                })
+                .collect()
+        },
+    });
+    let links = [fast, slow]
+        .into_iter()
+        .flat_map(|gpu| [(cpu, gpu), (gpu, cpu)])
+        .map(|(from, to)| Link {
+            from,
+            to,
+            transport: Transport::HostDevice,
+            cost: Some(LinkCost {
+                startup_ns: 0,
+                bytes_per_second: NonZeroU64::new(1_000_000_000).unwrap(),
+            }),
+            contention_domain: None,
+        });
+    let book = Reservations::new(ResourceGraph::new(1, pools, resources, links).unwrap());
+    let split = || {
+        spec()
+            .place(
+                &book.snapshot(),
+                task(12),
+                &[fast, slow],
+                NonZeroU64::MIN,
+                n,
+            )
+            .unwrap()
+            .plan
+    };
+    let shares = |plan: &Plan| {
+        plan.parts()
+            .iter()
+            .map(|p| (p.worker, n(p)))
+            .collect::<Vec<_>>()
+    };
+    let initial = split();
+    assert_eq!(shares(&initial), [(fast, 8), (slow, 4)]);
+    let background = spec().plan(&book.snapshot(), task(8), &[fast], n).unwrap();
+    let lease = book
+        .reserve(&background, &[], Duration::from_secs(5))
+        .unwrap();
+    assert!(book.reserve(&initial, &[], Duration::from_secs(5)).is_err());
+    let constrained = split();
+    assert_eq!(shares(&constrained), [(fast, 4), (slow, 8)]);
+    let active = book
+        .reserve(&constrained, &[], Duration::from_secs(5))
+        .unwrap();
+    book.fail(fast).unwrap();
+    assert!(active.check().is_err());
+    drop(active);
+    drop(lease);
+    assert!(book.snapshot().pools().all(|p| p.reserved == 0));
+    assert_eq!(shares(&split()), [(slow, 12)]);
+}

@@ -1,13 +1,15 @@
-# Bounded, distributed and recoverable tensor execution
+# Archived experiment in distributed tensor execution
 
-**Design proposal for v0.7.0 and later.** Start with one process and a
-resource graph. The distributed interfaces below describe contracts to
-test. They are not shipped APIs or guarantees of the ClickHouse adapter.
+**Retired.** This proposal was never the ClickHouse integration contract.
+ClickHouse and TE run in one binary and TE uses only local devices.
+The [roadmap](roadmap.md#v070-priorities) defines the current scope.
+The original proposal below is retained to interpret the SSH experiments.
+Its proposed remote scheduling and recovery steps are out of scope.
 
 ## Who coordinates a query?
 
-The application that owns the query chooses the coordinator. In ClickHouse
-this is the query initiator. It calls a TE planner with the computation,
+The proposal assumed that the application would choose a coordinator.
+The coordinator would call a TE planner with the computation,
 data locations and a snapshot of eligible resources. The planner returns
 a partitioned plan. The initiator admits and dispatches work through its
 own executor. Each worker calls TE locally and can use several devices.
@@ -210,5 +212,4 @@ per-task partition plans. The [three-host fixture](../../benchmarks/performance/
 uses explicit placements and host-owned SSH pipes. The
 [measured planner](../../benchmarks/performance/placement-reservations/README.md)
 selects contiguous shares and admits them under one host authority.
-Independent remote reservation authorities and durable recovery remain
-follow-up work.
+The experiments stopped there.

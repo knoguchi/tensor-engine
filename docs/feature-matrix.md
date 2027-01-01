@@ -123,10 +123,15 @@ to disable this fusion independently.
 
 ## Resident execution and memory
 
+The Rust planner can assign work to multiple GPUs on one machine. The
+two-GPU placement and reservation test uses simulated devices. Simultaneous
+execution on two physical GPUs in one machine remains unverified.
+The [ClickHouse CUDA integration](clickhouse/gpu.md) selects local device 0.
+
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
-| Measured placement and reservations | HW | HW | HW | Code | Host selects contiguous fragments using kernel, queue and transfer costs. Atomic pool leases with host-reported loss. Tested on Metal and both CUDA paths. |
-| Partition and exchange planning | HW | HW | HW | Code | Host plans row and K splits. Float32 MatMul checked across Metal and two CUDA workers including Pascal. Halo exchange tested on logical CPU workers. |
+| Measured placement and reservations | HW | HW | HW | Code | In-process planner for contiguous fragments and atomic pool reservations. The host supplies timings and device availability. |
+| Partition and exchange planning | HW | HW | HW | Code | Row and K splits with ordered merging. Hardware coverage is for Float32 MatMul fragments. Halo tests use logical CPU workers. |
 | Ordered streaming tasks | HW | HW | HW | Code | Host-managed backpressure and restart from an atomic sink cursor. Float32 MatMul verified on Metal and both CUDA paths, including Pascal. |
 | Resource graph | HW | HW | HW | Code | Host-supplied pools, directed routes and capability queries. ROCm topology tested only with synthetic data. |
 | ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
