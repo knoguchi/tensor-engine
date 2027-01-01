@@ -228,13 +228,11 @@ fn generated_indices_feed_two_products() {
     const T: usize = 17;
     const K: usize = 32;
     const E: usize = 8;
-    let graph: tensor_engine_ir::Graph =
-        "(graph (per_row x Float32) (shared w Float32) (per_row scores Float32)
+    let text = "(graph (per_row x Float32) (shared w Float32) (per_row scores Float32)
         (let* ((ids (top_k_indices scores 2))
                (first (matmul x (gather w ids 0))))
-        (output (matmul first (gather w ids 0)))))"
-            .parse()
-            .unwrap();
+        (output (matmul first (gather w ids 0)))))";
+    let graph: tensor_engine_ir::Graph = text.parse().unwrap();
     let desc = [vec![T, 1, 1, K], vec![E, K, K], vec![T, E]]
         .map(|s| TensorDescriptor::new(DType::Float32, s));
     let resolved = graph.resolve(&desc).unwrap();
@@ -253,6 +251,7 @@ fn generated_indices_feed_two_products() {
     }
     let [rows, bank] =
         [&x, &w].map(|v| Arc::new(Device::upload(&mut gpu, BufferView::from_slice(v)).unwrap()));
+    let mut cases = vec![];
     for shift in [0, 3, 0] {
         let mut scores = vec![0f32; T * E];
         let mut expected = Vec::new();
@@ -276,7 +275,7 @@ fn generated_indices_feed_two_products() {
             .execute_batch_resident(
                 &resolved,
                 &args,
-                &[Some(rows.clone()), Some(bank.clone()), Some(score)],
+                &[Some(rows.clone()), Some(bank.clone()), Some(score.clone())],
                 &[],
                 1,
                 1 << 20,
@@ -290,5 +289,39 @@ fn generated_indices_feed_two_products() {
         gpu.download_output(&out[0], &mut MutableBufferView::from_slice(&mut actual))
             .unwrap();
         assert_eq!(actual, expected);
+        cases.push((score, expected));
     }
+
+    // Alternate GPU-generated routes with no changes to the plan signature.
+    // Only the output is downloaded. The second score buffer must not use
+    // indices from the first invocation.
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let mut pipe = ResidentPipeline::new(gpu, 1 << 20, EvictionPolicy::Lru, 2)
+        .with_batch_stages()
+        .with_fusion();
+    for (score, expected) in cases {
+        let out = pipe
+            .submit(
+                1,
+                text.parse().unwrap(),
+                &args,
+                &[Some(rows.clone()), Some(bank.clone()), Some(score)],
+                &[],
+                1,
+                1 << 20,
+            )
+            .unwrap();
+        assert_eq!(
+            (out.resources.uploaded_bytes, out.resources.downloaded_bytes),
+            (0, 0)
+        );
+        let mut actual = vec![0f32; expected.len()];
+        pipe.download_output(
+            &out.buffers[0],
+            &mut MutableBufferView::from_slice(&mut actual),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+    assert_eq!((pipe.plan_hits(), pipe.resolution_hits()), (2, 2));
 }

@@ -135,6 +135,8 @@ impl<D: Device> Resident for Sequence<D> {
     fn stats(&self) -> DeviceStats {
         DeviceStats {
             plan_hits: self.engine.device.plan_hits(),
+            plan_misses: self.engine.device.plan_stats().misses,
+            resolution_hits: self.engine.device.resolution_hits(),
             regions: self.engine.device.region_stats(),
             peak_pool_bytes: self
                 .engine
