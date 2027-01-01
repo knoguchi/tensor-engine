@@ -16,6 +16,7 @@ Review all four columns when changing a backend. Follow the
 | Priority | Status | Work | Verification |
 | --- | --- | --- | --- |
 | S | [Implemented](validation.md#shared-input-matrix-products) | Combine matrix products sharing an input | Compare packing and output traffic with repeated input reads. Reuse adjacent weight slices. Verified both operand orders and budget fallback on Metal and CUDA. [CUDA measurements](../../benchmarks/performance/shared-input-products/README.md) show a 17.81% slowdown for separate right weights at K=128 and 256 positions. Keep batching opt-in. |
+| S | Open | Account for packing and output materialization when combining products | Trace independent and combined products with separate right weights. Distinguish copy, launch and matrix costs. Avoid the observed small-shape regression while retaining gains for adjacent slices and larger products. Verify both operand orders without hard-coded shape thresholds. |
 
 ## v0.7.0 priorities
 
@@ -43,8 +44,8 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The v0.7.0 implementation list has no remaining Open items. Freeze the
-feature set for release. The [#263 validation](validation.md#v070-release-candidate)
+The v0.7.0 implementation list has no remaining Open items. Publication
+is deferred and runtime development continues. The [#263 validation](validation.md#v070-release-candidate)
 found no new numerical differences against v0.6.0. Keep the two known
 exceptions visible in release notes. Hardware-dependent checks remain
 separate from the four-workload comparison.
@@ -101,7 +102,7 @@ tracking simulator and physical hardware evidence separately.
 | Four workloads | Verified | [Mac and black results](../../benchmarks/stress/v0.7.0/README.md) cover CPU, Metal and CUDA. GPU simulation stages ran without CPU fallback. All recorded memory and transfer counters match v0.6.0. |
 | Numerical accuracy | Known exceptions | All 312 short checks pass. Keep the strict long check red for 48 unchanged weather discrepancies. Disclose Granite 128 CUDA differences at token positions 11 and 110. |
 | Timing | Rechecked | [Lower-load rerun](../../benchmarks/stress/v0.7.0/idle/README.md) on black. CPU long wind and weather within 2.4% of #244. CUDA Qwen4 128 paired elapsed times within 0.2%. Monitor sibling activity and swapping in future releases. |
-| Publication | Pending | Review the exceptions, update package versions, verify packages and ABI compatibility on the versioned tree, then run main PR CI. |
+| Publication | On hold | Keep #263 as a validation baseline. Recheck the eventual release candidate before changing versions or publishing. |
 
 ## v0.6.0 priorities
 
