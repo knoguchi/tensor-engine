@@ -153,6 +153,8 @@ fn resident_selection_and_fallback() {
         });
         let mut pipe =
             ResidentPipeline::new(gpu, LIMIT, EvictionPolicy::Lru, 4).with_batch_stages();
+        // Exercise the rewrite on both backends regardless of calibration.
+        pipe.set_projection_dispatch_cost(None);
         for (workspace, i) in [(0, 0), (LIMIT, 0), (LIMIT, 1)] {
             let c = &cases[i];
             let buffers = &all_buffers[i];
@@ -201,6 +203,31 @@ fn resident_selection_and_fallback() {
             }
         }
         assert_eq!(pipe.batch_stats().hits, 1);
+        // The same graph ID and shape must reconsider the decision after
+        // calibration changes. A reused bank saves launches even at high cost.
+        pipe.set_projection_dispatch_cost(Some((1 << 20, 2)));
+        let c = &cases[0];
+        let mut args = c.inputs(1);
+        for a in &mut args {
+            a.data = BufferView::from_bytes(&[]);
+        }
+        pipe.submit(
+            1,
+            Case::new(left, 1, 128, 256, packed).graph,
+            &args,
+            &all_buffers[0],
+            &[],
+            1,
+            LIMIT,
+        )
+        .unwrap();
+        pipe.finish().unwrap();
+        assert_eq!(pipe.batch_stats().builds, 3);
+        assert_eq!(
+            pipe.batch_stats().products_saved,
+            if packed { 2 } else { 0 }
+        );
+        pipe.set_projection_dispatch_cost(None);
         // A tiny activation cannot amortize concatenating three matrices.
         let small = Case::new(left, 1, 128, 2, false);
         let inputs = small.inputs(1);
@@ -299,7 +326,15 @@ fn compare_shared_products() {
                         (out.resources.uploaded_bytes, out.resources.downloaded_bytes),
                         (0, 0)
                     );
-                    assert_eq!(stats.products_saved, mode * 2);
+                    let expected_saved = if !packed && !left && k == 128 {
+                        0
+                    } else {
+                        mode * 2
+                    };
+                    assert_eq!(
+                        stats.products_saved, expected_saved,
+                        "left={left} packed={packed} k={k}"
+                    );
                     if round == 0 || round == 53 {
                         assert_eq!(out.buffers.len(), expected.len());
                         for (buf, reference) in out.buffers.iter().zip(&expected) {

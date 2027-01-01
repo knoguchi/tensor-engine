@@ -88,6 +88,13 @@ pub struct RegionStats {
 pub trait Device {
     type Buffer;
 
+    /// Equivalent activation bytes per additional dispatch and dispatches per
+    /// binary concatenation for resident shared-input products. None keeps
+    /// the byte-only estimate on backends without a calibration.
+    fn projection_dispatch_cost(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     fn region_stats(&self) -> RegionStats {
         RegionStats::default()
     }

@@ -36,6 +36,7 @@ pub struct BatchStats {
 
 pub(super) struct Batcher {
     workspace: usize,
+    dispatch: Option<(usize, usize)>,
     stats: BatchStats,
     loops: VecDeque<Expansion>,
 }
@@ -58,6 +59,7 @@ pub(super) struct Variant {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Limits {
+    dispatch: Option<(usize, usize)>,
     available: usize,
     workspace: usize,
     unified: bool,
@@ -65,6 +67,8 @@ struct Limits {
 
 #[derive(Default)]
 struct Cost {
+    concats: usize,
+    materialized: usize,
     peak: usize,
     stage: usize,
     weights: usize,
@@ -115,10 +119,12 @@ fn cost(
                     }
                 }
                 Node::Concat { .. } => {
+                    c.concats += 1;
                     c.copies = c.copies.checked_add(bytes.checked_mul(2)?)?;
                     c.packed = c.packed.max(bytes);
                 }
                 Node::Slice { .. } if !p.skip[i] => {
+                    c.materialized += 1;
                     c.slices = c.slices.checked_add(bytes.checked_mul(2)?)?;
                 }
                 _ => {}
@@ -224,6 +230,19 @@ fn choose(
             let mut overhead = c.copies.saturating_sub(base.copies).saturating_add(extra);
             if projections {
                 overhead = overhead.saturating_add(c.slices.saturating_sub(base.slices));
+                if let Some((price, launches)) = limits.dispatch {
+                    // Charge only net new launches. Slices of a prepacked
+                    // input can disappear when its original bank is reused.
+                    let maps = |cost: &Cost| {
+                        cost.concats
+                            .saturating_mul(launches)
+                            .saturating_add(cost.materialized)
+                    };
+                    let added = maps(&c)
+                        .saturating_sub(maps(&base))
+                        .saturating_sub(stage.products_saved);
+                    overhead = overhead.saturating_add(added.saturating_mul(price));
+                }
             }
             let score = savings.saturating_sub(overhead);
             if score > benefit {
@@ -256,10 +275,21 @@ impl<D: Device> ResidentPipeline<D> {
     pub fn with_batch_stages(mut self) -> Self {
         self.batch = Some(Box::new(Batcher {
             workspace: usize::MAX,
+            dispatch: self.device.projection_dispatch_cost(),
             stats: BatchStats::default(),
             loops: VecDeque::new(),
         }));
         self
+    }
+
+    /// Override the backend dispatch estimate for shared-input products.
+    /// Supply equivalent activation bytes per extra launch and the number
+    /// of launches for a binary concat. None restores byte-only selection.
+    /// Changing the estimate requires a distinct cached plan.
+    pub fn set_projection_dispatch_cost(&mut self, cost: Option<(usize, usize)>) {
+        if let Some(batch) = &mut self.batch {
+            batch.dispatch = cost;
+        }
     }
 
     /// Limit simultaneous matrix scratch and additional peak live bytes.
@@ -298,6 +328,7 @@ impl<D: Device> ResidentPipeline<D> {
         );
         let batch = self.batch.as_mut().unwrap();
         let limits = Limits {
+            dispatch: batch.dispatch,
             available: limit,
             workspace: batch.workspace,
             unified: self.ledger.is_some(),
@@ -448,6 +479,7 @@ mod tests {
             &inputs,
             1,
             Limits {
+                dispatch: None,
                 available: 1 << 20,
                 workspace,
                 unified: false,

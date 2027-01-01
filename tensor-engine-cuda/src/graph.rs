@@ -755,6 +755,13 @@ impl Device {
 }
 
 impl tensor_engine_runtime::Device for Device {
+    #[cfg(not(te_rocm))]
+    fn projection_dispatch_cost(&self) -> Option<(usize, usize)> {
+        // See benchmarks/performance/shared-input-products/dispatch.py.
+        // CUDA maps each side of a binary concatenation separately.
+        Some((57_927, 2))
+    }
+
     type Buffer = GraphBuffer;
     #[cfg(not(te_rocm))]
     fn region_stats(&self) -> tensor_engine_runtime::RegionStats {

@@ -1421,7 +1421,13 @@ storage. It is separate from the device budget, which still applies to
 the complete graph. Zero disables grouping. The planner compares the
 largest group and successively smaller chunks. It estimates repeated
 weight reads saved, packing traffic and the extra peak from tensor
-lifetimes. A nonpositive saving or an insufficient budget leaves the
+lifetimes. For shared-input matrix products, CUDA also accounts for net
+additional launches. The default estimate comes from an RTX 4070 Ti SUPER.
+Use `set_projection_dispatch_cost(Some((bytes, launches)))` after enabling
+batch stages to specify the activation bytes equivalent to one launch
+and the dispatch count per binary concatenation. Use `None` for byte-only
+selection. Metal and ROCm start with byte-only selection. A changed
+estimate selects a separate plan variant. A nonpositive saving or an insufficient budget leaves the
 original products in place. A downstream comparison, conversion or
 TopK can also prevent batching.
 

@@ -20,7 +20,9 @@ The small integer-valued Float32 inputs allow exact comparison.
   returned the updated results. Zero workspace and an unprofitable small
   activation retained the original products.
 - Product counts describe the selected graph. The [CUDA comparison](../../benchmarks/performance/shared-input-products/README.md)
-  measures elapsed time. Kernel launches remain unmeasured. The path requires `with_batch_stages()`.
+  includes elapsed time and pre-change Nsight Systems launch counts.
+  The calibrated CUDA planner retained seven of eight combinations. Metal
+  and CUDA both rebuilt the cached plan when the dispatch estimate changed. The path requires `with_batch_stages()`.
   Existing model pipelines without this option keep their original plans.
 
 ## v0.7.0 release candidate

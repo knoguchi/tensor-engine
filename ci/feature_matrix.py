@@ -69,6 +69,7 @@ SYMBOLS = {
 # Mandatory operations, diagnostics and implementation details without
 # a separate capability. Review new Device methods before adding them here.
 OTHER = {
+    "projection_dispatch_cost",
     "workspace",
     "selected_workspace",
     "last_kernel",
