@@ -995,6 +995,47 @@ last successful boundary. A failed submission or deferred execution
 error invalidates retained weights. Drop drains pending work but cannot
 report errors. Other backends retain per-graph synchronization by default.
 
+#### Updating a slice
+
+Use `ResidentPipeline::update_slice` with two buffers on the same Metal
+queue or CUDA stream. Both descriptors must have the same plain type
+and agree on every dimension except the update axis. The patch length
+on that axis determines the replacement extent for each logical row.
+For example, replace rows 2 and 3 in a single 8×64 Float32 matrix.
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::{DType, TensorDescriptor, TensorError};
+use tensor_engine_runtime::{Device, ResidentPipeline, SliceUpdate};
+
+fn replace_rows<D: Device>(
+    pipe: &mut ResidentPipeline<D>,
+    matrix: &mut Arc<D::Buffer>,
+    patch: &Arc<D::Buffer>,
+) -> Result<(), TensorError> {
+    let target = TensorDescriptor::new(DType::Float32, [8, 64]);
+    let source = TensorDescriptor::new(DType::Float32, [2, 64]);
+    let update = SliceUpdate::new(&target, &source, 1, 0, 2)?;
+    pipe.update_slice(matrix, patch, update)?;
+    pipe.finish()
+}
+```
+
+Reuse the checked layout for the same shapes, row count and range. Pass
+the updated handle to the next submission. You can defer `finish()` to
+the end of the chain on Metal. An exclusive allocation needs no extra
+device storage. A shared target or a target that is itself a view needs
+space for a full replacement after cached weights. Existing views keep
+their original values, including when a view supplies the patch.
+The returned `peak_bytes` counts additional live device storage. Account
+for caller-owned buffers separately. Updates use 32-bit lane indices
+with four-byte lanes when the range and pitch permit, otherwise bytes.
+
+For cancellation, call `update_slice_cancellable` with a fresh
+`ModelRequest`. It reserves a private result for a nonempty patch and
+waits for completion before publishing. If cancelled, keep the original
+handle and retry with a new request.
+
 The pipeline keeps one structural plan per ID and evicts the least
 recently used entry at capacity. Zero disables reuse. Rebuilding the same
 graph can hit the cache. Nodes, scalar bits, output order, input descriptors,

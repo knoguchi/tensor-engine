@@ -3,7 +3,7 @@ mod admission;
 mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod pipeline;
-pub use pipeline::{ResidentOutputs, ResidentPipeline};
+pub use pipeline::{ResidentOutputs, ResidentPipeline, SliceUpdate};
 mod replay;
 pub use replay::PlanCache;
 pub(crate) mod inputs;
@@ -115,6 +115,20 @@ pub trait Device {
         _range: std::ops::Range<usize>,
     ) -> Result<Option<ResidentSlice<Self::Buffer>>, TensorError> {
         Ok(None)
+    }
+    /// Queue a validated patch. Return a replacement when sharing prevents
+    /// reuse. Only mutate an exclusive allocation owned by this queue.
+    fn enqueue_update(
+        &mut self,
+        _target: &mut Arc<Self::Buffer>,
+        _patch: &Self::Buffer,
+        _update: SliceUpdate,
+        _available: usize,
+    ) -> Result<Option<Self::Buffer>, TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidBuffer,
+            "resident slice updates unsupported",
+        ))
     }
     /// Replace a completed panel, reusing its allocation when possible.
     /// Release the previous allocation before growing or replacing it.

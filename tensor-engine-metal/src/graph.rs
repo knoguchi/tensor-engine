@@ -6,6 +6,50 @@ use tensor_engine_runtime::{DeviceOp, dense::Kernel, strided::Call};
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
 
+    fn enqueue_update(
+        &mut self,
+        target: &mut std::sync::Arc<GraphBuffer>,
+        patch: &GraphBuffer,
+        update: tensor_engine_runtime::SliceUpdate,
+        available: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if !target.pool.same_queue(&self.pool)
+            || !patch.pool.same_queue(&self.pool)
+            || target.len != update.target_bytes()
+            || patch.len != update.patch_bytes()
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal slice update",
+            ));
+        }
+        if patch.len == 0 {
+            return Ok(None);
+        }
+        let unique = target.owner.is_none() && std::sync::Arc::get_mut(target).is_some();
+        let params = update.dispatch(unique, available)?;
+        let replacement = if unique {
+            None
+        } else {
+            Some(self.graph_buffer(target.len)?)
+        };
+        let (old, out) = match &replacement {
+            Some(new) => (&target.buffer, &new.buffer),
+            None => (&patch.buffer, &target.buffer),
+        };
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.resident_update,
+                &[old, &patch.buffer, out],
+                &params,
+                [params[0] as usize, 1, 1],
+            );
+            Ok(())
+        })?;
+        Ok(replacement)
+    }
+
     fn resident_slice(
         &mut self,
         source: &std::sync::Arc<GraphBuffer>,

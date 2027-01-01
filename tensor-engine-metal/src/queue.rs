@@ -148,6 +148,9 @@ struct Memory {
 pub(super) struct Pool(Arc<Mutex<Memory>>, bool);
 
 impl Pool {
+    pub fn same_queue(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn schedule(&self, fence: &crate::Readback) {
         self.memory().transfers.submit(fence);
     }
