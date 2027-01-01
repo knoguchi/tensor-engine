@@ -114,6 +114,7 @@ to disable this fusion independently.
 | --- | --- | --- | --- | --- | --- |
 | ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
 | Ordered resident graph repetition | N/A | HW | HW | Code | `ResidentPipeline::repeat` carries fixed-shape state, samples observations and supports early termination. ROCm waits between graphs. |
+| Lifetime-based resident batching | N/A | HW | HW | Code | `with_batch_stages()` for independent Float32 projections and fixed loops. Shape-specific programs share the pipeline capacity. |
 | Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
 | Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
 | Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |

@@ -13,6 +13,21 @@ impl ResolvedGraph<'_> {
     /// Callers with per-step cancellation must keep the original loop.
     /// None means to execute sequentially (including until and no samples).
     pub fn batch_loop(&self, repeat: &Loop, limit: u32) -> Option<Graph> {
+        self.lower_loop(repeat, limit, true)
+    }
+
+    /// Expand a bounded loop before grouping independent products. Use
+    /// the same bindings and resolved limit as [Self::batch_loop]. The
+    /// returned graph preserves the state dependencies and the original
+    /// sample order. Its products can still depend on earlier steps.
+    /// Resolve it with the initial descriptors to plan batches against
+    /// a device memory budget. Keep the original loop for per-step
+    /// cancellation, data-dependent exits or a failed expansion.
+    pub fn loop_stages(&self, repeat: &Loop, limit: u32) -> Option<Graph> {
+        self.lower_loop(repeat, limit, false)
+    }
+
+    fn lower_loop(&self, repeat: &Loop, limit: u32, batch: bool) -> Option<Graph> {
         let ir = self.graph();
         let count = ir.nodes().count();
         if limit < 2
@@ -21,7 +36,7 @@ impl ResolvedGraph<'_> {
             || repeat.next.len() != repeat.states.len()
             || count
                 .checked_add(repeat.collect.len())?
-                .checked_mul(limit as usize)?
+                .checked_mul(usize::try_from(limit).ok()?)?
                 > 8192
             || !ir
                 .nodes()
@@ -139,10 +154,15 @@ impl ResolvedGraph<'_> {
             }
         }
         let expanded = b.finish(outputs).ok()?;
-        let resolved = expanded.resolve(&initial).ok()?;
-        let graph = resolved
-            .auto_batch()
-            .or_else(|| saved_product.then_some(expanded))?;
+        let graph = if batch {
+            expanded
+                .resolve(&initial)
+                .ok()?
+                .auto_batch()
+                .or_else(|| saved_product.then_some(expanded))?
+        } else {
+            expanded
+        };
         // Bound the expansion independently of the node count. Views
         // count conservatively as materializations.
         let plan = graph.resolve(&initial).ok()?;
@@ -166,6 +186,10 @@ mod tests {
     use tensor_engine_core::TensorDescriptor;
 
     fn lower(body: &str) -> Option<Graph> {
+        expand(body, 4, true)
+    }
+
+    fn expand(body: &str, limit: u32, batch: bool) -> Option<Graph> {
         let p: Program = format!("(graph (shared w Float32 (2 2)) (per_row x Float32) {body})")
             .parse()
             .unwrap();
@@ -180,7 +204,12 @@ mod tests {
                 .iter()
                 .map(|_| TensorDescriptor::new(DType::Float32, [4, 2])),
         );
-        p.graph.resolve(&desc).unwrap().batch_loop(&repeat, 4)
+        let step = p.graph.resolve(&desc).unwrap();
+        if batch {
+            step.batch_loop(&repeat, limit)
+        } else {
+            step.loop_stages(&repeat, limit)
+        }
     }
 
     #[test]
@@ -206,6 +235,57 @@ mod tests {
             }
         }
         assert_eq!((products, sums, g.outputs().len()), (1, 4, 2));
+    }
+
+    #[test]
+    fn unbatched_stages_keep_order_and_parallel_state_updates() {
+        let body = "(loop 4 ((tail x) (s x))
+            (let* ((p (matmul (slice tail 0 0 1) w)) (sum (add s p)))
+            (next (slice tail 0 1 (sub (size tail 0) 1)) sum)
+            (collect (every 3 last) sum p)))";
+        let g = expand(body, 4, false).unwrap();
+        let mut previous = g.inputs()[3];
+        let mut samples = Vec::new();
+        let mut tick = 0;
+        for (id, node) in g.nodes().filter(|(id, _)| g.is_required(*id)) {
+            if let Node::Binary { lhs, rhs, .. } = *node {
+                assert_eq!(lhs, previous);
+                let Node::MatMul { lhs: row, .. } = *g.node(rhs) else {
+                    panic!()
+                };
+                assert!(matches!(g.node(row), Node::Slice {
+                    input, start: Extent::Fixed(start), ..
+                } if *input == g.inputs()[2] && *start == tick));
+                previous = id;
+                tick += 1;
+                if tick >= 3 {
+                    samples.extend([id, rhs]);
+                }
+            }
+        }
+        assert_eq!(tick, 4);
+        assert_eq!(g.outputs(), samples);
+        for limit in [0, 1, 3, 5, u32::MAX] {
+            assert!(expand(body, limit, false).is_none());
+        }
+    }
+
+    #[test]
+    fn stages_reject_early_exit_missing_samples_and_oversize_loops() {
+        for body in [
+            "(loop 4 ((s x)) (let* ((p (matmul x w))) (next s) (until (top_k_indices (reshape p _) 1)) (collect p)))",
+            "(loop 4 ((s x)) (next s) (collect (every 5) (matmul x w)))",
+        ] {
+            assert!(expand(body, 4, false).is_none());
+        }
+        assert!(
+            expand(
+                "(loop 8192 ((s x)) (next s) (collect (matmul x w)))",
+                8192,
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]

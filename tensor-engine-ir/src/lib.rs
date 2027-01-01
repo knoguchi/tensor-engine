@@ -17,6 +17,7 @@ mod types;
 /// Limit for operator results and for tensors bound to inputs.
 pub const MAX_RANK: usize = 8;
 
+pub use batch::BatchStages;
 pub use graph::{Graph, GraphBuilder, ValueId};
 pub use node::{BinaryOp, CumulativeOp, Dim, Extent, Node, ReduceOp, UnaryOp};
 pub use partial::PartialShape;

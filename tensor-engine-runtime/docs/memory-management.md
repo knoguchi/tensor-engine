@@ -1147,6 +1147,52 @@ fn twice<D: Device>(
 }
 ```
 
+#### Batching projections across alternating shapes
+
+Use `ResidentPipeline::with_batch_stages()` for a graph that multiplies
+several independent Float32 vectors by the same matrix. For example,
+projecting each row of a tensor through two successive weight matrices
+can use two matrix products and pass the intermediate matrix directly
+to the second product. Contiguous rows can share storage. Permuted
+rows can require packing. Matrix multiplication may round differently
+from separate vector products.
+
+```rust,ignore
+let mut pipe = ResidentPipeline::new(device, budget, policy, 4)
+    .with_fusion()
+    .with_batch_stages();
+pipe.set_batch_workspace(16 * 1024);
+let out = pipe.submit(id, graph, &inputs, &resident, &[], rows, working_set)?;
+pipe.finish()?;
+let stats = pipe.batch_stats();
+```
+
+The optional workspace limit applies to matrix scratch and extra live
+storage. It is separate from the device budget, which still applies to
+the complete graph. Zero disables grouping. The planner compares the
+largest group and successively smaller chunks. It estimates repeated
+weight reads saved, packing traffic and the extra peak from tensor
+lifetimes. A nonpositive saving or an insufficient budget leaves the
+original products in place. A downstream comparison, conversion or
+TopK can also prevent batching.
+
+Keep enough pipeline slots for the active shapes. Alternating two
+shapes under one graph ID normally needs two slots. Changes to the
+graph, input descriptors, constant flags, row count or available memory
+can require another variant. A hit reuses the program and binds the
+current buffers. The cache retains no input values for batching.
+Use `batch_stats().decision` to inspect the last choice, `width` for
+the largest group and `hits` and `builds` for cumulative counts.
+The estimated `peak_bytes` excludes storage already charged to the
+shared ledger. Use `out.resources.peak_bytes` for execution accounting.
+
+For a fixed loop, call `try_submit_loop` with the parsed program and
+all step inputs, including initial states. A successful batch returns
+one handle per collected tensor in step order and then collect clause
+order. Keep the original executor for `Ok(None)`, for per-step
+cancellation and for host decisions between steps. The planner cannot
+combine separate submissions made by an external loop.
+
 #### Carrying state through a repeated region
 
 Use `ResidentPipeline::repeat` when each step consumes the previous

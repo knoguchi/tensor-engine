@@ -1,4 +1,6 @@
 //! Ordered, device-only graph chains with explicit host boundaries.
+mod batches;
+pub use batches::{BatchDecision, BatchStats};
 mod memory;
 mod repeat;
 pub use memory::{ResidentMemory, ResidentStorage, StorageIdentity};
@@ -67,6 +69,7 @@ struct Slot<D: Device> {
     id: u64,
     graph: Arc<Graph>,
     fusion: Option<Programs<D>>,
+    variant: Option<Box<batches::Variant>>,
 }
 
 // The kernels are keyed by IR value IDs. Keep them with the same graph,
@@ -157,6 +160,7 @@ pub struct ResidentPipeline<D: Device> {
     weights: ModelCache<D::Buffer>,
     slots: VecDeque<Slot<D>>,
     fusion: bool,
+    batch: Option<Box<batches::Batcher>>,
     capacity: usize,
     plans: PlanCache,
     pending: bool,
@@ -174,6 +178,7 @@ impl<D: Device> ResidentPipeline<D> {
             weights: ModelCache::new(budget, policy),
             slots: VecDeque::new(),
             fusion: false,
+            batch: None,
             capacity,
             plans: PlanCache::with_capacity(capacity),
             pending: false,
@@ -344,6 +349,7 @@ impl<D: Device> ResidentPipeline<D> {
         rows: usize,
         working_set: usize,
     ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
+        self.track_batch_inputs(resident);
         self.with_region(id, graph, inputs, rows, |pipe, resolved, fusion| {
             pipe.submit_resolved(
                 signal,
@@ -371,31 +377,40 @@ impl<D: Device> ResidentPipeline<D> {
             &mut Option<Programs<D>>,
         ) -> Result<T, TensorError>,
     ) -> Result<T, TensorError> {
-        let previous = self
-            .slots
-            .iter()
-            .position(|s| s.id == id)
-            .and_then(|i| self.slots.remove(i));
-        let mut slot = match previous {
-            Some(slot)
-                if std::ptr::eq(slot.graph.as_ref(), graph.borrow())
-                    || equivalent(&slot.graph, graph.borrow()) =>
-            {
-                slot
-            }
-            old => {
-                if let Some(old) = old {
-                    self.plans.forget(old.graph.identity());
-                    self.device.forget_regions(old.graph.identity());
+        let types: Vec<_> = inputs.iter().map(|i| i.descriptor.clone()).collect();
+        let mut slot = if self.batch.is_some() {
+            self.batch_slot(id, graph.into(), inputs, &types, rows)
+                .inspect_err(|_| {
+                    let _ = self.finish();
+                    self.weights.clear();
+                })?
+        } else {
+            let previous = self
+                .slots
+                .iter()
+                .position(|s| s.id == id)
+                .and_then(|i| self.slots.remove(i));
+            match previous {
+                Some(slot)
+                    if std::ptr::eq(slot.graph.as_ref(), graph.borrow())
+                        || equivalent(&slot.graph, graph.borrow()) =>
+                {
+                    slot
                 }
-                Slot {
-                    id,
-                    graph: graph.into(),
-                    fusion: None,
+                old => {
+                    if let Some(old) = old {
+                        self.plans.forget(old.graph.identity());
+                        self.device.forget_regions(old.graph.identity());
+                    }
+                    Slot {
+                        id,
+                        graph: graph.into(),
+                        variant: None,
+                        fusion: None,
+                    }
                 }
             }
         };
-        let types: Vec<_> = inputs.iter().map(|i| i.descriptor.clone()).collect();
         let result = slot.graph.resolve(&types).and_then(|resolved| {
             if self.fusion {
                 if slot
