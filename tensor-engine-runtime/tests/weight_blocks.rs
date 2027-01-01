@@ -1,0 +1,203 @@
+//! Exercise the storage boundary independently of any accelerator.
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_runtime::{TileIo, WeightBlocks};
+
+#[derive(Default)]
+struct Trace {
+    reads: RefCell<Vec<(usize, usize)>>,
+    fail_at: Cell<Option<usize>>,
+    cancel_after_read: Cell<bool>,
+    cancelled: Cell<bool>,
+}
+
+struct Source(Rc<Trace>);
+
+impl TileIo for Source {
+    fn read(&mut self, input: usize, offset: usize, dst: &mut [u8]) -> Result<(), TensorError> {
+        assert_eq!(input, 7);
+        assert!(offset + dst.len() <= 24);
+        self.0.reads.borrow_mut().push((offset, dst.len()));
+        if self.0.fail_at.get() == Some(offset) {
+            dst[0] = 255;
+            return Err(TensorError::new(ErrorCode::InvalidBuffer, "short read"));
+        }
+        for (i, v) in dst.iter_mut().enumerate() {
+            *v = (offset + i) as u8;
+        }
+        if self.0.cancel_after_read.replace(false) {
+            self.0.cancelled.set(true);
+        }
+        Ok(())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.cancelled.get()
+    }
+
+    fn write(&mut self, _: usize, _: usize, _: &[u8]) -> Result<(), TensorError> {
+        panic!("immutable weight source")
+    }
+}
+
+fn bank(cache_bytes: usize) -> (WeightBlocks<Source>, Rc<Trace>) {
+    let trace = Rc::new(Trace::default());
+    let descriptor = TensorDescriptor::new(DType::UInt8, [8, 1, 3]);
+    let bank = WeightBlocks::new(Source(trace.clone()), 7, descriptor, cache_bytes).unwrap();
+    (bank, trace)
+}
+
+#[test]
+fn compact_odd_sized_blocks_preserve_order_and_duplicates_without_caching() {
+    let (mut bank, trace) = bank(0);
+    for _ in 0..2 {
+        let batch = bank.select(&[7, 2, 7, 0, 2], 9).unwrap();
+        assert_eq!(batch.indices, [2, 1, 2, 0, 1]);
+        assert_eq!(
+            batch.descriptor,
+            TensorDescriptor::new(DType::UInt8, [3, 1, 3])
+        );
+        assert_eq!(
+            batch.data().as_slice::<u8>().unwrap(),
+            &[0, 1, 2, 6, 7, 8, 21, 22, 23]
+        );
+        assert_eq!(
+            (batch.read_bytes, batch.hits, bank.cached_bytes()),
+            (9, 0, 0)
+        );
+        assert_eq!(trace.reads.take(), [(0, 3), (6, 3), (21, 3)]);
+    }
+}
+
+#[test]
+fn reject_invalid_requests_before_io() {
+    let (mut bank, trace) = bank(6);
+    for bad in [8, u32::MAX] {
+        let err = bank.select(&[0, 5, bad], 9).err().unwrap();
+        assert_eq!(err.code(), ErrorCode::IndexOutOfRange);
+    }
+    let err = bank.select(&[0, 0, 5], 5).err().unwrap();
+    assert_eq!(err.code(), ErrorCode::ResourceExhausted);
+    assert!(trace.reads.borrow().is_empty());
+    assert_eq!(bank.cached_bytes(), 0);
+}
+
+#[test]
+fn unique_hits_refresh_lru_and_clear_releases_storage() {
+    let (mut bank, trace) = bank(7);
+    bank.select(&[0, 3], 6).unwrap();
+    let repeat = bank.select(&[0, 0], 3).unwrap();
+    assert_eq!((repeat.hits, repeat.read_bytes), (1, 0));
+    bank.select(&[7], 3).unwrap();
+    assert_eq!(bank.cached_bytes(), 6);
+    assert_eq!(bank.select(&[0], 3).unwrap().hits, 1);
+    assert_eq!(bank.select(&[3], 3).unwrap().hits, 0);
+    assert_eq!(trace.reads.take(), [(0, 3), (9, 3), (21, 3), (9, 3)]);
+    bank.clear();
+    assert_eq!(bank.cached_bytes(), 0);
+    assert_eq!(bank.select(&[3], 3).unwrap().read_bytes, 3);
+}
+
+#[test]
+fn repeated_short_reads_never_cache_a_partial_block() {
+    let (mut bank, trace) = bank(6);
+    trace.fail_at.set(Some(15));
+    for _ in 0..3 {
+        let err = bank.select(&[1, 5], 6).err().unwrap();
+        assert_eq!(err.code(), ErrorCode::InvalidBuffer);
+        assert_eq!(bank.cached_bytes(), 3);
+    }
+    trace.fail_at.set(None);
+    let batch = bank.select(&[5, 1, 5], 6).unwrap();
+    assert_eq!(
+        batch.data().as_slice::<u8>().unwrap(),
+        &[3, 4, 5, 15, 16, 17]
+    );
+    assert_eq!(
+        (batch.hits, batch.read_bytes, bank.cached_bytes()),
+        (1, 3, 6)
+    );
+    assert_eq!(
+        trace.reads.take(),
+        [(3, 3), (15, 3), (15, 3), (15, 3), (15, 3)]
+    );
+}
+
+#[test]
+fn cancel_between_disjoint_reads_and_retry() {
+    let (mut bank, trace) = bank(6);
+    trace.cancel_after_read.set(true);
+    let err = bank.select(&[1, 5], 6).err().unwrap();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    assert_eq!(trace.reads.take(), [(3, 3)]);
+    assert!(bank.cached_bytes() <= 3);
+    trace.cancelled.set(false);
+    let batch = bank.select(&[1, 5], 6).unwrap();
+    assert_eq!(
+        batch.data().as_slice::<u8>().unwrap(),
+        &[3, 4, 5, 15, 16, 17]
+    );
+    assert_eq!(bank.cached_bytes(), 6);
+    trace.cancelled.set(true);
+    let err = bank.select(&[1, 5], 6).err().unwrap();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+}
+
+#[test]
+fn coalesce_adjacent_misses_without_reading_gaps_or_cached_blocks() {
+    let (mut bank, trace) = bank(6);
+    bank.select(&[2, 5], 6).unwrap();
+    trace.reads.take();
+    let b = bank.select(&[6, 2, 1, 5, 0, 6], 15).unwrap();
+    assert_eq!(b.indices, [4, 2, 1, 3, 0, 4]);
+    assert_eq!(
+        b.data().as_slice::<u8>().unwrap(),
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 18, 19, 20]
+    );
+    assert_eq!(trace.reads.take(), [(0, 6), (18, 3)]);
+    assert_eq!((b.hits, b.read_bytes, bank.cached_bytes()), (2, 9, 6));
+}
+
+#[test]
+fn compact_bank_and_remapped_ids_work_in_a_cpu_graph() {
+    use tensor_engine_core::{BufferView, MutableBufferView, TensorBatch, TensorBatchOutput};
+    use tensor_engine_ir::Graph;
+    use tensor_engine_runtime::execute;
+
+    let (mut bank, _) = bank(3);
+    let selected = bank.select(&[4, 1, 4], 6).unwrap();
+    let types = [
+        selected.descriptor.clone(),
+        TensorDescriptor::new(DType::UInt32, [3]),
+    ];
+    let graph: Graph = "(graph (shared w UInt8) (per_row ids UInt32) (output (gather w ids 0)))"
+        .parse()
+        .unwrap();
+    let g = graph.resolve(&types).unwrap();
+    let data = [selected.data(), BufferView::from_slice(&selected.indices)];
+    let inputs = [0, 1].map(|i| TensorBatch {
+        descriptor: types[i].clone(),
+        rows: 1,
+        is_constant: i == 0,
+        data: data[i],
+    });
+    let mut y = [0u8; 9];
+    let mut output = [TensorBatchOutput {
+        descriptor: g.output_descriptors()[0].clone(),
+        rows: 1,
+        data: MutableBufferView::from_slice(&mut y),
+    }];
+    execute(&g, &inputs, &mut output).unwrap();
+    assert_eq!(y, [12, 13, 14, 3, 4, 5, 12, 13, 14]);
+}
+
+#[test]
+fn reject_a_packed_block_split_across_axis_zero() {
+    use tensor_engine_core::Encoding;
+    let descriptor = TensorDescriptor::encoded(DType::Float32, Encoding::Q8_0, [32, 8]);
+    let err = WeightBlocks::new(Source(Rc::default()), 7, descriptor, 0)
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), ErrorCode::ShapeMismatch);
+}

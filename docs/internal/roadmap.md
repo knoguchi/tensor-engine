@@ -44,7 +44,7 @@ Qwen4 Wide still runs faster with direct submission. Keep replay opt-in.
 | A | [Implemented for Float32 Conv2d](../../benchmarks/performance/convolution/README.md) | Convolution | Direct CPU, CUDA and Metal kernels with asymmetric padding, strides, dilation and groups. Eight shapes verified without a patch matrix. |
 | A | [Implemented for Float32](../../benchmarks/performance/scatter/README.md) | Scatter and scatter-add | CPU, Metal and CUDA apply updates in index order. Tested collisions, out-of-bounds indices and repeatability across axes. GPU scans each index vector per output element. |
 | A | [Implemented in the IR](../../benchmarks/performance/redundant-ops/README.md) | Eliminate redundant graph operations | Explicit shape-specialized common subexpression elimination and layout simplification. Checked shared values, multiple outputs, numerical exceptions, kernel counts and peaks on CPU, Metal and CUDA. |
-| A | Open | Fetch selected weight blocks from storage | Measure physical reads for sparse requests and bound the cache across retries. |
+| A | [Implemented in the runtime](../../benchmarks/performance/weight-blocks/README.md) | Fetch selected weight blocks from storage | Compact host-selected axis-zero slices, coalesce adjacent reads and retain complete ranges in a bounded host cache. Measured physical reads, transfers, retry cost and peaks on Metal and CUDA. |
 | B | Open | Validate ROCm on AMD hardware | Compare results and actual placement against CPU and record unsupported paths. |
 | B | On hold | Physical CUDA peer transfers | Resume when two physical CUDA GPUs are available on one host. |
 

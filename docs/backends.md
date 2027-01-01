@@ -171,19 +171,21 @@ CUDA reports eligible expression, reduction and projection roots through
 the installed `Expressions` backend. The prepared session retains their
 compiled expression programs across calls with fresh buffers.
 
-### Selected matrix products on CUDA
+### Selected matrix products on CUDA and Metal
 
-For a rank-three shared Float32 bank, CUDA can multiply a vector by each
+For a rank-three shared Float32 bank, CUDA and Metal can multiply a vector by each
 matrix selected along axis zero. The supported layout has one logical row,
 indices `[T, S]` of type `UInt32`, left input `[T, 1, 1, K]` or
 `[T, S, 1, K]`, bank `[E, K, N]` and output `[T, S, 1, N]`. T × S must
 fit in 65,535. Inputs must have zero offset. The gathered tensor must
 only feed eligible products.
 
-The kernel reads the selected weights directly. Budget for the **entire**
-bank, left input, indices, output and a four-byte error flag. Invalid indices
-fail the call. Unsupported layouts, Metal and insufficient budgets use the
-CPU path.
+The kernel reads the selected weights directly. Budget for the bound
+bank, left input, indices, output and a four-byte error flag. Invalid
+indices fail the call. With host-visible IDs and a file-backed bank,
+use `WeightBlocks::select` before resolving the graph to bind only
+distinct requested matrices. Pass the remapped IDs with the compact bank.
+A device-only ID buffer must first be read back for this storage path.
 
 ### Any operator on CUDA
 

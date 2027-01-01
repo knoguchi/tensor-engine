@@ -1629,6 +1629,49 @@ Cancellation is cooperative between reads. A blocking read or submitted
 device operation may finish first. Discard any completed row batches on
 failure and start a new call at row zero.
 
+### Fetch selected weight blocks from storage
+
+When you already know the matrix IDs on the host, load only the required
+slices of a bank shaped `[E,K,N]`. `WeightBlocks` accepts a `TileIo` source
+and an input slot. On Unix, `WeightFile` reads one immutable tensor from
+a byte offset using positional reads. The file must use the tensor's native
+storage layout. Keep the cache bound to that exact immutable source.
+
+```rust
+#[cfg(unix)]
+fn load(file: std::fs::File) -> Result<(), tensor_engine_core::TensorError> {
+    use tensor_engine_core::{DType, TensorDescriptor};
+    use tensor_engine_runtime::{WeightBlocks, WeightFile};
+    let bank = TensorDescriptor::new(DType::Float32, [32, 256, 256]);
+    let mut cache = WeightBlocks::new(WeightFile::new(file, 0), 0, bank, 2 << 20)?;
+    let weights = cache.select(&[17, 3, 17, 4], 1 << 20)?;
+    assert_eq!(weights.descriptor.shape, [3, 256, 256]);
+    assert_eq!(weights.indices, [2, 0, 2, 1]);
+    Ok(())
+}
+```
+
+Resolve the graph with `weights.descriptor` and bind `weights.data()` as the
+shared bank. Bind `weights.indices` using the original UInt32 index shape.
+The compact bank contains slices 3, 4 and 17 in that order. The first
+two are fetched together. Use the remapped IDs for every consumer of the
+compact bank. Omit device cache keys unless they uniquely identify the
+source **and** the exact ordered selection.
+
+The constructor's budget caps retained host payload. A budget below one
+slice disables caching. The second argument to `select` caps the compact
+payload per result. Allow additional space for alignment, index metadata,
+and any previous results still alive. If the selected slices do not fit,
+split the request. Dropping the result releases its staging. The cache
+evicts least-recently-used entries to stay within its budget and `clear()` empties it.
+
+The runtime checks cancellation between reads. A failed read publishes
+none of that range. Retry with the same cache to reuse earlier complete
+blocks. `hits` counts distinct cached slices and `read_bytes` counts bytes
+requested from the source on the successful attempt. These counters are
+independent of filesystem caching and GPU transfers. Prefer a single
+whole-bank read when most blocks are needed and seek cost dominates.
+
 ### Reductions across tile boundaries
 
 Both streaming entry points can split a `reduce_sum` across the partition
