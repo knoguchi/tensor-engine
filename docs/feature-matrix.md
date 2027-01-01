@@ -48,6 +48,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
 | MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |
 | UInt8 conversion inside MatMul | N/A | HW | HW | Code | Convert to Float32 while reading the left operand |
+| Elementwise fusion across ReduceSum | N/A | HW | HW | Code | Float32, one consumer expression with one output element per sum |
 | Wide RMS normalization | N/A | HW | HW | Sim | Single-dispatch Float32 expression, last axis wider than 256 |
 | Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
 | Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |

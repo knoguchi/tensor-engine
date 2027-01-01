@@ -67,6 +67,11 @@ impl Cache {
     }
 }
 impl Device {
+    /// Number of fused reduction consumer programs submitted for execution.
+    pub fn reduction_dispatches(&self) -> u64 {
+        self.reduction_dispatches.get()
+    }
+
     /// Reuse dispatch geometry, scalar arguments and idle physical slots.
     pub fn with_persistent_bindings(mut self) -> Self {
         self.bindings.enabled = true;
@@ -91,8 +96,15 @@ impl Device {
             let p = self.pool.stats_physical();
             let s = self.binding_stats();
             eprintln!(
-                "metal_bindings,model={model},allocations={},peak_bytes={},builds={},hits={},slot_hits={}",
-                p.allocations, p.peak_reserved_bytes, s.builds, s.hits, s.slot_hits
+                "metal_bindings,model={model},allocations={},peak_bytes={},builds={},hits={},slot_hits={},dispatches={},mps_products={},reduction_dispatches={}",
+                p.allocations,
+                p.peak_reserved_bytes,
+                s.builds,
+                s.hits,
+                s.slot_hits,
+                self.dispatch_count(),
+                self.mps_product_count(),
+                self.reduction_dispatches()
             );
         }
     }

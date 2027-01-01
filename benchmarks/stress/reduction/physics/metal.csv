@@ -1,0 +1,9 @@
+backend,case,steps,mode,trials,median_ms,trajectories_counted,launches,reduction_dispatches,peak_host_bytes,peak_device_bytes,metal_pool_or_nvml_bytes,nvml_samples,checked,max_abs_error
+mac-metal,wind,256,off,10,58.599,11,64768,0,56623104,4521984,5406828,,7077888,0
+mac-metal,weather,1200,off,3,2184.8129,1,294000,0,0,491520,1376264,,81920,0
+mac-metal,wind,256,on,10,60.377,11,64768,0,56623104,4521984,5406828,,7077888,0
+mac-metal,weather,1200,on,3,2284.0923,1,294000,0,0,491520,1376264,,81920,0
+mac-metal,wind,4096,off,3,857.772,4,376832,0,113246208,4521984,5406828,,14155776,0
+mac-metal,weather,2400,off,3,3980.9573,1,588000,0,0,491520,1376264,,163840,0
+mac-metal,wind,4096,on,3,795.797,4,376832,0,113246208,4521984,5406828,,14155776,0
+mac-metal,weather,2400,on,3,3947.4103,1,588000,0,0,491520,1376264,,163840,0

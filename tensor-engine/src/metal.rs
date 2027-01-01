@@ -95,7 +95,8 @@ impl Gpu {
             let hits = entry.map_or(0, |m| m.hits);
             let (up, down, peak) = self.device.graph_memory();
             eprintln!(
-                "metal,model={model},calls={calls},dispatches={dispatches},plan_hits={hits},device_up={up},device_down={down},device_peak={peak},mps_products={products}"
+                "metal,model={model},calls={calls},dispatches={dispatches},plan_hits={hits},device_up={up},device_down={down},device_peak={peak},mps_products={products},reduction_dispatches={}",
+                self.device.reduction_dispatches()
             );
         }
     }

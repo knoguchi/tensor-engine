@@ -2,12 +2,20 @@
 use std::fmt::Write;
 use tensor_engine_runtime::expression::Expression;
 
-const PREFIX: &str = "#include <metal_stdlib>\nusing namespace metal;\n#pragma STDC FP_CONTRACT OFF\nkernel void fused(";
+const HEADER: &str =
+    "#include <metal_stdlib>\nusing namespace metal;\n#pragma STDC FP_CONTRACT OFF\n";
+const SIGNATURE: &str = "kernel void fused(";
+
+// A bare reduction used to run in operators.metal. Preserve its scaled,
+// compensated accumulator instead of switching to a plain expression sum.
+pub(super) fn compensated(e: &Expression) -> bool {
+    e.step[0].unused == 1 && e.step[0].op == 5
+}
 
 // One output region per dispatch. Strides for the outer logical row come
 // from the current call, since per-row inputs can be bound as constants.
 pub(super) fn parallel(e: &Expression, sum: bool, lookups: &[super::stencil::Lookup]) -> bool {
-    sum && e.reduce_len >= 32 && lookups.is_empty()
+    sum && e.reduce_len >= 32 && !(compensated(e) && e.reduce_len == 32) && lookups.is_empty()
 }
 
 pub(super) fn map(
@@ -16,7 +24,11 @@ pub(super) fn map(
     lookups: &[super::stencil::Lookup],
     single: bool,
 ) -> String {
-    let mut s = String::from(PREFIX);
+    let mut s = String::from(HEADER);
+    if compensated(e) {
+        s.push_str(include_str!("../../kernels/sum_pair.metal"));
+    }
+    s.push_str(SIGNATURE);
     let n = e.leaves as usize;
     for (i, leaf) in e.leaf[..n].iter().enumerate() {
         let ty = match leaf.kind {
@@ -75,22 +87,31 @@ pub(super) fn map(
         }
         index
     };
-    if simd {
-        writeln!(
-            s,
-            "float total=0.0f; for(uint j=id.x;j<{}u;j+=lanes) {{",
-            e.reduce_len
-        )
-        .unwrap();
+    if compensated(e) {
+        s.push_str("float3 acc(0,0,1); ");
     } else if sum {
-        writeln!(
-            s,
-            "float total=0.0f; for(uint j=0;j<{}u;++j) {{",
-            e.reduce_len
-        )
-        .unwrap();
+        s.push_str("float total=0.0f; ");
     }
+    if simd {
+        writeln!(s, "for(uint j=id.x;j<{}u;j+=lanes) {{", e.reduce_len).unwrap();
+    } else if sum {
+        writeln!(s, "for(uint j=0;j<{}u;++j) {{", e.reduce_len).unwrap();
+    }
+    let split = e.step[0].unused as usize;
     for (i, step) in e.step[..e.steps as usize].iter().enumerate() {
+        if compensated(e) && i == split {
+            s.push_str("acc=sum_pair(acc,float3(r0,0,1)); }\n");
+            if simd {
+                s.push_str("acc=sum_lanes(acc,lanes); if(id.x) return;\n");
+            }
+            s.push_str("float r0=acc.x*acc.z;\n");
+        } else if split > 0 && i == split {
+            writeln!(s, "total+=r{}; }}", i - 1).unwrap();
+            if simd {
+                s.push_str("total=simd_sum(total); if(id.x) return;\n");
+            }
+            writeln!(s, "float r{}=total;", i - 1).unwrap();
+        }
         let a = format!("r{}", step.a);
         let b = format!("r{}", step.b);
         let expr = match step.op {
@@ -107,7 +128,7 @@ pub(super) fn map(
                 } else {
                     address(leaf.start, &leaf.steps, k)
                 };
-                if sum {
+                if sum && (split == 0 || i < split) {
                     write!(offset, " + j*{}u", leaf.reduce_step).unwrap();
                 }
                 format!("float(in{k}[{offset}])")
@@ -125,7 +146,7 @@ pub(super) fn map(
         writeln!(s, "float r{i}={expr};").unwrap();
     }
     let mut value = format!("r{}", e.steps - 1);
-    if sum {
+    if sum && split == 0 {
         writeln!(s, "total+={value}; }}").unwrap();
         if simd {
             s.push_str("total=simd_sum(total); if(id.x) return;\n");
@@ -158,7 +179,7 @@ pub(super) fn product(activation: Option<u32>) -> String {
     } else {
         ""
     };
-    format!("{PREFIX}device const {ty} *x [[buffer(0)]], device const float *w [[buffer(1)]], {bias}
+    format!("{HEADER}{SIGNATURE}device const {ty} *x [[buffer(0)]], device const float *w [[buffer(1)]], {bias}
     device float *out [[buffer({slot})]],constant uint *p [[buffer({})]], uint tid [[thread_position_in_grid]]) {{
         uint n=p[0], k=p[1], row=(tid/n)%p[2], col=tid%n;
         float acc=0.0f;

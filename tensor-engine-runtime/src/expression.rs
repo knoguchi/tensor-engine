@@ -38,6 +38,8 @@ pub struct Step {
     pub op: u8,
     pub a: u8,
     pub b: u8,
+    /// On step zero, the prefix length for a sum followed by a consumer.
+    /// Zero preserves the original single-program kernel ABI.
     pub unused: u8,
     pub constant: f32,
 }
@@ -80,6 +82,8 @@ struct Region {
 /// the shapes, so it can be kept with the graph.
 #[derive(Clone)]
 pub struct Cones {
+    reductions: HashMap<ValueId, ValueId>,
+    reduction_fusion: bool,
     byte_products: HashMap<ValueId, [ValueId; 2]>,
     projections: HashMap<ValueId, Projection>,
     /// For the last operation of each cone, the others, in order of position.
@@ -265,6 +269,31 @@ impl Cones {
                 (is_root && graph.is_required(id)).then(|| Self::absorb(graph, &readers, id))
             })
             .collect();
+        // A reduction can disappear only when every reader (including
+        // through views) belongs to the same elementwise consumer cone.
+        let mut reductions = HashMap::new();
+        if graph
+            .nodes()
+            .any(|(_, n)| matches!(n, Node::ReduceSum { .. }))
+        {
+            for (root, _) in graph.nodes().filter(|(_, n)| is_elementwise(n)) {
+                let Some(post) = &absorbed[root.index()] else {
+                    continue;
+                };
+                let mut cone = post.clone();
+                cone.push(root);
+                for &id in &cone {
+                    for arg in graph.node(id).operands() {
+                        let sum = behind_views(graph, arg);
+                        if matches!(graph.node(sum), Node::ReduceSum { .. })
+                            && Self::is_read_only_in(&cone, graph, &readers, sum)
+                        {
+                            reductions.insert(root, sum);
+                        }
+                    }
+                }
+            }
+        }
         let projections = graph
             .nodes()
             .filter_map(|(id, _)| {
@@ -275,6 +304,9 @@ impl Cones {
             })
             .collect();
         Self {
+            reductions,
+            reduction_fusion: std::env::var_os("TE_DISABLE_REDUCTION_FUSION").as_deref()
+                != Some("1".as_ref()),
             byte_products: graph
                 .nodes()
                 .filter_map(|(id, node)| {
@@ -374,7 +406,11 @@ struct Builder<'a> {
 /// A program is too large, or a type is not supported.
 struct Unsupported;
 
+#[derive(Default)]
 struct Steps {
+    // During post-sum lowering register zero stands for this value.
+    sum: Option<ValueId>,
+    coordinates: Option<Access>,
     leaves: Vec<(ValueId, Position, u32)>,
     steps: Vec<Step>,
 }
@@ -494,6 +530,7 @@ impl<'a> Builder<'a> {
         let mut steps = Steps {
             leaves: Vec::with_capacity(LEAVES),
             steps: Vec::with_capacity(STEPS),
+            ..Default::default()
         };
         self.evaluate(id, &access, &mut steps)?;
         self.finish(steps, region)
@@ -503,6 +540,13 @@ impl<'a> Builder<'a> {
     fn evaluate(&self, id: ValueId, access: &Access, to: &mut Steps) -> Result<u8, Unsupported> {
         let mut access = *access;
         let id = self.look_through(id, &mut access);
+        if to.sum == Some(id) {
+            if to.coordinates.is_some_and(|prior| prior != access) {
+                return Err(Unsupported);
+            }
+            to.coordinates = Some(access);
+            return Ok(0);
+        }
         let node = self.graph.graph().node(id);
         let step = if is_elementwise(node) && self.is_absorbed(id) {
             let shape = self.shape(id);
@@ -592,7 +636,9 @@ impl<'a> Builder<'a> {
             (other.op, other.a, other.b, other.constant.to_bits())
                 == (step.op, step.a, step.b, step.constant.to_bits())
         };
-        if let Some(register) = to.steps.iter().position(same) {
+        let first = usize::from(to.sum.is_some());
+        if let Some(register) = to.steps[first..].iter().position(same) {
+            let register = register + first;
             return Ok(register as u8);
         }
         if to.steps.len() == STEPS {
@@ -674,7 +720,69 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn build(mut self) -> Result<(Vec<ValueId>, Program), Unsupported> {
+    // Lower the consumer first so views determine the coordinates of
+    // the sum. Only the rounded Float32 result crosses the two programs.
+    fn reduce_then_map(
+        &mut self,
+        sum: ValueId,
+        access: Access,
+        mut region: Region,
+    ) -> Result<(), Unsupported> {
+        let Node::ReduceSum { input, axis } = *self.graph.graph().node(sum) else {
+            return Err(Unsupported);
+        };
+        if self.dtype(sum) != Some(DType::Float32)
+            || self.dtype(input) != Some(DType::Float32)
+            || self.shape(input)[axis] == 0
+            || u32::try_from(self.shape(input)[axis]).is_err()
+            || self.graph.graph().cardinality(sum) != self.graph.graph().cardinality(self.root)
+            || self.shape(sum).iter().product::<usize>()
+                != self.shape(self.root).iter().product::<usize>()
+        {
+            return Err(Unsupported);
+        }
+        let mut post = Steps {
+            sum: Some(sum),
+            steps: vec![Step::default()],
+            ..Default::default()
+        };
+        let result = self.evaluate(self.root, &access, &mut post)?;
+        if result == 0 || result as usize + 1 != post.steps.len() {
+            return Err(Unsupported);
+        }
+        let mut coords = post.coordinates.ok_or(Unsupported)?;
+        // A slice followed by a broadcast can restore the original element
+        // count while selecting the same sum at several output positions.
+        for (i, &dim) in self.shape(self.root).iter().enumerate() {
+            if dim > 1 && coords.iter().all(|coord| coord.steps[i] == 0) {
+                return Err(Unsupported);
+            }
+        }
+        coords[axis] = Position::default();
+        coords[axis].steps[SUM_AXIS] = 1;
+        region.to[SUM_AXIS] = self.shape(input)[axis] as i64;
+        let mut pre = Steps {
+            leaves: post.leaves,
+            ..Default::default()
+        };
+        let last = self.evaluate(input, &coords, &mut pre)?;
+        if last as usize + 1 != pre.steps.len() || pre.steps.len() + post.steps.len() - 1 > STEPS {
+            return Err(Unsupported);
+        }
+        pre.steps[0].unused = last + 1;
+        for mut step in post.steps.into_iter().skip(1) {
+            // Loads address a common leaf table. All other operands are
+            // register indices relative to the temporary sum register.
+            if !matches!(step.op, LOAD | CONSTANT) {
+                step.a += last;
+                step.b += last;
+            }
+            pre.steps.push(step);
+        }
+        self.finish(pre, region)
+    }
+
+    fn build(mut self, consumer: Option<ValueId>) -> Result<(Vec<ValueId>, Program), Unsupported> {
         let root = self.root;
         let shape = self.shape(root);
         let mut access = Access::default();
@@ -688,13 +796,17 @@ impl<'a> Builder<'a> {
             }
             region.to[axis] = dim as i64;
         }
-        let sums = if let Node::ReduceSum { input, axis } = *self.graph.graph().node(root) {
+        let sums = if let Some(sum) = consumer {
+            self.reduce_then_map(sum, access, region)?;
+            true
+        } else if let Node::ReduceSum { input, axis } = *self.graph.graph().node(root) {
             access[axis] = Position::default();
             access[axis].steps[SUM_AXIS] = 1;
             region.to[SUM_AXIS] = self.shape(input)[axis] as i64;
             let mut steps = Steps {
                 leaves: Vec::with_capacity(LEAVES),
                 steps: Vec::with_capacity(STEPS),
+                ..Default::default()
             };
             self.evaluate(input, &access, &mut steps)?;
             self.finish(steps, region)?;
@@ -745,6 +857,12 @@ pub enum Kernel {
 }
 
 impl Cones {
+    /// Control fusion across Float32 sums independently of ordinary maps.
+    pub fn with_reduction_fusion(mut self, enabled: bool) -> Self {
+        self.reduction_fusion = enabled;
+        self
+    }
+
     pub fn has_projection(&self, id: ValueId) -> bool {
         self.projections.contains_key(&id)
     }
@@ -790,33 +908,61 @@ impl Cones {
         u32::try_from(graph.descriptor(id)?.byte_size(1).ok()?)
             .ok()
             .filter(|&bytes| bytes > 0)?;
-        while !absorbed.is_empty() {
-            let builder = Builder {
-                graph,
-                root: id,
-                absorbed,
-                inputs: Vec::new(),
-                parts: Vec::new(),
-            };
-            if let Ok((inputs, program)) = builder.build()
-                && inputs.iter().all(|input| {
-                    graph
-                        .descriptor(*input)
-                        .and_then(|ty| ty.byte_size(1).ok())
-                        .is_some_and(|bytes| u32::try_from(bytes).is_ok())
-                })
-            {
-                return Some((
-                    Replacement {
-                        name: "Expression",
-                        inputs,
-                    },
-                    Kernel::Expression(program),
-                ));
+        if self.reduction_fusion
+            && let Some(&sum) = self.reductions.get(&id)
+        {
+            let mut both = absorbed.to_vec();
+            both.extend(self.absorbed[sum.index()].as_deref()?);
+            both.sort_unstable_by_key(|v| v.index());
+            both.dedup();
+            if let Some(pair) = self.lower(graph, id, &both, Some(sum)) {
+                return Some(pair);
             }
-            // Too large: compute the first half on its own.
+        }
+        while !absorbed.is_empty() {
+            if let Some(pair) = self.lower(graph, id, absorbed, None) {
+                return Some(pair);
+            }
             absorbed = &absorbed[absorbed.len().div_ceil(2)..];
         }
+        None
+    }
+
+    fn lower(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        absorbed: &[ValueId],
+        consumer: Option<ValueId>,
+    ) -> Option<(Replacement, Kernel)> {
+        let builder = Builder {
+            graph,
+            root: id,
+            absorbed,
+            inputs: Vec::new(),
+            parts: Vec::new(),
+        };
+        if let Ok((inputs, program)) = builder.build(consumer)
+            && inputs.iter().all(|input| {
+                graph
+                    .descriptor(*input)
+                    .and_then(|ty| ty.byte_size(1).ok())
+                    .is_some_and(|bytes| u32::try_from(bytes).is_ok())
+            })
+        {
+            return Some((
+                Replacement {
+                    name: if consumer.is_some() {
+                        "ReductionExpression"
+                    } else {
+                        "Expression"
+                    },
+                    inputs,
+                },
+                Kernel::Expression(program),
+            ));
+        }
+
         None
     }
 }
@@ -1031,4 +1177,37 @@ fn select_byte_product(
         name: "UInt8MatMul",
         inputs: vec![x, w],
     })
+}
+
+#[cfg(test)]
+mod reduction_tests {
+    use super::*;
+
+    fn selected(body: &str, enabled: bool) -> bool {
+        let graph: Graph = format!(
+            "(graph (per_row x Float32) (let* ((s (reduce_sum (mul x x) 1))) (output {body})))"
+        )
+        .parse()
+        .unwrap();
+        let types = [TensorDescriptor::new(DType::Float32, vec![3, 7])];
+        let resolved = graph.resolve(&types).unwrap();
+        Cones::new(&graph)
+            .with_reduction_fusion(enabled)
+            .select(&resolved, graph.outputs()[0], 2, EpilogueMode::Auto)
+            .is_some_and(|(r, _)| r.name == "ReductionExpression")
+    }
+
+    #[test]
+    fn private_sum_can_be_used_twice_in_one_expression() {
+        assert!(selected("(add s s)", true));
+        assert!(!selected("(add s s)", false));
+    }
+
+    #[test]
+    fn keep_visible_shared_and_broadcast_sums() {
+        assert!(!selected("(sqrt s) s", true));
+        assert!(!selected("(sqrt s) (mul s 2.0)", true));
+        assert!(!selected("(mul x s)", true));
+        assert!(!selected("(add (slice s 0 0 1) (slice x 1 0 1))", true));
+    }
 }

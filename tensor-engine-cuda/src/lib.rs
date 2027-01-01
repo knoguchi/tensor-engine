@@ -93,6 +93,7 @@ pub struct Device {
     graph_scratch: graph::Scratch,
     #[cfg(not(te_rocm))]
     regions: Option<region::Regions>,
+    reduction_dispatches: u64,
     graph_pool: Option<graph::pool::Pool>,
     graph_upload: graph::Upload,
     tile_pipeline: Option<tile_pipeline::Pipeline>,
@@ -403,6 +404,11 @@ impl Dims {
 }
 
 impl Device {
+    /// Number of fused reduction consumer programs submitted for execution.
+    pub fn reduction_dispatches(&self) -> u64 {
+        self.reduction_dispatches
+    }
+
     /// Opens the first CUDA device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
         Self::with_ordinal(0)
@@ -475,6 +481,7 @@ impl Device {
             stream,
             graph_scratch: Default::default(),
             graph_pool: None,
+            reduction_dispatches: 0,
             #[cfg(not(te_rocm))]
             regions: None,
             graph_upload: Default::default(),

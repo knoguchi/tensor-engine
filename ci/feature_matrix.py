@@ -40,6 +40,7 @@ SYMBOLS = {
     "UInt8 conversion inside MatMul": ("expression.rs", "Kernel::UInt8MatMul"),
     "Packed row concatenation": ("expression.rs", "pub struct PackRows"),
     "Flat gather and map fusion": ("expression.rs", "stencil::fold("),
+    "Elementwise fusion across ReduceSum": ("expression.rs", "reduction_dispatches"),
     "Wide RMS normalization": ("expression.rs", "RmsNorm::select("),
     "Transpose and MatMul fusion": (
         "expression.rs",
