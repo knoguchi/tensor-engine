@@ -1,0 +1,108 @@
+# Backend feature matrix
+
+Choose a row for the **execution path** you need. A backend can run a
+graph without accelerating every operation in it. For example, all four
+can express a rank-one state update, but only Metal currently fuses the
+whole recurrence into one kernel.
+
+| Status | Meaning |
+| --- | --- |
+| **HW** | At least one representative case ran on physical hardware. |
+| **Sim** | A representative case ran in PantheonSim. Physical hardware remains unverified. |
+| **Code** | An implementation exists. This table makes no execution claim. |
+| **No** | This specific path is unavailable. The original graph or a host implementation may still work. |
+| **N/A** | A device-specific operation has no CPU counterpart. |
+
+Hardware coverage includes x86-64 and ARM64 CPUs, NVIDIA RTX 4070 Ti SUPER
+and Apple M4 Pro. ROCm is experimental. The AMD simulator covers MI300X
+and RX 6900 XT profiles with rocBLAS disabled. **No ROCm result here
+establishes physical GPU performance or correctness.**
+
+## Computation and precision
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| Float32 graph execution | HW | HW | HW | Sim | Dense arithmetic, products and reductions |
+| Float64 matrix products | HW | HW | HW | Sim | Metal uses software arithmetic |
+| Float64 softmax and top-k | HW | HW | No | Code | Metal host graphs can fall back to CPU |
+| Widened integer arithmetic | HW | HW | HW | Sim | Same-type add, multiply, sum and matrix products |
+| Large Float32 top-k | HW | HW | HW | Code | Includes lines longer than 2,048 with k above 64 |
+| Float32 products with Int8 or Q8_0 weights | HW | HW | HW | Sim | Direct products |
+| Grouped Q8_0 × Q8_1 pipeline | N/A | HW | No | Sim | Grouped bank API, distinct from model-specific expert kernels |
+| ALP and T64 decode | HW | HW | HW | Sim | Separate column APIs |
+| Direct compressed block summaries | HW | HW | HW | Code | Check type and precision limits before aggregation |
+
+See [direct products](backends.md#direct-matrix-products) and
+[graph placement by type](backends.md#verified-graph-placement) for
+layout restrictions and the exact conversion pairs. A view can have
+no compute step. A CPU fallback never counts as GPU support here.
+
+## Graph transformations and fusion
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
+| Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
+| Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
+| MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |
+| UInt8 conversion inside MatMul | N/A | HW | HW | Code | Convert to Float32 while reading the left operand |
+| Wide RMS normalization | N/A | No | HW | No | Single-dispatch Float32 expression, last axis wider than 256 |
+| Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
+| Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
+| Transposed right operand in MatMul | N/A | No | HW | No | Fuse the explicit graph transpose with the product |
+| Flat gather and map fusion | N/A | No | HW | No | Same-size checked Float32 stencil reads |
+| Explicit rank-one scan | N/A | No | HW | No | One device kernel returning state and projections |
+| Automatic rank-one scan | N/A | No | HW | No | Single logical row, Float32, 1–128 state rows, final state exported |
+
+Rewriting a graph and submitting it are separate operations. A
+`ResidentPipeline` submission does not automatically invoke every
+rewrite or expression provider. For the [Metal scan](../tensor-engine-metal/README.md),
+compare `scan_dispatches()` before and after submission.
+
+## Resident execution and memory
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| Resident plan reuse | N/A | HW | HW | Code | Same graph and compatible input metadata |
+| Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
+| Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |
+| Partial resident updates | N/A | HW | HW | Code | Preserve live aliases |
+| Deferred waits across graphs | N/A | HW | HW | No | CUDA needs asynchronous allocation outside capture |
+| Prefix completion under pressure | N/A | No | HW | No | Commit and wait only for earlier queued work |
+| Bounded resident buffer pool | N/A | No | HW | No | Runtime-controlled reuse with pool statistics, excluding driver caches |
+| Binary operation during upload | N/A | HW | HW | Code | Reuse an upload slot with a resident operand |
+| Input prefetch | N/A | HW | Code | Code | Metal can fill shared memory while earlier work runs |
+| Output prefetch | N/A | HW | No | Code | Device-to-host staging before a CPU consumer |
+| Fixed-shape graph capture and replay | N/A | HW | No | Sim | `GraphPipeline` with compatible bindings |
+
+A cached plan does not imply captured GPU commands or reused physical
+storage. See [memory management](../tensor-engine-runtime/docs/memory-management.md)
+for ownership, eviction and budget rules.
+
+## Tiled products
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| Integer K panels | HW | HW | HW | Code | Widened partial products before final saturation |
+| Device Float32 accumulation | N/A | HW | No | Code | Accumulate K panels without a host merge |
+| Device Float64 accumulation | N/A | HW | No | Code | Keep double partials on device |
+| Device quantized accumulation | N/A | HW | No | Code | Int8 or Q8_0 panels into Float32 |
+| Double-buffered K transfers | N/A | HW | No | Code | Dense Float32 with BLAS available |
+| Pipelined matrix tiles | N/A | HW | No | Code | Overlap tile transfer and product execution |
+
+A missing device accumulator can still allow tiled execution with a host
+merge. For a specific graph, [inspect placement](backends.md#check-placement-before-execution)
+and use `require_device()` to reject fallback on the supported session path.
+
+
+## Interfaces and inference
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| C graph execution | HW | HW | HW | Sim | [C API](../tensor-engine/docs/c-api.md#select-a-gpu) |
+| Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
+| Qwen4 inference | HW | HW | HW | Code | CPU reference or GPU resident pipeline |
+
+Model support does not imply that the model uses every optimization
+available on its backend. See the [LLM guide](../tensor-engine-llm/README.md)
+for the separate inference APIs.

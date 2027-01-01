@@ -22,6 +22,7 @@ You can also keep shared weights on the GPU between calls.
 - [Run your first matrix product](docs/getting-started.md) with Rust 1.92 or later.
 - [Multiply two rows](tensor-engine-cpu/README.md#example) or [run a classifier](tensor-engine-runtime/README.md#example) in Rust.
 - [Link the library from C or C++](tensor-engine/README.md).
+- [Compare backend features](docs/feature-matrix.md) across CPU, CUDA, Metal and ROCm.
 - [Choose a backend](docs/backends.md) for your data types and memory budget.
 
 ## Examples

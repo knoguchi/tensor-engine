@@ -6,6 +6,7 @@
 
 - [Getting started](getting-started.md)
 - [Choosing a backend](backends.md)
+- [Backend feature matrix](feature-matrix.md)
 - [Performance and memory](performance.md)
 
 # Embedding

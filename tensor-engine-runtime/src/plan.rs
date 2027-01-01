@@ -51,6 +51,8 @@ pub(super) type Plan<'g> = PlanWith<&'g ResolvedGraph<'g>>;
 pub(super) struct PlanWith<G> {
     pub(super) joint: Option<(Vec<bool>, crate::JointStats)>,
     pub(super) graph: G,
+    /// Projection root, secondary state output and [T,B,R,C].
+    pub(super) scans: Vec<(ValueId, ValueId, [usize; 4])>,
     pub(super) fused: Vec<Option<super::Replacement>>,
     /// The value that holds the elements. A reshaped value and a slice that
     /// is contiguous in its operand have none themselves.
@@ -106,6 +108,7 @@ impl<'g> Plan<'g> {
         let mut plan = Plan {
             graph,
             fused: Vec::new(),
+            scans: Vec::new(),
             joint: None,
             storage: Vec::new(),
             byte_len: Vec::with_capacity(ir.nodes().count()),
@@ -452,6 +455,7 @@ impl<G> PlanWith<G> {
             graph,
             joint: self.joint,
             fused: self.fused,
+            scans: self.scans,
             storage: self.storage,
             byte_len: self.byte_len,
             start: self.start,

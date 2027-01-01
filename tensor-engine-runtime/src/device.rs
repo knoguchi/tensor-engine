@@ -8,6 +8,7 @@ pub use pipeline::{
     StorageIdentity,
 };
 mod replay;
+mod scan;
 pub use replay::{PlanCache, PlanCacheStats};
 pub(crate) mod inputs;
 mod shared;
@@ -77,6 +78,25 @@ pub struct ResidentPoolStats {
 /// Treat inputs as immutable.
 pub trait Device {
     type Buffer;
+
+    /// Accept ordered Float32 scans with 1..=128 state rows.
+    fn supports_rank_one_scan(&self) -> bool {
+        false
+    }
+
+    /// Initial state, key, target, query, decay and gain with byte offsets.
+    /// Return final state and time-major projections, with no scratch space.
+    fn enqueue_scan(
+        &mut self,
+        _shape: [usize; 4],
+        _inputs: &[&Self::Buffer],
+        _offsets: [usize; 6],
+    ) -> Result<(Self::Buffer, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "unsupported rank-one scan",
+        ))
+    }
 
     /// Additional peak workspace in bytes, or None for an unsupported call.
     /// Check the shapes, types, offsets and constant operands here.
@@ -651,6 +671,7 @@ pub struct DeviceSession<'d, D: Device> {
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     pipeline: bool,
+    scan_dispatches: u64,
     unified: bool,
     binary_upload: Option<pipeline::BinaryUpload>,
     replay: Option<&'d mut PlanCache>,
@@ -687,6 +708,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             device,
             fusion: None,
             pipeline: false,
+            scan_dispatches: 0,
             unified: false,
             binary_upload: None,
             replay: None,
@@ -1299,8 +1321,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let mode = replay::Mode {
             graph: ir.identity(),
             rows,
-            // Pipeline sessions have no fusion provider. The structural
-            // plan is independent of free bytes. Reprice placement every call.
+            // Pipeline scans are structural and budget-independent. The
+            // placement pass still checks both outputs on every call.
             budget: if self.pipeline { 0 } else { budget },
             resident: resident.is_some(),
             converts: self.device.converts_matrices(),
@@ -1374,6 +1396,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if resident {
             // The results stay where they are computed.
             plan.direct_output.fill(None);
+            if self.pipeline && rows == 1 && self.device.supports_rank_one_scan() {
+                scan::lower(&mut plan);
+            }
         }
         let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         if budget > 0
@@ -1598,6 +1623,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let (mut uploaded, mut downloaded) = (0, 0);
             let reads = plan.reads(id, node);
             let fused = plan.fused.get(id.index()).and_then(Option::as_ref);
+            let scan = fused.and_then(|_| plan.scans.iter().find(|&&(root, _, _)| root == id));
+            let state_bytes = scan.map_or(0, |&(_, state, _)| plan.byte_len[state.index()]);
             let (selection, converted) =
                 selection_of(plan, node).filter(|_| fused.is_none()).unzip();
             // Preserve repeated operands and aliases in kernel order. Placement
@@ -1628,9 +1655,12 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             }
             .and_then(|workspace| {
                 placement
-                    .victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
-                        host.available(owner)
-                    })
+                    .victims(
+                        &reads,
+                        plan.byte_len[id.index()].checked_add(state_bytes)?,
+                        workspace,
+                        |owner| host.available(owner),
+                    )
                     .map(|victims| (victims, workspace))
             });
             let mut compute_elapsed = None;
@@ -1698,7 +1728,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     .collect();
                 let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
                 let kernel_start = start.map(|_| Instant::now());
-                let mut result = if fused.is_some() {
+                let mut result = if let Some(&(_, state, shape)) = scan {
+                    let offsets = std::array::from_fn(|i| op.operands[i].offset);
+                    let (next, projections) = device.enqueue_scan(shape, &buffers, offsets)?;
+                    placement.insert(state, Arc::new(next));
+                    self.scan_dispatches += 1;
+                    projections
+                } else if fused.is_some() {
                     let fusion = self.fusion.as_ref().unwrap();
                     if self.profile.is_some() {
                         fusion.compute(device, &op, &buffers)?

@@ -93,7 +93,7 @@ projection. It preserves temporal dependencies.
 
 These are 31-sample medians. Maximum absolute error against the CPU was
 1.05e-7. The explicit Metal API requires 32 SIMD lanes and 1–128 state
-rows. Graph recognition and automatic selection in Qwen4 are still open.
+rows. See [automatic recognition in resident graphs](automatic-scan/README.md) for end-to-end Qwen4 results.
 
 ```sh
 for probe in resident_pool stencil rank_one_scan rms_norm; do

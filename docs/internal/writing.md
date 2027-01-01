@@ -38,3 +38,28 @@ run `cargo test --workspace --locked` and
 `CC=clang CXX=clang++ bash tensor-engine/tests/c/run.sh` with Clang and
 the address and undefined behavior sanitizers installed.
 GitHub Actions publishes the handbook from `develop`.
+
+## Backend feature matrix
+
+Edit [the matrix](../feature-matrix.md) in the same change as a new
+backend path. Keep a row per execution path and review CPU, CUDA, Metal
+and ROCm together. Split explicit APIs from automatic graph selection.
+Keep dtype and layout details in [the backend guide](../backends.md).
+
+Run `python3 -B ci/feature_matrix.py` from the repository root. CI checks
+the status vocabulary, Device trait coverage and matching backend overrides
+for the rows in `HOOKS`, plus selected entry points in `SYMBOLS`. A new Device method requires a capability mapping
+or an explicit classification in `OTHER`. The checker reads rustfmt-formatted
+method declarations, including the HIP configuration on shared source files.
+It cannot prove execution, inspect method bodies or determine supported
+shapes. Review expression, model, codec and graph rewrite rows manually.
+
+Start with **Code** for an implemented path. Promote to **HW** only after
+checking output and actual placement or dispatch on physical hardware.
+Use **Sim** for a tested simulator case. Record the test, hardware and
+results alongside the [validation notes](validation.md) or the relevant
+benchmark. Review [simulator filters](../../ci/pantheonsim.sh) and the
+[ROCm tests](../../tensor-engine-rocm/src/tests.rs) when updating AMD
+coverage. Never infer AMD execution from a CUDA measurement. Compare
+[workload traces](../../benchmarks/stress/README.md) separately from
+component coverage. A change to one backend must not promote another.
