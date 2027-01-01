@@ -40,6 +40,71 @@ CPU staging points. Check staging space separately. The host refreshes
 the snapshot, reserves memory and dispatches work. Queries do not perform
 discovery, transfers or reservations.
 
+## Stream independent rows to an ordered sink
+
+Use `tensor_engine_runtime::streaming::Stream<I, O>` when the host can
+reproduce input ranges and commit an ordered output prefix. Each call
+to `step` computes at most one tile or delivers one range. The host
+chooses the executor, including any CPU or GPU plan. The executor must
+finish writing the output before returning.
+
+```rust
+use tensor_engine_runtime::streaming::*;
+use tensor_engine_runtime::resources::WorkerId;
+use tensor_engine_core::TensorError;
+
+struct Numbers;
+impl Source<u64> for Numbers {
+    fn read(&mut self, t: Task, x: &mut [u64]) -> Result<Readiness, TensorError> {
+        for (v, row) in x.iter_mut().zip(t.start..t.end) { *v = row; }
+        Ok(Readiness::Ready)
+    }
+}
+
+// Single writer, one stage. The vector length is the commit cursor.
+struct Output(Vec<u64>);
+impl Sink<u64> for Output {
+    fn cursor(&mut self, _: Stage, _: Attempt) -> Result<u64, TensorError> {
+        Ok(self.0.len() as u64)
+    }
+    fn commit(&mut self, t: Task, _: Attempt, y: &[u64]) -> Result<Readiness, TensorError> {
+        assert_eq!(t.start, self.0.len() as u64);
+        self.0.extend_from_slice(y);
+        Ok(Readiness::Ready)
+    }
+}
+let stage = Stage { execution: 5, stage: 0, snapshot: 12 };
+let attempt = Attempt { generation: 1, number: 1, worker: WorkerId { node: 0, incarnation: 1 } };
+let window = Window { rows: 5, tile_rows: 2, input_width: 1, output_width: 1,
+                      max_tasks: 2, bytes: 48 };
+let mut stream = Stream::new(stage, attempt, window).unwrap();
+let mut sink = Output(Vec::new());
+let mut source = Numbers;
+loop {
+    let step = stream.step(&mut source, &mut sink, |_, x, y| {
+        for (v, n) in y.iter_mut().zip(x) { *v = n * n; }
+        Ok(())
+    }).unwrap();
+    if step == Step::Finished { break; }
+}
+assert_eq!(sink.0, [0, 1, 4, 9, 16]);
+```
+
+Set `bytes` for one input tile and at least one output tile. Budget
+executor scratch, device allocations and external I/O buffers separately.
+A pending sink stops reads. A pending source allows queued outputs to
+drain. On `WaitingForSource` or `WaitingForSink`, wait for the corresponding
+host readiness signal before calling again.
+
+Keep the stage, snapshot, tile boundaries and computation fixed across
+retries. To replace a worker, fence its attempt at the sink, assign a new
+attempt and recreate the stream. Dropping the old stream releases its
+buffers. Uncommitted work can run again. To prevent duplicate publication
+after a crash, the sink must persist the output and advance its cursor
+atomically while checking the active attempt. The example only keeps
+state in process. A plain append followed by a separate cursor update
+cannot provide that guarantee.
+
 ## Scheduling concurrent queries
 
 Create a shared `QueryQueue::new(devices, total_bytes, max_waiting)`

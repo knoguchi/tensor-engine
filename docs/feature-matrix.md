@@ -125,6 +125,7 @@ to disable this fusion independently.
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
+| Ordered streaming tasks | HW | HW | HW | Code | Host-managed backpressure and restart from an atomic sink cursor. Float32 MatMul verified on Metal and both CUDA paths, including Pascal. |
 | Resource graph | HW | HW | HW | Code | Host-supplied pools, directed routes and capability queries. ROCm topology tested only with synthetic data. |
 | ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
 | Ordered resident graph repetition | N/A | HW | HW | Code | `ResidentPipeline::repeat` carries fixed-shape state, samples observations and supports early termination. ROCm waits between graphs. |

@@ -13,8 +13,8 @@ Review all four columns when changing a backend. Follow the
 ## v0.7.0 priorities
 
 Use the [distributed execution design](distributed-execution.md) to
-guide work on bounded execution. The next proposed PR is **Logical tasks and
-streaming sources and sinks**. ClickHouse or another
+guide work on bounded execution. The next proposed PR is **Partition and
+exchange planning**. ClickHouse or another
 host owns coordination and transport. The full distributed design spans
 multiple releases.
 
@@ -23,7 +23,7 @@ multiple releases.
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
 | S | [Implemented in #247](../../benchmarks/performance/resource-graph/README.md) | Resource graph | Identify workers, devices, shared physical pools and directed links. Separate capabilities from measured costs and changing availability. Validate local and heterogeneous fixtures without RPC. |
-| S | Open | Logical tasks and streaming sources and sinks | Give output ranges stable identities across retries. Bound in-flight work under both source and sink stalls. |
+| S | [Implemented in #248](../../benchmarks/performance/logical-stream/README.md) | Logical tasks and streaming sources and sinks | Give output ranges stable identities across retries. Bound in-flight work under both source and sink stalls. |
 | S | Open | Partition and exchange planning | Derive tile dependencies and partial merges. Check multiple logical workers against a single-worker reference. |
 
 Use the [implementation sequence](distributed-execution.md#implementation-sequence-and-evidence)
