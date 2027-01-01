@@ -60,3 +60,38 @@ cold and five warm sequences with 16 fixed continuation tokens. The
 throughput after taking the median across processes (five archived,
 six new). Paired percentages use the median of within-round duration
 ratios. No rounds were discarded.
+
+## Wide comparison with llama.cpp
+
+[Full sweep](rates.csv) and [interleaved PTX comparison](paired.csv)
+use TE 52c0097 and llama.cpp d3178706c on the same GPU. The two-layer
+synthetic fixture matches [these hashes](../qwen-cuda/inputs.sha256).
+Use the same inputs as above, with F32 KV, Flash Attention off and
+cuda-native for llama.cpp. In the [raw samples](wide.csv), run zero is
+cold and omitted by llama.cpp. Pool the five warm durations per process
+across two rounds at 32 and eight at 128, then convert the median to
+tokens/s. The full sweep measured PTX separately. The interleaved series
+rotated PTX, llama.cpp and PTX with replay.
+
+| Prompt | Mode | Prefill tokens/s | Decode tokens/s |
+| ---: | --- | ---: | ---: |
+| 32 | bfptx | 27,508 | 1,824 |
+| 32 | bfptxgraph | 27,257 | 1,976 |
+| 32 | llama | 30,191 | 1,905 |
+| 128 | bfptx | 78,520 | 1,888 |
+| 128 | bfptxgraph | 75,105 | 1,887 |
+| 128 | llama | 89,869 | 1,936 |
+
+Modes fp and bf use FP32 and a 96 MiB BF16 cache respectively. Suffixes
+ptx and graph enable TE_PTX=1 and region replay. Mismatch tuples give
+the position, archived FP32 ID and observed ID. At 32, BF16 returned
+6199 instead of 604 at decode step 7, also reproduced on #267. At 128,
+llama.cpp returned 1420 instead of 6043 at decode step 5. Neither PTX
+nor replay changed predictions within a precision mode.
+
+[Nsight Systems 2025.5.2](trace.csv) used NVTX phase markers, CUDA graph
+node tracing and two warm 128-token sequences following one cold sequence.
+[Families](families.csv) average GPU microseconds per prompt or decode
+step. [Details](detail.csv) give total nanoseconds per warm sequence.
+Include te_expression with fused and grouped_rows_f32 with matrix products.
+At 128, PTX reduced prefill expression time from 545 to 439 µs.
