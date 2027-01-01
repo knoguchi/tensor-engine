@@ -1,6 +1,6 @@
 # Shared runtime benchmarks
 
-See the [v0.6.0 release review](v0.6.0/README.md) for current timings, known numerical errors and the paired CUDA comparison.
+See the [v0.7.0 release review](v0.7.0/README.md) for timings, known numerical errors and same-host controls against the [v0.6.0 archive](v0.6.0/README.md).
 
 See [automatic CUDA region replay](replay/README.md) for a direct comparison on all four workloads.
 

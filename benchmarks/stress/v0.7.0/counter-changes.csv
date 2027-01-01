@@ -1,0 +1,5 @@
+device,case,size,counter,old,new
+black-cuda,granite,128,prepare_ns,3999590,4910586
+black-cuda,granite,4096,prepare_ns,3406118,4915321
+black-direct,granite,128,prepare_ns,96333,488006
+black-direct,granite,4096,prepare_ns,1313530,1466875
