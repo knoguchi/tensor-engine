@@ -2,7 +2,9 @@
 use super::{Encoder, SharedBuffer, check_completed, error};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue};
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tensor_engine_core::{ErrorCode, TensorError};
 
@@ -86,26 +88,34 @@ impl Queue {
             // Give Metal a chance to start before short CPU copies. Never
             // wait for a kernel to finish before starting an independent copy.
             let batch = std::mem::take(&mut pool.memory().transfers);
-            if !batch.is_empty() {
+            batch.drain(|| {
                 if let Some(command) = self.committed.first() {
                     command.waitUntilScheduled();
                 }
-                batch.drain();
-            }
+            });
         }
         self.wait_committed()
     }
 
     pub fn wait_committed(&mut self) -> Result<(), TensorError> {
+        let Some(tail) = self.committed.pop() else {
+            return Ok(());
+        };
+        // Waiting for the tail lets the queue run without waking the CPU
+        // for each group. Inspect every earlier command in submission order
+        // to preserve the first error. A failed tail or a delayed status
+        // update must never let us recycle buffers still in use.
+        wait_for_completion(&tail);
         let mut result = Ok(());
         for command in self.committed.drain(..) {
-            let start = crate::timeline::start();
-            command.waitUntilCompleted();
-            crate::timeline::copied(start, "wait", 0);
+            if command.status() != MTLCommandBufferStatus::Completed {
+                wait_for_completion(&command);
+                result = result.and(check_completed(&command));
+            }
             crate::timeline::gpu(&command);
-            result = result.and(check_completed(&command));
         }
-        result
+        crate::timeline::gpu(&tail);
+        result.and(check_completed(&tail))
     }
 
     pub fn commit(&mut self) {
@@ -122,6 +132,12 @@ impl Queue {
             encoder.endEncoding();
         }
     }
+}
+
+fn wait_for_completion(command: &Command) {
+    let start = crate::timeline::start();
+    command.waitUntilCompleted();
+    crate::timeline::copied(start, "wait", 0);
 }
 
 impl Drop for Queue {
