@@ -2,9 +2,11 @@
 
 import argparse
 import csv
+import math
 import re
 import sqlite3
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 from statistics import median
 
@@ -70,7 +72,82 @@ def traces(directory, stages_only=False):
                     yield path.stem, table + "/" + str(name), n, ns, size
 
 
-def report(directory, sim, out, saved=None, stages_only=False):
+BACKENDS = ("mac-cpu", "mac-metal", "black-cpu", "black-cuda")
+# Freeze the release thresholds from examples/weather/compare.py so a
+# changed tolerance in a raw CSV cannot hide a regression.
+ATOL = {
+    "rho": 5e-5,
+    "theta": 0.01,
+    "vapor": 1e-5,
+    "cloud": 1e-5,
+    "rain": 1e-6,
+    "u": 0.02,
+    "v": 0.02,
+    "w": 0.02,
+    "pi": 1e-5,
+    "total": 1e-5,
+}
+
+
+def require_complete(label, actual, expected):
+    actual = list(actual)
+    missing = expected - set(actual)
+    extra = set(actual) - expected
+    if missing or extra or len(actual) != len(expected):
+        raise ValueError(
+            f"incomplete or mixed {label}: {len(actual)} rows for {len(expected)} keys, "
+            f"missing {sorted(missing)[:2]}, unexpected {sorted(extra)[:2]}"
+        )
+
+
+def validate_release(predictions, rows, errors, drift, schedule):
+    models = {(d, "qwen", n) for d in BACKENDS for n in (32, 128)}
+    models.update(
+        (d, "granite", n)
+        for d in (*BACKENDS, "black-direct")
+        for n in (128, 4096)
+        if n == 128 or not d.endswith("-cpu")
+    )
+    require_complete("model runs", predictions, models)
+    require_complete(
+        "simulation runs",
+        ((r["backend"], r["case"], int(r["trial"])) for r in rows),
+        {
+            (d, case, i)
+            for d in BACKENDS
+            for case, (_, _, count) in schedule.items()
+            for i in range(1, count + 1)
+        },
+    )
+    steps, interval, _ = schedule["wind"]
+    weather = range(600, schedule["weather"][0] + 1, 600)
+    checkpoints = {("wind", i, 1e-5) for i in range(interval, steps + 1, interval)}
+    checkpoints.update((field, i, tol) for field, tol in ATOL.items() for i in weather)
+    require_complete(
+        "checkpoints",
+        (
+            (r["left"], r["right"], r["field"], int(r["step"]), float(r["atol"]))
+            for r in errors
+        ),
+        {
+            (a, b, *checkpoint)
+            for a, b in combinations(BACKENDS, 2)
+            for checkpoint in checkpoints
+        },
+    )
+    if drift is not None:
+        require_complete(
+            "conservation checks",
+            ((r["backend"], int(r["step"])) for r in drift),
+            {(d, i) for d in BACKENDS for i in weather},
+        )
+
+
+def report(
+    directory, sim, out, saved=None, stages_only=False, *, long_run=False, release=False
+):
+    if release and (stages_only or saved):
+        raise ValueError("release reports require fresh runs of all four workloads")
     out.mkdir(parents=True, exist_ok=True)
     times = defaultdict(list)
     predictions = {}
@@ -103,7 +180,7 @@ def report(directory, sim, out, saved=None, stages_only=False):
                     r["predicted_ids"],
                 )
     for path in sorted(directory.glob("*.out")):
-        if path.stem.endswith("-trace") or path.stem.endswith("-sim"):
+        if path.stem.endswith(("-trace", "-sim", "-sim-long")):
             continue
         host, backend, case, *length = path.stem.split("-")
         device = host + "-" + backend
@@ -118,6 +195,8 @@ def report(directory, sim, out, saved=None, stages_only=False):
         if saved and device == "black-cuda" and case == "qwen":
             raise ValueError("choose either fresh or saved CUDA Qwen4 timings")
         n = int(length[0])
+        if release and path.stem != f"{device}-{case}-{n}":
+            raise ValueError(f"unexpected model file {path}")
         lines = path.read_text().splitlines()
         expected_rows = 3 if backend == "cpu" else 6
         if len(lines) != expected_rows * (17 if case == "qwen" else 1):
@@ -126,11 +205,15 @@ def report(directory, sim, out, saved=None, stages_only=False):
             for row in qwen(lines):
                 llm(device, case, n, *row)
         else:
-            for line in lines:
+            for i, line in enumerate(lines):
                 run, pp, tg, ids = line.split(",")
+                if release and int(run) != i:
+                    raise ValueError(f"unexpected trial {run} in {path}")
                 llm(device, case, n, int(run), pp, tg, ids)
         counters = dict(
-            re.findall(r"(\w+)(?:: |=)(\d+)", path.with_suffix(".log").read_text())
+            re.findall(
+                r"(\w+)(?:: |=)(?:Some\()?(\d+)", path.with_suffix(".log").read_text()
+            )
         )
         for k, v in sorted(counters.items()):
             metrics.append([device, case, n, k, v])
@@ -143,8 +226,42 @@ def report(directory, sim, out, saved=None, stages_only=False):
                     raise ValueError(f"incomplete {device} {stage}")
     if stages_only and not times:
         raise ValueError("missing stage probes")
-    for r in [] if stages_only else read(sim / "times.csv"):
-        steps = 256 if r["case"] == "wind" else 1200
+    schedule = {
+        "wind": (4096, 64, 3) if long_run else (256, 8, 10),
+        "weather": (2400 if long_run else 1200, 600, 3),
+    }
+    rows = [] if stages_only else read(sim / "times.csv")
+    errors = [] if stages_only else read(sim / "errors.csv")
+    drift = read(sim / "drift.csv") if release and long_run else None
+    for r in rows:
+        expected = schedule[r["case"]][:2]
+        if "steps" not in r and "interval" not in r and not (release or long_run):
+            # Legacy short reports predate per-trial schedule metadata.
+            if any(
+                int(e.get("step", 0))
+                > schedule["wind" if e.get("field") == "wind" else "weather"][0]
+                for e in errors
+            ):
+                raise ValueError(
+                    "long trajectory requires simulation schedule metadata"
+                )
+            steps, interval = expected
+        else:
+            if not r.get("steps") or not r.get("interval"):
+                raise ValueError(f"missing simulation schedule {r}")
+            steps, interval = int(r["steps"]), int(r["interval"])
+            if (steps, interval) != expected:
+                raise ValueError(f"mixed simulation schedule {r}")
+        if release:
+            device_bytes = int(r["device_bytes"])
+            gpu = r["backend"] in ("black-cuda", "mac-metal")
+            if (
+                device_bytes < 0
+                or int(r["host_bytes"]) < 0
+                or (device_bytes > 0) != gpu
+            ):
+                raise ValueError(f"unexpected simulation memory or backend {r}")
+        metrics.append([r["backend"], r["case"], steps, "sample_interval", interval])
         add(
             r["backend"],
             r["case"],
@@ -156,9 +273,23 @@ def report(directory, sim, out, saved=None, stages_only=False):
         )
         for k in ("host_bytes", "device_bytes"):
             metrics.append([r["backend"], r["case"], steps, k, int(r[k])])
-    for r in [] if stages_only else read(sim / "errors.csv"):
-        if not 0 <= float(r["max_abs"]) <= float(r["atol"]):
-            raise ValueError(f"invalid checkpoint {r}")
+    if release:
+        validate_release(predictions, rows, errors, drift, schedule)
+    failures = [
+        r
+        for r in errors
+        if not (
+            math.isfinite(float(r["atol"]))
+            and 0 <= float(r["max_abs"]) <= float(r["atol"])
+        )
+    ]
+    drift_failures = [
+        r
+        for r in drift or []
+        if not all(
+            abs(float(r[k])) <= 1e-4 for k in ("mass_relative", "water_relative")
+        )
+    ]
     summary = []
     trials = []
     for key, values in sorted(times.items()):
@@ -201,15 +332,40 @@ def report(directory, sim, out, saved=None, stages_only=False):
         traces(directory, stages_only),
     )
 
+    if not stages_only:
+        fields = "left right field step max_abs atol"
+        write(
+            out / "failed-checkpoints.csv",
+            fields,
+            ([r.get(k, "") for k in fields.split()] for r in failures),
+        )
+    if failures or drift_failures:
+        raise ValueError(
+            f"{len(failures)} comparisons outside tolerance, {len(drift_failures)} "
+            f"conservation failures, first {(failures or drift_failures)[0]}"
+        )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--raw", type=Path, default=Path("target/stress"))
-    parser.add_argument("--sim", type=Path, default=Path("target/simulations"))
-    parser.add_argument("--out", type=Path, default=Path("target/stress/report"))
+    parser.add_argument("--sim", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--long", action="store_true", help="expect long simulation trajectories"
+    )
+    parser.add_argument(
+        "--release", action="store_true", help="require the full two-host matrix"
+    )
     parser.add_argument("--saved-qwen", type=Path)
     parser.add_argument("--stages-only", action="store_true")
     a = parser.parse_args()
     if a.stages_only and a.saved_qwen:
         parser.error("stage reports exclude saved model runs")
-    report(a.raw, a.sim, a.out, a.saved_qwen, a.stages_only)
+    if a.stages_only and (a.long or a.release):
+        parser.error("stage reports exclude trajectory and release checks")
+    sim = a.sim or Path("target/long" if a.long else "target/simulations")
+    out = a.out or a.raw / ("report-long" if a.long else "report")
+    report(
+        a.raw, sim, out, a.saved_qwen, a.stages_only, long_run=a.long, release=a.release
+    )

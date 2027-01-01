@@ -1,5 +1,32 @@
 # Cross-platform validation
 
+## v0.6.0 release candidate
+
+The [#244 results](../../benchmarks/stress/v0.6.0/README.md) cover the
+four stress tests on Mac CPU, Metal, black CPU and CUDA at 4d00e49.
+The strict long test still fails. The [archive audit](../../benchmarks/stress/v0.6.0/review.py)
+distinguishes unchanged errors from new deviations without relaxing that test.
+
+Both hosts linked the C99 and C++17 clients from v0.5.0 and the current
+tree against the new release static library with the corresponding GPU
+feature enabled. All eight runs passed. The command sequence for the
+old client starts with these files in a separate include directory.
+
+```sh
+git show v0.5.0:tensor-engine/include/tensor_engine.h > "$old/tensor_engine.h"
+git show v0.5.0:tensor-engine/tests/c/test.c > "$old/test.c"
+```
+
+Compile with `cc -std=c99` or `c++ -std=c++17 -x c++`, use `-I"$old"`
+and reset the language with `-x none` before linking the static library.
+Use the same platform link flags as the simulation runner.
+The c_abi, half_storage and shape_plans suites with ignored tests enabled
+passed 15 cases on Metal and 14 on CUDA. These cover Float16 and BFloat16
+storage codes, all storage bit patterns, device budgets and output reversal.
+The separate default-feature Linux release workspace run passed 330 tests
+and skipped 182. All nine workspace packages built and verified offline
+at the existing version. No AMD hardware or multi-GPU peer test was run.
+
 ## Plans for varying shapes
 
 [Hardware test](../../tensor-engine/tests/shape_plans.rs) · [Per-call samples](../../benchmarks/performance/resident-pipeline/shape-plans.csv)

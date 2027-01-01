@@ -48,38 +48,19 @@ Qwen4 Wide still runs faster with direct submission. Keep replay opt-in.
 | B | On hold | Validate ROCm on AMD hardware | Resume when a physical AMD GPU is available. Keep simulator and hardware evidence separate. |
 | B | On hold | Physical CUDA peer transfers | Resume when two physical CUDA GPUs are available on one host. |
 
-### Release review after #243
+### v0.6.0 release review (#244)
 
-The original eight S and fifteen A entries have implementation or baseline
-evidence within their stated scope. Both B hardware checks are on hold.
-The next proposed PR is **Validate the v0.6.0 release candidate**. Keep the
-feature set fixed while checking how the changes work together.
+The eight S and fifteen A entries have implementation or baseline evidence
+within their stated scope. Both B hardware checks remain on hold. Keep the
+feature set fixed through release. See the [four-workload results](../../benchmarks/stress/v0.6.0/README.md)
+and [validation record](validation.md#v060-release-candidate).
 
-1. **Make the four-workload report reproducible.** The [runner](../../benchmarks/stress/run.py)
-   clears `TE_LONG`. The [report](../../benchmarks/stress/report.py) assumes
-   256 wind steps and 1,200 weather steps. Record the actual step count and
-   sampling interval per run, separate short and long artifacts, and test
-   that missing or mixed runs cannot produce a passing release report.
-2. **Run the [validation protocol](#validation-protocol) on one revision.**
-   Cover Mac CPU and Metal and black CPU and CUDA, pinned to a P-core on
-   black. Include wind at 4,096 steps and weather at 2,400. Check placement,
-   memory budgets, throughput and output order. Preserve failed checkpoints
-   with their measured errors. The [v0.5.0 archive](../../benchmarks/performance/cross-platform/v0.5.0/errors.csv)
-   has 48 weather comparisons outside tolerance at steps 1,800 and 2,400.
-   Compare the first divergence and conservation with the archived run and
-   [Float64 diagnostics](../../examples/weather/diagnose.py) before attributing
-   drift to the runtime. Keep the original tolerances.
-3. **Separate accuracy and performance investigations.** Check the two
-   [Granite 128-token prediction differences](../../benchmarks/stress/README.md#fixed-inputs-and-results)
-   against the saved per-backend IDs. Compare Qwen4 Wide 128-token prefill
-   with the reported slowdown at `3f466bb` using interleaved trials and
-   matching precision, cache and replay settings. Record variance and
-   investigate reproducible regressions. Keep external llama.cpp results
-   separate from TE correctness checks.
-4. **Check release compatibility.** Exercise ABI 3 with C99 and C++17
-   callers, including a caller built with the v0.5.0 header. Check new
-   storage codes with the current header. Verify the workspace packages,
-   handbook and feature matrix before proposing a version bump.
+| Area | Status | Evidence and next action |
+| --- | --- | --- |
+| Common benchmark | Verified | The runner separates short and long trials. Release reports require all four backends, check sampling intervals and preserve numerical failures. |
+| Numerical accuracy | Known exceptions | All 312 short comparisons pass. The 48 long weather failures and two Granite CUDA token differences match the reference. Keep the original tolerances and disclose the exceptions. |
+| Performance | Monitor | Qwen4 Wide 128 CUDA prefill did not reproduce the reported sustained 3–4% drop. Paired decode throughput fell 0.73–0.96% vs #240. Keep these data as the next comparison point. |
+| Compatibility | Verified before version bump | ABI 3 callers with old and current headers, new storage codes, package verification, handbook and feature matrix passed. Repeat package verification on the versioned tree before publishing. |
 
 After release, consider connecting device-resident row selection to
 storage-backed weights. [Grouped rows](../../benchmarks/performance/grouped-rows/README.md)
