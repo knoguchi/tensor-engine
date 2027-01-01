@@ -78,7 +78,9 @@ does not guarantee stable addresses. Prove reuse across production
 sequences before closing the storage item. [Metal](../../benchmarks/stress/metal/automatic-scan/README.md)
 and [CUDA and ROCm](../../benchmarks/stress/automatic-scan/README.md)
 recognize unrolled rank-one scans in resident graphs with a final state
-and ordered projections. [Single-row stencil fusion](../../benchmarks/performance/stencil-fusion/README.md)
+and ordered projections. The [explicit scan API](../../benchmarks/performance/explicit-scan/README.md)
+also runs on all three backends with the same resident input layout.
+[Single-row stencil fusion](../../benchmarks/performance/stencil-fusion/README.md)
 and [wide RMS normalization](../../benchmarks/performance/rms-fusion/README.md)
 use shared matchers across Metal, CUDA and HIP. AMD hardware validation, sampled observations,
 early exits, grid loops, multi-row stencil fusion and replay remain open.

@@ -3,25 +3,8 @@ use crate::{Device, GraphBuffer, error};
 use objc2_metal::MTLComputePipelineState;
 use tensor_engine_core::{ErrorCode, TensorError};
 
-/// Dense row-major Float32 inputs on one queue. For T steps and B independent
-/// streams, each with an R by C state, time varies slowest. The key and
-/// query may refer to the same data.
-pub struct RankOneScan<'a> {
-    /// `[T, B, R, C]`. T, B and C must be positive and `1 <= R <= 128`.
-    pub shape: [usize; 4],
-    /// `[B, R, C]`
-    pub initial: &'a GraphBuffer,
-    /// `[T, B, R]`
-    pub key: &'a GraphBuffer,
-    /// `[T, B, C]`
-    pub target: &'a GraphBuffer,
-    /// `[T, B, R]`
-    pub query: &'a GraphBuffer,
-    /// `[T, B]`
-    pub decay: &'a GraphBuffer,
-    /// `[T, B]`
-    pub gain: &'a GraphBuffer,
-}
+/// Dense resident Float32 buffers for an ordered matrix recurrence.
+pub type RankOneScan<'a> = tensor_engine_runtime::RankOneScan<'a, GraphBuffer>;
 
 impl Device {
     /// Enqueue the ordered recurrence S = decay * S, then
@@ -33,11 +16,7 @@ impl Device {
         &mut self,
         op: RankOneScan<'_>,
     ) -> Result<(GraphBuffer, GraphBuffer), TensorError> {
-        self.encode_rank_one_scan(
-            op.shape,
-            [op.initial, op.key, op.target, op.query, op.decay, op.gain],
-            None,
-        )
+        self.encode_rank_one_scan(op.shape, op.inputs(), None)
     }
 
     pub(super) fn scan_supported(&self) -> bool {
@@ -53,31 +32,14 @@ impl Device {
         offsets: Option<[usize; 6]>,
     ) -> Result<(GraphBuffer, GraphBuffer), TensorError> {
         let [t, b, r, c] = shape;
-        if shape.contains(&0) || r > 128 {
-            return Err(error(
-                ErrorCode::ShapeMismatch,
-                "invalid rank-one scan shape",
-            ));
-        }
+        let sizes = RankOneScan::input_bytes(shape)?;
+        let [state_size, _, values, ..] = sizes;
         if !self.scan_supported() {
             return Err(error(
                 ErrorCode::InvalidGraph,
                 "scan requires 32 SIMD lanes",
             ));
         }
-        // All flattened indices and loop counters in the shader are uint.
-        let bytes = |dims: &[usize]| {
-            dims.iter()
-                .try_fold(1usize, |n, &d| n.checked_mul(d))
-                .filter(|&n| n <= u32::MAX as usize)
-                .and_then(|n| n.checked_mul(size_of::<f32>()))
-                .ok_or_else(|| error(ErrorCode::SizeOverflow, "rank-one scan size overflow"))
-        };
-        let state_size = bytes(&[b, r, c])?;
-        let vectors = bytes(&[t, b, r])?;
-        let values = bytes(&[t, b, c])?;
-        let factors = bytes(&[t, b])?;
-        let sizes = [state_size, vectors, values, vectors, factors, factors];
         let whole = offsets.is_none();
         let offsets = offsets.unwrap_or_default();
         for ((input, len), offset) in inputs.into_iter().zip(sizes).zip(offsets) {

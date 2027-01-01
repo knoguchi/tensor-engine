@@ -3,7 +3,7 @@
 Choose a row for the **execution path** you need. A backend can run a
 graph without accelerating every operation in it. For example, all four
 can express a rank-one state update. CUDA, Metal and ROCm can fuse
-the recurrence in a resident graph. Metal also offers a standalone API.
+the recurrence in a resident graph or run it through a standalone API.
 
 | Status | Meaning |
 | --- | --- |
@@ -51,13 +51,37 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
 | Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
 | Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
-| Explicit rank-one scan | N/A | No | HW | No | One device kernel returning state and projections |
+| Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections |
 | Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
 
 Rewriting a graph and submitting it are separate operations. A
 `ResidentPipeline` submission does not automatically invoke every
 rewrite or expression provider. For an ordered rank-one update,
 compare `ResidentPipeline::scan_dispatches()` before and after submission.
+
+When the inputs are already resident, call the backend's
+`Device::enqueue_rank_one_scan` directly. Use dense row-major Float32
+buffers on the same stream. For `T` ordered steps and `B` independent
+sequences, supply the initial state `[B,R,C]`, key and query `[T,B,R]`,
+target `[T,B,C]`, and decay and gain `[T,B]`. All dimensions must be
+positive. A step first scales the state by decay, then adds the outer
+product of the key and the gain-scaled prediction error.
+
+```rust,ignore
+let (next_state, projections) = device.enqueue_rank_one_scan(RankOneScan {
+    shape: [steps, batch, rows, columns],
+    initial: &state,
+    key: &key,
+    target: &target,
+    query: &query,
+    decay: &decay,
+    gain: &gain,
+})?;
+```
+
+Pass `next_state` directly into a subsequent scan. The second buffer holds
+the projection of the updated state onto the query at every step, in
+`[T,B,C]` order. Wait for completion before reading results on the host.
 
 For a stencil such as `x[west[i]] + x[east[i]] - 2*x[i]`, use two
 axis-zero gathers over a flat vector and enable the GPU expression
