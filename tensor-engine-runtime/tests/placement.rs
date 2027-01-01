@@ -3955,6 +3955,27 @@ fn storage_panels() {
 }
 
 #[test]
+fn resident_slice_counts_the_owner_download_and_view_upload() {
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let mut pipeline = ResidentPipeline::new(Mock::default(), 128, EvictionPolicy::Lru, 1);
+    let graph = "(graph (per_row x Float32) (output (slice (add x x) 0 1 2)))";
+    let result = pipeline
+        .submit(
+            1,
+            graph.parse().unwrap(),
+            &[batch(&[1., 2., 3., 4.], 1, false)],
+            &[None],
+            &[],
+            1,
+            128,
+        )
+        .unwrap();
+    assert_eq!(result.buffers[0].values, [4., 6.]);
+    assert_eq!(result.resources.downloaded_bytes, 16);
+    assert_eq!(result.resources.uploaded_bytes, 16 + 8);
+}
+
+#[test]
 fn resident_plans_recheck_shape_topology_and_capacity() {
     use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
     let mut p = ResidentPipeline::new(Mock::default(), 128, EvictionPolicy::Lru, 1);

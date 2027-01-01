@@ -45,4 +45,5 @@
   - [Wind tunnel](../examples/lbm/README.md)
 - [ClickHouse integration examples](../examples/clickhouse.md)
   - [Wind tunnel in SQL](../examples/lbm/clickhouse.md)
-- [Granite inference](../tensor-engine-llm/README.md)
+- [Language model operations and inference](../tensor-engine-llm/README.md)
+- [Stream Qwen4 experts from disk](../tensor-engine-llm/examples/qwen4/README.md)

@@ -1803,9 +1803,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 let buffer = match placement.get(owner) {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {
-                        host.ensure(owner, plan, &mut pool, device, &placement)?;
+                        // A partial view needs a standalone output buffer.
+                        // Count both the owner readback and the view upload.
+                        let bytes = host.ensure(owner, plan, &mut pool, device, &placement)?;
+                        placement.stats.downloaded_bytes += bytes;
                         let data = host.operand(id, plan, rows)?.data;
                         copies.resize(copies.bytes() + data.byte_len());
+                        placement.stats.uploaded_bytes += data.byte_len();
                         Arc::new(device.upload(data)?)
                     }
                 };

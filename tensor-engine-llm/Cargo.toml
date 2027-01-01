@@ -9,15 +9,21 @@ repository.workspace = true
 publish = false
 
 [features]
+qwen4 = ["dep:serde", "dep:serde_json", "dep:tokenizers"]
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
 hybrid-trace = ["cuda"]
 cuda = ["dep:tensor-engine-cuda", "dep:cudarc"]
+rocm = ["dep:tensor-engine-rocm"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["driver", "nvrtc", "dynamic-loading", "cuda-13010"] }
+tensor-engine-rocm = { workspace = true, optional = true }
 tensor-engine-cuda = { workspace = true, optional = true }
 
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
 tensor-engine-core.workspace = true
 tensor-engine-ir.workspace = true
 tensor-engine-runtime.workspace = true
@@ -35,3 +41,7 @@ tensor-engine-rocm.workspace = true
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
 objc2-metal = { version = "0.3", optional = true }
+
+[[example]]
+name = "qwen4"
+required-features = ["qwen4"]

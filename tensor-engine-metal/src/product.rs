@@ -4,6 +4,7 @@
 use super::{Device, SharedBuffer, queue::Queue};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
+use objc2_metal::MTLComputePipelineState;
 use objc2_metal_performance_shaders::{
     MPSDataType, MPSMatrix, MPSMatrixDescriptor, MPSMatrixMultiplication,
 };
@@ -197,7 +198,22 @@ impl Device {
             );
             return Ok(());
         }
-        if let Some(calls) = Calls::new(product) {
+        // Device::step puts one complete SIMD group along each output row.
+        let lanes = self.product_vector.threadExecutionWidth();
+        if product.transpose[0] == 0 && m == 1 && k >= lanes && lanes <= 256 {
+            self.step(
+                &*queue.encoder()?,
+                &self.product_vector,
+                &buffers,
+                product,
+                [lanes, rows, count],
+            );
+            return Ok(());
+        }
+        // Outer products and short, batched vector-matrix products in
+        // recurrent updates can stay on the current compute encoder.
+        let simple = k == 1 || (count > 1 && rows == 1 && k <= 128 && m <= 128);
+        if !simple && let Some(calls) = Calls::new(product) {
             // Metal Performance Shaders creates temporary objects.
             return autoreleasepool(|_| {
                 let command = queue.command()?;

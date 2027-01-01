@@ -124,6 +124,7 @@ impl Drop for Queue {
 }
 
 struct Free {
+    capacity: usize,
     buffer: SharedBuffer,
     /// `Memory::finished` when it was released.
     released: u64,
@@ -132,6 +133,7 @@ struct Free {
 /// Released buffers. New ones cost page faults on their first use.
 #[derive(Default)]
 struct Memory {
+    // Sorted by capacity, then by release epoch within a size.
     free: Vec<Free>,
     transfers: crate::transfer::Transfers,
     uploaded: u64,
@@ -183,16 +185,26 @@ impl Pool {
     pub fn take(&self, bytes: usize, for_host: bool) -> Option<SharedBuffer> {
         let mut memory = self.memory();
         let finished = memory.finished;
-        let fits = bytes..=bytes.saturating_add(bytes / 4);
-        let (index, _) = memory
-            .free
-            .iter()
-            .enumerate()
-            .filter(|(_, free)| !for_host || free.released < finished)
-            .map(|(index, free)| (index, free.buffer.length()))
-            .filter(|(_, length)| fits.contains(length))
-            .min_by_key(|&(_, length)| length)?;
-        Some(memory.free.swap_remove(index).buffer)
+        let limit = bytes.saturating_add(bytes / 4);
+        let free = &mut memory.free;
+        let mut index = free.partition_point(|f| f.capacity < bytes);
+        while let Some(entry) = free.get(index) {
+            if entry.capacity > limit {
+                return None;
+            }
+            // GPU operations can reuse the newest buffer, leaving older
+            // buffers available for host writes without a queue drain.
+            let capacity = entry.capacity;
+            let end = index + free[index..].partition_point(|f| f.capacity == capacity);
+            if !for_host {
+                return Some(free.remove(end - 1).buffer);
+            }
+            if entry.released < finished {
+                return Some(free.remove(index).buffer);
+            }
+            index = end;
+        }
+        None
     }
 
     /// The GPU has finished all operations.
@@ -224,9 +236,15 @@ impl Drop for GraphBuffer {
             memory.live -= self.len;
         }
         let released = memory.finished;
-        memory.free.push(Free {
-            buffer: self.buffer.clone(),
-            released,
-        });
+        let capacity = self.buffer.length();
+        let index = memory.free.partition_point(|f| f.capacity <= capacity);
+        memory.free.insert(
+            index,
+            Free {
+                capacity,
+                buffer: self.buffer.clone(),
+                released,
+            },
+        );
     }
 }
