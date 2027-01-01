@@ -345,7 +345,7 @@ impl Fusion<Device> for Expressions<'_> {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
-        self.submit_expression(device, op, inputs, false)
+        self.submit_expression(device, op, inputs, None)
     }
 
     #[cfg(not(te_rocm))]
@@ -366,7 +366,7 @@ impl Fusion<Device> for Expressions<'_> {
             return Ok(None);
         }
         let refs: Vec<_> = inputs.iter().map(AsRef::as_ref).collect();
-        let out = self.submit_expression(device, op, &refs, true)?;
+        let out = self.submit_expression(device, op, &refs, Some(graph))?;
         Ok(Some(
             device.regions.as_mut().unwrap().pin(graph, op, inputs, out),
         ))
@@ -379,7 +379,7 @@ impl Expressions<'_> {
         device: &mut Device,
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
-        _defer: bool,
+        _region: Option<u64>,
     ) -> Result<GraphBuffer, TensorError> {
         let programs = self.programs.borrow();
         let (program, lookups) = match programs
@@ -433,10 +433,35 @@ impl Expressions<'_> {
             }
             Kernel::Expression(program) => program,
         };
+        #[cfg(not(te_rocm))]
+        let out = if let Some(graph) = _region {
+            device.region_output(graph, op)?
+        } else {
+            device.graph_output(op)?
+        };
+        #[cfg(te_rocm)]
         let out = device.graph_output(op)?;
         let stream = &device.stream;
         let address = |buffer: &GraphBuffer| buffer.values().device_ptr(stream).0;
         for part in &program.parts {
+            #[cfg(not(te_rocm))]
+            if _region.is_some()
+                && op.rows == 1
+                && !program.sums
+                && lookups.is_empty()
+                && device.regions.as_mut().unwrap().reuse_map(
+                    [
+                        &device.expression.map,
+                        &device.expression.chain,
+                        &device.expression.register_map,
+                    ],
+                    &part.expression,
+                    address(&out),
+                    |i| address(inputs[part.inputs[i]]),
+                )
+            {
+                continue;
+            }
             let mut expression = part.expression;
             expression.out = address(&out);
             if op.rows > 1 {
@@ -491,7 +516,7 @@ impl Expressions<'_> {
             }
             let function = register.map_or(function, |(f, _)| f);
             #[cfg(not(te_rocm))]
-            if _defer {
+            if _region.is_some() {
                 let stencil = (!lookups.is_empty()).then(|| {
                     let mut indices = [0; LEAVES];
                     for lookup in lookups {

@@ -203,3 +203,54 @@ fn replacing_a_graph_releases_its_executable() {
         }
     );
 }
+
+#[test]
+#[ignore = "requires CUDA"]
+fn persistent_slots_rebind_only_retained_outputs_and_survive_trim() {
+    use tensor_engine_ir::Graph;
+    use tensor_engine_runtime::{Device as Backend, DeviceSession};
+    let mut gpu = Device::new().unwrap().with_region_replay();
+    let graph: Graph = "(graph (per_row x Float32) (output (mul (add x x) x)))"
+        .parse()
+        .unwrap();
+    let shape = TensorDescriptor::new(DType::Float32, [32]);
+    let g = graph.resolve(&[shape]).unwrap();
+    let mut session = DeviceSession::new(&mut gpu);
+    let mut snapshot = None;
+    for i in 1..=5 {
+        let data = [i as f32; 32];
+        let y = session
+            .execute_batch_resident(&g, &[input(&data, DType::Float32)], &[None], &[], 1, 1024)
+            .unwrap();
+        let mut values = [0f32; 32];
+        y[0].read(
+            tensor_engine_core::MutableBufferView::from_slice(&mut values)
+                .overwrite_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(values, [2. * (i * i) as f32; 32]);
+        let stats = session.device().binding_stats();
+        if i == 3 {
+            assert_eq!((stats.reused, stats.updated), (2, 0));
+            assert_eq!(
+                session.device().resident_pool_stats().unwrap().allocations,
+                3
+            );
+            snapshot = Some(y[0].clone());
+        }
+        if i == 4 {
+            assert_eq!((stats.reused, stats.updated), (4, 1));
+        }
+    }
+    let snapshot = snapshot.unwrap();
+    drop(session);
+    let mut values = [0f32; 32];
+    gpu.set_resident_pool_limit(Some(0));
+    assert_eq!(gpu.resident_pool_stats().unwrap().reserved_bytes, 128);
+    gpu.download_output(&snapshot, &mut MutableBufferView::from_slice(&mut values))
+        .unwrap();
+    assert_eq!(values, [18.; 32]);
+    drop(snapshot);
+    assert_eq!(gpu.resident_pool_stats().unwrap().reserved_bytes, 0);
+}

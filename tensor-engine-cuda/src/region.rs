@@ -13,31 +13,74 @@ use tensor_engine_runtime::{
 #[derive(Default)]
 pub(super) struct Regions {
     pub stats: RegionStats,
+    pub bindings: BindingStats,
     pending: Batch,
     cache: VecDeque<Entry>,
 }
 
+/// Per-device parameter reuse. Counts refer to kernel nodes, not graphs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BindingStats {
+    /// Existing argument blocks consumed again on a replay.
+    pub reused: u64,
+    /// Of those, nodes for which at least one argument changed.
+    pub updated: u64,
+}
+
 #[derive(Default)]
 struct Batch {
-    key: (u64, usize),
-    shapes: Vec<(usize, usize, Vec<usize>)>,
-    commands: Vec<Command>,
-    // Own every argument until the ordered launch, including intermediates
-    // that logical placement retires while assembling the region.
+    entry: Entry,
+    steps: usize,
+    used: usize,
+    compatible: bool,
+    // Only the in-flight batch owns buffers. Cached commands carry address
+    // values for comparison, never allocation ownership.
     pins: Vec<Arc<GraphBuffer>>,
 }
 
+#[derive(Default)]
 struct Entry {
     key: (u64, usize),
     shapes: Vec<(usize, usize, Vec<usize>)>,
-    topology: Vec<(usize, u32)>,
+    commands: Vec<Command>,
     executable: Option<Executable>,
+}
+
+impl Batch {
+    fn bind(
+        &mut self,
+        function: &CudaFunction,
+        blocks: u32,
+        create: impl FnOnce() -> Args,
+    ) -> &mut Command {
+        let i = self.used;
+        self.used += 1;
+        let commands = &mut self.entry.commands;
+        if commands.get(i).is_none_or(|c| {
+            c.blocks != blocks || c.function.cu_function() != function.cu_function()
+        }) {
+            self.compatible = false;
+            let cmd = Command {
+                function: function.clone(),
+                blocks,
+                args: create(),
+                dirty: true,
+            };
+            if i == commands.len() {
+                commands.push(cmd);
+            } else {
+                commands[i] = cmd;
+            }
+        }
+        &mut commands[i]
+    }
 }
 
 struct Command {
     function: CudaFunction,
     blocks: u32,
     args: Args,
+    dirty: bool,
 }
 
 #[derive(PartialEq)]
@@ -52,40 +95,39 @@ enum Args {
 }
 
 impl Command {
-    fn same_parameters(&self, old: &Self) -> bool {
-        if self.args != old.args {
-            return false;
-        }
-        // Float equality alone would conflate negative and positive zero.
-        if let (Args::Expression(a, ..), Args::Expression(b, ..)) = (&self.args, &old.args) {
-            return a
-                .step
-                .iter()
-                .zip(&b.step)
-                .all(|(x, y)| x.constant.to_bits() == y.constant.to_bits());
-        }
-        true
-    }
-    fn params(&mut self) -> Vec<*mut c_void> {
+    // Driver calls copy the pointed-to values synchronously. The pointer
+    // list lives on the stack and never points into a previous submission.
+    fn params(&mut self) -> [*mut c_void; 10] {
         fn ptr<T>(x: &mut T) -> *mut c_void {
             std::ptr::from_mut(x).cast()
         }
+        let mut args = [null_mut(); 10];
         match &mut self.args {
-            Args::Dense(p, d) => p.iter_mut().map(ptr).chain(d.iter_mut().map(ptr)).collect(),
+            Args::Dense(p, d) => {
+                for (arg, src) in args
+                    .iter_mut()
+                    .zip(p.iter_mut().map(ptr).chain(d.iter_mut().map(ptr)))
+                {
+                    *arg = src;
+                }
+            }
             Args::Expression(e, op, stencil, parts) => {
-                let mut v = vec![ptr(&mut **e)];
+                let mut dest = args.iter_mut();
+                *dest.next().unwrap() = ptr(&mut **e);
                 if let Some(code) = op {
-                    v.push(ptr(code));
+                    *dest.next().unwrap() = ptr(code);
                 }
                 if let Some((indices, status)) = stencil {
-                    v.extend([ptr(indices), ptr(status)]);
+                    *dest.next().unwrap() = ptr(indices);
+                    *dest.next().unwrap() = ptr(status);
                 }
                 if let Some((sums, n)) = parts {
-                    v.extend([ptr(sums), ptr(n)]);
+                    *dest.next().unwrap() = ptr(sums);
+                    *dest.next().unwrap() = ptr(n);
                 }
-                v
             }
         }
+        args
     }
 }
 
@@ -93,8 +135,6 @@ struct Executable {
     graph: sys::CUgraph,
     exec: sys::CUgraphExec,
     nodes: Vec<sys::CUgraphNode>,
-    // A snapshot of parameter values, never dereferenced as pointers.
-    last: Vec<Command>,
     stream: Arc<CudaStream>,
 }
 // SAFETY: private handles are accessed only with exclusive device access
@@ -133,19 +173,27 @@ impl Executable {
             graph: null_mut(),
             exec: null_mut(),
             nodes: vec![],
-            last: vec![],
             stream: stream.clone(),
         };
         // SAFETY: unique output and current stream context.
         checked(unsafe { sys::cuGraphCreate(&mut x.graph, 0) })?;
         Ok(x)
     }
-    fn launch(&mut self, commands: &mut Vec<Command>) -> Result<(), TensorError> {
+    fn launch(
+        &mut self,
+        commands: &mut [Command],
+        bindings: &mut BindingStats,
+    ) -> Result<(), TensorError> {
         let building = self.exec.is_null();
         for (i, c) in commands.iter_mut().enumerate() {
-            if !building && c.same_parameters(&self.last[i]) {
-                continue;
+            if !building {
+                bindings.reused += 1;
+                if !c.dirty {
+                    continue;
+                }
+                bindings.updated += 1;
             }
+            c.dirty = false;
             let mut args = c.params();
             // SAFETY: the optional CUDA kernel/library fields must be null.
             let mut p: sys::CUDA_KERNEL_NODE_PARAMS = unsafe { std::mem::zeroed() };
@@ -195,7 +243,6 @@ impl Executable {
                 ))?;
             }
             checked(sys::cuGraphLaunch(self.exec, self.stream.cu_stream()))?;
-            self.last = std::mem::take(commands);
             Ok(())
         }
     }
@@ -220,6 +267,16 @@ fn direct(stream: &Arc<CudaStream>, commands: &mut [Command]) -> Result<(), Tens
     Ok(())
 }
 
+fn same_expression(a: &Expression, b: &Expression) -> bool {
+    // Float equality alone conflates negative and positive zero.
+    a == b
+        && a.step
+            .iter()
+            .zip(&b.step)
+            .take(a.steps as usize)
+            .all(|(x, y)| x.constant.to_bits() == y.constant.to_bits())
+}
+
 impl Regions {
     pub fn forget(&mut self, graph: u64) {
         self.cache.retain(|entry| {
@@ -231,50 +288,47 @@ impl Regions {
         });
     }
 
+    fn start(&mut self, graph: u64, id: usize) {
+        if self.pending.steps != 0 {
+            return;
+        }
+        let key = (graph, id);
+        if let Some(i) = self.cache.iter().rposition(|e| e.key == key) {
+            self.pending.entry = self.cache.remove(i).unwrap();
+            self.pending.compatible = true;
+        } else {
+            self.pending.entry.key = key;
+        }
+    }
+
     pub fn discard(&mut self) {
+        // Never cache a partly patched argument block on a failed run.
+        self.stats.invalidations += u64::from(self.pending.entry.executable.is_some());
         self.pending = Batch::default();
     }
+
     pub fn flush(&mut self, stream: &Arc<CudaStream>) -> Result<(), TensorError> {
-        if self.pending.commands.is_empty() {
+        if self.pending.used == 0 {
             return Ok(());
         }
         stream
             .context()
             .bind_to_thread()
             .map_err(|e| driver_error("bind region", &e))?;
-        let mut batch = std::mem::take(&mut self.pending);
-        // Replacing one kernel launch with one graph launch cannot reduce
-        // the launch count. Do not instantiate such a graph.
-        if batch.commands.len() == 1 {
-            return direct(stream, &mut batch.commands);
+        let Batch {
+            mut entry,
+            used,
+            steps,
+            compatible,
+            mut pins,
+        } = std::mem::take(&mut self.pending);
+        let matches = compatible && entry.commands.len() == used && entry.shapes.len() == steps;
+        if !matches && entry.executable.take().is_some() {
+            self.stats.invalidations += 1;
         }
-        let topology: Vec<_> = batch
-            .commands
-            .iter()
-            .map(|c| (c.function.cu_function() as usize, c.blocks))
-            .collect();
-        let previous = self
-            .cache
-            .iter()
-            .rposition(|e| e.key == batch.key)
-            .and_then(|i| self.cache.remove(i));
-        let matches = previous
-            .as_ref()
-            .is_some_and(|e| e.shapes == batch.shapes && e.topology == topology);
-        let mut entry = if matches {
-            previous.unwrap()
-        } else {
-            if previous.is_some_and(|e| e.executable.is_some()) {
-                self.stats.invalidations += 1;
-            }
-            Entry {
-                key: batch.key,
-                shapes: batch.shapes,
-                topology,
-                executable: None,
-            }
-        };
-        if matches {
+        entry.commands.truncate(used);
+        entry.shapes.truncate(steps);
+        if matches && used > 1 {
             let capture = entry.executable.is_none();
             if capture {
                 entry.executable = Some(Executable::new(stream)?);
@@ -283,24 +337,29 @@ impl Regions {
                 .executable
                 .as_mut()
                 .unwrap()
-                .launch(&mut batch.commands)?;
+                .launch(&mut entry.commands, &mut self.bindings)?;
             if capture {
                 self.stats.captures += 1;
             } else {
                 self.stats.replays += 1;
             }
         } else {
-            direct(stream, &mut batch.commands)?;
+            direct(stream, &mut entry.commands)?;
         }
-        if self.cache.len() >= 256
-            && self
-                .cache
-                .pop_front()
-                .is_some_and(|e| e.executable.is_some())
-        {
-            self.stats.invalidations += 1;
+        // Release only after enqueue. The stream orders all subsequent writes.
+        pins.clear();
+        self.pending.pins = pins;
+        if used > 1 {
+            if self.cache.len() >= 256
+                && self
+                    .cache
+                    .pop_front()
+                    .is_some_and(|e| e.executable.is_some())
+            {
+                self.stats.invalidations += 1;
+            }
+            self.cache.push_back(entry);
         }
-        self.cache.push_back(entry);
         Ok(())
     }
 
@@ -312,17 +371,69 @@ impl Regions {
         out: GraphBuffer,
     ) -> Arc<GraphBuffer> {
         let batch = &mut self.pending;
-        if batch.shapes.is_empty() {
-            batch.key = (graph, op.id.index());
+        debug_assert_eq!(batch.entry.key.0, graph);
+        let shapes = &mut batch.entry.shapes;
+        let i = batch.steps;
+        batch.steps += 1;
+        if shapes.get(i).is_none_or(|(id, rows, dims)| {
+            *id != op.id.index() || *rows != op.rows || *dims != op.output.shape
+        }) {
+            batch.compatible = false;
+            let shape = (op.id.index(), op.rows, op.output.shape.to_vec());
+            if i == shapes.len() {
+                shapes.push(shape);
+            } else {
+                shapes[i] = shape;
+            }
         }
-        batch
-            .shapes
-            .push((op.id.index(), op.rows, op.output.shape.to_vec()));
         let output = Arc::new(out);
         batch.pins.extend_from_slice(inputs);
         batch.pins.push(output.clone());
         output
     }
+    // A one-row map has no runtime-dependent strides. Validate the
+    // unbound expression before reusing its chosen kernel and register
+    // program, then patch just the argument addresses. Never infer a
+    // binding from the order of the previous inputs (aliases can change).
+    pub fn reuse_map(
+        &mut self,
+        functions: [&CudaFunction; 3],
+        source: &Expression,
+        output: u64,
+        input: impl Fn(usize) -> u64,
+    ) -> bool {
+        let batch = &mut self.pending;
+        let Some(cmd) = batch.entry.commands.get_mut(batch.used) else {
+            return false;
+        };
+        if !functions
+            .iter()
+            .any(|f| f.cu_function() == cmd.function.cu_function())
+        {
+            return false;
+        }
+        let Args::Expression(old, _, None, None) = &mut cmd.args else {
+            return false;
+        };
+        let mut template = **old;
+        template.out = 0;
+        for leaf in &mut template.leaf[..template.leaves as usize] {
+            leaf.data = 0;
+        }
+        if !same_expression(&template, source) {
+            return false;
+        }
+        cmd.dirty |= old.out != output;
+        old.out = output;
+        for (i, leaf) in old.leaf[..old.leaves as usize].iter_mut().enumerate() {
+            let addr = input(i);
+            cmd.dirty |= leaf.data != addr;
+            leaf.data = addr;
+        }
+        batch.used += 1;
+        true
+    }
+
     pub fn expression(
         &mut self,
         function: &CudaFunction,
@@ -332,11 +443,20 @@ impl Regions {
         stencil: Option<([u64; LEAVES], u64)>,
         parts: Option<(u64, u32)>,
     ) {
-        self.pending.commands.push(Command {
-            function: function.clone(),
-            blocks,
-            args: Args::Expression(Box::new(e), op, stencil, parts),
+        let cmd = self.pending.bind(function, blocks, || {
+            Args::Expression(Box::new(e), op, stencil, parts)
         });
+        let Args::Expression(old, code, lookup, sums) = &mut cmd.args else {
+            unreachable!()
+        };
+        if !same_expression(old, &e) {
+            **old = e;
+            cmd.dirty = true;
+        }
+        if (*code, *lookup, *sums) != (op, stencil, parts) {
+            (*code, *lookup, *sums) = (op, stencil, parts);
+            cmd.dirty = true;
+        }
     }
 }
 
@@ -350,6 +470,31 @@ impl Device {
     pub fn with_region_replay(mut self) -> Self {
         self.enable_region_replay();
         self
+    }
+
+    /// Inspect actual argument reuse independently of structural plan hits.
+    pub fn binding_stats(&self) -> BindingStats {
+        self.regions
+            .as_ref()
+            .map(|r| r.bindings)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn region_output(
+        &mut self,
+        graph: u64,
+        op: &DeviceOp<'_>,
+    ) -> Result<GraphBuffer, TensorError> {
+        self.regions.as_mut().unwrap().start(graph, op.id.index());
+        if let Some(pool) = &self.graph_pool {
+            pool.allocate_slot(
+                &self.stream,
+                op.output.byte_size(op.rows)?,
+                Some((graph, op.id.index())),
+            )
+        } else {
+            self.graph_output(op)
+        }
     }
 
     pub(super) fn stage_dense(
@@ -374,7 +519,7 @@ impl Device {
             return Ok(None);
         };
         let count = (op.output.byte_size(op.rows)? / 4) as u32;
-        let out = self.graph_output(op)?;
+        let out = self.region_output(graph, op)?;
         let address = |b: &GraphBuffer| b.values().device_ptr(&self.stream).0;
         let p = [
             address(&inputs[0]),
@@ -382,22 +527,22 @@ impl Device {
             address(&out),
         ];
         let regions = self.regions.as_mut().unwrap();
-        regions.pending.commands.push(Command {
-            function: self.elementwise.clone(),
-            blocks: count.div_ceil(256),
-            args: Args::Dense(
-                p,
-                [
-                    count,
-                    code as u32,
-                    width,
-                    lhs.width,
-                    lhs.stride,
-                    rhs.width,
-                    rhs.stride,
-                ],
-            ),
-        });
+        let d = [
+            count,
+            code as u32,
+            width,
+            lhs.width,
+            lhs.stride,
+            rhs.width,
+            rhs.stride,
+        ];
+        let cmd = regions
+            .pending
+            .bind(&self.elementwise, count.div_ceil(256), || Args::Dense(p, d));
+        if cmd.args != Args::Dense(p, d) {
+            cmd.args = Args::Dense(p, d);
+            cmd.dirty = true;
+        }
         Ok(Some(regions.pin(graph, op, inputs, out)))
     }
 }

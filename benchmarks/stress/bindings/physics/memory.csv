@@ -1,0 +1,5 @@
+case,steps,mode,process_peak_bytes,samples
+wind,256,persistent,266338304,680
+weather,1200,persistent,276824064,2672
+wind,4096,persistent,266338304,2127
+weather,2400,persistent,276824064,5149

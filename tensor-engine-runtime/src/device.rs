@@ -1685,6 +1685,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             && uploads.is_empty()
             && transfer.is_none()
             && self.binary_upload.is_none();
+        // Standalone sessions have no pipeline owner to set the physical
+        // pool limit. Respect changes to the session budget on each run.
+        if regions && !self.pipeline {
+            device.set_resident_pool_limit((budget != usize::MAX).then_some(budget));
+        }
         let mut retained = 0usize;
         let mut staged = 0usize;
         let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
