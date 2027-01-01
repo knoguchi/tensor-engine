@@ -2,7 +2,8 @@
 
 Choose the execution API first. A device can support more operand types for
 a single matrix product than for a graph.
-Compare [latency and working memory](performance.md) for your workload.
+Compare [backend features and validation coverage](feature-matrix.md) and
+[latency and working memory](performance.md) for your workload.
 
 | Task | Entry point | What stays on the GPU |
 | --- | --- | --- |
@@ -306,11 +307,12 @@ UInt32 index outputs. A byte budget too small for the operation, an unsupported
 stride or offset, or a shape beyond kernel indexing limits can move
 other steps to CPU. For example, `contains` and `gather` require zero
 input offsets. A view has no compute step. ALP and T64 have separate column APIs on CPU,
-CUDA and Metal.
+CUDA, Metal and ROCm.
 
 ## C and C++ callers
 
-Build `tensor-engine` with `--features metal` on macOS or `--features cuda` on Linux.
+Build `tensor-engine` with `--features metal` on macOS. On Linux, select
+`--features cuda` or `--features rocm` for your device.
 The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) runs whole models on
 the device, and can [keep results there](../tensor-engine/docs/c-api.md#keep-results-between-calls)
 between calls. CUDA streams and raw device pointers require the CUDA build.

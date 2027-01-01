@@ -6,6 +6,10 @@ session can move live values, schedule independent branches and optionally
 [tile floating-point and integer products](../../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](../backends.md) lists supported operations and types.
 
+Track implementation and verification in the [backend feature matrix](../feature-matrix.md).
+Review all four columns when changing a backend. Follow the
+[maintenance checks](writing.md#backend-feature-matrix) before marking a path verified.
+
 ## v0.6.0 priorities
 
 Use **Granite, Qwen4, the D2Q9 wind tunnel and the weather simulation**
