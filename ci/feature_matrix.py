@@ -35,6 +35,7 @@ SYMBOLS = {
         "bindings.rs",
         "pub fn with_persistent_bindings(",
     ),
+    "Float16 and BFloat16 storage": ("strided.rs", "Call::HalfMatMul"),
     "Cached BF16 matrix products": ("bf16.rs", "pub fn with_bf16_cache("),
     "Group rows by device-resident indices": ("lib.rs", "pub fn grouped_row_dispatches("),
     "Gathered matrix bank times column vectors": ("expression.rs", "Column("),
@@ -130,6 +131,8 @@ def check(rows):
         for name, (file, symbol) in SYMBOLS.items():
             if backend == "Metal" and file == "bf16.rs":
                 file = "packed.rs"
+            if backend == "Metal" and file == "strided.rs":
+                file = "operators.rs"
             src = source / file
             found = src.is_file() and symbol in src.read_text()
             if name not in rows or found != (rows[name][backend] in SUPPORTED):

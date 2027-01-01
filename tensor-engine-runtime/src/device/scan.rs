@@ -81,7 +81,7 @@ fn sequence(plan: &Plan<'_>, root: Id, last: Id, uses: &[usize]) -> Option<([usi
     let initial = steps[0].previous;
     let exact = |id, shape: &[usize]| {
         g.descriptor(id)
-            .is_some_and(|d| d.dtype == DType::Float32 && d.shape == shape)
+            .is_some_and(|d| d.plain() == Some(DType::Float32) && d.shape == shape)
     };
     if !exact(initial, &[b, r, c]) {
         return None;

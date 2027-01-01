@@ -95,21 +95,42 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `(contains set x)` | For each `UInt32` element of `x`, one if `set` has it and zero otherwise, as `UInt32`. |
 | `(convert x dtype)` | The elements of a plain tensor as numbers of another plain type. See [element types](#element-types). |
 | `(to_uint32 x)` | The same as `(convert x UInt32)`. |
-| `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
+| `(dequantize x)` | Expand `Float16` or `BFloat16` to plain `Float32`, convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
 
 ## Element types
 
-| Operators | `Float32` | `Float64` | `UInt32` | `Int8` | `UInt8` | `Q8_0` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `slice`, `reshape`, `transpose`, `concat` | yes | yes | yes | yes | yes |  |
-| `gather` | yes | yes | yes | yes | yes | yes |
-| `convert`, from and to | yes | yes | yes | yes | yes |  |
-| `dequantize` |  |  |  | yes |  | yes |
-| `add`, `mul`, `reduce_sum`, same-type `matmul` | yes | yes | yes | yes | yes |  |
-| Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |
-| `matmul`, `Float32` on the left | yes |  |  | yes |  | yes |
-| `matmul`, `Float64` on the left |  | yes |  |  |  |  |
-| `contains`, and the indices of `gather` |  |  | yes |  |  |  |
+| Operators | `Float32` | `Float64` | `UInt32` | `Int8` | `UInt8` | `Q8_0` | `Float16` | `BFloat16` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `slice`, `reshape`, `transpose`, `concat` | yes | yes | yes | yes | yes |  |  |  |
+| `gather` | yes | yes | yes | yes | yes | yes |  |  |
+| `convert`, from and to | yes | yes | yes | yes | yes |  |  |  |
+| `dequantize` |  |  |  | yes |  | yes | yes | yes |
+| `add`, `mul`, `reduce_sum` | yes | yes | yes | yes | yes |  |  |  |
+| Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |  |  |
+| Same-storage `matmul` | yes | yes | yes | yes | yes |  | yes | yes |
+| `matmul`, `Float32` on the left | yes |  |  | yes |  | yes | yes | yes |
+| `matmul`, `Float64` on the left |  | yes |  |  |  |  |  |  |
+| `contains`, and the indices of `gather` |  |  | yes |  |  |  |  |  |
+
+`Float16` and `BFloat16` declare storage for Float32 elements. Either
+side of a matrix product can use either encoding or plain Float32.
+The result and accumulation are Float32. For other operators, explicitly
+expand the stored values first. For example, this graph computes a
+product and also sums each row of the input.
+
+```lisp
+(graph (per_row x Float16 (1 64))
+       (shared w BFloat16 (64 32))
+       (output (matmul x w) (reduce_sum (dequantize x) 1)))
+```
+
+Use the graph execution API on CUDA. The standalone CUDA
+`DeviceMatrix` interface rejects half storage. GPU graph execution
+requires zero-offset inputs and nonempty shapes within the kernel's
+index limits. When the device cannot run a product, a session with
+host inputs and CPU fallback enabled can use the portable CPU implementation.
+Strict resident execution reports an error. K-axis streaming of these
+encodings is unavailable.
 
 The integers without a column are like `UInt8`. `Q8_0` in the place of a type
 declares `Float32` elements with that [encoding](../../tensor-engine-core/docs/tensor-semantics.md#encodings).

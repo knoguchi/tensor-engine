@@ -78,6 +78,8 @@ mod sealed {
     impl Sealed for i64 {}
     impl Sealed for u16 {}
     impl Sealed for u64 {}
+    impl Sealed for crate::Float16 {}
+    impl Sealed for crate::BFloat16 {}
     impl Sealed for super::Q8Block {}
 }
 
@@ -132,15 +134,7 @@ impl Element for Q8Block {
 impl Q8Block {
     /// The scale as `Float32`, which represents it exactly.
     pub fn scale(&self) -> f32 {
-        let bits = u32::from(u16::from_le_bytes(self.scale));
-        let (sign, exponent, mantissa) = (bits >> 15, bits >> 10 & 0x1f, bits & 0x3ff);
-        let magnitude = match exponent {
-            // Zero and subnormal numbers are multiples of 2^-24.
-            0 => mantissa as f32 / 16_777_216.0,
-            0x1f => f32::from_bits(0x7f80_0000 | mantissa << 13),
-            _ => f32::from_bits((exponent + 112) << 23 | mantissa << 13),
-        };
-        if sign == 1 { -magnitude } else { magnitude }
+        f32::from(crate::Float16(u16::from_le_bytes(self.scale)))
     }
 }
 

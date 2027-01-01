@@ -211,7 +211,16 @@ impl<'g> Plan<'g> {
         }
         for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
             let selected = match *node {
-                Node::MatMul { lhs, rhs } if lhs != rhs && self.rank(lhs) >= 2 => Some(rhs),
+                Node::MatMul { lhs, rhs }
+                    if lhs != rhs
+                        && self.rank(lhs) >= 2
+                        && !self
+                            .graph
+                            .descriptor(lhs)
+                            .is_some_and(|d| d.encoding.is_half()) =>
+                {
+                    Some(rhs)
+                }
                 _ => None,
             };
             for operand in node.operands().filter(|&operand| Some(operand) != selected) {
@@ -240,7 +249,15 @@ impl<'g> Plan<'g> {
             .collect();
         for (id, node) in ir.nodes().filter(|&(id, _)| ir.is_required(id)) {
             let matrix = match *node {
-                Node::MatMul { lhs, rhs } if lhs != rhs => Some(rhs),
+                Node::MatMul { lhs, rhs }
+                    if lhs != rhs
+                        && !self
+                            .graph
+                            .descriptor(lhs)
+                            .is_some_and(|d| d.encoding.is_half()) =>
+                {
+                    Some(rhs)
+                }
                 _ => None,
             };
             for operand in node.operands().filter(|&operand| Some(operand) != matrix) {

@@ -342,9 +342,9 @@ extern "C" __global__ void gemv_bias(
 
 // A 64x64 output tile. Each thread owns a 4x4 patch with adjacent lanes
 // writing adjacent columns. Read each input tile once across the block.
-template<typename X>
+template<typename X, typename W>
 __device__ __forceinline__ void dense_tile(
-    const X *x, const float *w, const float *bias, float *out,
+    X x, W w, const float *bias, float *out,
     unsigned m, unsigned k, unsigned n, unsigned period, unsigned activation,
     unsigned transpose = 0, unsigned row_offset = 0)
 {
@@ -732,6 +732,62 @@ extern "C" __global__ void strided_matmul(
     unsigned int rows, unsigned int k, unsigned int m)
 {
     multiply_strided(a, b, out, s, Bank{}, rows, k, m);
+}
+
+// Storage codes match Encoding. Decode by bits to preserve signed zero,
+// subnormals and NaN payloads even on devices with flush-to-zero enabled.
+__device__ __forceinline__ unsigned expand_half_bits(unsigned h, unsigned encoding)
+{
+    if (encoding == 3) return h << 16; // BFloat16
+    const unsigned sign = (h & 0x8000u) << 16;
+    const unsigned exponent = (h >> 10) & 31;
+    const unsigned fraction = h & 1023;
+    if (exponent == 0) return sign | __float_as_uint(float(fraction) * (1.f / 16777216.f));
+    const unsigned e = exponent == 31 ? 255 : exponent + 112;
+    return sign | (e << 23) | (fraction << 13);
+}
+
+extern "C" __global__ void decode_half_storage(
+    const unsigned short *input, unsigned *out, unsigned count, unsigned stored,
+    unsigned encoding)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) out[i] = expand_half_bits(input[i % stored], encoding);
+}
+
+// Read one dense operand in its physical format when staging a shared
+// memory panel. The tile and the accumulation stay in Float32.
+struct StoragePanel {
+    const void *data;
+    size_t start;
+    unsigned encoding;
+
+    __device__ __forceinline__ float operator[](size_t offset) const {
+        const size_t i = start + offset;
+        if (!encoding) return static_cast<const float *>(data)[i];
+        const unsigned short h = static_cast<const unsigned short *>(data)[i];
+#ifndef __HIP_PLATFORM_AMD__
+        if (encoding == 2) {
+            float value;
+            asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(h));
+            return value;
+        }
+#endif
+        return __uint_as_float(expand_half_bits(h, encoding));
+    }
+};
+
+extern "C" __global__ void matmul_half_storage(
+    const void *a, const void *b, float *out, Strided s,
+    unsigned rows, unsigned k, unsigned m, unsigned lhs, unsigned rhs)
+{
+    for (unsigned batch = blockIdx.z; batch < s.count; batch += gridDim.z) {
+        size_t x, y, z;
+        locate(s, batch, x, y, z);
+        for (unsigned offset = 0; offset < rows; offset += gridDim.y * 64)
+            dense_tile(StoragePanel{a, x, lhs}, StoragePanel{b, y, rhs}, nullptr,
+                       out + (size_t)batch * rows * m, rows, k, m, rows, 0, 0, offset);
+    }
 }
 
 // A transpose changes only the two inner strides of a dense matrix.

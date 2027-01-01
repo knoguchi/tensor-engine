@@ -14,14 +14,22 @@ pub enum Encoding {
     /// `matmul`, which reads the blocks as they are, and that of `gather` and
     /// `dequantize`.
     Q8_0 = 1,
+    /// Native-endian IEEE binary16, widened to Float32 on read.
+    Float16 = 2,
+    /// Native-endian high 16 bits of a rounded Float32.
+    BFloat16 = 3,
 }
 
 impl Encoding {
+    pub const fn is_half(self) -> bool {
+        matches!(self, Self::Float16 | Self::BFloat16)
+    }
+
     /// Whether elements of the type can be stored like this.
     pub const fn supports(self, dtype: DType) -> bool {
         match self {
             Encoding::Plain => true,
-            Encoding::Q8_0 => matches!(dtype, DType::Float32),
+            Self::Float16 | Self::BFloat16 | Encoding::Q8_0 => matches!(dtype, DType::Float32),
         }
     }
 
@@ -29,6 +37,7 @@ impl Encoding {
     /// bytes.
     pub const fn block(self, dtype: DType) -> (usize, usize) {
         match self {
+            Self::Float16 | Self::BFloat16 => (1, 2),
             Encoding::Plain => (1, dtype.width()),
             Encoding::Q8_0 => (Q8Block::LEN, size_of::<Q8Block>()),
         }
@@ -37,6 +46,7 @@ impl Encoding {
     /// Required alignment of a buffer in bytes.
     pub const fn align(self, dtype: DType) -> usize {
         match self {
+            Self::Float16 | Self::BFloat16 => 2,
             Encoding::Plain => dtype.width(),
             Encoding::Q8_0 => align_of::<Q8Block>(),
         }
@@ -50,6 +60,8 @@ impl TryFrom<u32> for Encoding {
         match code {
             0 => Ok(Encoding::Plain),
             1 => Ok(Encoding::Q8_0),
+            2 => Ok(Self::Float16),
+            3 => Ok(Self::BFloat16),
             _ => Err(TensorError::new(
                 ErrorCode::UnsupportedDType,
                 format!("unknown encoding code {code}"),
