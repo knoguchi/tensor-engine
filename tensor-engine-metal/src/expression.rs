@@ -67,6 +67,15 @@ impl Expressions {
         }
     }
 
+    /// Set before selecting kernels for the first time.
+    pub fn with_reduction_fusion(mut self, enabled: bool) -> Self {
+        self.cones = self.cones.with_reduction_fusion(enabled);
+        self.selections.iter_mut().for_each(|s| {
+            s.take();
+        });
+        self
+    }
+
     /// Check a new call to the same model, including dynamic dimensions.
     pub fn matches(&self, graph: &ResolvedGraph<'_>, rows: usize) -> bool {
         self.rows == rows
@@ -98,6 +107,16 @@ impl Expressions {
                     .select(graph, id, rows, EpilogueMode::Auto)
                     .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
             })?;
+        // Larger bare sums may require the dedicated multi-group tree.
+        if let MetalKernel::Generated(Kernel::Expression(program)) = &kernel
+            && program.parts.iter().any(|p| {
+                source::compensated(&p.expression)
+                    && p.expression.reduce_len > 256
+                    && p.expression.count < 2048
+            })
+        {
+            return None;
+        }
         let lookups = if rows == 1
             && let MetalKernel::Generated(program) = &mut kernel
         {
@@ -342,6 +361,14 @@ impl Fusion<Device> for &Expressions {
             };
         }
         let bytes = op.output.byte_size(op.rows)?;
+        if let Kernel::Expression(program) = kernel
+            && program.sums
+            && program.parts[0].expression.step[0].unused != 0
+        {
+            device
+                .reduction_dispatches
+                .set(device.reduction_dispatches.get() + 1);
+        }
         if device.bindings.enabled
             && let Kernel::Expression(program) = kernel
         {

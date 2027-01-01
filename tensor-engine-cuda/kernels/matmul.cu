@@ -1505,10 +1505,15 @@ __device__ __forceinline__ float load(const Leaf &leaf, long long at)
 }
 
 /// `j` is the position along the axis that is added up.
-__device__ __forceinline__ float evaluate(const Expression &e, const long long *at, unsigned int j)
+__device__ __forceinline__ float evaluate_range(
+    const Expression &e, const long long *at, unsigned j,
+    unsigned first, unsigned end, float reduced = 0.f)
 {
     float r[STEPS];
-    for (unsigned int s = 0; s < e.steps; s++) {
+    // Only the rounded reduction result crosses the register boundary.
+    // Post-sum loads use the output coordinates (j = 0).
+    if (first) r[first - 1] = reduced;
+    for (unsigned int s = first; s < end; s++) {
         const Step step = e.step[s];
         float value = 0.0f;
         switch (step.op) {
@@ -1525,7 +1530,12 @@ __device__ __forceinline__ float evaluate(const Expression &e, const long long *
         }
         r[s] = value;
     }
-    return r[e.steps - 1];
+    return r[end - 1];
+}
+
+__device__ __forceinline__ float evaluate(const Expression &e, const long long *at, unsigned j)
+{
+    return evaluate_range(e, at, j, 0, e.steps);
 }
 
 // Two distinct loads and a running result. The host checks the register
@@ -1765,20 +1775,34 @@ extern "C" __global__ void expression_stencil(Expression e, StencilIndices indic
     ((float *)e.out)[out] = evaluate(e, at, 0);
 }
 
+// A fused consumer runs once, after combining all partial sums. Round at
+// the original Float32 storage boundary, even when the accumulator is double.
+template<bool Post>
+__device__ __forceinline__ void store_sum(
+    const Expression &e, const long long *at, size_t out, double sum)
+{
+    const float value = (float)sum;
+    ((float *)e.out)[out] = Post
+        ? evaluate_range(e, at, 0, e.step[0].unused, e.steps, value)
+        : value;
+}
+
 /// Adds in order, in one thread for each result.
-extern "C" __global__ void expression_sum(Expression e)
+template<bool Post>
+__device__ __forceinline__ void do_expression_sum(const Expression &e)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e.count) return;
     long long at[LEAVES];
     const size_t out = locate_leaves(e, i, at);
     double sum = 0.0f;
-    for (unsigned int j = 0; j < e.reduce_len; j++) sum += evaluate(e, at, j);
-    ((float *)e.out)[out] = sum;
+    for (unsigned int j = 0; j < e.reduce_len; j++) sum += evaluate_range(e, at, j, 0, Post ? e.step[0].unused : e.steps);
+    store_sum<Post>(e, at, out, sum);
 }
 
 // Eight independent reductions per block for batches of medium-sized sums.
-extern "C" __global__ void expression_warp_sum(Expression e)
+template<bool Post>
+__device__ __forceinline__ void do_expression_warp_sum(const Expression &e)
 {
     const unsigned i = blockIdx.x * 8 + threadIdx.x / 32;
     if (i >= e.count) return;
@@ -1786,33 +1810,75 @@ extern "C" __global__ void expression_warp_sum(Expression e)
     long long at[LEAVES];
     const size_t out = locate_leaves(e, i, at);
     double sum = 0;
-    for (unsigned j = lane; j < e.reduce_len; j += 32) sum += evaluate(e, at, j);
+    for (unsigned j = lane; j < e.reduce_len; j += 32) sum += evaluate_range(e, at, j, 0, Post ? e.step[0].unused : e.steps);
     for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
-    if (lane == 0) ((float *)e.out)[out] = sum;
+    if (lane == 0) store_sum<Post>(e, at, out, sum);
 }
 
 /// Adds in a tree, with `parts` blocks for each result. Faster for long sums.
 /// Several parts go to `partial`, for `expression_join_sums`.
-extern "C" __global__ void expression_long_sum(Expression e, double *partial, unsigned int parts)
+template<bool Post>
+__device__ __forceinline__ void do_expression_long_sum(const Expression &e, double *partial, unsigned int parts)
 {
     long long at[LEAVES];
     const size_t out = locate_leaves(e, blockIdx.x / parts, at);
     const double sum = block_sum<double>(e.reduce_len, parts, blockIdx.x % parts,
-        [&](unsigned int j) { return evaluate(e, at, j); });
+        [&](unsigned int j) { return evaluate_range(e, at, j, 0, Post ? e.step[0].unused : e.steps); });
     if (!threadIdx.x) {
         if (parts > 1) partial[blockIdx.x] = sum;
-        else ((float *)e.out)[out] = sum;
+        else store_sum<Post>(e, at, out, sum);
     }
 }
 
 /// Adds the parts of each result of `expression_long_sum`.
-extern "C" __global__ void expression_join_sums(Expression e, const double *partial, unsigned int parts)
+template<bool Post>
+__device__ __forceinline__ void do_expression_join_sums(const Expression &e, const double *partial, unsigned int parts)
 {
     long long at[LEAVES];
     const size_t out = locate_leaves(e, blockIdx.x, at);
     partial += (size_t)blockIdx.x * parts;
     const double sum = block_sum<double>(parts, 1, 0, [=](unsigned int j) { return partial[j]; });
-    if (threadIdx.x == 0) ((float *)e.out)[out] = sum;
+    if (threadIdx.x == 0) store_sum<Post>(e, at, out, sum);
+}
+
+extern "C" __global__ void expression_sum(Expression e)
+{
+    do_expression_sum<false>(e);
+}
+
+extern "C" __global__ void expression_post_sum(Expression e)
+{
+    do_expression_sum<true>(e);
+}
+
+extern "C" __global__ void expression_warp_sum(Expression e)
+{
+    do_expression_warp_sum<false>(e);
+}
+
+extern "C" __global__ void expression_post_warp_sum(Expression e)
+{
+    do_expression_warp_sum<true>(e);
+}
+
+extern "C" __global__ void expression_long_sum(Expression e, double *partial, unsigned int parts)
+{
+    do_expression_long_sum<false>(e, partial, parts);
+}
+
+extern "C" __global__ void expression_post_long_sum(Expression e, double *partial, unsigned int parts)
+{
+    do_expression_long_sum<true>(e, partial, parts);
+}
+
+extern "C" __global__ void expression_join_sums(Expression e, const double *partial, unsigned int parts)
+{
+    do_expression_join_sums<false>(e, partial, parts);
+}
+
+extern "C" __global__ void expression_post_join_sums(Expression e, const double *partial, unsigned int parts)
+{
+    do_expression_join_sums<true>(e, partial, parts);
 }
 
 #ifndef __HIP_PLATFORM_AMD__

@@ -44,6 +44,10 @@ pub(super) struct Functions {
     sum: CudaFunction,
     long_sum: CudaFunction,
     join_sums: CudaFunction,
+    post_sum: CudaFunction,
+    post_warp_sum: CudaFunction,
+    post_long_sum: CudaFunction,
+    post_join_sums: CudaFunction,
 }
 
 impl Functions {
@@ -71,6 +75,10 @@ impl Functions {
             sum: function("expression_sum")?,
             long_sum: function("expression_long_sum")?,
             join_sums: function("expression_join_sums")?,
+            post_sum: function("expression_post_sum")?,
+            post_warp_sum: function("expression_post_warp_sum")?,
+            post_long_sum: function("expression_post_long_sum")?,
+            post_join_sums: function("expression_post_join_sums")?,
         })
     }
 }
@@ -482,6 +490,12 @@ impl Expressions<'_> {
                 }
             }
             let kernels = &device.expression;
+            let post = program.sums && expression.step[0].unused != 0;
+            let join = if post {
+                &kernels.post_join_sums
+            } else {
+                &kernels.join_sums
+            };
             let mut parts = None;
             let (function, count) = if !program.sums {
                 let function = if !lookups.is_empty() {
@@ -494,16 +508,38 @@ impl Expressions<'_> {
                 (function, expression.count.div_ceil(256))
             } else {
                 match Adders::select(expression.count, expression.reduce_len) {
-                    Adders::Thread => (&kernels.sum, expression.count.div_ceil(256)),
-                    Adders::Warp => (&kernels.warp_sum, expression.count.div_ceil(8)),
+                    Adders::Thread => (
+                        if post {
+                            &kernels.post_sum
+                        } else {
+                            &kernels.sum
+                        },
+                        expression.count.div_ceil(256),
+                    ),
+                    Adders::Warp => (
+                        if post {
+                            &kernels.post_warp_sum
+                        } else {
+                            &kernels.warp_sum
+                        },
+                        expression.count.div_ceil(8),
+                    ),
                     Adders::Blocks(n) => {
                         parts = Some(n);
-                        (&kernels.long_sum, expression.count * n)
+                        (
+                            if post {
+                                &kernels.post_long_sum
+                            } else {
+                                &kernels.long_sum
+                            },
+                            expression.count * n,
+                        )
                     }
                 }
             };
             let mut register = None;
-            if lookups.is_empty()
+            if !post
+                && lookups.is_empty()
                 && let Some(op) = register_program(&expression, program.sums)
             {
                 if !program.sums {
@@ -515,6 +551,10 @@ impl Expressions<'_> {
                 }
             }
             let function = register.map_or(function, |(f, _)| f);
+            // Count both stages of split reductions, including queued nodes.
+            if post {
+                device.reduction_dispatches += 1 + u64::from(parts.is_some_and(|n| n > 1));
+            }
             #[cfg(not(te_rocm))]
             if _region.is_some() {
                 let stencil = (!lookups.is_empty()).then(|| {
@@ -538,14 +578,7 @@ impl Expressions<'_> {
                 if let Some((_, n)) = partial
                     && n > 1
                 {
-                    queue.expression(
-                        &kernels.join_sums,
-                        expression.count,
-                        expression,
-                        None,
-                        None,
-                        partial,
-                    );
+                    queue.expression(join, expression.count, expression, None, None, partial);
                 }
                 continue;
             }
@@ -574,7 +607,7 @@ impl Expressions<'_> {
             // The stream frees memory in order, after this launch.
             unsafe { launch.launch(blocks(count)) }.map_err(failed)?;
             if let Some(parts) = parts.filter(|&parts| parts > 1) {
-                let mut launch = stream.launch_builder(&kernels.join_sums);
+                let mut launch = stream.launch_builder(join);
                 launch
                     .arg(&expression)
                     .arg(&device.partial_sums)

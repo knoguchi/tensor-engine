@@ -88,6 +88,7 @@ pub struct Device {
     pending: RefCell<Queue>,
     bindings: bindings::Cache,
     pool: Pool,
+    reduction_dispatches: std::cell::Cell<u64>,
     dispatches: std::cell::Cell<u64>,
     mps_products: std::cell::Cell<u64>,
     /// When unused memory of the pool was released.
@@ -180,6 +181,7 @@ impl Device {
         // operations. Approximate reciprocals drift in long time integrations.
         let elementwise = include_str!("../kernels/elementwise.metal");
         let operators = [
+            include_str!("../kernels/sum_pair.metal"),
             operators,
             "\n",
             tensor_engine_core::WIDE_KERNEL,
@@ -244,6 +246,7 @@ impl Device {
             scratch: Scratch::default(),
             bindings: bindings::Cache::new(),
             pool: Pool::default(),
+            reduction_dispatches: std::cell::Cell::new(0),
             dispatches: std::cell::Cell::new(0),
             mps_products: std::cell::Cell::new(0),
             trimmed: 0,

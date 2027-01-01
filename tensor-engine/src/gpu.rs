@@ -77,12 +77,13 @@ impl Gpu {
             let stats = self.products.device_mut().region_stats();
             let bindings = self.products.device_mut().binding_stats();
             eprintln!(
-                "cuda_regions,model={model},captures={},replays={},invalidations={},reused={},updated={}",
+                "cuda_regions,model={model},captures={},replays={},invalidations={},reused={},updated={},reduction_dispatches={}",
                 stats.captures,
                 stats.replays,
                 stats.invalidations,
                 bindings.reused,
-                bindings.updated
+                bindings.updated,
+                self.products.device_mut().reduction_dispatches()
             );
         }
         self.products.device_mut().forget_regions(identity);

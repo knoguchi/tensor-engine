@@ -1029,6 +1029,18 @@ With the original `ResidentPipeline::new` constructor, continue subtracting
 caller-owned live outputs manually with `set_budget`. In this mode
 `memory()` returns `None`.
 
+With expression fusion enabled on CUDA or Metal, a Float32 `reduce_sum`
+can apply a following elementwise expression without writing the sum to
+an intermediate tensor. For example, `(sqrt (reduce_sum (mul x x) 1))`
+takes the square root after combining all partial sums. The result must
+have one element per sum. Returning the sum separately or sharing it
+with another branch keeps the intermediate available. Kernel limits
+can also cause the provider to use separate operations.
+
+Look for `ReductionExpression` in a session profile. For a comparison
+with ordinary expression fusion, set `TE_DISABLE_REDUCTION_FUSION=1`
+before constructing the provider.
+
 On Metal, use `tensor_engine_metal::Device::new()?.with_persistent_bindings()`
 before creating a session or pipeline. For fused execution, reuse the
 same `Expressions` provider or enable `ResidentPipeline::with_fusion()`.
