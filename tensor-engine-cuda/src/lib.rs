@@ -39,6 +39,8 @@ mod product;
 mod q81;
 mod tile_pipeline;
 pub use q81::Q81Gemm;
+mod scan;
+pub use scan::RankOneScan;
 mod strided;
 pub use expression::{Cones, EpilogueMode, Expressions, PackRows};
 pub use graph::GraphBuffer;

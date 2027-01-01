@@ -720,60 +720,7 @@ impl tensor_engine_runtime::Device for Device {
         inputs: &[&GraphBuffer],
         offsets: [usize; 6],
     ) -> Result<(GraphBuffer, GraphBuffer), TensorError> {
-        let [t, b, r, c] = shape;
-        if self.recording.is_some() || inputs.len() != 6 || shape.contains(&0) || r > 128 {
-            return Err(error(ErrorCode::InvalidGraph, "invalid rank-one scan"));
-        }
-        let bytes = |dims: &[usize]| {
-            dims.iter()
-                .try_fold(1usize, |n, &d| n.checked_mul(d))
-                .filter(|&n| n <= u32::MAX as usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| error(ErrorCode::SizeOverflow, "rank-one scan size overflow"))
-        };
-        let state_size = bytes(&[b, r, c])?;
-        let keys = bytes(&[t, b, r])?;
-        let values = bytes(&[t, b, c])?;
-        let factors = bytes(&[t, b])?;
-        let sizes = [state_size, keys, values, keys, factors, factors];
-        for ((input, len), offset) in inputs.iter().zip(sizes).zip(offsets) {
-            if !input.is_on(self)
-                || !offset.is_multiple_of(4)
-                || offset.checked_add(len).is_none_or(|end| end > input.bytes)
-            {
-                return Err(error(
-                    ErrorCode::InvalidBuffer,
-                    "invalid rank-one scan input",
-                ));
-            }
-        }
-        let mut state = GraphBuffer::uninit(&self.stream, state_size)?;
-        let mut output = GraphBuffer::uninit(&self.stream, values)?;
-        let dims = shape.map(|n| n as u32);
-        let starts = offsets.map(|n| (n / 4) as u64);
-        let mut launch = self.stream.launch_builder(&self.scan_f32);
-        for input in inputs {
-            launch.arg(input.values());
-        }
-        launch.arg(state.values_mut()).arg(output.values_mut());
-        for d in &dims {
-            launch.arg(d);
-        }
-        for start in &starts {
-            launch.arg(start);
-        }
-        // SAFETY: checked contiguous ranges and uint indexing above. Each
-        // warp writes one disjoint column, including every projected step.
-        unsafe {
-            launch.launch(LaunchConfig {
-                grid_dim: (((b * c).div_ceil(4).min(65535)) as u32, 1, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .map_err(|e| driver_error("rank-one scan", &e))?;
-        self.graph_kernel = Some("rank_one_scan_f32");
-        Ok((state, output))
+        self.encode_rank_one_scan(shape, inputs, Some(offsets))
     }
 
     fn enqueue_update(

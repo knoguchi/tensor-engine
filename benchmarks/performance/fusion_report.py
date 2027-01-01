@@ -11,7 +11,14 @@ def report(log, database):
     header = next(line[line.index("case,") :] for line in lines if "case," in line)
     trials = list(
         csv.DictReader(
-            [header, *(line for line in lines if line.startswith(("stencil,", "rms,")))]
+            [
+                header,
+                *(
+                    line
+                    for line in lines
+                    if line.startswith(("stencil,", "rms,", "scan,"))
+                ),
+            ]
         )
     )
     db = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)
@@ -42,7 +49,16 @@ def report(log, database):
     )
     writer.writeheader()
     for trial in trials:
-        if trial["case"] == "rms":
+        scan = trial["case"] == "scan"
+        if scan:
+            # Final state, every projection, and unchanged initial state.
+            remaining = (
+                4
+                * int(trial["batch"])
+                * int(trial["columns"])
+                * (2 * int(trial["rows"]) + int(trial["steps"]))
+            )
+        elif trial["case"] == "rms":
             lines = int(trial["lines"]) * int(trial["rows"])
             width = int(trial["width"])
             remaining = 4 * lines * width
@@ -60,9 +76,10 @@ def report(log, database):
                 (start, end),
             )
         ]
-        # One placement probe, three warmups, eleven timed submissions.
-        count, rem = divmod(len(names), 15)
-        if rem or not count or names[:count] * 15 != names:
+        # Direct scans omit the graph placement probe.
+        runs = 14 if scan else 15
+        count, rem = divmod(len(names), runs)
+        if rem or not count or names[:count] * runs != names:
             raise ValueError(f"unexpected launch sequence: {names}")
         peak = 0
         while event[0] < end:
@@ -72,7 +89,10 @@ def report(log, database):
             if op == 0:
                 peak = max(peak, live)
             event = next(events)
-        if trial["case"] == "rms":
+        if scan:
+            expected = int(trial["logical_peak_bytes"])
+            valid = names[:count] == ["rank_one_scan_f32"] * int(trial["enqueues"])
+        elif trial["case"] == "rms":
             fused = trial["fusion"] == "RmsNorm"
             # Two full arrays plus a shared vector. The baseline also
             # materializes a single sum per line on the graph stream.
@@ -95,18 +115,21 @@ def report(log, database):
             )
         if not valid:
             raise ValueError(f"unexpected kernels {names[:count]}")
-        if peak != expected or peak < int(trial["peak_device_bytes"]):
+        if peak != expected or peak < int(trial.get("peak_device_bytes", 0)):
             raise ValueError(f"unexpected allocation peak {peak}, expected {expected}")
         writer.writerow(
             dict(
                 trial,
                 cuda_launches=count,
                 peak_allocated_bytes=peak,
-                kernel_names=" ".join(names[:count]),
+                kernel_names=names[0] if scan else " ".join(names[:count]),
             )
         )
         start = end
-    if next(copies, None) or len(trials) != (14 if trials[0]["case"] == "rms" else 6):
+    if (
+        next(copies, None)
+        or len(trials) != {"rms": 14, "stencil": 6, "scan": 8}[trials[0]["case"]]
+    ):
         raise ValueError("incomplete sweep")
 
 
