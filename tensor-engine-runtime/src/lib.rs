@@ -29,8 +29,8 @@ pub use device::{
     Admission, BackendPlan, BackendStep, Device, DeviceCache, DeviceOp, DeviceSession, Fallback,
     Fusion, FusionCandidate, HostStreamStats, OpProfile, Operand, PlanCache, PlanCacheStats,
     PreparedRegions, Replacement, ResidentChain, ResidentMemory, ResidentOutputs, ResidentPipeline,
-    ResidentSlice, ResidentStorage, SharedDeviceBudget, SharedModelCache, SliceUpdate,
-    StorageIdentity, StreamStats, TileIo, execute_on, rows_per_batch,
+    ResidentPoolStats, ResidentSlice, ResidentStorage, SharedDeviceBudget, SharedModelCache,
+    SliceUpdate, StorageIdentity, StreamStats, TileIo, execute_on, rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;

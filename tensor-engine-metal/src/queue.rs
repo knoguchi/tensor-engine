@@ -159,6 +159,8 @@ struct Free {
 struct Memory {
     // Sorted by capacity, then by release epoch within a size.
     free: Vec<Free>,
+    limit: Option<usize>,
+    stats: tensor_engine_runtime::ResidentPoolStats,
     transfers: crate::transfer::Transfers,
     uploaded: u64,
     downloaded: u64,
@@ -166,6 +168,27 @@ struct Memory {
     peak: usize,
     /// How many times the queue has become empty.
     finished: u64,
+}
+
+impl Memory {
+    // The sorted tail frees the most capacity per eviction. Encoded Metal
+    // commands retain their resources even after the pool drops its handle.
+    fn make_room(&mut self, bytes: usize) {
+        if let Some(limit) = self.limit {
+            while self.stats.reserved_bytes > limit.saturating_sub(bytes) {
+                let Some(free) = self.free.pop() else { break };
+                self.stats.reserved_bytes -= free.capacity;
+                self.stats.free_bytes -= free.capacity;
+            }
+        }
+    }
+
+    fn reuse(&mut self, index: usize) -> SharedBuffer {
+        let entry = self.free.remove(index);
+        self.stats.reuses += 1;
+        self.stats.free_bytes -= entry.capacity;
+        entry.buffer
+    }
 }
 
 #[derive(Clone, Default)]
@@ -181,9 +204,27 @@ impl Pool {
     pub fn enable_trace(&mut self) {
         self.1 = true;
     }
-    pub fn allocate(&self, len: usize) {
+    pub fn set_limit(&self, bytes: Option<usize>) {
+        let mut m = self.memory();
+        m.limit = bytes;
+        m.make_room(0);
+    }
+
+    pub fn stats_physical(&self) -> tensor_engine_runtime::ResidentPoolStats {
+        self.memory().stats
+    }
+
+    pub fn allocate(&self, len: usize, new_capacity: Option<usize>) {
+        if new_capacity.is_none() && !self.1 {
+            return;
+        }
+        let mut m = self.memory();
+        if let Some(bytes) = new_capacity {
+            m.stats.allocations += 1;
+            m.stats.reserved_bytes += bytes;
+            m.stats.peak_reserved_bytes = m.stats.peak_reserved_bytes.max(m.stats.reserved_bytes);
+        }
         if self.1 {
-            let mut m = self.memory();
             m.live += len;
             m.peak = m.peak.max(m.live);
         }
@@ -217,20 +258,21 @@ impl Pool {
         let mut index = free.partition_point(|f| f.capacity < bytes);
         while let Some(entry) = free.get(index) {
             if entry.capacity > limit {
-                return None;
+                break;
             }
             // GPU operations can reuse the newest buffer, leaving older
             // buffers available for host writes without a queue drain.
             let capacity = entry.capacity;
             let end = index + free[index..].partition_point(|f| f.capacity == capacity);
             if !for_host {
-                return Some(free.remove(end - 1).buffer);
+                return Some(memory.reuse(end - 1));
             }
             if entry.released < finished {
-                return Some(free.remove(index).buffer);
+                return Some(memory.reuse(index));
             }
             index = end;
         }
+        memory.make_room(bytes.max(4));
         None
     }
 
@@ -243,7 +285,18 @@ impl Pool {
     /// `since` is `Memory::finished` at that time.
     pub fn trim(&self, since: &mut u64) {
         let mut memory = self.memory();
-        memory.free.retain(|free| free.released >= *since);
+        if memory.limit.is_none() {
+            let mut released = 0;
+            memory.free.retain(|free| {
+                if free.released >= *since {
+                    return true;
+                }
+                released += free.capacity;
+                false
+            });
+            memory.stats.reserved_bytes -= released;
+            memory.stats.free_bytes -= released;
+        }
         *since = memory.finished;
     }
 }
@@ -270,6 +323,14 @@ impl Drop for GraphBuffer {
         }
         let released = memory.finished;
         let capacity = self.buffer.length();
+        if memory
+            .limit
+            .is_some_and(|limit| memory.stats.reserved_bytes > limit)
+        {
+            memory.stats.reserved_bytes -= capacity;
+            return;
+        }
+        memory.stats.free_bytes += capacity;
         let index = memory.free.partition_point(|f| f.capacity <= capacity);
         memory.free.insert(
             index,
