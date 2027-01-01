@@ -1276,6 +1276,15 @@ extern "C" __global__ void expression_rms_norm(
         out[j] = (x[j] * inv) * w[j];
 }
 
+__device__ __forceinline__ double sum_line_warp(const float *x, unsigned len, unsigned inner)
+{
+    const unsigned lane = threadIdx.x % 32;
+    double sum = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) sum += x[(size_t)j * inner];
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    return sum;
+}
+
 /// `reduce_sum` with a warp for each result.
 extern "C" __global__ void warp_reduce_sum(
     const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
@@ -1283,9 +1292,7 @@ extern "C" __global__ void warp_reduce_sum(
     const unsigned int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (i >= count) return;
     x += (size_t)(i / inner) * len * inner + i % inner;
-    double sum = 0.0f;
-    for (unsigned int j = lane; j < len; j += 32) sum += x[(size_t)j * inner];
-    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    const double sum = sum_line_warp(x, len, inner);
     if (lane == 0) out[i] = sum;
 }
 
@@ -1337,11 +1344,12 @@ extern "C" __global__ void reduce_in_threads(
 /// With a block of 256 threads for each result.
 template<class T>
 __device__ __forceinline__ void reduce_in_blocks_impl(
-    const T *x, T *out, unsigned int len, unsigned int inner, unsigned int op)
+    const T *x, T *out, unsigned int len, unsigned int inner, unsigned int op,
+    bool positioned = false)
 {
     __shared__ T shared[256];
     const unsigned int i = blockIdx.x, t = threadIdx.x;
-    x += (size_t)(i / inner) * len * inner + i % inner;
+    if (!positioned) x += (size_t)(i / inner) * len * inner + i % inner;
     T value = neutral(op);
     for (unsigned int j = t; j < len; j += 256) value = combine(op, value, x[(size_t)j * inner]);
     shared[t] = value;
@@ -1352,6 +1360,40 @@ __device__ __forceinline__ void reduce_in_blocks_impl(
     }
     if (t == 0) out[i] = shared[0];
 }
+
+#ifndef __HIP_PLATFORM_AMD__
+// The reduced axis has its own stride. locate() indexes only surviving axes.
+extern "C" __global__ void strided_view_reduce(
+    const float *x, float *out, Strided s, unsigned len, unsigned stride, unsigned parallel)
+{
+    const unsigned i = parallel == 2 ? blockIdx.x * 8 + threadIdx.x / 32 :
+                       parallel ? blockIdx.x : blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.count) return;
+    size_t base, unused_b, unused_out;
+    locate(s, i, base, unused_b, unused_out);
+    x += base;
+    if (s.op == 0) {
+        double sum = 0;
+        if (parallel == 2) {
+            sum = sum_line_warp(x, len, stride);
+            if (threadIdx.x % 32 != 0) return;
+        } else if (parallel) {
+            sum = block_sum<double>(len, 1, 0, [=](unsigned j) { return x[(size_t)j * stride]; });
+            if (threadIdx.x != 0) return;
+        } else {
+            for (unsigned j = 0; j < len; ++j) sum += x[(size_t)j * stride];
+        }
+        out[i] = sum;
+    } else if (parallel) {
+        reduce_in_blocks_impl(x, out, len, stride, s.op - 1, true);
+    } else {
+        float value = neutral(s.op - 1);
+        for (unsigned j = 0; j < len; ++j)
+            value = combine(s.op - 1, value, x[(size_t)j * stride]);
+        out[i] = value;
+    }
+}
+#endif
 
 extern "C" __global__ void reduce_in_blocks(const float *x, float *out, unsigned int len, unsigned int inner, unsigned int op)
 {

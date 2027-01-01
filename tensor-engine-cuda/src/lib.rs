@@ -28,7 +28,7 @@
 #[cfg(not(te_rocm))]
 mod pascal;
 #[cfg(not(te_rocm))]
-pub use pascal::PascalDevice;
+pub use pascal::{PascalDevice, PascalExpressions};
 mod codec;
 pub use codec::{Decoder, EncodedBlock};
 mod expression;

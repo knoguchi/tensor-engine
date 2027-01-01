@@ -900,7 +900,9 @@ pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Resul
     }
     for (input, operand) in inputs.iter().zip(op.operands) {
         let rows = if operand.is_constant { 1 } else { op.rows };
-        if input.len < operand.offset + operand.descriptor.byte_size(rows)? {
+        if input.len.saturating_sub(operand.offset) < operand.descriptor.byte_size(rows)?
+            || operand.offset > input.len
+        {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "device operand is too short",

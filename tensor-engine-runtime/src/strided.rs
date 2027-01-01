@@ -5,7 +5,7 @@ mod view;
 use crate::{DeviceOp, Operand};
 use tensor_engine_core::{DType, Encoding, TensorDescriptor};
 use tensor_engine_ir::{BinaryOp, CumulativeOp, Extent, Node, ReduceOp, UnaryOp};
-pub use view::ViewMap;
+pub use view::{ViewMap, ViewReduction};
 
 /// The most axes of a [Strided].
 pub const AXES: usize = 8;
