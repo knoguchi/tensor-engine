@@ -377,3 +377,134 @@ fn device_weights() {
         }
     }
 }
+
+fn stream<D: Consumer>(mut gpu: D) {
+    use tensor_engine_runtime::ResidentWeights;
+    const STEPS: usize = 16;
+    let f = file();
+    for rows in [32, 512, 2048] {
+        let x: Vec<_> = (0..rows * K)
+            .map(|i| (((i % (16 * K)) * 17 % 29) as f32 - 14.) / 16.)
+            .collect();
+        let features = Arc::new(gpu.upload(BufferView::from_slice(&x)).unwrap());
+        for (state, shift) in [("warm", 0), ("half", 4), ("replace", 8)] {
+            let make = |off: usize| {
+                (0..rows)
+                    .map(|i| (off + i * 5 % S) as u32)
+                    .collect::<Vec<_>>()
+            };
+            let mut third = make(shift * 2);
+            if shift == 4 {
+                for id in &mut third {
+                    if *id < 12 {
+                        *id -= 4;
+                    }
+                }
+            }
+            let ids = [make(0), third, make(shift)];
+            let inputs = ids
+                .each_ref()
+                .map(|v| gpu.upload(BufferView::from_slice(v)).unwrap());
+            let expected = ids.each_ref().map(|v| {
+                let mut result = vec![0f32; 16 * N];
+                for row in 0..16 {
+                    for k in 0..K {
+                        for j in 0..N {
+                            result[row * N + j] +=
+                                x[row * K + k] * weight(v[row] as usize, k * N + j);
+                        }
+                    }
+                }
+                result
+            });
+            for trial in 0..8 {
+                for i in 0..2 {
+                    let piped = (trial + i) % 2 == 1;
+                    let mut cache = source(&f).on_device(&mut gpu, CACHE).unwrap();
+                    drop(cache.select(&inputs[2], rows, CACHE, usize::MAX).unwrap());
+                    let mut outputs = vec![vec![0f32; rows * N]; STEPS];
+                    let mut step = 0;
+                    let mut read = 0;
+                    let mut uploaded = 0;
+                    let mut index = 0;
+                    let mut peak = 0;
+                    let mut consume = |device: &mut D, sel: ResidentWeights<D::Buffer>| {
+                        assert_eq!(sel.misses, shift);
+                        read += sel.read_bytes;
+                        uploaded += sel.weight_upload_bytes;
+                        index += sel.index_upload_bytes + sel.index_download_bytes;
+                        let (y, live) =
+                            device.product(features.clone(), sel.bank, sel.indices, rows);
+                        peak = peak
+                            .max(live + rows * 4 * (3 + usize::from(piped && step + 1 < STEPS)));
+                        device.download_output(
+                            &y,
+                            &mut MutableBufferView::from_slice(&mut outputs[step]),
+                        )?;
+                        step += 1;
+                        Ok(())
+                    };
+                    let requests = (0..STEPS).map(|n| (&inputs[n % 3], rows));
+                    memory::reset_peaks();
+                    let start = Instant::now();
+                    let (staging, overlap, host, lookup) = if piped {
+                        let stats = cache
+                            .pipeline(requests, CACHE, 4 * (2 * rows + 4 * S + 2), &mut consume)
+                            .unwrap();
+                        assert_eq!(stats.completed, STEPS);
+                        (
+                            stats.staging.as_nanos(),
+                            stats.overlap.as_nanos(),
+                            stats.host_peak_bytes,
+                            stats.index_peak_bytes,
+                        )
+                    } else {
+                        let mut lookup = 0;
+                        for (input, n) in requests {
+                            let selected = cache.select(input, n, CACHE, usize::MAX).unwrap();
+                            lookup = lookup.max(selected.index_device_bytes);
+                            consume(cache.device(), selected).unwrap();
+                        }
+                        (0, 0, memory::peak(Space::Host), lookup)
+                    };
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(step, STEPS);
+                    assert_eq!(read, STEPS * shift * B);
+                    assert_eq!(uploaded, read);
+                    assert!(overlap <= staging);
+                    for (j, actual) in outputs.iter().enumerate() {
+                        assert!(
+                            actual
+                                .chunks_exact(expected[j % 3].len())
+                                .all(|part| part == expected[j % 3])
+                        );
+                    }
+                    peak = peak.max(CACHE + 4 * rows * (K + 3) + lookup);
+                    if trial > 0 {
+                        let path = if piped { "pipeline" } else { "serial" };
+                        println!(
+                            "stream253,{rows},{state},{path},{trial},{STEPS},{ns},{read},{uploaded},{index},{},{staging},{overlap},{host},{peak}",
+                            STEPS * rows * N * 4
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+#[ignore = "requires a physical GPU"]
+fn pipeline_weights() {
+    #[cfg(target_os = "macos")]
+    stream(Full::new().unwrap().with_grouped_rows(true));
+    #[cfg(target_os = "linux")]
+    {
+        let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+        println!("gpu,{}", ctx.name().unwrap());
+        if ctx.compute_capability().unwrap() == (6, 1) {
+            stream(tensor_engine_cuda::PascalDevice::new().unwrap());
+        } else {
+            stream(Full::new().unwrap().with_grouped_rows(true));
+        }
+    }
+}

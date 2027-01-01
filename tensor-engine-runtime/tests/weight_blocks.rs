@@ -393,3 +393,164 @@ fn partial_copy_invalidates_only_the_victim() {
     cache.clear().unwrap();
     assert_eq!(cache.allocated_bytes(), 0);
 }
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::Duration;
+
+struct AsyncSource {
+    reads: mpsc::Sender<usize>,
+    short: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+impl TileIo for AsyncSource {
+    fn read(&mut self, _: usize, offset: usize, dst: &mut [u8]) -> Result<(), TensorError> {
+        self.reads.send(offset).unwrap();
+        if offset == 6 && self.short.swap(false, Ordering::SeqCst) {
+            dst[0] = 255;
+            return Err(TensorError::new(ErrorCode::InvalidBuffer, "short read"));
+        }
+        for (i, v) in dst.iter_mut().enumerate() {
+            *v = (offset + i) as u8;
+        }
+        Ok(())
+    }
+    fn write(&mut self, _: usize, _: usize, _: &[u8]) -> Result<(), TensorError> {
+        unreachable!()
+    }
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+fn pipeline_bank() -> (
+    WeightBlocks<AsyncSource>,
+    mpsc::Receiver<usize>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+) {
+    let (reads, rx) = mpsc::channel();
+    let short = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let source = AsyncSource {
+        reads,
+        short: short.clone(),
+        cancelled: cancelled.clone(),
+    };
+    (
+        WeightBlocks::new(source, 0, TensorDescriptor::new(DType::UInt8, [8, 1, 3]), 6).unwrap(),
+        rx,
+        short,
+        cancelled,
+    )
+}
+
+#[test]
+fn pipeline_prefetches_only_one_request_and_preserves_order() {
+    let (weights, rx, _, _) = pipeline_bank();
+    let mut gpu = FaultDevice::default();
+    let mut cache = weights.on_device(&mut gpu, 6).unwrap();
+    let inputs = [vec![0, 1], vec![2], vec![3]];
+    let mut seen = vec![];
+    let stats = cache
+        .pipeline(
+            inputs.iter().map(|x| (x, x.len())),
+            6,
+            52,
+            |_, selection| {
+                let slot = selection.indices[0] as usize;
+                let value = selection.bank[slot * 3];
+                if seen.is_empty() {
+                    assert_eq!(rx.recv().unwrap(), 0);
+                }
+                if seen.len() < 2 {
+                    // The next read must progress even with the consumer blocked.
+                    assert_eq!(
+                        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                        6 + seen.len() * 3
+                    );
+                    assert!(rx.try_recv().is_err());
+                    assert_eq!(selection.bank[slot * 3], value);
+                }
+                seen.push(value);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(seen, [0, 6, 9]);
+    assert_eq!(stats.completed, 3);
+    assert_eq!(stats.host_peak_bytes, 12);
+    assert!(stats.overlap <= stats.staging);
+    cache.clear().unwrap();
+}
+
+#[test]
+fn pipeline_joins_on_error_and_never_publishes_a_failed_fill() {
+    for mode in 0..4 {
+        let (weights, _rx, short, cancel) = pipeline_bank();
+        let mut gpu = FaultDevice::default();
+        let mut cache = weights.on_device(&mut gpu, 6).unwrap();
+        let initial = vec![0, 1];
+        let miss = vec![2];
+        short.store(mode == 0, Ordering::SeqCst);
+        let mut delivered = 0;
+        let err = cache
+            .pipeline(
+                [(&initial, 2), (&miss, 1)],
+                6,
+                if mode == 3 { 48 } else { 52 },
+                |_, _| {
+                    delivered += 1;
+                    if mode == 1 {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    if mode == 2 {
+                        return Err(TensorError::new(ErrorCode::InvalidBuffer, "product failed"));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            err.code(),
+            match mode {
+                1 => ErrorCode::Cancelled,
+                3 => ErrorCode::ResourceExhausted,
+                _ => ErrorCode::InvalidBuffer,
+            }
+        );
+        cancel.store(false, Ordering::SeqCst);
+        assert_eq!(cache.select(&vec![0], 1, 0, 48).unwrap().hits, 1);
+        let retry = cache.select(&miss, 1, 3, 48).unwrap();
+        assert_eq!(retry.misses, 1);
+        assert_eq!(&retry.bank[..3], [6, 7, 8]);
+        drop(retry);
+        cache.clear().unwrap();
+    }
+}
+
+#[test]
+fn pipeline_cannot_patch_a_bank_retained_by_the_consumer() {
+    let (weights, _reads, _, _) = pipeline_bank();
+    let mut gpu = FaultDevice::default();
+    let mut cache = weights.on_device(&mut gpu, 6).unwrap();
+    let initial = vec![0, 1];
+    let miss = vec![2];
+    let mut retained = None;
+    let err = cache
+        .pipeline([(&initial, 2), (&miss, 1)], 6, 52, |_, selection| {
+            retained = Some(selection.bank);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ResourceExhausted);
+    assert_eq!(retained.as_deref().unwrap().as_slice(), [0, 1, 2, 3, 4, 5]);
+    assert!(cache.clear().is_err());
+    drop(retained);
+    let retry = cache.select(&miss, 1, 3, 48).unwrap();
+    assert_eq!((retry.misses, retry.read_bytes), (1, 0));
+    assert_eq!(&retry.bank[..3], [6, 7, 8]);
+}
