@@ -4,6 +4,16 @@ use super::*;
 
 impl<B> Build<B> {
     fn rotate(&mut self, c: &Config, x: Id, d: usize, pos: usize) -> Result<Id> {
+        self.rotate_rows(c, x, d, std::iter::once(pos))
+    }
+
+    pub(super) fn rotate_rows(
+        &mut self,
+        c: &Config,
+        x: Id,
+        d: usize,
+        positions: impl Iterator<Item = usize>,
+    ) -> Result<Id> {
         let width =
             (c.head_dim as f64 * c.rope_parameters.partial_rotary_factor.unwrap_or(1.)) as usize;
         if width > d || !width.is_multiple_of(2) {
@@ -14,17 +24,20 @@ impl<B> Build<B> {
         }
         let half = width / 2;
         // Same approach as Granite: position tables are graph inputs.
-        let (sin, cos): (Vec<_>, Vec<_>) = (0..half)
-            .map(|i| {
-                let angle = pos as f64
-                    / c.rope_parameters
-                        .rope_theta
-                        .powf(2. * i as f64 / width as f64);
-                (angle as f32).sin_cos()
+        let (sin, cos): (Vec<_>, Vec<_>) = positions
+            .flat_map(|pos| {
+                (0..half).map(move |i| {
+                    let angle = pos as f64
+                        / c.rope_parameters
+                            .rope_theta
+                            .powf(2. * i as f64 / width as f64);
+                    (angle as f32).sin_cos()
+                })
             })
             .unzip();
-        let sin = self.input(sin, [1, half]);
-        let cos = self.input(cos, [1, half]);
+        let rows = sin.len() / half;
+        let sin = self.input(sin, [rows, half]);
+        let cos = self.input(cos, [rows, half]);
         let a = self.g.slice(x, 1, 0, half)?;
         let b = self.g.slice(x, 1, half, half)?;
         let ac = self.g.binary(Mul, a, cos)?;

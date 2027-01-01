@@ -3,6 +3,50 @@
 See the [Qwen4 example](../../tensor-engine-llm/examples/qwen4/README.md#measure-prompt-and-decode-speed)
 for the timing command and input format.
 
+## Layer-major prefill on Metal
+
+[Paired measurements](metal-prefill.csv) use the two-layer synthetic Wide
+fixture, a 512 MiB device budget and the same fixed 16-token continuation.
+Compare the sequential build at 626a781 with layer-major prefill using
+ordinary graph operations. Rates are tokens/s from median durations of
+runs 2–6. The [saved llama.cpp reference](metal-vector.csv) uses the
+same token IDs. All 204 predictions across both lengths and six runs
+agreed. The two prompts account for 34 distinct prediction positions.
+
+| Prompt | Sequential prefill | Layer-major prefill | Speedup | Sequential decode | Layer-major decode | llama.cpp prefill / decode |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 668 | 4,058 | 6.07× | 394 | 398 | 12,254 / 872 |
+| 128 | 673 | 5,269 | 7.83× | 382 | 383 | 30,820 / 834 |
+
+At 128 tokens, submissions across six complete runs including decode
+fell from 11,388 to 2,532. The final device weight cache grew from
+229,754,432 to 286,802,048 bytes. Process counters repeat on each
+sample row. They are cumulative within one process.
+
+A [separate Metal trace](metal-prefill-trace.csv) uses
+`TE_METAL_TIMELINE=1` with three runs at 128 tokens. Each prefill ends
+at the first four-byte prediction download. In the two warm runs,
+command buffers fell from 5,046 to 454 and summed host wait time from
+68.0 to 4.9 ms. Uploads fell from 17,574,912 to 7,163,524 bytes.
+The first cold upload grew from 213 to 257 MB. Grouping routes added
+four host reads totaling 1,016 bytes per prefill. Command-buffer GPU
+intervals may overlap. Their sum is not wall time.
+
+### Implications for general graph execution
+
+Independent projections can share one matrix product across many rows.
+Keep the loop-carried state updates ordered. Collecting their outputs
+through `GraphBuilder::concat_many` builds a balanced tree with logarithmic
+depth. For 32 equal pieces this copies 160 pieces across all joins,
+compared with 527 for appending one piece at a time. This is a structural
+bound, not an isolated timing measurement.
+
+The next reusable operation to investigate is grouping rows by device
+indices and restoring original order after grouped matrix products.
+The current host grouping forces a synchronization per chunk and layer.
+The measurements apply to a fixture with terminal indexed attention.
+They do not establish performance on the streamed 35B checkpoint.
+
 ## Matrix-vector kernels and prompt execution
 
 The [paired M4 Pro measurements](metal-vector.csv)

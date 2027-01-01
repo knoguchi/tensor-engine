@@ -52,7 +52,7 @@ impl<B> Build<B> {
 
     // log(1+exp(x)) = max(x,0) + 2 atanh(t), t = exp(-|x|)/(2+exp(-|x|)).
     // t <= 1/3, so the omitted odd powers after t^15 sum to < 1.1e-9.
-    fn softplus(&mut self, x: Id) -> Result<Id> {
+    pub(super) fn softplus(&mut self, x: Id) -> Result<Id> {
         let abs = self.g.unary(Abs, x)?;
         let neg = scale(&mut self.g, abs, -1.)?;
         let u = self.g.unary(Exp, neg)?;
@@ -73,7 +73,14 @@ impl<B> Build<B> {
         Ok(self.g.binary(Add, positive, correction)?)
     }
 
-    fn expand(&mut self, x: Id, h: usize, k: usize, d: usize, factor: f64) -> Result<Id> {
+    pub(super) fn expand(
+        &mut self,
+        x: Id,
+        h: usize,
+        k: usize,
+        d: usize,
+        factor: f64,
+    ) -> Result<Id> {
         let x = self.shape(x, &[k, d])?;
         let square = self.g.binary(Mul, x, x)?;
         let sum = self.g.reduce_sum(square, 1)?;
@@ -120,18 +127,7 @@ impl<D: Device> Engine<D> {
         let q = b.rms(w, &format!("{p}.norm_query"), x, h, c.rms_norm_eps, true)?;
         let prod = b.g.binary(Mul, k, q)?;
         let dot = b.g.reduce_sum(prod, 1)?;
-        let dot = scale(&mut b.g, dot, 1. / (h as f64).sqrt())?;
-        let zero = b.scalar(0.)?;
-        let pos = b.g.binary(Less, zero, dot)?;
-        let neg = b.g.binary(Less, dot, zero)?;
-        let neg = scale(&mut b.g, neg, -1.)?;
-        let sign = b.g.binary(Add, pos, neg)?;
-        let magnitude = b.g.unary(Abs, dot)?;
-        let floor = b.scalar(1e-6)?;
-        let magnitude = b.g.binary(Max, magnitude, floor)?;
-        let root = b.g.unary(Sqrt, magnitude)?;
-        let signed = b.g.binary(Mul, root, sign)?;
-        let gate = b.sigmoid(signed)?;
+        let gate = b.lexical_gate(dot, h)?;
         let gated = b.g.binary(Mul, v, gate)?;
         let z = b.rms(w, &format!("{p}.norm_conv"), gated, h, c.rms_norm_eps, true)?;
         let (local, next) = b.conv(w, p, z, state.as_ref(), h * c.hc_count, c.ngram_size)?;
@@ -186,15 +182,7 @@ impl<D: Device> Engine<D> {
             Some(v) => b.resident(v),
             None => b.input(vec![0.; h * d * n], [h, d, n]),
         };
-        let s = b.g.binary(Mul, s, decay)?;
-        let kt = b.g.transpose(key, [0, 2, 1])?;
-        let pred = b.g.matmul(kt, s)?;
-        let neg = scale(&mut b.g, pred, -1.)?;
-        let diff = b.g.binary(Add, v, neg)?;
-        let correction = b.g.binary(Mul, beta, diff)?;
-        let update = b.g.matmul(key, correction)?;
-        let next = b.g.binary(Add, s, update)?;
-        let y = b.g.matmul(q, next)?;
+        let (y, next) = b.delta(s, q, key, v, decay, beta)?;
         let y = b.shape(y, &[h, n])?;
         let y = b.rms(w, &format!("{p}.norm"), y, n, c.rms_norm_eps, false)?;
         let gate = b.matrix(w, &format!("{p}.in_proj_z"), x)?;
@@ -210,5 +198,42 @@ impl<D: Device> Engine<D> {
         state.conv = Some(conv);
         state.delta = Some(next);
         Ok(out)
+    }
+}
+impl<B> Build<B> {
+    pub(super) fn lexical_gate(&mut self, dot: Id, h: usize) -> Result<Id> {
+        let dot = scale(&mut self.g, dot, 1. / (h as f64).sqrt())?;
+        let zero = self.scalar(0.)?;
+        let pos = self.g.binary(Less, zero, dot)?;
+        let neg = self.g.binary(Less, dot, zero)?;
+        let neg = scale(&mut self.g, neg, -1.)?;
+        let sign = self.g.binary(Add, pos, neg)?;
+        let magnitude = self.g.unary(Abs, dot)?;
+        let floor = self.scalar(1e-6)?;
+        let magnitude = self.g.binary(Max, magnitude, floor)?;
+        let root = self.g.unary(Sqrt, magnitude)?;
+        let signed = self.g.binary(Mul, root, sign)?;
+        let gate = self.sigmoid(signed)?;
+        Ok(gate)
+    }
+    pub(super) fn delta(
+        &mut self,
+        s: Id,
+        q: Id,
+        key: Id,
+        v: Id,
+        decay: Id,
+        beta: Id,
+    ) -> Result<(Id, Id)> {
+        let s = self.g.binary(Mul, s, decay)?;
+        let kt = self.g.transpose(key, [0, 2, 1])?;
+        let pred = self.g.matmul(kt, s)?;
+        let neg = scale(&mut self.g, pred, -1.)?;
+        let diff = self.g.binary(Add, v, neg)?;
+        let correction = self.g.binary(Mul, beta, diff)?;
+        let update = self.g.matmul(key, correction)?;
+        let next = self.g.binary(Add, s, update)?;
+        let y = self.g.matmul(q, next)?;
+        Ok((y, next))
     }
 }

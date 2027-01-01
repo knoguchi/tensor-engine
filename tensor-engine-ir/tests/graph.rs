@@ -194,3 +194,31 @@ fn dynamic_left_operand_accepts_a_batch_of_matrices() {
         .unwrap();
     assert_eq!(resolved.output_descriptors()[0].shape, [2, 1, 4]);
 }
+
+#[test]
+fn balanced_concat_preserves_odd_input_order_and_bounds_depth() {
+    use tensor_engine_ir::ValueId;
+    fn visit(g: &Graph, id: ValueId, order: &mut Vec<usize>) -> usize {
+        match *g.node(id) {
+            Node::Input { index } => {
+                order.push(index);
+                0
+            }
+            Node::Concat { lhs, rhs, axis: 1 } => {
+                1 + visit(g, lhs, order).max(visit(g, rhs, order))
+            }
+            _ => panic!("unexpected operator"),
+        }
+    }
+    let mut b = GraphBuilder::new();
+    let inputs: Vec<_> = (1..=17)
+        .map(|i| b.input(ty(Float32, Some(&[2, i])), PerRow))
+        .collect();
+    assert!(b.concat_many(&[], 1).is_err());
+    assert_eq!(b.concat_many(&inputs[..1], 1).unwrap(), inputs[0]);
+    let out = b.concat_many(&inputs, 1).unwrap();
+    let graph = b.finish([out]).unwrap();
+    let mut order = Vec::new();
+    assert_eq!(visit(&graph, out, &mut order), 5);
+    assert_eq!(order, (0..17).collect::<Vec<_>>());
+}

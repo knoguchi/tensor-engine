@@ -125,7 +125,7 @@ impl Session {
     }
 
     /// Append a prompt, returning the greedy prediction at its final position.
-    /// Resident devices may queue multiple prefix tokens between waits.
+    /// Eligible resident models process the prefix in layer-major chunks.
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
         let (&last, prefix) = tokens.split_last().ok_or("empty token sequence")?;
         if let Some(r) = &mut self.resident {
@@ -293,6 +293,27 @@ mod tests {
             .split_whitespace()
             .map(str::parse::<f32>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        // Nonempty initial state, partial index groups and a second
+        // chunk. Compare every continuation logit with sequential execution.
+        let mut batched = Session::open(&root, 1 << 20)?.with_resident_device(new()?, 1 << 20);
+        let mut sequential = Session::open(&root, 1 << 20)?.with_resident_device(new()?, 1 << 20);
+        for len in [3, 5, 34, 8] {
+            let ids: Vec<u32> = (0..len).map(|i| (i * 17 + 4) % 64).collect();
+            let predicted = batched.prefill_greedy(&ids)?;
+            for &id in &ids[..ids.len() - 1] {
+                sequential.step(id, false)?;
+            }
+            assert_eq!(predicted, sequential.step_greedy(*ids.last().unwrap())?);
+            let a = batched.step(5, true)?.unwrap();
+            let b = sequential.step(5, true)?.unwrap();
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-3, "prefix {len}: {x} vs {y}");
+            }
+        }
+        assert!(
+            batched.device_stats().unwrap().device_graphs
+                < sequential.device_stats().unwrap().device_graphs
+        );
         let mut too_small = Session::open(&root, 0)?.with_resident_device(new()?, 1);
         assert!(too_small.step(4, true).is_err());
         for (budget, strict) in [
@@ -339,7 +360,9 @@ mod tests {
                 }
                 assert_eq!(
                     session.device_stats().unwrap().downloaded_bytes - stats.downloaded_bytes,
-                    (11 * (selectors / 2) + 8 * selectors + 8) * 4
+                    // The first layer routes two experts per prefix token.
+                    // Only the streamed path also reads selectors in decode.
+                    (11 * 2 + 8 * selectors + 8) * 4
                 );
                 assert!(session.device_stats().unwrap().plan_hits > stats.plan_hits);
                 session.reset();
