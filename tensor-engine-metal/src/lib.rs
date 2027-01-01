@@ -28,6 +28,8 @@ pub use expression::Expressions;
 mod operators;
 mod product;
 mod queue;
+mod scan;
+pub use scan::RankOneScan;
 mod transfer;
 pub use transfer::Readback;
 mod timeline;
@@ -67,6 +69,7 @@ pub struct Device {
     product_vector: Pipeline,
     copy_slice: Pipeline,
     resident_update: Pipeline,
+    rank_one_scan: Pipeline,
     transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
@@ -181,6 +184,8 @@ impl Device {
             include_str!("../kernels/codec.metal"),
             "\n",
             include_str!("../kernels/double.metal"),
+            "\n",
+            include_str!("../kernels/scan.metal"),
         ]
         .concat();
         let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
@@ -221,6 +226,7 @@ impl Device {
             transpose_product,
             product_elements: pipeline(&library, "product_elements")?,
             resident_update: pipeline(&library, "resident_update")?,
+            rank_one_scan: pipeline(&exact, "rank_one_scan")?,
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
             byte_products,
