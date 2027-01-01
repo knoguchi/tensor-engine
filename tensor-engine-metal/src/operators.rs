@@ -13,6 +13,7 @@ pub(super) const THREADS: usize = 256;
 pub(super) struct Operators {
     sum_partial: Pipeline,
     contains: Pipeline,
+    scatter: Pipeline,
     conv2d: Pipeline,
     dequantize_q8: Pipeline,
     decode_half: Pipeline,
@@ -67,6 +68,7 @@ impl Operators {
         Ok(Self {
             sum_partial: pipeline("sum_partial")?,
             contains: pipeline("set_contains")?,
+            scatter: pipeline("scatter_f32")?,
             conv2d: pipeline("conv2d_f32")?,
             dequantize_q8: pipeline("dequantize_q8")?,
             decode_half: pipeline("decode_half_storage")?,
@@ -143,6 +145,7 @@ impl Operators {
         match call {
             Call::SumPartial { .. } => fits(&[&self.sum_partial]),
             Call::Contains { .. }
+            | Call::Scatter(_)
             | Call::Conv2d(_)
             | Call::DequantizeQ8 { .. }
             | Call::HalfDecode { .. }
@@ -278,6 +281,15 @@ impl Device {
                     &[inputs[0], out],
                     &[dtype, len, inner],
                     count / 2,
+                );
+            }
+            Call::Scatter(params) => {
+                self.step(
+                    encoder,
+                    &kernels.scatter,
+                    &[inputs[0], inputs[1], inputs[2], out],
+                    &params,
+                    [count, 1, 1],
                 );
             }
             Call::Conv2d(params) => {

@@ -263,6 +263,7 @@ fn infer_unknown(
             (sorted.into_iter().eq(0..operands[0].len()))
                 .then(|| permutation.iter().map(|&axis| operands[0][axis]).collect())
         }
+        Node::Scatter { axis, .. } => scatter(*axis, operands[0], operands[1], operands[2]),
         Node::Gather { axis, .. } => (*axis < operands[0].len())
             .then(|| [&operands[0][..*axis], operands[1], &operands[0][axis + 1..]].concat()),
         Node::TopKValues { k, .. } | Node::TopKIndices { k, .. } => {
@@ -275,6 +276,35 @@ fn infer_unknown(
             Some(shape)
         }
     }
+}
+
+/// Updates agree with the input on all axes except the indexed one.
+pub(crate) fn scatter(
+    axis: usize,
+    x: &[Option<usize>],
+    indices: &[Option<usize>],
+    updates: &[Option<usize>],
+) -> Option<PartialShape> {
+    let &[count] = indices else { return None };
+    if x.len() != updates.len()
+        || x.contains(&Some(0))
+        || updates.contains(&Some(0))
+        || count == Some(0)
+    {
+        return None;
+    }
+    same(count, *updates.get(axis)?)?;
+    x.iter()
+        .zip(updates)
+        .enumerate()
+        .map(|(i, (&src, &update))| {
+            if i == axis {
+                Some(src)
+            } else {
+                same(src, update)
+            }
+        })
+        .collect()
 }
 
 /// A dimension that is the same in both operands.

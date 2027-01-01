@@ -90,6 +90,8 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `(reshape x dim ...)` | Preserve element count and order. Each dimension is a size, `(size axis)` from the input, or one inferred `_`. Plain types only. |
 | `(transpose x axis ...)` | List every input axis once in output order. Plain types only. |
 | `(gather x indices axis)` | Replace the selected axis with the shape of the `UInt32` indices. Indices must be in range. |
+| `(scatter x indices updates axis)` | [Replace selected slices](#scatter-updates) in a copy of `x`. The last update to each destination wins. |
+| `(scatter_add x indices updates axis)` | [Add selected slices](#scatter-updates) to a copy of `x` in index order. |
 | `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. With `k` equal to the length, a stable sort. |
 | `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
 | `(conv2d x w)` or `(conv2d x w pt pb pl pr sh sw dh dw groups)` | [Two-dimensional convolution](#two-dimensional-convolution) with optional padding, stride, dilation and channel groups. |
@@ -97,6 +99,28 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `(convert x dtype)` | The elements of a plain tensor as numbers of another plain type. See [element types](#element-types). |
 | `(to_uint32 x)` | The same as `(convert x UInt32)`. |
 | `(dequantize x)` | Expand `Float16` or `BFloat16` to plain `Float32`, convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
+
+## Scatter updates
+
+Each entry `indices[j]` selects the destination slice for slice `j` of
+`updates` along `axis`. Both operations preserve the shape of `x` and
+leave the original tensor unchanged. The data and updates must be nonempty
+Float32 tensors of the same shape except along `axis`, where the update
+count must equal the length of the nonempty UInt32 index vector.
+
+```text
+(graph
+  (per_row x Float32 (3))
+  (shared indices UInt32 (4))
+  (per_row updates Float32 (4))
+  (output (scatter x indices updates 0)
+          (scatter_add x indices updates 0)))
+```
+
+For `x = [10,20,30]`, `indices = [2,0,2,3]` and `updates = [1,2,4,8]`,
+the results are `[2,20,4]` and `[12,20,35]`. Index 3 is out of range,
+so both operations skip its update. Repeated destinations are processed
+in increasing order of `j`, including each Float32 addition to the initial value.
 
 ## Two-dimensional convolution
 
@@ -135,11 +159,12 @@ broadcastable tensor of shape `[O,1,1]` to the result.
 | `dequantize` |  |  |  | yes |  | yes | yes | yes |
 | `add`, `mul`, `reduce_sum` | yes | yes | yes | yes | yes |  |  |  |
 | Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |  |  |
+| `scatter`, `scatter_add` data and updates | yes |  |  |  |  |  |  |  |
 | `conv2d` | yes |  |  |  |  |  |  |  |
 | Same-storage `matmul` | yes | yes | yes | yes | yes |  | yes | yes |
 | `matmul`, `Float32` on the left | yes |  |  | yes |  | yes | yes | yes |
 | `matmul`, `Float64` on the left |  | yes |  |  |  |  |  |  |
-| `contains`, and the indices of `gather` |  |  | yes |  |  |  |  |  |
+| `contains` and indices of `gather`, `scatter`, `scatter_add` |  |  | yes |  |  |  |  |  |
 
 `Float16` and `BFloat16` declare storage for Float32 elements. Either
 side of a matrix product can use either encoding or plain Float32.

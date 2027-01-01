@@ -64,13 +64,27 @@ const OPERATORS: &[(&str, &[&str])] = &[
             "(top_k_indices x 1)",
         ],
     ),
+    (
+        "`scatter`, `scatter_add` data and updates",
+        &[
+            "(scatter x i f 0)",
+            "(scatter f i x 0)",
+            "(scatter_add x i f 0)",
+            "(scatter_add f i x 0)",
+        ],
+    ),
     ("`conv2d`", &["(conv2d x x)"]),
     ("Same-storage `matmul`", &["(matmul x x)"]),
     ("`matmul`, `Float32` on the left", &["(matmul f x)"]),
     ("`matmul`, `Float64` on the left", &["(matmul d x)"]),
     (
-        "`contains`, and the indices of `gather`",
-        &["(contains x x)", "(gather f x 0)"],
+        "`contains` and indices of `gather`, `scatter`, `scatter_add`",
+        &[
+            "(contains x x)",
+            "(gather f x 0)",
+            "(scatter f x f 0)",
+            "(scatter_add f x f 0)",
+        ],
     ),
 ];
 

@@ -16,7 +16,7 @@ pub fn input<'a, T: Element>(data: &'a [T], shape: &[usize], shared: bool) -> Te
 pub fn graph(expr: &str, inputs: &[TensorBatch<'_>]) -> (Graph, Vec<TensorDescriptor>) {
     let mut source = String::from("(graph");
     let mut types = vec![];
-    for (name, x) in ["x", "y"].into_iter().zip(inputs) {
+    for (name, x) in ["x", "y", "z"].into_iter().zip(inputs) {
         let kind = if x.is_constant { "shared" } else { "per_row" };
         let ty = if x.descriptor.encoding == Encoding::Q8_0 {
             "Q8_0".to_owned()

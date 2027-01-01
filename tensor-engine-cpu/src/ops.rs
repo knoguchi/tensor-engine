@@ -1390,3 +1390,46 @@ mod tests {
         }
     }
 }
+
+/// Copy the base once and apply slices in index order, including collisions.
+pub fn scatter(
+    input: &TensorBatch<'_>,
+    indices: &TensorBatch<'_>,
+    updates: &TensorBatch<'_>,
+    axis: usize,
+    add: bool,
+    output: &mut TensorBatchOutput<'_>,
+) -> Result<(), TensorError> {
+    let shape = &input.descriptor.shape;
+    assert_shape(output, shape);
+    let (_, len, inner) = split(shape, axis);
+    let [n] = indices.descriptor.shape[..] else {
+        unreachable!()
+    };
+    assert_eq!(updates.descriptor.shape, with_dim(shape, axis, n));
+    let input = Rows::<f32>::new(input)?;
+    let ids = Rows::<u32>::new(indices)?;
+    let updates = Rows::<f32>::new(updates)?;
+    for_each_row::<f32>(output, |row, dst| {
+        copy(input.row(row), dst);
+        let blocks = dst.chunks_exact_mut(len * inner);
+        for (block, src) in blocks.zip(updates.row(row).chunks_exact(n * inner)) {
+            for (&index, values) in ids.row(row).iter().zip(src.chunks_exact(inner)) {
+                if index as usize >= len {
+                    continue;
+                }
+                let target = &mut block[index as usize * inner..][..inner];
+                if add {
+                    for (cell, &value) in target.iter_mut().zip(values) {
+                        // SAFETY: the base copy initialized every cell before the first update.
+                        let prior = unsafe { cell.assume_init() };
+                        cell.write(prior + value);
+                    }
+                } else {
+                    copy(values, target);
+                }
+            }
+        }
+        Ok(())
+    })
+}

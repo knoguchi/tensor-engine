@@ -92,6 +92,7 @@ fn write_parameters(
         Node::ReduceSum { axis, .. }
         | Node::Reduce { axis, .. }
         | Node::Concat { axis, .. }
+        | Node::Scatter { axis, .. }
         | Node::Gather { axis, .. } => write!(f, " {axis}"),
         Node::Slice {
             axis, start, len, ..
@@ -176,6 +177,8 @@ pub fn name(node: &Node) -> &'static str {
         Node::Slice { .. } => "slice",
         Node::Reshape { .. } => "reshape",
         Node::Transpose { .. } => "transpose",
+        Node::Scatter { add: false, .. } => "scatter",
+        Node::Scatter { add: true, .. } => "scatter_add",
         Node::Gather { .. } => "gather",
         Node::Dequantize { .. } => "dequantize",
         Node::Convert { .. } => "convert",
@@ -704,6 +707,13 @@ impl<'a> Parser<'a> {
                 let permutation = self.rest(Self::number)?;
                 return self.build(Node::Transpose { input, permutation }, line);
             }
+            "scatter" | "scatter_add" => Node::Scatter {
+                input: self.value(depth)?,
+                indices: self.value(depth)?,
+                updates: self.value(depth)?,
+                axis: self.number()?,
+                add: name == "scatter_add",
+            },
             "gather" => Node::Gather {
                 input: self.value(depth)?,
                 indices: self.value(depth)?,

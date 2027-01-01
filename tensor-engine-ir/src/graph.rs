@@ -206,6 +206,40 @@ impl GraphBuilder {
         })
     }
 
+    /// Replace slices in index order. Skip out-of-range destinations.
+    pub fn scatter(
+        &mut self,
+        input: ValueId,
+        indices: ValueId,
+        updates: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Scatter {
+            input,
+            indices,
+            updates,
+            axis,
+            add: false,
+        })
+    }
+
+    /// Add slices to the initial values in index order. Skip out-of-range destinations.
+    pub fn scatter_add(
+        &mut self,
+        input: ValueId,
+        indices: ValueId,
+        updates: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Scatter {
+            input,
+            indices,
+            updates,
+            axis,
+            add: true,
+        })
+    }
+
     pub fn dequantize(&mut self, input: ValueId) -> Result<ValueId, TensorError> {
         self.operator(Node::Dequantize { input })
     }

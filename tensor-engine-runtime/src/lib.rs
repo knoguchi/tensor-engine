@@ -379,6 +379,20 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Convert { input, .. } => ops::convert(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
+            Node::Scatter {
+                input,
+                indices,
+                updates,
+                axis,
+                add,
+            } => ops::scatter(
+                &get(input)?,
+                &get(indices)?,
+                &get(updates)?,
+                axis,
+                add,
+                output,
+            ),
             Node::Conv2d {
                 input,
                 filter,

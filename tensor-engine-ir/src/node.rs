@@ -196,6 +196,15 @@ pub enum Node {
         indices: ValueId,
         axis: usize,
     },
+    /// Replace or add Float32 slices along one axis in UInt32 index order.
+    /// Skip out-of-range destinations. For replacement the last write wins.
+    Scatter {
+        input: ValueId,
+        indices: ValueId,
+        updates: ValueId,
+        axis: usize,
+        add: bool,
+    },
     /// The elements of an `Int8` or `Q8_0` tensor as `Float32`.
     Dequantize {
         input: ValueId,
@@ -227,14 +236,20 @@ pub enum Node {
 
 impl Node {
     pub fn operands(&self) -> impl Iterator<Item = ValueId> {
-        let (first, second) = match *self {
-            Node::Input { .. } | Node::Scalar { .. } => (None, None),
+        let (first, second, third) = match *self {
+            Node::Input { .. } | Node::Scalar { .. } => (None, None, None),
             Node::MatMul { lhs, rhs }
             | Node::Binary { lhs, rhs, .. }
-            | Node::Concat { lhs, rhs, .. } => (Some(lhs), Some(rhs)),
-            Node::Contains { set, input } => (Some(set), Some(input)),
-            Node::Conv2d { input, filter, .. } => (Some(input), Some(filter)),
-            Node::Gather { input, indices, .. } => (Some(input), Some(indices)),
+            | Node::Concat { lhs, rhs, .. } => (Some(lhs), Some(rhs), None),
+            Node::Contains { set, input } => (Some(set), Some(input), None),
+            Node::Conv2d { input, filter, .. } => (Some(input), Some(filter), None),
+            Node::Scatter {
+                input,
+                indices,
+                updates,
+                ..
+            } => (Some(input), Some(indices), Some(updates)),
+            Node::Gather { input, indices, .. } => (Some(input), Some(indices), None),
             Node::Unary { input, .. }
             | Node::SumPartial { input }
             | Node::ReduceSum { input, .. }
@@ -247,8 +262,8 @@ impl Node {
             | Node::Dequantize { input }
             | Node::Convert { input, .. }
             | Node::TopKValues { input, .. }
-            | Node::TopKIndices { input, .. } => (Some(input), None),
+            | Node::TopKIndices { input, .. } => (Some(input), None, None),
         };
-        first.into_iter().chain(second)
+        first.into_iter().chain(second).chain(third)
     }
 }
