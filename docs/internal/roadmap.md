@@ -37,9 +37,9 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The next proposed PR is **Native Float16 and BFloat16 computation**.
-Separate storage from arithmetic and accumulation. Check rounding,
-overflow and device placement against Float32 references.
+The next proposed PR is **Asynchronous observation points**. Wait for
+the requested output while independent work proceeds. Check failure,
+cancellation and retry snapshots across an observation boundary.
 
 A reviewer attributed 39% of Qwen4 prefill and 41% of decode kernel time
 to expressions at `2008000`. Direct PTX reduced wind tunnel time by 21.8%
@@ -80,7 +80,7 @@ and pin black to a P-core.
 | A | [Implemented in #258](../../benchmarks/stress/submissions/README.md) | Fuse across graph submissions | Join explicitly linked graphs before dispatch. Preserve retained outputs, separate updates and observations, and pair eligible loop steps. Count actual launches in Qwen4 and wind. |
 | A | [Implemented in #259](../../benchmarks/stress/multi-row-stencils/README.md) | Fuse multi-row stencils | Independent row-local fields and index maps, checked periodic neighbors and immutable source grids. Verified 5 → 1 CUDA launches and four fewer grid allocations. |
 | A | [Implemented in #260](../../benchmarks/stress/sparse-products/README.md) | Sparse CSR and COO operations | Float32 sparse × dense products on CPU, CUDA and Metal. Checked empty rows, unsorted entries, duplicate policies and dense agreement across 20 shape and density combinations. |
-| A | Open | Native Float16 and BFloat16 computation | Distinguish storage, arithmetic and accumulation. Verify rounding, overflow and actual device placement. |
+| A | [Implemented in #261](../../benchmarks/stress/native-half/README.md) | Native Float16 and BFloat16 computation | Explicit resident Add, Sub, Mul and MatMul on CUDA and Metal. Verified rounded products, native or Float32 sums, overflow and placement. M4 Pro flushes BFloat16 subnormals. |
 | A | Open | Asynchronous observation points | Wait only for requested results, discard speculative work on failure and verify retry snapshots. |
 
 AMD hardware and same-host CUDA peer transfers stay on hold. Continue

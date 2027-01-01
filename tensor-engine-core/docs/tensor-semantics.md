@@ -77,7 +77,8 @@ signaling NaNs. Subsequent arithmetic may quiet NaNs or flush subnormals.
 
 Float16 has ten fraction bits and a largest finite value of 65504.
 BFloat16 has seven fraction bits and the exponent width of Float32.
-Both use Float32 products, accumulation and output. Rounding the inputs
+The standard `matmul` path uses Float32 products, accumulation and output
+for both formats. Rounding the inputs
 can still affect a dot product severely when terms nearly cancel.
 Use `dequantize` before operations that require plain storage. The
 runtime does not implicitly round their results back to 16 bits.
@@ -93,6 +94,46 @@ GGUF files use the same blocks and the same name.
 `descriptor.dtype` does not tell how the bytes are stored. Code that reads
 elements from a buffer has to check `descriptor.plain()`, which is the element
 type of `Plain` tensors and `None` for encoded ones.
+
+### Direct 16-bit arithmetic
+
+Use `native_half::HalfOp` when the result must retain the input format.
+Both operands must use the same format and contain at least one element.
+`Add`, `Sub` and `Mul` apply elementwise to equal-length slices.
+`MatMul` multiplies row-major matrices and rounds **each product** to
+the input format before adding it to the running sum.
+
+* `Accumulation::Native` rounds the sum to the operand format after each addition.
+* `Accumulation::Float32` keeps the sum in Float32 and rounds it on output.
+  Wider accumulation cannot recover precision lost in the products.
+
+For example, the Float16 dot product of [2048, 1, −2048] with [1, 1, 1]
+gives 0 with native accumulation because 2049 rounds to 2048. Float32
+accumulation gives 1. Both modes add terms in increasing inner index order.
+
+```rust
+use tensor_engine_core::{Encoding, native_half::{Accumulation, HalfOp}};
+
+let op = HalfOp::MatMul { m: 1, k: 3, n: 1, accumulation: Accumulation::Float32 };
+// Input sizes count bytes. The returned length counts output elements.
+assert_eq!(op.output_len(Encoding::Float16, 6, 6).unwrap(), 1);
+```
+
+Use `tensor_engine_cpu::native_half::compute(op, &left, &right)` as a
+software reference with slices of `Float16` or `BFloat16`.
+
+On CUDA and Metal, upload both slices as contiguous graph buffers on
+the same device and call `device.native_half(op, encoding, &lhs, &rhs)`.
+Specify the actual encoding of both buffers. The returned buffer stays
+resident. Unsupported formats return an error without CPU fallback.
+The existing graph MatMul still widens both inputs before multiplication.
+
+CUDA requires SM75 for Float16 and SM80 for BFloat16. Metal requires
+Metal 3.1 and device support for BFloat16. Halfway values round to the
+nearest even significand. Overflow can produce infinity in the product or at
+the final store even with a Float32 sum. On M4 Pro Metal, BFloat16
+subnormal inputs and results can become zero. Use Float32 if values
+in that range must survive.
 
 ## Column codecs
 

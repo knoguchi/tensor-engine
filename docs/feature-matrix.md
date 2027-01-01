@@ -54,6 +54,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Resident index compaction for storage | N/A | HW | HW | No | [WeightBlocks::select_resident](../tensor-engine-runtime/docs/memory-management.md#select-from-resident-indices) reads back a count and distinct UInt32 IDs. Ranks stay on device. |
 | Scatter and scatter-add | HW | HW | HW | Code | Float32 slices, one UInt32 index vector per row or shared. Invalid destinations are skipped. Repeated indices use the last update or add in input order. |
 | Convolution | HW | HW | HW | Code | Float32 conv2d on contiguous CHW or NCHW inputs with OIHW filters. Supports asymmetric padding, strides, dilation and groups including depthwise filters. |
+| Native Float16 and BFloat16 computation | No | HW | HW | No | [Resident Rust API](../tensor-engine-core/docs/tensor-semantics.md#direct-16-bit-arithmetic) for Add, Sub, Mul and MatMul. CPU supplies a software reference. BFloat16 needs SM80 or Metal 3.1 with device support. |
 | Float16 and BFloat16 storage | HW | HW | HW | Code | Graph MatMul on either side, mixed inputs, Float32 accumulation and output. Use dequantize for other consumers. CUDA standalone DeviceMatrix excludes these encodings. |
 | Cached BF16 matrix products | N/A | HW | HW | Sim | Separate `Device::with_bf16_cache` budget and Float32 accumulation |
 | Immutable weight block cache | N/A | HW | HW | No | [Bounded](../tensor-engine-runtime/docs/memory-management.md#cache-immutable-blocks-on-device) slots per source and device. Only misses upload weights. Includes Pascal on MX250. |

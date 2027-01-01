@@ -1,4 +1,4 @@
-//! Compile the common SM75 modules and the SM80 grouped product with nvcc.
+//! Compile the common SM75 modules and the SM80 grouped and BFloat16 products with nvcc.
 //!
 //! The PTX is embedded in the crate and loaded by the CUDA driver at run time, so the
 //! NVIDIA runtime compiler is never loaded. The build needs nvcc: set `NVCC` to its path
@@ -23,6 +23,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(te_rocm)");
     for file in [
         "matmul.cu",
+        "native_half.cu",
         "dense_mmq.cuh",
         "q81_pack.cuh",
         "grouped_mmq.cuh",
@@ -39,10 +40,17 @@ fn main() {
     for (name, arch) in [
         ("matmul", "compute_75"),
         ("codec", "compute_75"),
+        ("native_half", "compute_75"),
+        ("native_bfloat", "compute_80"),
         ("grouped", "compute_80"),
     ] {
         let ptx = out_dir.join(format!("{name}.ptx"));
-        let source = PathBuf::from(format!("kernels/{name}.cu"));
+        let stem = if name == "native_bfloat" {
+            "native_half"
+        } else {
+            name
+        };
+        let source = PathBuf::from(format!("kernels/{stem}.cu"));
 
         // Without nvcc the crate still builds, for checks and tests that do not run a GPU. The device then refuses to open,
         // with an error that names the cause, see `Device::open`.

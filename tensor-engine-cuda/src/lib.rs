@@ -16,6 +16,8 @@
 //!
 //! Use graph execution for Float16 or BFloat16 storage. Either matrix can
 //! use either encoding. Tiles are widened on load and summed in Float32.
+//! The separate `Device::native_half` CUDA API rounds products to the
+//! input format and lets the caller select the accumulator precision.
 //!
 //! The CUDA driver is loaded when `Device::new` runs. Building the crate
 //! for the full backend needs nvcc from the CUDA toolkit. The limited PascalDevice
@@ -25,6 +27,8 @@
 
 #![cfg(any(target_os = "linux", te_rocm))]
 
+#[cfg(not(te_rocm))]
+mod native_half;
 #[cfg(not(te_rocm))]
 mod pascal;
 #[cfg(not(te_rocm))]
@@ -103,6 +107,8 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     bf16: Option<bf16::Policy>,
+    #[cfg(not(te_rocm))]
+    half_functions: [Option<native_half::Functions>; 2],
     sparse_f32: CudaFunction,
     kernel_f32: CudaFunction,
     graph_scratch: graph::Scratch,
@@ -542,6 +548,8 @@ impl Device {
             graph_kernel: None,
             gemv: function("gemv_f32")?,
             bf16: None,
+            #[cfg(not(te_rocm))]
+            half_functions: [None, None],
             sparse_f32: function("csr_product_f32")?,
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,

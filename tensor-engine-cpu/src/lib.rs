@@ -7,6 +7,7 @@ pub mod codec;
 mod exp;
 mod half;
 mod int8;
+pub mod native_half;
 pub mod ops;
 mod packed;
 mod q8;
