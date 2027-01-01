@@ -1,5 +1,30 @@
 # Cross-platform validation
 
+## Shared-input matrix products
+
+The [projection tests](../../tensor-engine/tests/shared_input_products.rs)
+passed on Apple M4 Pro CPU and Metal and on black CPU and RTX 4070 Ti SUPER
+CUDA. Run `cargo test -p tensor-engine --features metal --test shared_input_products -- --include-ignored`
+on macOS and substitute `cuda` on Linux. The GPU tests use strict resident
+execution and compare every returned element with individual CPU products.
+The small integer-valued Float32 inputs allow exact comparison.
+
+- Three projections of widths 2, 5 and 3 at K = 128 with 256 input
+  positions became one matrix product in both operand orders. Five outputs
+  include a branch, a duplicate and a permutation. The CPU rewrite also
+  covered two logical rows, a two-product chunk, gaps and overlaps.
+- Separate matrices packed 5,120 payload bytes per submission. Adjacent
+  slices reused the original matrix with zero packing. Both paths recorded
+  zero host transfers during submission, before explicit result readback.
+- A second submission with different resident weights reused the plan and
+  returned the updated results. Zero workspace and an unprofitable small
+  activation retained the original products.
+- Product counts describe the selected graph. The [CUDA comparison](../../benchmarks/performance/shared-input-products/README.md)
+  includes elapsed time and pre-change Nsight Systems launch counts.
+  The calibrated CUDA planner retained seven of eight combinations. Metal
+  and CUDA both rebuilt the cached plan when the dispatch estimate changed. The path requires `with_batch_stages()`.
+  Existing model pipelines without this option keep their original plans.
+
 ## v0.7.0 release candidate
 
 The [black rerun](../../benchmarks/stress/v0.7.0/idle/README.md) supersedes

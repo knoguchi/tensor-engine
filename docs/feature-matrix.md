@@ -48,6 +48,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
 | Eliminate redundant graph operations | HW | HW | HW | Code | Call `ResolvedGraph::optimized()` once per input signature to share identical expressions and simplify transposes, slices and reshapes. |
+| Shared-input matrix rewrite | HW | Code | Code | Code | Explicit `ResolvedGraph::shared_input_products` for plain Float32 matrices |
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
 | Fetch selected weight blocks from storage | HW | HW | HW | Code | Host-side `WeightBlocks::select` compacts immutable axis-zero slices and remaps host IDs before upload. Separate staging and cache budgets. |
@@ -161,6 +162,7 @@ The [ClickHouse CUDA integration](clickhouse/gpu.md) selects local device 0.
 | Resource graph | HW | HW | HW | Code | Host-supplied pools, directed routes and capability queries. ROCm topology tested only with synthetic data. |
 | ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
 | Ordered resident graph repetition | N/A | HW | HW | Code | `ResidentPipeline::repeat` carries fixed-shape state, samples observations and supports early termination. ROCm waits between graphs. |
+| Shared-input matrix selection | N/A | HW | HW | Code | `with_batch_stages()` compares packing and slice traffic for both operand orders. CUDA also prices additional launches by default. |
 | Lifetime-based resident batching | N/A | HW | HW | Code | `with_batch_stages()` for independent Float32 projections and fixed loops. Shape-specific programs share the pipeline capacity. |
 | Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
 | Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
