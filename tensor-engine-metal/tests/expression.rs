@@ -249,3 +249,91 @@ fn reuse_tables_only_for_compatible_calls() {
     assert_eq!((up, down), (352, 352));
     assert!(peak >= 128);
 }
+
+#[test]
+fn fused_simd_reduction_with_partial_stripe() {
+    check(
+        "(graph (per_row x Float32) (shared y Float32) (output (reduce_sum (mul (add x y) x) 1)))",
+        &[&[5, 129], &[129]],
+        1,
+    );
+}
+
+#[test]
+fn selected_columns_match_cpu_and_check_indices() {
+    use tensor_engine_core::ErrorCode;
+    use tensor_engine_ir::{Cardinality, GraphBuilder, ShapeConstraint, TensorType};
+    let mut g = GraphBuilder::new();
+    let mut input = |dtype, cardinality| {
+        g.input(
+            TensorType::new(dtype, ShapeConstraint::Unknown),
+            cardinality,
+        )
+    };
+    let bank = input(DType::Float32, Cardinality::Shared);
+    let ids = input(DType::UInt32, Cardinality::PerRow);
+    let x = input(DType::Float32, Cardinality::PerRow);
+    let selected = g.gather(bank, ids, 0).unwrap();
+    let product = g.matmul(selected, x).unwrap();
+    let graph = g.finish([product]).unwrap();
+    let mut gpu = Device::new().unwrap();
+
+    let weights: Vec<_> = (0..4 * 65 * 129).map(|i| (i % 7) as f32 - 3.).collect();
+    for shape in [vec![129, 1], vec![1, 129, 1], vec![3, 129, 1]] {
+        let x: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|i| (i % 11) as f32 - 5.)
+            .collect();
+        let mut session = DeviceSession::new(&mut gpu);
+
+        session.set_profiling(true);
+        for indices in [[2, 0, 2u32], [2, u32::MAX, 1], [3, 3, 2]] {
+            let inputs = [
+                TensorBatch {
+                    descriptor: TensorDescriptor::new(DType::Float32, [4, 65, 129]),
+                    data: BufferView::from_slice(&weights),
+                    rows: 1,
+                    is_constant: true,
+                },
+                TensorBatch {
+                    descriptor: TensorDescriptor::new(DType::UInt32, [3]),
+                    data: BufferView::from_slice(&indices),
+                    rows: 1,
+                    is_constant: false,
+                },
+                TensorBatch {
+                    descriptor: TensorDescriptor::new(DType::Float32, shape.clone()),
+                    data: BufferView::from_slice(&x),
+                    rows: 1,
+                    is_constant: false,
+                },
+            ];
+            let resolved = graph
+                .resolve(&inputs.each_ref().map(|b| b.descriptor.clone()))
+                .unwrap();
+            fn output(y: &mut [f32]) -> TensorBatchOutput<'_> {
+                TensorBatchOutput {
+                    descriptor: TensorDescriptor::new(DType::Float32, [3, 65, 1]),
+                    rows: 1,
+                    data: MutableBufferView::from_slice(y),
+                }
+            }
+            let mut result = vec![f32::NAN; 195];
+            session.set_fusion(Expressions::new(&resolved, 1));
+            let status =
+                session.execute(&resolved, &inputs, &[], &mut [output(&mut result)], 1 << 20);
+            if indices.contains(&u32::MAX) {
+                assert_eq!(status.unwrap_err().code(), ErrorCode::IndexOutOfRange);
+                continue;
+            }
+            status.unwrap();
+            let mut cpu = vec![0f32; 195];
+            tensor_engine_runtime::execute(&resolved, &inputs, &mut [output(&mut cpu)]).unwrap();
+            assert_eq!(cpu, result);
+            let [step] = session.profile() else {
+                panic!("gather was materialized")
+            };
+            assert!(step.on_device);
+            assert_eq!(step.fused, Some("SelectedColumn"));
+        }
+    }
+}

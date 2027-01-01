@@ -29,17 +29,24 @@ suite() {
     local args=(--test "$test")
     if [[ $test == lib ]]; then args=(--lib); fi
     if [[ $package == tensor-engine ]]; then args+=(--features "$backend"); fi
+    if [[ $package == tensor-engine-llm && $test == lib ]]; then args+=(--features "qwen4,$backend"); fi
     cargo test --locked -p "$package" "${args[@]}" -- --ignored --test-threads=1 "$@" | tee "$log"
     awk -v n="$minimum" '/^test result: ok\./ {passed += $4} END {exit !(passed >= n)}' "$log" ||
         { echo "Expected at least $minimum passing tests in $package/$test" >&2; exit 1; }
 }
 
 if [[ $backend == rocm ]]; then
-    suite 3 tensor-engine-rocm lib
-    suite 10 tensor-engine-rocm parity codec::blocks_of_clickhouse_decode_to_their_values \
+    suite 5 tensor-engine-rocm lib
+    suite 11 tensor-engine-rocm parity codec::blocks_of_clickhouse_decode_to_their_values \
         graph_pipeline:: matmul::grouped_q81_device_feeds_graph_reduction \
         operators::chains_of_operations_are_fused selected:: types::widened_arithmetic
     suite 1 tensor-engine-llm granite rocm_granite
+    suite 1 tensor-engine-llm lib rocm_budget_and_replay
+    suite 2 tensor-engine transpose_fusion --skip measure
+    suite 1 tensor-engine stencil_fusion --skip measure
+    suite 2 tensor-engine rms_fusion --skip measure
+    suite 2 tensor-engine explicit_scan --skip measure
+    suite 5 tensor-engine resident_pool --skip measure
     cargo run --locked -p tensor-engine-rocm --example rocm-bench -- --smoke
 else
     suite 1 tensor-engine-cuda matmul exact_for_small_integers
@@ -51,5 +58,6 @@ else
     # Exercise ordinary graphs below and keep capture/replay on HIP.
     suite 1 tensor-engine-cuda matmul grouped_q81_device_feeds_graph_reduction
 fi
+suite 2 tensor-engine automatic_scan
 suite 8 tensor-engine gpu_graph
 suite 3 tensor-engine model gpu_gives_the_cpu_results double_shared_input_on_device duplicate_and_reshaped_outputs

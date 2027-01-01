@@ -1,0 +1,5 @@
+case,steps,mode,trials,median_ms,peak_host_bytes,peak_device_bytes,captures,replays,invalidations,checked,max_abs_error,change_pct,reused,updated
+wind,256,persistent,10,49.6238,56623104,4620288,1,2814,0,7077888,0.0,-7.59,56280,25253
+weather,1200,persistent,3,2722.9824,49152,638976,38,45523,0,81920,0.0,-4.98,231209,231209
+wind,4096,persistent,3,517.6089,113246208,4620288,1,16382,0,14155776,0.0,-10.40,327640,147428
+weather,2400,persistent,3,5373.8401,49152,638976,38,91123,0,163840,0.0,-7.14,462809,462809

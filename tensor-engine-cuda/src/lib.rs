@@ -14,6 +14,9 @@
 //! [Device::upload_q81] opts into binary16 activation scales and a
 //! different rounding rule for dense Q8_0 weights.
 //!
+//! Use graph execution for Float16 or BFloat16 storage. Either matrix can
+//! use either encoding. Tiles are widened on load and summed in Float32.
+//!
 //! The CUDA driver is loaded when `Device::new` runs. Building the crate
 //! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
 //! from the CPU, so floating-point results agree with
@@ -26,7 +29,11 @@ pub use codec::{Decoder, EncodedBlock};
 mod expression;
 mod graph;
 mod graph_pipeline;
+#[cfg(not(te_rocm))]
+mod region;
 pub use graph_pipeline::{GraphBatch, GraphPipeline, RowGraphs};
+#[cfg(not(te_rocm))]
+pub use region::BindingStats;
 mod grouped;
 mod grouped_graph;
 pub use grouped::{GroupLayout, GroupedQ81, GroupedWorkspace, Q81Bank};
@@ -35,12 +42,15 @@ pub use grouped_graph::{
 };
 mod on_device;
 pub use on_device::DeviceProduct;
+mod bf16;
 mod product;
 mod q81;
 mod tile_pipeline;
 pub use q81::Q81Gemm;
+mod scan;
+pub use scan::RankOneScan;
 mod strided;
-pub use expression::{Cones, EpilogueMode, Expressions};
+pub use expression::{Cones, EpilogueMode, Expressions, PackRows};
 pub use graph::GraphBuffer;
 
 use std::collections::HashMap;
@@ -81,8 +91,13 @@ impl Scalar for f64 {}
 /// A CUDA device with a stream and the compiled kernels.
 pub struct Device {
     stream: Arc<CudaStream>,
+    bf16: Option<bf16::Policy>,
     kernel_f32: CudaFunction,
     graph_scratch: graph::Scratch,
+    #[cfg(not(te_rocm))]
+    regions: Option<region::Regions>,
+    reduction_dispatches: u64,
+    graph_pool: Option<graph::pool::Pool>,
     graph_upload: graph::Upload,
     tile_pipeline: Option<tile_pipeline::Pipeline>,
     graph_readback: graph::Readback,
@@ -93,7 +108,12 @@ pub struct Device {
     gemv: CudaFunction,
     blas: Option<cudarc::cublas::CudaBlas>,
     selected_f32: CudaFunction,
+    grouped_rows: CudaFunction,
+    grouped_rows_enabled: bool,
+    grouped_row_dispatches: u64,
     elementwise: CudaFunction,
+    scan_f32: CudaFunction,
+    binary_upload: CudaFunction,
     kernel_f64: CudaFunction,
     quantize: CudaFunction,
     kernel_i8: CudaFunction,
@@ -117,10 +137,7 @@ pub struct Device {
 impl Drop for Device {
     fn drop(&mut self) {
         prepare_to_free(self.status.stream());
-        if matches!(
-            self.graph_upload,
-            graph::Upload::Pinned { pending: true, .. }
-        ) {
+        if matches!(self.graph_upload, graph::Upload::Pinned { used: 1.., .. }) {
             self.stream.context().record_err(self.stream.synchronize());
         }
     }
@@ -293,6 +310,11 @@ impl MatmulAccelerator for CachedDevice {
         rhs: &TensorBatch<'_>,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<bool, TensorError> {
+        // Half storage is supported by graph execution. This legacy
+        // accelerator only caches DeviceMatrix operands.
+        if lhs.descriptor.encoding.is_half() || rhs.descriptor.encoding.is_half() {
+            return Ok(false);
+        }
         let key = (*cache_key, rhs.descriptor.clone(), rhs.data.byte_len());
         if !self.keep(&key, rhs)? {
             // Too large to keep: compute with a matrix that is dropped.
@@ -393,6 +415,23 @@ impl Dims {
 }
 
 impl Device {
+    /// Enable grouped Float32 products for compatible matrix banks (default).
+    /// Disable to compare with the direct one-vector-per-route kernel.
+    pub fn with_grouped_rows(mut self, enabled: bool) -> Self {
+        self.grouped_rows_enabled = enabled;
+        self
+    }
+
+    /// Grouped Float32 row kernels successfully enqueued on this device.
+    pub fn grouped_row_dispatches(&self) -> u64 {
+        self.grouped_row_dispatches
+    }
+
+    /// Number of fused reduction consumer programs submitted for execution.
+    pub fn reduction_dispatches(&self) -> u64 {
+        self.reduction_dispatches
+    }
+
     /// Opens the first CUDA device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
         Self::with_ordinal(0)
@@ -464,6 +503,10 @@ impl Device {
             blas: product::open_blas(&stream),
             stream,
             graph_scratch: Default::default(),
+            graph_pool: None,
+            reduction_dispatches: 0,
+            #[cfg(not(te_rocm))]
+            regions: None,
             graph_upload: Default::default(),
             tile_pipeline: None,
             graph_readback: Default::default(),
@@ -472,9 +515,15 @@ impl Device {
             graph_outputs: Vec::new(),
             graph_kernel: None,
             gemv: function("gemv_f32")?,
+            bf16: None,
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,
+            grouped_rows: function("grouped_rows_f32")?,
+            grouped_rows_enabled: true,
+            grouped_row_dispatches: 0,
             elementwise: function("elementwise_f32")?,
+            scan_f32: function("rank_one_scan_f32")?,
+            binary_upload: function("binary_upload_f32")?,
             kernel_f64: function("matmul_f64")?,
             quantize: function("quantize")?,
             kernel_i8: function("matmul_i8")?,
@@ -505,6 +554,12 @@ impl Device {
             ));
         }
         matrix.check("matrix")?;
+        if descriptor.encoding.is_half() {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "use graph execution for half storage",
+            ));
+        }
         let buffer = match descriptor.dtype {
             _ if descriptor.encoding == Encoding::Q8_0 => {
                 Buffer::Q8(self.upload_values(q8_bytes(matrix)?)?)
@@ -529,6 +584,12 @@ impl Device {
         rhs: &DeviceMatrix,
         output: &mut TensorBatchOutput<'_>,
     ) -> Result<(), TensorError> {
+        if lhs.descriptor.encoding != Encoding::Plain {
+            return Err(error(
+                ErrorCode::UnsupportedDType,
+                "device matrix requires a plain left operand",
+            ));
+        }
         let result = infer_matmul(&lhs.descriptor, &rhs.descriptor)?;
         if output.descriptor != result {
             return Err(error(

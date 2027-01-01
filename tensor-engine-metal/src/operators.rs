@@ -4,18 +4,27 @@ use super::{Device, Encoder, GraphBuffer, Pipeline, SharedBuffer};
 use objc2_metal::MTLComputePipelineState;
 use tensor_engine_core::TensorError;
 use tensor_engine_runtime::DeviceOp;
+use tensor_engine_runtime::expression::RmsNorm;
 use tensor_engine_runtime::strided::{COPY, COPY_8, COPY_16, COPY_64, Call, Strided, elements};
 
 /// Threads of a threadgroup. The kernels of `top_k` rely on it.
-const THREADS: usize = 256;
+pub(super) const THREADS: usize = 256;
 
 pub(super) struct Operators {
     sum_partial: Pipeline,
     contains: Pipeline,
+    scatter: Pipeline,
+    conv2d: Pipeline,
     dequantize_q8: Pipeline,
+    decode_half: Pipeline,
+    half_elements: Pipeline,
+    half_vectors: Pipeline,
+    half_tiles: Option<Pipeline>,
+    half_full: Option<Pipeline>,
     pub(super) wide: Pipeline,
     map: Pipeline,
     transpose: [Pipeline; 4],
+    gather_flat_32: Pipeline,
     gather_32: Pipeline,
     gather_64: Pipeline,
     gather_16: Pipeline,
@@ -23,6 +32,7 @@ pub(super) struct Operators {
     sum_threads: Pipeline,
     sum_simds: Pipeline,
     sum_groups: Pipeline,
+    rms_norm: Pipeline,
     softmax_simds: Pipeline,
     softmax_groups: Pipeline,
     softmax_parts: Pipeline,
@@ -42,12 +52,30 @@ pub(super) struct Operators {
 
 impl Operators {
     pub fn new(
+        simd: bool,
         pipeline: impl Fn(&str) -> Result<Pipeline, TensorError>,
     ) -> Result<Self, TensorError> {
+        let tile = |name: &str| -> Result<Option<Pipeline>, TensorError> {
+            if !simd {
+                return Ok(None);
+            }
+            let p = pipeline(name)?;
+            Ok(
+                (p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= THREADS)
+                    .then_some(p),
+            )
+        };
         Ok(Self {
             sum_partial: pipeline("sum_partial")?,
             contains: pipeline("set_contains")?,
+            scatter: pipeline("scatter_f32")?,
+            conv2d: pipeline("conv2d_f32")?,
             dequantize_q8: pipeline("dequantize_q8")?,
+            decode_half: pipeline("decode_half_storage")?,
+            half_vectors: pipeline("half_product_vectors")?,
+            half_elements: pipeline("half_product_elements")?,
+            half_tiles: tile("half_product_tiles")?,
+            half_full: tile("half_product_full")?,
             wide: pipeline("wide_arithmetic")?,
             map: pipeline("strided_map")?,
             transpose: [
@@ -56,6 +84,7 @@ impl Operators {
                 pipeline("transpose_32")?,
                 pipeline("transpose_64")?,
             ],
+            gather_flat_32: pipeline("gather_flat_32")?,
             gather_32: pipeline("gather_32")?,
             gather_64: pipeline("gather_64")?,
             gather_16: pipeline("gather_16")?,
@@ -63,6 +92,7 @@ impl Operators {
             sum_threads: pipeline("sum_threads")?,
             sum_simds: pipeline("sum_simds")?,
             sum_groups: pipeline("sum_groups")?,
+            rms_norm: pipeline("rms_norm")?,
             softmax_simds: pipeline("softmax_simds")?,
             softmax_groups: pipeline("softmax_groups")?,
             softmax_parts: pipeline("softmax_parts")?,
@@ -115,7 +145,11 @@ impl Operators {
         match call {
             Call::SumPartial { .. } => fits(&[&self.sum_partial]),
             Call::Contains { .. }
+            | Call::Scatter(_)
+            | Call::Conv2d(_)
             | Call::DequantizeQ8 { .. }
+            | Call::HalfDecode { .. }
+            | Call::HalfMatMul { .. }
             | Call::Wide(_)
             | Call::Map(..)
             | Call::Gather { .. }
@@ -166,7 +200,63 @@ struct Lines {
     indices: u32,
 }
 
+/// Element strides remain in logical elements regardless of storage width.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct HalfProduct {
+    pub batch: Strided,
+    pub rows: u32,
+    pub k: u32,
+    pub m: u32,
+    pub lhs: u32,
+    pub rhs: u32,
+    pub period: u32,
+}
+
 impl Device {
+    pub(super) fn half_product(
+        &self,
+        encoder: &Encoder,
+        buffers: [&SharedBuffer; 3],
+        p: &HalfProduct,
+    ) {
+        if let Some(tiles) = &self.operators.half_full
+            && p.period == 0
+            && p.rows.is_multiple_of(32)
+            && p.m.is_multiple_of(32)
+            && p.k.is_multiple_of(8)
+        {
+            let count = p.batch.count as usize * (p.rows / 32) as usize * (p.m / 32) as usize;
+            self.groups(encoder, tiles, &buffers, p, count.div_ceil(8));
+        } else if let Some(tiles) = &self.operators.half_tiles
+            && p.rows >= 8
+            && p.m >= 8
+        {
+            let count =
+                p.batch.count as usize * p.rows.div_ceil(16) as usize * p.m.div_ceil(16) as usize;
+            self.groups(encoder, tiles, &buffers, p, count.div_ceil(8));
+        } else if self.operators.half_vectors.threadExecutionWidth() == 32
+            && self.operators.half_vectors.maxTotalThreadsPerThreadgroup() >= THREADS
+        {
+            let count = p.batch.count as usize * p.rows as usize * p.m as usize;
+            self.groups(
+                encoder,
+                &self.operators.half_vectors,
+                &buffers,
+                p,
+                count.div_ceil(8),
+            );
+        } else {
+            self.step(
+                encoder,
+                &self.operators.half_elements,
+                &buffers,
+                p,
+                [p.m as usize, p.rows as usize, p.batch.count as usize],
+            );
+        }
+    }
+
     /// Encodes `call`, for which `Operators::support` is true. The operands
     /// must be inside of the buffers.
     pub(super) fn operator(
@@ -193,6 +283,28 @@ impl Device {
                     count / 2,
                 );
             }
+            Call::Scatter(params) => {
+                self.step(
+                    encoder,
+                    &kernels.scatter,
+                    &[inputs[0], inputs[1], inputs[2], out],
+                    &params,
+                    [count, 1, 1],
+                );
+            }
+            Call::Conv2d(params) => {
+                // One lane per pixel and pair of filters within each group.
+                let filters = (params[5] / params[16]) as usize;
+                let width = params[9] as usize;
+                let lines = count / width / filters * filters.div_ceil(2);
+                self.step(
+                    encoder,
+                    &kernels.conv2d,
+                    &[inputs[0], inputs[1], out],
+                    &params,
+                    [width, lines, 1],
+                );
+            }
             Call::Contains {
                 len,
                 queries,
@@ -205,6 +317,40 @@ impl Device {
                     &[inputs[0], inputs[1], out],
                     &[len, queries, set_step, query_step],
                     [count, 1, 1],
+                );
+            }
+            Call::HalfDecode {
+                count: stored,
+                encoding,
+            } => {
+                self.step(
+                    encoder,
+                    &kernels.decode_half,
+                    &[inputs[0], out],
+                    &[stored, encoding],
+                    [count, 1, 1],
+                );
+            }
+            Call::HalfMatMul {
+                batch,
+                rows,
+                k,
+                m,
+                lhs,
+                rhs,
+            } => {
+                self.half_product(
+                    encoder,
+                    [inputs[0], inputs[1], out],
+                    &HalfProduct {
+                        batch,
+                        rows,
+                        k,
+                        m,
+                        lhs,
+                        rhs,
+                        period: 0,
+                    },
                 );
             }
             Call::DequantizeQ8 { n, m, stored } => {
@@ -261,6 +407,7 @@ impl Device {
                 let pipeline = match width {
                     1 => &kernels.gather_8,
                     2 => &kernels.gather_16,
+                    4 if outer == 1 && inner == 1 && op.rows == 1 => &kernels.gather_flat_32,
                     4 => &kernels.gather_32,
                     _ => &kernels.gather_64,
                 };
@@ -540,5 +687,37 @@ impl Device {
             );
         }
         Ok(())
+    }
+
+    pub(super) fn enqueue_rms_norm(
+        &self,
+        norm: &RmsNorm,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(op.rows)?;
+        let out = self.graph_buffer(bytes)?;
+        let lines = op.output.byte_size(1)? / 4 / norm.width;
+        let weights = op.operands[1].descriptor.byte_size(1)? / 4 / norm.width;
+        let params = [
+            norm.width as u32,
+            lines as u32,
+            weights as u32,
+            u32::from(!op.operands[0].is_constant),
+            u32::from(!op.operands[1].is_constant),
+            norm.scale.to_bits(),
+            norm.epsilon.to_bits(),
+        ];
+        self.queued(|d, q| {
+            d.groups(
+                &*q.encoder()?,
+                &d.operators.rms_norm,
+                &[&inputs[0].buffer, &inputs[1].buffer, &out.buffer],
+                &params,
+                lines * op.rows,
+            );
+            Ok(())
+        })?;
+        Ok(out)
     }
 }

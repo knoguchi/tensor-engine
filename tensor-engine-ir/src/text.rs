@@ -7,8 +7,9 @@ use std::str::FromStr;
 use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::{
-    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop, MAX_RANK,
-    Node, Program, ReduceOp, ShapeConstraint, Source, Start, TensorType, UnaryOp, ValueId,
+    BinaryOp, Cardinality, Conv2d, CumulativeOp, Dim, Extent, Graph, GraphBuilder, Limit, Loop,
+    MAX_RANK, Node, Program, ReduceOp, ShapeConstraint, Source, Start, TensorType, UnaryOp,
+    ValueId,
 };
 
 /// How deep expressions can be nested. Reading is recursive, so this bounds
@@ -91,6 +92,7 @@ fn write_parameters(
         Node::ReduceSum { axis, .. }
         | Node::Reduce { axis, .. }
         | Node::Concat { axis, .. }
+        | Node::Scatter { axis, .. }
         | Node::Gather { axis, .. } => write!(f, " {axis}"),
         Node::Slice {
             axis, start, len, ..
@@ -106,6 +108,20 @@ fn write_parameters(
         }),
         Node::Transpose { permutation, .. } => {
             permutation.iter().try_for_each(|axis| write!(f, " {axis}"))
+        }
+        Node::Conv2d { params, .. } => {
+            if *params != Conv2d::default() {
+                for value in params
+                    .padding
+                    .into_iter()
+                    .chain(params.stride)
+                    .chain(params.dilation)
+                    .chain([params.groups])
+                {
+                    write!(f, " {value}")?;
+                }
+            }
+            Ok(())
         }
         Node::TopKValues { k, .. } | Node::TopKIndices { k, .. } => write!(f, " {k}"),
         Node::Input { .. }
@@ -127,6 +143,7 @@ pub fn name(node: &Node) -> &'static str {
         Node::Input { .. } => "input",
         Node::Scalar { .. } => "scalar",
         Node::MatMul { .. } => "matmul",
+        Node::Conv2d { .. } => "conv2d",
         Node::Unary { op, .. } => match op {
             UnaryOp::Exp => "exp",
             UnaryOp::Sqrt => "sqrt",
@@ -160,6 +177,8 @@ pub fn name(node: &Node) -> &'static str {
         Node::Slice { .. } => "slice",
         Node::Reshape { .. } => "reshape",
         Node::Transpose { .. } => "transpose",
+        Node::Scatter { add: false, .. } => "scatter",
+        Node::Scatter { add: true, .. } => "scatter_add",
         Node::Gather { .. } => "gather",
         Node::Dequantize { .. } => "dequantize",
         Node::Convert { .. } => "convert",
@@ -488,7 +507,11 @@ impl<'a> Parser<'a> {
 
     fn input(&mut self, cardinality: Cardinality) -> Result<(), TensorError> {
         let name = self.next()?;
-        let (dtype, encoding) = if self.skip("Q8_0") {
+        let (dtype, encoding) = if self.skip("Float16") {
+            (DType::Float32, Encoding::Float16)
+        } else if self.skip("BFloat16") {
+            (DType::Float32, Encoding::BFloat16)
+        } else if self.skip("Q8_0") {
             (DType::Float32, Encoding::Q8_0)
         } else {
             (self.dtype()?, Encoding::Plain)
@@ -570,6 +593,36 @@ impl<'a> Parser<'a> {
                 dtype: self.dtype()?,
                 value: self.number()?,
             },
+            "conv2d" => {
+                let input = self.value(depth)?;
+                let filter = self.value(depth)?;
+                if self.skip(")") {
+                    return self.build(
+                        Node::Conv2d {
+                            input,
+                            filter,
+                            params: Conv2d::default(),
+                        },
+                        line,
+                    );
+                }
+                let params = Conv2d {
+                    padding: [
+                        self.number()?,
+                        self.number()?,
+                        self.number()?,
+                        self.number()?,
+                    ],
+                    stride: [self.number()?, self.number()?],
+                    dilation: [self.number()?, self.number()?],
+                    groups: self.number()?,
+                };
+                Node::Conv2d {
+                    input,
+                    filter,
+                    params,
+                }
+            }
             "matmul" => Node::MatMul {
                 lhs: self.value(depth)?,
                 rhs: self.value(depth)?,
@@ -654,6 +707,13 @@ impl<'a> Parser<'a> {
                 let permutation = self.rest(Self::number)?;
                 return self.build(Node::Transpose { input, permutation }, line);
             }
+            "scatter" | "scatter_add" => Node::Scatter {
+                input: self.value(depth)?,
+                indices: self.value(depth)?,
+                updates: self.value(depth)?,
+                axis: self.number()?,
+                add: name == "scatter_add",
+            },
             "gather" => Node::Gather {
                 input: self.value(depth)?,
                 indices: self.value(depth)?,

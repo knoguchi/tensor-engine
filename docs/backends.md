@@ -2,7 +2,8 @@
 
 Choose the execution API first. A device can support more operand types for
 a single matrix product than for a graph.
-Compare [latency and working memory](performance.md) for your workload.
+Compare [backend features and validation coverage](feature-matrix.md) and
+[latency and working memory](performance.md) for your workload.
 
 | Task | Entry point | What stays on the GPU |
 | --- | --- | --- |
@@ -89,6 +90,24 @@ This path uses serial, unkeyed host batches with capacity-based placement.
 A cached, calibrated, tiled or reordered session can make different
 decisions. See the [C interface](../tensor-engine/docs/c-api.md#inspect-and-require-gpu-execution).
 
+### Transposed products on CUDA and ROCm
+
+Register `Expressions` on a `DeviceSession` to let a Float32 matrix product
+read its operands in the original layout. For example, this accepts a
+shared N × K weight matrix and a per-row M × K input.
+
+```lisp
+(graph (per_row x Float32) (shared w Float32)
+  (output (matmul x (transpose w 1 0))))
+```
+
+The result has shape M × N. Either or both operands can swap their
+last two axes. Batch axes keep their order. A transpose requested as
+a graph output stays materialized. Check for `TransposeMatMul` in the
+session profile. The backend uses BLAS transpose flags or loads
+transposed panels into shared memory. The latter also works without
+a BLAS library.
+
 ### Dense matrix products on CUDA
 
 The [CUDA backend](../tensor-engine-cuda/README.md#dense-f32-products)
@@ -152,19 +171,21 @@ CUDA reports eligible expression, reduction and projection roots through
 the installed `Expressions` backend. The prepared session retains their
 compiled expression programs across calls with fresh buffers.
 
-### Selected matrix products on CUDA
+### Selected matrix products on CUDA and Metal
 
-For a rank-three shared Float32 bank, CUDA can multiply a vector by each
+For a rank-three shared Float32 bank, CUDA and Metal can multiply a vector by each
 matrix selected along axis zero. The supported layout has one logical row,
 indices `[T, S]` of type `UInt32`, left input `[T, 1, 1, K]` or
 `[T, S, 1, K]`, bank `[E, K, N]` and output `[T, S, 1, N]`. T × S must
 fit in 65,535. Inputs must have zero offset. The gathered tensor must
 only feed eligible products.
 
-The kernel reads the selected weights directly. Budget for the **entire**
-bank, left input, indices, output and a four-byte error flag. Invalid indices
-fail the call. Unsupported layouts, Metal and insufficient budgets use the
-CPU path.
+The kernel reads the selected weights directly. Budget for the bound
+bank, left input, indices, output and a four-byte error flag. Invalid
+indices fail the call. With host-visible IDs and a file-backed bank,
+use `WeightBlocks::select` before resolving the graph to bind only
+distinct requested matrices. Pass the remapped IDs with the compact bank.
+A device-only ID buffer must first be read back for this storage path.
 
 ### Any operator on CUDA
 
@@ -306,11 +327,12 @@ UInt32 index outputs. A byte budget too small for the operation, an unsupported
 stride or offset, or a shape beyond kernel indexing limits can move
 other steps to CPU. For example, `contains` and `gather` require zero
 input offsets. A view has no compute step. ALP and T64 have separate column APIs on CPU,
-CUDA and Metal.
+CUDA, Metal and ROCm.
 
 ## C and C++ callers
 
-Build `tensor-engine` with `--features metal` on macOS or `--features cuda` on Linux.
+Build `tensor-engine` with `--features metal` on macOS. On Linux, select
+`--features cuda` or `--features rocm` for your device.
 The [C API](../tensor-engine/docs/c-api.md#select-a-gpu) runs whole models on
 the device, and can [keep results there](../tensor-engine/docs/c-api.md#keep-results-between-calls)
 between calls. CUDA streams and raw device pointers require the CUDA build.

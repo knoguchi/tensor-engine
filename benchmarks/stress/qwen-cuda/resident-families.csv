@@ -1,0 +1,15 @@
+trace,phase,family,calls,gpu_us
+resident128,decode,fused,88.25,254.575
+resident128,decode,index,20.0,66.074
+resident128,decode,layout,17.5,24.342
+resident128,decode,matrix,45.0,353.967
+resident128,decode,pointwise,2.0,2.403
+resident128,decode,reduction,5.0,5.797
+resident128,decode,scan,1.0,7.76
+resident128,prefill,fused,197.0,1221.793
+resident128,prefill,index,37.0,120.001
+resident128,prefill,layout,40.0,107.136
+resident128,prefill,matrix,84.0,1212.819
+resident128,prefill,pointwise,3.0,3.664
+resident128,prefill,reduction,7.0,8.144
+resident128,prefill,scan,2.0,70.528

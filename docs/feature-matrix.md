@@ -1,0 +1,169 @@
+# Backend feature matrix
+
+Choose a row for the **execution path** you need. A backend can run a
+graph without accelerating every operation in it. For example, all four
+can express a rank-one state update. CUDA, Metal and ROCm can fuse
+the recurrence in a resident graph or run it through a standalone API.
+
+| Status | Meaning |
+| --- | --- |
+| **HW** | At least one representative case ran on physical hardware. |
+| **Sim** | A representative case ran in PantheonSim. Physical hardware remains unverified. |
+| **Code** | An implementation exists. This table makes no execution claim. |
+| **No** | This specific path is unavailable. The original graph or a host implementation may still work. |
+| **N/A** | A device-specific operation has no CPU counterpart. |
+
+Hardware coverage includes x86-64 and ARM64 CPUs, NVIDIA RTX 4070 Ti SUPER
+and Apple M4 Pro. ROCm is experimental. The AMD simulator covers MI300X
+and RX 6900 XT profiles with rocBLAS disabled. **No ROCm result here
+establishes physical GPU performance or correctness.**
+
+## Computation and precision
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| Float32 graph execution | HW | HW | HW | Sim | Dense arithmetic, products and reductions |
+| Float64 matrix products | HW | HW | HW | Sim | Metal uses software arithmetic |
+| Float64 softmax and top-k | HW | HW | No | Code | Metal host graphs can fall back to CPU |
+| Widened integer arithmetic | HW | HW | HW | Sim | Same-type add, multiply, sum and matrix products |
+| Large Float32 top-k | HW | HW | HW | Code | Includes lines longer than 2,048 with k above 64 |
+| Float32 products with Int8 or Q8_0 weights | HW | HW | HW | Sim | Direct products |
+| Grouped Q8_0 × Q8_1 pipeline | N/A | HW | No | Sim | Grouped bank API, distinct from model-specific expert kernels |
+| ALP and T64 decode | HW | HW | HW | Sim | Separate column APIs |
+| Direct compressed block summaries | HW | HW | HW | Code | Check type and precision limits before aggregation |
+
+See [direct products](backends.md#direct-matrix-products) and
+[graph placement by type](backends.md#verified-graph-placement) for
+layout restrictions and the exact conversion pairs. A view can have
+no compute step. A CPU fallback never counts as GPU support here.
+
+## Graph transformations and fusion
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| Eliminate redundant graph operations | HW | HW | HW | Code | Call `ResolvedGraph::optimized()` once per input signature to share identical expressions and simplify transposes, slices and reshapes. |
+| Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
+| Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
+| Fetch selected weight blocks from storage | HW | HW | HW | Code | Host-side `WeightBlocks::select` compacts immutable axis-zero slices and remaps host IDs before upload. Separate staging and cache budgets. |
+| Scatter and scatter-add | HW | HW | HW | Code | Float32 slices, one UInt32 index vector per row or shared. Invalid destinations are skipped. Repeated indices use the last update or add in input order. |
+| Convolution | HW | HW | HW | Code | Float32 conv2d on contiguous CHW or NCHW inputs with OIHW filters. Supports asymmetric padding, strides, dilation and groups including depthwise filters. |
+| Float16 and BFloat16 storage | HW | HW | HW | Code | Graph MatMul on either side, mixed inputs, Float32 accumulation and output. Use dequantize for other consumers. CUDA standalone DeviceMatrix excludes these encodings. |
+| Cached BF16 matrix products | N/A | HW | HW | Sim | Separate `Device::with_bf16_cache` budget and Float32 accumulation |
+| Group rows by device-resident indices | N/A | HW | HW | Code | Float32 row vectors times a shared matrix bank selected by UInt32 IDs. Preserves choice order and repeated IDs. |
+| Gathered matrix bank times column vectors | N/A | HW | HW | Sim | Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
+| Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
+| MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |
+| UInt8 conversion inside MatMul | N/A | HW | HW | Code | Convert to Float32 while reading the left operand |
+| Elementwise fusion across ReduceSum | N/A | HW | HW | Code | Float32, one consumer expression with one output element per sum |
+| Wide RMS normalization | N/A | HW | HW | Sim | Single-dispatch Float32 expression, last axis wider than 256 |
+| Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
+| Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
+| Strided view consumers | N/A | HW | HW | Code | Float32 unary and binary maps can read permutations and fixed-start slices directly, including broadcast operands. |
+| Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
+| Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
+| Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections |
+| Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
+
+To enable cached weights, call `device.with_bf16_cache(bytes)?` before
+creating the pipeline and deduct those bytes from its memory budget.
+The cache keeps the original Float32 matrix available for fallback.
+Metal (Apple7 or newer) retains Float32 activations. CUDA (SM80 or
+newer with cuBLAS) and ROCm round activations to BF16 for packed
+matrix products and retain Float32 for matrix-vector products. These
+choices can affect rounding and predictions.
+
+Rewriting a graph and submitting it are separate operations. A
+`ResidentPipeline` submission does not automatically invoke every
+rewrite or expression provider. For an ordered rank-one update,
+compare `ResidentPipeline::scan_dispatches()` before and after submission.
+
+When the inputs are already resident, call the backend's
+`Device::enqueue_rank_one_scan` directly. Use dense row-major Float32
+buffers on the same stream. For `T` ordered steps and `B` independent
+sequences, supply the initial state `[B,R,C]`, key and query `[T,B,R]`,
+target `[T,B,C]`, and decay and gain `[T,B]`. All dimensions must be
+positive. A step first scales the state by decay, then adds the outer
+product of the key and the gain-scaled prediction error.
+
+```rust,ignore
+let (next_state, projections) = device.enqueue_rank_one_scan(RankOneScan {
+    shape: [steps, batch, rows, columns],
+    initial: &state,
+    key: &key,
+    target: &target,
+    query: &query,
+    decay: &decay,
+    gain: &gain,
+})?;
+```
+
+Pass `next_state` directly into a subsequent scan. The second buffer holds
+the projection of the updated state onto the query at every step, in
+`[T,B,C]` order. Wait for completion before reading results on the host.
+
+For a stencil such as `x[west[i]] + x[east[i]] - 2*x[i]`, use two
+axis-zero gathers over a flat vector and enable the GPU expression
+provider. Look for `GatherExpression` in the session profile. Returning
+a gathered vector as an additional output keeps that gather separate.
+On CUDA and ROCm, `Expressions::with_stencil(false)` disables this
+optimization while retaining pointwise fusion.
+
+For wide RMS normalization, the expression provider recognizes
+`(x * reciprocal(sqrt(reduce_sum(x*x) * scale + epsilon))) * weight`
+along the last axis. Supply a weight vector or a tensor matching the input.
+Look for `RmsNorm` in the profile. Shorter vectors keep the ordinary
+expression path. CUDA and ROCm expose `Expressions::with_rms_norm(false)`
+to disable this fusion independently.
+
+## Resident execution and memory
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
+| Ordered resident graph repetition | N/A | HW | HW | Code | `ResidentPipeline::repeat` carries fixed-shape state, samples observations and supports early termination. ROCm waits between graphs. |
+| Lifetime-based resident batching | N/A | HW | HW | Code | `with_batch_stages()` for independent Float32 projections and fixed loops. Shape-specific programs share the pipeline capacity. |
+| Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
+| Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
+| Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |
+| Partial resident updates | N/A | HW | HW | Code | Preserve live aliases |
+| Deferred waits across graphs | N/A | HW | HW | No | CUDA needs asynchronous allocation outside capture |
+| Prefix completion under pressure | N/A | No | HW | No | Commit and wait only for earlier queued work |
+| Bounded resident buffer pool | N/A | HW | HW | Sim | Runtime-controlled reuse with pool statistics, excluding driver caches |
+| Binary operation during upload | N/A | HW | HW | Code | Reuse an upload slot with a resident operand |
+| Input prefetch | N/A | HW | Code | Code | Metal can fill shared memory while earlier work runs |
+| Output prefetch | N/A | HW | No | Code | Device-to-host staging before a CPU consumer |
+| Metal dispatch plan and binding reuse | N/A | No | HW | No | Opt in with `Device::with_persistent_bindings()`. Dense Float32 elementwise kernels and fused expression programs reuse dispatch geometry, scalar parameters and idle buffer slots. Metal still encodes each dispatch. |
+| Automatic CUDA graph regions | N/A | HW | No | No | Opt in with `Device::with_region_replay()`. Dense Float32 elementwise and compatible fused expressions can share a region. Replay retains kernel arguments and prefers the same idle buffer slots. See `Device::binding_stats()`. |
+| Fixed-shape graph capture and replay | N/A | HW | No | Sim | `GraphPipeline` with compatible bindings |
+
+A cached plan does not imply captured GPU commands or reused physical
+storage. See [memory management](../tensor-engine-runtime/docs/memory-management.md)
+for ownership, eviction and budget rules.
+
+## Tiled products
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| Integer K panels | HW | HW | HW | Code | Widened partial products before final saturation |
+| Device Float32 accumulation | N/A | HW | No | Code | Accumulate K panels without a host merge |
+| Device Float64 accumulation | N/A | HW | No | Code | Keep double partials on device |
+| Device quantized accumulation | N/A | HW | No | Code | Int8 or Q8_0 panels into Float32 |
+| Double-buffered K transfers | N/A | HW | No | Code | Dense Float32 with BLAS available |
+| Pipelined matrix tiles | N/A | HW | No | Code | Overlap tile transfer and product execution |
+
+A missing device accumulator can still allow tiled execution with a host
+merge. For a specific graph, [inspect placement](backends.md#check-placement-before-execution)
+and use `require_device()` to reject fallback on the supported session path.
+
+
+## Interfaces and inference
+
+| Feature | CPU | CUDA | Metal | ROCm | Scope |
+| --- | --- | --- | --- | --- | --- |
+| C graph execution | HW | HW | HW | Sim | [C API](../tensor-engine/docs/c-api.md#select-a-gpu) |
+| Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
+| Qwen4 inference | HW | HW | HW | Sim | Tiny and Wide fixtures on CUDA, Metal and simulated ROCm |
+
+Model support does not imply that the model uses every optimization
+available on its backend. See the [LLM guide](../tensor-engine-llm/README.md)
+for the separate inference APIs.

@@ -3,7 +3,9 @@
 use tensor_engine_ir::Graph;
 
 /// The columns of the table. The other integers are like `UInt8`.
-const TYPES: [&str; 6] = ["Float32", "Float64", "UInt32", "Int8", "UInt8", "Q8_0"];
+const TYPES: [&str; 8] = [
+    "Float32", "Float64", "UInt32", "Int8", "UInt8", "Q8_0", "Float16", "BFloat16",
+];
 const LIKE_UINT8: [&str; 5] = ["Int16", "Int32", "Int64", "UInt16", "UInt64"];
 
 /// Expressions of `x`, which has the type of the column.
@@ -36,8 +38,8 @@ const OPERATORS: &[(&str, &[&str])] = &[
     ),
     ("`dequantize`", &["(dequantize x)"]),
     (
-        "`add`, `mul`, `reduce_sum`, same-type `matmul`",
-        &["(add x x)", "(mul x x)", "(reduce_sum x 0)", "(matmul x x)"],
+        "`add`, `mul`, `reduce_sum`",
+        &["(add x x)", "(mul x x)", "(reduce_sum x 0)"],
     ),
     (
         "Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k`",
@@ -62,11 +64,27 @@ const OPERATORS: &[(&str, &[&str])] = &[
             "(top_k_indices x 1)",
         ],
     ),
+    (
+        "`scatter`, `scatter_add` data and updates",
+        &[
+            "(scatter x i f 0)",
+            "(scatter f i x 0)",
+            "(scatter_add x i f 0)",
+            "(scatter_add f i x 0)",
+        ],
+    ),
+    ("`conv2d`", &["(conv2d x x)"]),
+    ("Same-storage `matmul`", &["(matmul x x)"]),
     ("`matmul`, `Float32` on the left", &["(matmul f x)"]),
     ("`matmul`, `Float64` on the left", &["(matmul d x)"]),
     (
-        "`contains`, and the indices of `gather`",
-        &["(contains x x)", "(gather f x 0)"],
+        "`contains` and indices of `gather`, `scatter`, `scatter_add`",
+        &[
+            "(contains x x)",
+            "(gather f x 0)",
+            "(scatter f x f 0)",
+            "(scatter_add f x f 0)",
+        ],
     ),
 ];
 
@@ -135,4 +153,18 @@ fn conversions_have_one_form() {
 #[test]
 fn blocks_are_not_converted_one_by_one() {
     assert!(!accepts("(convert f Q8_0)", "Float32"));
+}
+
+#[test]
+fn half_storage_is_explicit_and_round_trips() {
+    for t in ["Float16", "BFloat16"] {
+        let text = format!(
+            "(graph (per_row x {t}) (shared w Float32) (output (matmul x w) (dequantize x)))"
+        );
+        let printed = text.parse::<Graph>().unwrap().to_string();
+        assert!(printed.contains(t));
+        assert_eq!(printed.parse::<Graph>().unwrap().to_string(), printed);
+        assert!(!accepts("(matmul x d)", t));
+        assert!(!accepts("(add x f)", t));
+    }
 }

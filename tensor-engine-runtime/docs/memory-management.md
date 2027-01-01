@@ -969,26 +969,345 @@ execution time of earlier submissions.
 
 ### Chaining resident graphs
 
-Use `ResidentPipeline::new(device, budget, policy, capacity)` for a series
-of strict device-only graphs. Submit a graph with a stable numeric ID,
+Use `ResidentPipeline::with_shared_budget(device, budget, policy, capacity)`
+on CUDA or Metal to give a chain of device-only graphs one budget in bytes. Submit a graph with a stable numeric ID,
 input batches, optional device buffers, immutable content keys, row count
 and working set. Pass a returned buffer directly to a later submission
-on the same pipeline. Subtract caller-owned live outputs from the budget
-with `set_budget` before the next submission.
+on the same pipeline. Supply the full working set of each graph, including
+its inputs. The pipeline accounts for previously registered storage.
 
-On Metal, submissions stay ordered on the device. Call `finish()` at a
-logical boundary such as the end of a token. `download_output` also drains
-the queue before host access. On any error, discard outputs since the
-last successful boundary. A failed submission or deferred execution
-error invalidates retained weights. Drop drains pending work but cannot
-report errors. Other backends retain per-graph synchronization by default.
+For example, two overlapping 2 MiB views of the same 4 MiB tensor consume
+4 MiB together, even when the tensor is also cached as a weight. Three
+distinct 2 MiB weights and one 2 MiB result bring the total to 12 MiB.
+A compact copy or a copy-on-write update needs room for separate storage.
 
-The pipeline keeps one structural plan per ID and evicts the least
-recently used entry at capacity. Zero disables reuse. Rebuilding the same
-graph can hit the cache. Nodes, scalar bits, output order, input descriptors,
-constant flags and row count must still match. Shape resolution, resource
-checks and placement run on every submission. The unfused storage plan
-does not depend on the remaining budget. Use `plan_hits()` to measure reuse.
+When a new keyed weight and the result cannot both fit, Metal and CUDA
+can use the fresh upload as the result of a single Float32 Add or Mul.
+This requires an idle queue, one logical row, one direct output and
+two equal-shaped inputs, one resident and one shared host weight.
+Only the new device copy changes. The pipeline skips caching that copy
+and retains the existing weights. Broadcasting and multiple outputs
+use ordinary allocation and eviction.
+
+Inspect `pipeline.memory()` for live bytes, pending bytes, peak reservations
+including workspace, and model evictions. Cached bytes are part of live
+bytes. The budget covers logical payloads registered with this pipeline.
+It excludes allocator padding, free pool buffers and driver overhead.
+External inputs enter accounting on submission. Keep related graphs on
+one pipeline to share the accounting.
+
+On CUDA, Metal and ROCm, a finite budget and a nonzero plan capacity let the
+pipeline keep idle graph buffers across changes of shape. Use
+`pipeline.pool_stats()` to compare new allocations and reuses before
+and after a sequence. `reserved_bytes` includes both checked-out and
+free buffer capacities. `free_bytes` is the reusable portion. These
+values overlap the live payloads reported by `memory()`. Counting both
+totals would charge active storage twice. A budget reduction trims idle
+buffers first. Outstanding tensors can keep capacity above the new
+limit until their last use. Backends without these counters return
+`None`. An unlimited budget or zero plan capacity keeps the
+backend's default recycling policy.
+
+CUDA and ROCm recycle resident inputs and results on one device stream.
+Buffers are matched by allocation size in whole 32-bit words. Reusing
+storage creates a fresh logical identity. Views retain their original
+allocation until the last reference is released. Pending readbacks must
+complete before reuse. Borrowed addresses, separate input prefetch
+allocations, captured bindings and kernel-private workspace are outside
+these pool counters. A budget limits retained capacity, not the GPU
+driver's own allocation cache. Use `with_shared_budget` for admission
+control over the live working set.
+
+Dropping the last handle releases live bytes. Queued work can keep a
+reservation pending until `finish()` or reuse it for an equal-sized GPU
+output on the same ordered queue. Under pressure, submission can wait for
+completion and evict idle weights. If retained inputs and outputs leave
+too little space, release unused handles or raise the budget with
+`set_budget` before retrying.
+
+With the original `ResidentPipeline::new` constructor, continue subtracting
+caller-owned live outputs manually with `set_budget`. In this mode
+`memory()` returns `None`.
+
+With expression fusion enabled on CUDA or Metal, a Float32 `reduce_sum`
+can apply a following elementwise expression without writing the sum to
+an intermediate tensor. For example, `(sqrt (reduce_sum (mul x x) 1))`
+takes the square root after combining all partial sums. The result must
+have one element per sum. Returning the sum separately or sharing it
+with another branch keeps the intermediate available. Kernel limits
+can also cause the provider to use separate operations.
+
+Look for `ReductionExpression` in a session profile. For a comparison
+with ordinary expression fusion, set `TE_DISABLE_REDUCTION_FUSION=1`
+before constructing the provider.
+
+On Metal, use `tensor_engine_metal::Device::new()?.with_persistent_bindings()`
+before creating a session or pipeline. For fused execution, reuse the
+same `Expressions` provider or enable `ResidentPipeline::with_fusion()`.
+The provider retains dispatch plans for compatible expression parts,
+including strides, scalar parameters and threadgroup sizes. A change
+in batch length or operand sharing recomputes these parameters. Dense
+Float32 elementwise kernels also reuse matching dispatch plans.
+
+Every dispatch still binds the current buffers and view offsets. Only
+idle buffers can return to a slot, so a retained output remains valid.
+Inspect `Device::binding_stats()` for plan builds, hits and physical slot
+hits. Compare with `resident_pool_stats()` to measure new allocations.
+These counters describe different resources. A plan hit may need a new
+output buffer.
+
+To enable automatic CUDA graph regions, call
+`tensor_engine_cuda::Device::new()?.with_region_replay()` before constructing
+a session or pipeline. For fused expressions also call
+`ResidentPipeline::with_fusion()`. Direct submission remains the default.
+Benchmark both on the intended workload. Short runs can spend more time
+preparing and updating nodes than they save on launches.
+
+The runtime groups adjacent dense Float32 elementwise kernels and eligible
+fused expressions, including checked stencil reads. A transfer, eviction,
+incompatible operation or output observation ends the group. A tight
+budget can split it earlier to release pinned intermediates. Single
+launches stay direct. Profiling and branch scheduling use direct submission.
+The first occurrence runs directly, the second builds and launches an
+executable, and later compatible calls reuse it. Keep the same graph or
+pipeline slot across calls. Changing buffer addresses is supported. A new
+region shape or kernel sequence can require rebuilding.
+
+With a finite budget, the CUDA pool prefers an idle allocation of the
+same size previously assigned to that graph value. A retained output or
+view keeps its allocation unavailable. Pressure can reclaim idle slots.
+Cached arguments do not keep buffers alive. The runtime patches nodes
+whose bindings change before launching the graph.
+
+Read `tensor_engine_cuda::Device::binding_stats()` for the number of
+kernel argument blocks reused on replays. The `updated` count is the
+subset that required a CUDA node update. Both counters are cumulative.
+
+Read `ResidentPipeline::region_stats()` for cumulative captures, replays
+and invalidations. The first launch counts only as a capture. Plan hits
+count a different resource. The CUDA device caches at most 256 region
+entries. Driver memory for graph executables is outside the tensor budget.
+
+On Metal and CUDA, a contiguous `slice` of a resident tensor can share
+its storage with the next graph. For example, with one logical row,
+`(slice x 0 2 4)` on a Float32 tensor of shape `[8, 64]` exposes rows
+2 through 5. Use the returned descriptor `[4, 64]` and buffer together
+as the next input. The buffer keeps the original allocation alive even
+if you drop the input. Count the entire allocation once when budgeting
+for several views. A small view can retain a large tensor.
+
+Unaligned byte ranges may require a compact copy on the GPU. Inner-axis
+slices and slices across multiple logical rows can also require a device
+kernel to pack the result. Host outputs still require a download.
+
+Metal and CUDA with stream-ordered allocation queue dependent graphs
+without waiting at each graph boundary. The GPU runs the producer before
+its consumer on the same queue. Drop intermediate handles after submitting
+their last consumer. CUDA devices without asynchronous allocation retain
+per-graph synchronization. Standalone `DeviceSession` calls still complete
+before returning.
+
+Call `finish()` before publishing any results. `download_output` also
+drains the queue before host access. A failed submission or deferred
+execution error invalidates retained weights. Discard all outputs since
+the last successful boundary. Drop drains pending work but cannot report
+errors. CUDA can also wait when a varying host input exceeds the available
+32 KiB staging area or when uploading an uncached constant. Use resident
+inputs to avoid these waits.
+
+For a cancellable chain, use `run_cancellable` with a fresh `ModelRequest`.
+The closure receives a chain with the same `submit` arguments as the
+pipeline. Keep intermediate handles inside the closure and return the
+desired result. Another thread can call `request.cancel()`. Cancellation
+stops further submission at the next check, drains work already queued
+and discards the returned value. It does not interrupt a running kernel.
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::{TensorBatch, TensorError};
+use tensor_engine_ir::Graph;
+use tensor_engine_runtime::{Device, ModelRequest, ResidentPipeline};
+
+fn twice<D: Device>(
+    pipe: &mut ResidentPipeline<D>,
+    request: &ModelRequest,
+    input: &TensorBatch<'_>,
+    graphs: [Graph; 2],
+    bytes: usize,
+) -> Result<Arc<D::Buffer>, TensorError> {
+    // Both graphs take one input and preserve its shape and type.
+    let [first, second] = graphs;
+    let args = std::slice::from_ref(input);
+    pipe.run_cancellable(request, |chain| {
+        let a = chain.submit(1, first, args, &[None], &[], input.rows, bytes)?;
+        let b = chain.submit(2, second, args, &[Some(a.buffers[0].clone())],
+                             &[], input.rows, bytes)?;
+        Ok(b.buffers[0].clone())
+    })
+}
+```
+
+#### Batching projections across alternating shapes
+
+Use `ResidentPipeline::with_batch_stages()` for a graph that multiplies
+several independent Float32 vectors by the same matrix. For example,
+projecting each row of a tensor through two successive weight matrices
+can use two matrix products and pass the intermediate matrix directly
+to the second product. Contiguous rows can share storage. Permuted
+rows can require packing. Matrix multiplication may round differently
+from separate vector products.
+
+```rust,ignore
+let mut pipe = ResidentPipeline::new(device, budget, policy, 4)
+    .with_fusion()
+    .with_batch_stages();
+pipe.set_batch_workspace(16 * 1024);
+let out = pipe.submit(id, graph, &inputs, &resident, &[], rows, working_set)?;
+pipe.finish()?;
+let stats = pipe.batch_stats();
+```
+
+The optional workspace limit applies to matrix scratch and extra live
+storage. It is separate from the device budget, which still applies to
+the complete graph. Zero disables grouping. The planner compares the
+largest group and successively smaller chunks. It estimates repeated
+weight reads saved, packing traffic and the extra peak from tensor
+lifetimes. A nonpositive saving or an insufficient budget leaves the
+original products in place. A downstream comparison, conversion or
+TopK can also prevent batching.
+
+Keep enough pipeline slots for the active shapes. Alternating two
+shapes under one graph ID normally needs two slots. Changes to the
+graph, input descriptors, constant flags, row count or available memory
+can require another variant. A hit reuses the program and binds the
+current buffers. The cache retains no input values for batching.
+Use `batch_stats().decision` to inspect the last choice, `width` for
+the largest group and `hits` and `builds` for cumulative counts.
+The estimated `peak_bytes` excludes storage already charged to the
+shared ledger. Use `out.resources.peak_bytes` for execution accounting.
+
+For a fixed loop, call `try_submit_loop` with the parsed program and
+all step inputs, including initial states. A successful batch returns
+one handle per collected tensor in step order and then collect clause
+order. Keep the original executor for `Ok(None)`, for per-step
+cancellation and for host decisions between steps. The planner cannot
+combine separate submissions made by an external loop.
+
+#### Carrying state through a repeated region
+
+Use `ResidentPipeline::repeat` when each step consumes the previous
+step's result. Put the state tensors first in both the input and output
+lists. Their descriptors must match and they must be per-row tensors.
+The other inputs can change on each step. The remaining outputs are
+observations. The pipeline resolves the graph once per call and binds
+the new handles in order. There is no implicit readback between steps
+on devices that support an ordered queue.
+
+For example, take a graph with per-row Float32 inputs `s` and `x`,
+a next state `s + x` and an observation `(s + x) * (s + x)`.
+Given an uploaded `initial` handle and one uploaded handle per step
+in `increments`, collect the squared state after every eighth update.
+
+```rust,ignore
+let region = RepeatedRegion {
+    id: 42,
+    graph: Arc::new("(graph (per_row s Float32) (per_row x Float32)
+        (let* ((next (add s x))) (output next (mul next next))))".parse()?),
+    inputs: &templates,
+    rows: 1,
+    working_set,
+    sample_every: 8,
+};
+let result = pipeline.repeat(
+    &region,
+    std::slice::from_ref(&initial),
+    increments.iter().map(std::slice::from_ref),
+    |_, step, _| Ok(step == 19),
+)?;
+pipeline.finish()?;
+```
+
+Supply a `TensorBatch` template for each input with the correct shape,
+row count and constant flag. Its host data can be empty. Use the same
+working set as a single `submit`. With at least 19 increments the result
+holds state 19 and observations 8 and 16. The iterator never supplies
+step 20. An empty iterator returns the initial handles unchanged.
+
+The callback receives a `StepBoundary`, the one-based step number and
+all outputs. Use `boundary.download_output` to test a device value when
+a host decision is required. This waits for queued work. Returning true
+keeps the current update, including any sample due on that step. An
+error drains the queue and returns no partial result.
+
+Retained observations can be views of earlier states. Use
+`with_shared_budget` to include their backing allocations in the
+budget. For a known dense rank-one sequence with no intermediate stop
+decision, `submit_scan` can still run the entire sequence in one kernel.
+
+#### Updating a slice
+
+Use `ResidentPipeline::update_slice` with two buffers on the same Metal
+queue or CUDA stream. Both descriptors must have the same plain type
+and agree on every dimension except the update axis. The patch length
+on that axis determines the replacement extent for each logical row.
+For example, replace rows 2 and 3 in a single 8×64 Float32 matrix.
+
+```rust
+use std::sync::Arc;
+use tensor_engine_core::{DType, TensorDescriptor, TensorError};
+use tensor_engine_runtime::{Device, ResidentPipeline, SliceUpdate};
+
+fn replace_rows<D: Device>(
+    pipe: &mut ResidentPipeline<D>,
+    matrix: &mut Arc<D::Buffer>,
+    patch: &Arc<D::Buffer>,
+) -> Result<(), TensorError> {
+    let target = TensorDescriptor::new(DType::Float32, [8, 64]);
+    let source = TensorDescriptor::new(DType::Float32, [2, 64]);
+    let update = SliceUpdate::new(&target, &source, 1, 0, 2)?;
+    pipe.update_slice(matrix, patch, update)?;
+    pipe.finish()
+}
+```
+
+Reuse the checked layout for the same shapes, row count and range. Pass
+the updated handle to the next submission. You can defer `finish()` to
+the end of the chain on backends that support ordered submission.
+An exclusive allocation needs no extra device storage. A shared target or a target that is itself a view needs
+space for a full replacement after cached weights. Existing views keep
+their original values, including when a view supplies the patch.
+The returned `peak_bytes` counts additional live device storage. Account
+for caller-owned buffers separately. Updates use 32-bit lane indices
+with four-byte lanes when the range and pitch permit, otherwise bytes.
+
+For cancellation, call `update_slice_cancellable` with a fresh
+`ModelRequest`. It reserves a private result for a nonempty patch and
+waits for completion before publishing. If cancelled, keep the original
+handle and retry with a new request.
+
+### Reusing plans across shapes
+
+`ResidentPipeline` shares its plan capacity across graph IDs and input
+shapes. For a graph alternating between two shapes, choose capacity
+two or more to keep both plans. A new plan evicts the least recently
+used variant at capacity. Zero disables retention.
+
+Rebuilding an equivalent graph under the same ID can hit the cache.
+Changing nodes, scalar bits or output order discards the variants of
+that ID. Different input descriptors, constant flags and logical row
+counts occupy separate entries. Shape resolution, storage ownership,
+weight validity and placement are checked on every call. Changing the
+budget does not invalidate the pipeline’s unfused structural plan.
+
+Use `plan_stats()` to inspect hits, misses, evictions, invalidations and
+current entry count. Call `set_plan_timing(true)` to accumulate lookup
+and construction time. Compare snapshots around a workload.
+
+For a `DeviceSession`, attach a `PlanCache::with_capacity(n)` after setting
+the fusion provider. The default capacity is four. Session plans also
+distinguish budgets, output residency and conversion support. Keep the
+cache on one device and call `invalidate()` when changing fusion policy.
+Calibrated or host-pinned calls bypass the cache.
 
 ### Independent branches
 
@@ -1309,6 +1628,49 @@ weight or publishes an incomplete sum.
 Cancellation is cooperative between reads. A blocking read or submitted
 device operation may finish first. Discard any completed row batches on
 failure and start a new call at row zero.
+
+### Fetch selected weight blocks from storage
+
+When you already know the matrix IDs on the host, load only the required
+slices of a bank shaped `[E,K,N]`. `WeightBlocks` accepts a `TileIo` source
+and an input slot. On Unix, `WeightFile` reads one immutable tensor from
+a byte offset using positional reads. The file must use the tensor's native
+storage layout. Keep the cache bound to that exact immutable source.
+
+```rust
+#[cfg(unix)]
+fn load(file: std::fs::File) -> Result<(), tensor_engine_core::TensorError> {
+    use tensor_engine_core::{DType, TensorDescriptor};
+    use tensor_engine_runtime::{WeightBlocks, WeightFile};
+    let bank = TensorDescriptor::new(DType::Float32, [32, 256, 256]);
+    let mut cache = WeightBlocks::new(WeightFile::new(file, 0), 0, bank, 2 << 20)?;
+    let weights = cache.select(&[17, 3, 17, 4], 1 << 20)?;
+    assert_eq!(weights.descriptor.shape, [3, 256, 256]);
+    assert_eq!(weights.indices, [2, 0, 2, 1]);
+    Ok(())
+}
+```
+
+Resolve the graph with `weights.descriptor` and bind `weights.data()` as the
+shared bank. Bind `weights.indices` using the original UInt32 index shape.
+The compact bank contains slices 3, 4 and 17 in that order. The first
+two are fetched together. Use the remapped IDs for every consumer of the
+compact bank. Omit device cache keys unless they uniquely identify the
+source **and** the exact ordered selection.
+
+The constructor's budget caps retained host payload. A budget below one
+slice disables caching. The second argument to `select` caps the compact
+payload per result. Allow additional space for alignment, index metadata,
+and any previous results still alive. If the selected slices do not fit,
+split the request. Dropping the result releases its staging. The cache
+evicts least-recently-used entries to stay within its budget and `clear()` empties it.
+
+The runtime checks cancellation between reads. A failed read publishes
+none of that range. Retry with the same cache to reuse earlier complete
+blocks. `hits` counts distinct cached slices and `read_bytes` counts bytes
+requested from the source on the successful attempt. These counters are
+independent of filesystem caching and GPU transfers. Prefer a single
+whole-bank read when most blocks are needed and seek cost dominates.
 
 ### Reductions across tile boundaries
 

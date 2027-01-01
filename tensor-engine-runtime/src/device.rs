@@ -3,9 +3,13 @@ mod admission;
 mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod pipeline;
-pub use pipeline::{ResidentOutputs, ResidentPipeline};
+pub use pipeline::{
+    BatchDecision, BatchStats, RepeatResult, RepeatedRegion, ResidentChain, ResidentMemory,
+    ResidentOutputs, ResidentPipeline, ResidentStorage, SliceUpdate, StepBoundary, StorageIdentity,
+};
 mod replay;
-pub use replay::PlanCache;
+mod scan;
+pub use replay::{PlanCache, PlanCacheStats};
 pub(crate) mod inputs;
 mod shared;
 mod stream;
@@ -51,11 +55,97 @@ pub struct DeviceOp<'a> {
     pub rows: usize,
 }
 
+/// A contiguous resident output either shares its allocation or occupies
+/// a compact device buffer when the backend requires stronger alignment.
+pub enum ResidentSlice<B> {
+    View(B),
+    Copy(B),
+}
+
+/// Backend graph-buffer capacities, including allocations held across calls.
+/// Independent of the logical storage ledger and plan hit counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResidentPoolStats {
+    pub allocations: u64,
+    pub reuses: u64,
+    pub reserved_bytes: usize,
+    pub free_bytes: usize,
+    pub peak_reserved_bytes: usize,
+}
+
+/// Executable graph counters. The first launch counts as a capture only.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionStats {
+    pub captures: u64,
+    pub replays: u64,
+    pub invalidations: u64,
+}
+
 /// Backend for [execute_on]. Calls are synchronous except for explicit
 /// queue submission. Buffers own their allocations, including on error.
 /// Treat inputs as immutable.
 pub trait Device {
     type Buffer;
+
+    fn region_stats(&self) -> RegionStats {
+        RegionStats::default()
+    }
+    fn region_replay_enabled(&self) -> bool {
+        false
+    }
+
+    /// Queue a compatible operation. Hold all arguments until flush. A
+    /// declined operation must not submit work or modify the region.
+    fn stage_region(
+        &mut self,
+        _graph: u64,
+        _op: &DeviceOp<'_>,
+        _inputs: &[Arc<Self::Buffer>],
+    ) -> Result<Option<Arc<Self::Buffer>>, TensorError> {
+        Ok(None)
+    }
+
+    /// Submit queued work before an observation or incompatible operation.
+    fn flush_region(&mut self) -> Result<(), TensorError> {
+        Ok(())
+    }
+    /// Abandon a partially prepared region on failure.
+    fn discard_region(&mut self) {}
+    /// Release executables when the pipeline forgets the defining graph.
+    fn forget_regions(&mut self, _graph: u64) {}
+
+    /// Build a deterministic fusion provider for one resident graph shape.
+    /// The provider must not retain input data or device buffers. Pipelines
+    /// opt in explicitly and reuse the provider with cached structural plans.
+    fn resident_fusion(
+        &self,
+        _graph: &ResolvedGraph<'_>,
+        _rows: usize,
+    ) -> Option<Box<dyn Fusion<Self> + Send>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Accept ordered Float32 scans with 1..=128 state rows.
+    fn supports_rank_one_scan(&self) -> bool {
+        false
+    }
+
+    /// Initial state, key, target, query, decay and gain with byte offsets.
+    /// Return final state and time-major projections, with no scratch space.
+    fn enqueue_scan(
+        &mut self,
+        _shape: [usize; 4],
+        _inputs: &[&Self::Buffer],
+        _offsets: [usize; 6],
+    ) -> Result<(Self::Buffer, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "unsupported rank-one scan",
+        ))
+    }
 
     /// Additional peak workspace in bytes, or None for an unsupported call.
     /// Check the shapes, types, offsets and constant operands here.
@@ -97,8 +187,58 @@ pub trait Device {
     fn last_kernel(&self) -> Option<&'static str> {
         None
     }
+    /// Can a fresh host upload serve as the output of this binary op?
+    /// The backend must require no extra workspace or resident writes.
+    fn supports_binary_upload(&self, _op: &DeviceOp<'_>) -> bool {
+        false
+    }
+
+    /// Upload one operand into fresh storage and overwrite only that copy.
+    /// The other operand may be an aliased resident view.
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        _resident: &Self::Buffer,
+        _upload: BufferView<'_>,
+        _upload_first: bool,
+    ) -> Result<Self::Buffer, TensorError> {
+        Err(internal(op.id, "does not support binary upload"))
+    }
+
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
+    /// Can this export share its source without a compact allocation?
+    fn shares_resident_slice(
+        &self,
+        _source: &Self::Buffer,
+        _range: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
+    /// Export a contiguous byte range in a resident buffer. Views must keep
+    /// the allocation alive and apply the offset on every read. Return None
+    /// for the portable host-staging path. Never expose allocation padding.
+    fn resident_slice(
+        &mut self,
+        _owner: &Arc<Self::Buffer>,
+        _range: std::ops::Range<usize>,
+    ) -> Result<Option<ResidentSlice<Self::Buffer>>, TensorError> {
+        Ok(None)
+    }
+    /// Queue a validated patch. Return a replacement when sharing prevents
+    /// reuse. Only mutate an exclusive allocation owned by this queue.
+    fn enqueue_update(
+        &mut self,
+        _target: &mut Arc<Self::Buffer>,
+        _patch: &Self::Buffer,
+        _update: SliceUpdate,
+        _available: usize,
+    ) -> Result<Option<Self::Buffer>, TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidBuffer,
+            "resident slice updates unsupported",
+        ))
+    }
     /// Replace a completed panel, reusing its allocation when possible.
     /// Release the previous allocation before growing or replacing it.
     fn upload_panel(
@@ -242,6 +382,27 @@ pub trait Device {
         false
     }
 
+    /// Retain idle scratch across submissions within the given total graph
+    /// buffer capacity. None restores the backend's normal recycling policy.
+    /// Trimming must never invalidate outstanding views or queued commands.
+    fn set_resident_pool_limit(&mut self, _bytes: Option<usize>) {}
+
+    fn resident_pool_stats(&self) -> Option<ResidentPoolStats> {
+        None
+    }
+
+    /// Start queued work before a host upload under memory pressure.
+    /// Return true only when wait_prefix can fence all uses so far.
+    fn commit_prefix(&mut self) -> bool {
+        false
+    }
+
+    /// Wait for the last committed prefix. Later commands and their
+    /// resources remain pending until finish, including deferred checks.
+    fn wait_prefix(&mut self) -> Result<(), TensorError> {
+        self.finish()
+    }
+
     /// Drain queued work and report deferred errors before the session returns.
     fn finish(&mut self) -> Result<(), TensorError> {
         Ok(())
@@ -260,6 +421,17 @@ pub struct Replacement {
 /// for the bound graph and resolved shapes. The runtime can decline them
 /// before pruning, e.g. for small budgets or inputs restricted to the host.
 pub trait Fusion<D: Device> {
+    /// See [Device::stage_region]. Custom extensions default to a boundary.
+    fn stage_region(
+        &self,
+        _device: &mut D,
+        _graph: u64,
+        _op: &DeviceOp<'_>,
+        _inputs: &[Arc<D::Buffer>],
+    ) -> Result<Option<Arc<D::Buffer>>, TensorError> {
+        Ok(None)
+    }
+
     fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement>;
 
     /// Opt in to batches of multiple logical rows. Existing kernels only
@@ -373,6 +545,16 @@ impl<B> Default for DeviceCache<B> {
 }
 
 impl<B> DeviceCache<B> {
+    pub(super) fn buffers(&self) -> impl Iterator<Item = &Arc<B>> {
+        self.weights.values().map(|w| &w.buffer)
+    }
+    pub(super) fn retain_matching(
+        &mut self,
+        keep: impl Fn(usize, [u8; 16], &TensorDescriptor) -> bool,
+    ) {
+        self.weights.retain(|&i, w| keep(i, w.key, &w.descriptor));
+        self.bytes = self.slots().map(|(_, n, _)| n).sum();
+    }
     pub(super) fn slots(&self) -> impl Iterator<Item = (usize, usize, u8)> + '_ {
         self.weights.iter().map(|(&slot, w)| {
             (
@@ -549,6 +731,9 @@ pub struct DeviceSession<'d, D: Device> {
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     pipeline: bool,
+    scan_dispatches: u64,
+    unified: bool,
+    binary_upload: Option<pipeline::BinaryUpload>,
     replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
@@ -583,6 +768,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             device,
             fusion: None,
             pipeline: false,
+            scan_dispatches: 0,
+            unified: false,
+            binary_upload: None,
             replay: None,
             shared_aliases: None,
             query: None,
@@ -631,7 +819,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.fusion = Some(Box::new(fusion));
     }
 
-    /// Reuse the most recent plan across sessions with the same device and
+    /// Reuse structural plans across sessions with the same device and
     /// fixed fusion policy. Use a separate cache for each provider and reset
     /// it when changing policy. Calibrated and host-pinned plans bypass it.
     pub fn set_plan_cache(&mut self, cache: &'d mut PlanCache) {
@@ -1067,7 +1255,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }
-        if self.cache.bytes > budget {
+        if !self.unified && self.cache.bytes > budget {
             self.clear();
         }
         self.run_resident(graph, inputs, on_device, cache_keys, (rows, true), budget)
@@ -1103,6 +1291,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         self.choice = None;
         self.resources = Default::default();
         let result = run(self);
+        if result.is_err() {
+            self.device.discard_region();
+        }
         // Also drain after a failed submission. Keep the first error and
         // invalidate cached weights on a deferred execution failure.
         let result = if budget > 0
@@ -1193,9 +1384,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let mode = replay::Mode {
             graph: ir.identity(),
             rows,
-            // Pipeline sessions have no fusion provider. The structural
-            // plan is independent of free bytes. Reprice placement every call.
-            budget: if self.pipeline { 0 } else { budget },
+            // Resident placement runs again on every call. Positive
+            // budgets can reuse a plan within its fusion decision interval.
+            budget: if self.pipeline {
+                usize::from(budget > 0)
+            } else {
+                budget
+            },
             resident: resident.is_some(),
             converts: self.device.converts_matrices(),
             fused: self.fusion.is_some(),
@@ -1206,11 +1401,28 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             && self.shared_aliases.is_none()
             && regions.is_none()
             && choice.is_none();
+        let mut signature = None;
         let mut plan = if cacheable {
-            match self.replay.as_mut().and_then(|c| c.take(mode, inputs)) {
-                Some(tables) => tables.bind(graph),
+            let start = self
+                .replay
+                .as_ref()
+                .filter(|c| c.timing)
+                .map(|_| Instant::now());
+            let plan = match self
+                .replay
+                .as_mut()
+                .and_then(|c| c.take(mode, inputs, budget))
+            {
+                Some((key, tables)) => {
+                    signature = Some(key);
+                    tables.bind(graph)
+                }
                 None => self.build_plan(graph, inputs, rows, budget, mode.resident, None, None)?,
+            };
+            if let Some(start) = start {
+                self.replay.as_mut().unwrap().record_time(start);
             }
+            plan
         } else {
             self.build_plan(graph, inputs, rows, budget, mode.resident, regions, choice)?
         };
@@ -1234,7 +1446,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             && result.is_ok()
             && let Some(cache) = self.replay.as_mut()
         {
-            cache.store(mode, inputs, plan.bind(()));
+            cache.store(mode, inputs, signature, plan.bind(()));
         }
         result
     }
@@ -1255,6 +1467,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if resident {
             // The results stay where they are computed.
             plan.direct_output.fill(None);
+            if self.pipeline && rows == 1 && self.device.supports_rank_one_scan() {
+                scan::lower(&mut plan);
+            }
         }
         let host_only = |owner: &ValueId| matches!(ir.node(*owner),Node::Input {index} if self.host_inputs.contains(index));
         if budget > 0
@@ -1312,6 +1527,21 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         let mut placement = Placement::new(ir, plan, budget);
         placement.query = self.query.clone();
+        // Root storage has already been reserved across submissions. Local
+        // slots are pinned aliases and cannot free bytes through eviction.
+        let mut local_sizes;
+        if self.unified {
+            local_sizes = plan.byte_len.clone();
+            for (i, &id) in ir.inputs().iter().enumerate() {
+                if on_device.get(i).is_some_and(Option::is_some)
+                    || self.cache.weights.contains_key(&i)
+                {
+                    local_sizes[id.index()] = 0;
+                    placement.pin(id);
+                }
+            }
+            placement.set_sizes(&local_sizes);
+        }
         let weight_key = |id: ValueId| {
             if cache_keys.is_empty() || ir.cardinality(id) != Cardinality::Shared {
                 return None;
@@ -1446,6 +1676,22 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             Vec::new()
         };
         let device = &mut *self.device;
+        // A region owns operands until launch. Charge last-use buffers
+        // even after logical placement releases them, and close the region
+        // before any operation that could observe or reuse that memory.
+        let regions = device.region_replay_enabled()
+            && self.profile.is_none()
+            && schedule.is_none()
+            && uploads.is_empty()
+            && transfer.is_none()
+            && self.binary_upload.is_none();
+        // Standalone sessions have no pipeline owner to set the physical
+        // pool limit. Respect changes to the session budget on each run.
+        if regions && !self.pipeline {
+            device.set_resident_pool_limit((budget != usize::MAX).then_some(budget));
+        }
+        let mut retained = 0usize;
+        let mut staged = 0usize;
         let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
         for (position, original) in ir.nodes().enumerate() {
             if let Some(query) = &self.query {
@@ -1464,6 +1710,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let (mut uploaded, mut downloaded) = (0, 0);
             let reads = plan.reads(id, node);
             let fused = plan.fused.get(id.index()).and_then(Option::as_ref);
+            let scan = fused.and_then(|_| plan.scans.iter().find(|&&(root, _, _)| root == id));
+            let state_bytes = scan.map_or(0, |&(_, state, _)| plan.byte_len[state.index()]);
             let (selection, converted) =
                 selection_of(plan, node).filter(|_| fused.is_none()).unzip();
             // Preserve repeated operands and aliases in kernel order. Placement
@@ -1494,11 +1742,27 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             }
             .and_then(|workspace| {
                 placement
-                    .victims(&reads, plan.byte_len[id.index()], workspace, |owner| {
-                        host.available(owner)
-                    })
+                    .victims(
+                        &reads,
+                        plan.byte_len[id.index()].checked_add(state_bytes)?,
+                        workspace,
+                        |owner| host.available(owner),
+                    )
                     .map(|victims| (victims, workspace))
             });
+            if staged != 0
+                && (staged >= 32
+                    || scan.is_some()
+                    || victims
+                        .as_ref()
+                        .is_none_or(|(v, w)| !v.is_empty() || *w != 0)
+                    || reads.iter().any(|&v| placement.get(v).is_none())
+                    || retained.saturating_add(plan.byte_len[id.index()]) > placement.remaining())
+            {
+                device.flush_region()?;
+                staged = 0;
+                retained = 0;
+            }
             let mut compute_elapsed = None;
             let mut on_device = victims.is_some();
             let mut shared_cpu_rows = 0;
@@ -1512,6 +1776,23 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     }
                 }
                 on_device = false;
+            } else if let Some(upload) = self.binary_upload.filter(|u| u.output == id) {
+                if !placement.has_room(id) {
+                    return Err(TensorError::new(
+                        ErrorCode::ResourceExhausted,
+                        "upload result exceeds budget",
+                    ));
+                }
+                let other = placement
+                    .get(upload.resident)
+                    .ok_or_else(|| internal(id, "missing resident binary operand"))?;
+                let data = host.operand(upload.source, plan, rows)?.data;
+                uploaded += data.byte_len();
+                let result = device.enqueue_binary_upload(&op, other, data, upload.first)?;
+                // Only the result is inserted. No cache slot may point to
+                // the overwritten upload under the source content key.
+                placement.insert(id, Arc::new(result));
+                on_device = true;
             } else if let Some((victims, workspace)) = victims {
                 for owner in victims {
                     let spill = host.ensure(owner, plan, &mut pool, device, &placement)?;
@@ -1537,77 +1818,110 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         }
                     }
                 }
-                let buffers: Vec<_> = bindings()
-                    .map(|value| {
-                        let input = plan.converted(value).unwrap_or(value);
-                        &**placement
-                            .get(plan.storage[input.index()])
-                            .expect("resident operand")
-                    })
-                    .collect();
-                let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
-                let kernel_start = start.map(|_| Instant::now());
-                let mut result = if fused.is_some() {
-                    let fusion = self.fusion.as_ref().unwrap();
-                    if self.profile.is_some() {
-                        fusion.compute(device, &op, &buffers)?
-                    } else {
-                        fusion.enqueue(device, &op, &buffers)?
-                    }
-                } else if self.profile.is_some() {
-                    device.compute(&op, &buffers)?
-                } else {
-                    device.enqueue(&op, &buffers)?
+                let get = |value| {
+                    let input = plan.converted(value).unwrap_or(value);
+                    placement
+                        .get(plan.storage[input.index()])
+                        .expect("resident operand")
                 };
-                compute_elapsed = kernel_start.map(|t| t.elapsed());
-                drop(held);
-                if prefetch.get(id.index()) == Some(&true)
-                    && plan.byte_len[id.index()] <= self.prefetch_limit
-                    && device.prefetch(&mut result, self.prefetch_limit)?
-                {
-                    placement.stats.prefetched_bytes += plan.byte_len[id.index()];
-                }
-                if let Some(Some(next)) = uploads.get(id.index()) {
-                    let mut free = placement.remaining() - plan.byte_len[id.index()] - workspace;
-                    let mut staging = self.input_prefetch_limit;
-                    for &owner in &next.reads {
-                        let Node::Input { index } = *ir.node(owner) else {
-                            continue;
-                        };
-                        let bytes = plan.byte_len[owner.index()];
-                        if placement.get(owner).is_some() || bytes == 0 || bytes > staging {
-                            continue;
+                let queued = if regions && scan.is_none() && workspace == 0 {
+                    let args: Vec<_> = bindings().map(|v| Arc::clone(get(v))).collect();
+                    if fused.is_some() {
+                        self.fusion.as_ref().unwrap().stage_region(
+                            device,
+                            ir.identity(),
+                            &op,
+                            &args,
+                        )?
+                    } else {
+                        device.stage_region(ir.identity(), &op, &args)?
+                    }
+                } else {
+                    None
+                };
+                if let Some(buffer) = queued {
+                    let _pins = hold(Space::Device, retained);
+                    staged += 1;
+                    placement.insert(id, buffer);
+                    placement.account_workspace(retained);
+                } else {
+                    if staged != 0 {
+                        device.flush_region()?;
+                        staged = 0;
+                        retained = 0;
+                    }
+                    let buffers: Vec<_> = bindings().map(|v| &**get(v)).collect();
+                    let held = hold(Space::Device, plan.byte_len[id.index()] + workspace);
+                    let kernel_start = start.map(|_| Instant::now());
+                    let mut result = if let Some(&(_, state, shape)) = scan {
+                        let offsets = std::array::from_fn(|i| op.operands[i].offset);
+                        let (next, projections) = device.enqueue_scan(shape, &buffers, offsets)?;
+                        placement.insert(state, Arc::new(next));
+                        self.scan_dispatches += 1;
+                        projections
+                    } else if fused.is_some() {
+                        let fusion = self.fusion.as_ref().unwrap();
+                        if self.profile.is_some() {
+                            fusion.compute(device, &op, &buffers)?
+                        } else {
+                            fusion.enqueue(device, &op, &buffers)?
                         }
-                        if bytes > free {
-                            free += placement.make_input_room(
-                                next,
-                                bytes - free,
-                                id,
-                                &reads,
-                                position,
-                                |v| weight_key(v).is_some(),
-                                |v| host.available(v),
-                                plan,
-                            );
-                        }
-                        if bytes <= free
-                            && let Some(buffer) = device
-                                .prefetch_input(inputs[index].data, self.input_prefetch_limit)?
-                        {
-                            free -= bytes;
-                            staging -= bytes;
-                            uploaded += bytes;
-                            placement.stats.prefetched_input_bytes += bytes;
-                            if weight_key(owner).is_some() {
-                                placement.insert_kept(owner, Arc::new(buffer));
-                            } else {
-                                placement.insert(owner, Arc::new(buffer));
+                    } else if self.profile.is_some() {
+                        device.compute(&op, &buffers)?
+                    } else {
+                        device.enqueue(&op, &buffers)?
+                    };
+                    compute_elapsed = kernel_start.map(|t| t.elapsed());
+                    drop(held);
+                    if prefetch.get(id.index()) == Some(&true)
+                        && plan.byte_len[id.index()] <= self.prefetch_limit
+                        && device.prefetch(&mut result, self.prefetch_limit)?
+                    {
+                        placement.stats.prefetched_bytes += plan.byte_len[id.index()];
+                    }
+                    if let Some(Some(next)) = uploads.get(id.index()) {
+                        let mut free =
+                            placement.remaining() - plan.byte_len[id.index()] - workspace;
+                        let mut staging = self.input_prefetch_limit;
+                        for &owner in &next.reads {
+                            let Node::Input { index } = *ir.node(owner) else {
+                                continue;
+                            };
+                            let bytes = plan.byte_len[owner.index()];
+                            if placement.get(owner).is_some() || bytes == 0 || bytes > staging {
+                                continue;
+                            }
+                            if bytes > free {
+                                free += placement.make_input_room(
+                                    next,
+                                    bytes - free,
+                                    id,
+                                    &reads,
+                                    position,
+                                    |v| weight_key(v).is_some(),
+                                    |v| host.available(v),
+                                    plan,
+                                );
+                            }
+                            if bytes <= free
+                                && let Some(buffer) = device
+                                    .prefetch_input(inputs[index].data, self.input_prefetch_limit)?
+                            {
+                                free -= bytes;
+                                staging -= bytes;
+                                uploaded += bytes;
+                                placement.stats.prefetched_input_bytes += bytes;
+                                if weight_key(owner).is_some() {
+                                    placement.insert_kept(owner, Arc::new(buffer));
+                                } else {
+                                    placement.insert(owner, Arc::new(buffer));
+                                }
                             }
                         }
                     }
+                    placement.insert(id, Arc::new(result));
+                    placement.account_workspace(workspace);
                 }
-                placement.insert(id, Arc::new(result));
-                placement.account_workspace(workspace);
             } else if device_only {
                 return Err(TensorError::new(
                     ErrorCode::ResourceExhausted,
@@ -1770,7 +2084,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                     if weight_key(owner).is_some() {
                         continue;
                     }
-                    placement.remove(owner);
+                    if placement.remove(owner).is_some() && staged != 0 {
+                        retained += plan.byte_len[owner.index()];
+                    }
                     if !transfer.as_ref().is_some_and(|t| t.boundary[owner.index()]) {
                         host.release(owner, &mut pool);
                     }
@@ -1795,17 +2111,66 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 });
             }
         }
+        if staged != 0 {
+            device.flush_region()?;
+        }
         let mut copies = hold(Space::Device, 0);
         if let Some(resident) = resident {
             for &id in ir.outputs() {
                 let owner = plan.storage[id.index()];
                 let whole = host.descriptor(id)?.byte_size(rows)? == plan.byte_len[owner.index()];
+                if self.unified {
+                    let len = host.descriptor(id)?.byte_size(rows)?;
+                    let shares = placement.get(owner).is_some_and(|b| {
+                        whole
+                            || plan.start[id.index()].is_some_and(|start| {
+                                start
+                                    .checked_add(len)
+                                    .is_some_and(|end| device.shares_resident_slice(b, start..end))
+                            })
+                    });
+                    if !shares {
+                        let needed = copies
+                            .bytes()
+                            .checked_add(len)
+                            .filter(|n| *n <= placement.remaining())
+                            .ok_or_else(|| {
+                                TensorError::new(
+                                    ErrorCode::ResourceExhausted,
+                                    "resident export exceeds remaining budget",
+                                )
+                            })?;
+                        placement.account_workspace(needed);
+                    }
+                }
                 let buffer = match placement.get(owner) {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {
-                        host.ensure(owner, plan, &mut pool, device, &placement)?;
+                        if let (Some(source), Some(start)) =
+                            (placement.get(owner), plan.start[id.index()])
+                        {
+                            let len = plan.byte_len[id.index()];
+                            let end = start
+                                .checked_add(len)
+                                .ok_or_else(|| internal(id, "slice range overflow"))?;
+                            if let Some(slice) = device.resident_slice(source, start..end)? {
+                                let value = match slice {
+                                    ResidentSlice::View(buffer) => buffer,
+                                    ResidentSlice::Copy(buffer) => {
+                                        copies.resize(copies.bytes() + len);
+                                        buffer
+                                    }
+                                };
+                                resident.outputs.push(Arc::new(value));
+                                continue;
+                            }
+                        }
+                        // Host-only producers and devices without resident views.
+                        let bytes = host.ensure(owner, plan, &mut pool, device, &placement)?;
+                        placement.stats.downloaded_bytes += bytes;
                         let data = host.operand(id, plan, rows)?.data;
                         copies.resize(copies.bytes() + data.byte_len());
+                        placement.stats.uploaded_bytes += data.byte_len();
                         Arc::new(device.upload(data)?)
                     }
                 };

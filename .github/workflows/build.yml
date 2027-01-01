@@ -28,9 +28,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Check backend feature matrix
+        run: python3 -B ci/feature_matrix.py
       - name: Check performance reports and run CPU smoke cases
         run: |
           python3 -B -m unittest discover -s benchmarks/granite
+          python3 -B -m unittest discover -s benchmarks/stress
           python3 -B -m unittest discover -s benchmarks/performance
           python3 benchmarks/performance/run.py smoke target/smoke.json.gz --cpu-only
           python3 benchmarks/performance/compare.py target/smoke.json.gz

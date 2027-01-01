@@ -2,7 +2,10 @@
 use super::graph::GraphBuffer;
 use super::{Device, driver_error, error};
 use cudarc::cublas::CudaBlas;
-use cudarc::cublas::sys::{self, cublasOperation_t::CUBLAS_OP_N};
+use cudarc::cublas::sys::{
+    self,
+    cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T},
+};
 use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig,
     PushKernelArg,
@@ -31,10 +34,16 @@ pub(super) struct Functions {
     top_k_f64: CudaFunction,
     sum_partial: CudaFunction,
     contains: CudaFunction,
+    scatter: CudaFunction,
+    conv2d: CudaFunction,
     dequantize_q8: CudaFunction,
+    decode_half: CudaFunction,
+    matmul_half: CudaFunction,
     wide: CudaFunction,
+    pub(super) resident_update: CudaFunction,
     map: CudaFunction,
     matmul: CudaFunction,
+    transposed: CudaFunction,
     matmul_8: CudaFunction,
     gemv_8: CudaFunction,
     tiled_matmul_8: CudaFunction,
@@ -81,10 +90,16 @@ impl Functions {
             top_k_f64: function("top_k_f64")?,
             sum_partial: function("sum_partial")?,
             contains: function("set_contains")?,
+            scatter: function("scatter_f32")?,
+            conv2d: function("conv2d_f32")?,
             dequantize_q8: function("dequantize_q8")?,
+            decode_half: function("decode_half_storage")?,
+            matmul_half: function("matmul_half_storage")?,
             wide: function("wide_arithmetic")?,
+            resident_update: function("resident_update")?,
             map: function("strided_map")?,
             matmul: function("strided_matmul")?,
+            transposed: function("transposed_f32")?,
             matmul_8: function("strided_matmul_8")?,
             gemv_8: function("strided_gemv_8")?,
             tiled_matmul_8: function("tiled_matmul_8")?,
@@ -126,6 +141,18 @@ unsafe impl DeviceRepr for Wide {}
 
 // SAFETY: plain integers, with the layout of the C struct.
 unsafe impl DeviceRepr for Space {}
+
+#[repr(transparent)]
+struct Scatter([u32; 9]);
+
+// SAFETY: the nine unsigned fields of ScatterParams in matmul.cu.
+unsafe impl DeviceRepr for Scatter {}
+
+#[repr(transparent)]
+struct Convolution([u32; 20]);
+
+// SAFETY: exactly the twenty unsigned fields of Conv2dParams in matmul.cu.
+unsafe impl DeviceRepr for Convolution {}
 
 /// `Bank` in the kernels: the matrices that a product selects, or zeros.
 #[repr(C)]
@@ -170,6 +197,7 @@ impl Adders {
 
 /// The products of a `Call::MatMul` as calls of cuBLAS.
 struct Products {
+    transpose: [bool; 2],
     /// Starts of the operands and of the output of each call.
     calls: Vec<[u64; 3]>,
     /// Matrices of each call, and the elements from one to the next.
@@ -183,14 +211,15 @@ struct Products {
 impl Products {
     /// None if `strided_matmul` is faster, as measured, or a size does not fit
     /// cuBLAS.
-    fn new(batch: &Strided, rows: u32, k: u32, m: u32) -> Option<Self> {
+    fn new(batch: &Strided, rows: u32, k: u32, m: u32, transpose: [bool; 2]) -> Option<Self> {
         let mut axes: Vec<_> = (0..batch.axes as usize)
             .map(|axis| (batch.dims[axis], batch.a[axis], batch.b[axis]))
             .collect();
         // Matrices next to each other that are multiplied by the same matrix
         // are one matrix.
         let mut all_rows = rows;
-        if let Some(&(dim, a, 0)) = axes.last()
+        if !transpose[0]
+            && let Some(&(dim, a, 0)) = axes.last()
             && u64::from(a) == u64::from(rows) * u64::from(k)
         {
             all_rows = rows.checked_mul(dim)?;
@@ -222,6 +251,7 @@ impl Products {
             .collect();
         Some(Self {
             calls,
+            transpose,
             count: count.try_into().ok()?,
             steps: [a.into(), b.into(), size.try_into().ok()?],
             rows: all_rows.try_into().ok()?,
@@ -255,17 +285,25 @@ impl Products {
                     unsafe {
                         sys::$gemm(
                             *blas.handle(),
-                            CUBLAS_OP_N,
-                            CUBLAS_OP_N,
+                            if self.transpose[1] {
+                                CUBLAS_OP_T
+                            } else {
+                                CUBLAS_OP_N
+                            },
+                            if self.transpose[0] {
+                                CUBLAS_OP_T
+                            } else {
+                                CUBLAS_OP_N
+                            },
                             m,
                             rows,
                             k,
                             &1.0,
                             (b + size_of::<$ty>() as u64 * b_start) as *const $ty,
-                            m,
+                            if self.transpose[1] { k } else { m },
                             self.steps[1],
                             (a + size_of::<$ty>() as u64 * a_start) as *const $ty,
-                            k,
+                            if self.transpose[0] { rows } else { k },
                             self.steps[0],
                             &0.0,
                             (out + size_of::<$ty>() as u64 * out_start) as *mut $ty,
@@ -453,14 +491,111 @@ impl Device {
             .map_err(|e| driver_error("launch a product of Int8 matrices", &e))
     }
 
+    // Homogeneous dense operands can use cuBLAS without rounding a
+    // Float32 input or widening an entire matrix. The handle is tied to
+    // the ordinary stream, so explicit graph capture uses the tiled kernel.
+    #[cfg(not(te_rocm))]
+    fn half_gemm(
+        &self,
+        inputs: &[&GraphBuffer],
+        out: &mut GraphBuffer,
+        [rows, k, m]: [u32; 3],
+        encoding: u32,
+    ) -> Result<bool, TensorError> {
+        use sys::cudaDataType_t::{CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F};
+        use tensor_engine_core::Encoding;
+        let Some(blas) = &self.blas else {
+            return Ok(false);
+        };
+        if self.recording.is_some()
+            || [rows, k, m].iter().any(|&d| d == 0 || d > i32::MAX as u32)
+            || u64::from(rows) * u64::from(k) * 2 > inputs[0].byte_len() as u64
+            || u64::from(k) * u64::from(m) * 2 > inputs[1].byte_len() as u64
+            || u64::from(rows) * u64::from(m) * 4 > out.byte_len() as u64
+        {
+            return Ok(false);
+        }
+        let (ty, min_major) = match Encoding::try_from(encoding)? {
+            Encoding::Float16 => (CUDA_R_16F, 7),
+            Encoding::BFloat16 => (CUDA_R_16BF, 8),
+            _ => return Ok(false),
+        };
+        let stream = &self.stream;
+        if stream
+            .context()
+            .compute_capability()
+            .map_err(|e| driver_error("compute capability", &e))?
+            .0
+            < min_major
+        {
+            return Ok(false);
+        }
+        let (a, _a) = inputs[0].values().device_ptr(stream);
+        let (b, _b) = inputs[1].values().device_ptr(stream);
+        let (c, _c) = out.values_mut().device_ptr_mut(stream);
+        let (rows, k, m) = (rows as i32, k as i32, m as i32);
+        // SAFETY: the caller verified one dense, zero-offset product.
+        // Lengths above cover column-major C^T = B^T A^T and C is separate.
+        let status = unsafe {
+            sys::cublasGemmEx(
+                *blas.handle(),
+                CUBLAS_OP_N,
+                CUBLAS_OP_N,
+                m,
+                rows,
+                k,
+                (&1f32 as *const f32).cast(),
+                b as *const _,
+                ty,
+                m,
+                a as *const _,
+                ty,
+                k,
+                (&0f32 as *const f32).cast(),
+                c as *mut _,
+                CUDA_R_32F,
+                m,
+                sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if status == sys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+            return Ok(false);
+        }
+        status
+            .result()
+            .map_err(|e| error(ErrorCode::Internal, format!("half cuBLAS GEMM: {e:?}")))?;
+        Ok(true)
+    }
+
     /// Queues an operation that `Call::select` has accepted.
     pub(super) fn strided(
         &mut self,
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
+        self.strided_product(op, inputs, [false; 2])
+    }
+
+    pub(super) fn strided_product(
+        &mut self,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        transpose: [bool; 2],
+    ) -> Result<GraphBuffer, TensorError> {
         let call = Call::select_with_float64(op)
             .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported CUDA graph operation"))?;
+        self.strided_call(call, op, inputs, transpose)
+    }
+
+    /// Validate the physical inputs for both ordinary and view-aware layouts.
+    pub(super) fn strided_call(
+        &mut self,
+        call: Call,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        transpose: [bool; 2],
+    ) -> Result<GraphBuffer, TensorError> {
         if inputs.len() != op.operands.len() {
             return Err(error(
                 ErrorCode::InputMismatch,
@@ -469,7 +604,11 @@ impl Device {
         }
         for (buffer, operand) in inputs.iter().zip(op.operands) {
             let rows = if operand.is_constant { 1 } else { op.rows };
-            if buffer.byte_len() < operand.offset + operand.descriptor.byte_size(rows)? {
+            if operand
+                .offset
+                .checked_add(operand.descriptor.byte_size(rows)?)
+                .is_none_or(|end| end > buffer.byte_len())
+            {
                 return Err(error(
                     ErrorCode::InvalidBuffer,
                     "device operand is too short",
@@ -477,7 +616,7 @@ impl Device {
             }
         }
         let mut out = self.graph_output(op)?;
-        self.strided_into(call, op, inputs, &mut out)?;
+        self.strided_with_layout(call, op, inputs, &mut out, transpose)?;
         Ok(out)
     }
 
@@ -487,6 +626,17 @@ impl Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
         out: &mut GraphBuffer,
+    ) -> Result<(), TensorError> {
+        self.strided_with_layout(call, op, inputs, out, [false; 2])
+    }
+
+    fn strided_with_layout(
+        &mut self,
+        call: Call,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        out: &mut GraphBuffer,
+        transpose: [bool; 2],
     ) -> Result<(), TensorError> {
         let stream = self.kernel_stream().clone();
         let count = elements(op.output, op.rows) as u32;
@@ -527,6 +677,102 @@ impl Device {
                     .arg(&query_step);
                 // SAFETY: checked UInt32 rows, with zero steps for shared inputs.
                 launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::Scatter(params) => {
+                self.graph_kernel = Some(if params[7] == 0 {
+                    "Scatter"
+                } else {
+                    "ScatterAdd"
+                });
+                let shape = Scatter(params);
+                let mut launch = stream.launch_builder(&functions.scatter);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[1].values())
+                    .arg(inputs[2].values())
+                    .arg(out.values_mut())
+                    .arg(&shape);
+                // SAFETY: Call validates the three input shapes and row strides.
+                // Indices are compared to a valid coordinate, never dereferenced.
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::Conv2d(params) => {
+                self.graph_kernel = Some("Conv2d");
+                // Keep a tile inside one group. The kernel uses the same
+                // width when it maps the thread index to output channels.
+                let per_group = params[5] / params[16];
+                let lanes = if per_group.is_multiple_of(4) { 4 } else { 1 };
+                let shape = Convolution(params);
+                let mut launch = stream.launch_builder(&functions.conv2d);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[1].values())
+                    .arg(out.values_mut())
+                    .arg(&shape);
+                // SAFETY: Call validated NCHW/OIHW extents and group divisibility.
+                // Each thread owns distinct output words and skips padded taps.
+                launched(unsafe { launch.launch(threads(count / lanes)) })?;
+            }
+            Call::HalfDecode {
+                count: stored,
+                encoding,
+            } => {
+                let mut launch = stream.launch_builder(&functions.decode_half);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(out.values_mut())
+                    .arg(&count)
+                    .arg(&stored)
+                    .arg(&encoding);
+                // SAFETY: the validated source holds stored half words and
+                // the kernel repeats those words over the dense output.
+                launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::HalfMatMul {
+                batch,
+                rows,
+                k,
+                m,
+                lhs,
+                rhs,
+            } => {
+                #[cfg(not(te_rocm))]
+                if lhs == rhs
+                    && batch.count == 1
+                    && batch.a_start == 0
+                    && batch.b_start == 0
+                    && batch.out_start == 0
+                    && transpose == [false; 2]
+                    && self.half_gemm(inputs, out, [rows, k, m], lhs)?
+                {
+                    self.graph_kernel = Some("HalfGemmEx");
+                    return Ok(());
+                }
+                self.graph_kernel = Some("HalfMatMul");
+                let space = Space(batch);
+                let mut launch = stream.launch_builder(&functions.matmul_half);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[1].values())
+                    .arg(out.values_mut())
+                    .arg(&space)
+                    .arg(&rows)
+                    .arg(&k)
+                    .arg(&m)
+                    .arg(&lhs)
+                    .arg(&rhs);
+                let config = LaunchConfig {
+                    grid_dim: (
+                        m.div_ceil(64),
+                        rows.div_ceil(64).min(MAX_GRID),
+                        batch.count.min(MAX_GRID),
+                    ),
+                    block_dim: (16, 16, 1),
+                    shared_mem_bytes: 0,
+                };
+                // SAFETY: batch offsets count elements, the kernel reads
+                // each operand at its checked width, and clips edge tiles.
+                launched(unsafe { launch.launch(config) })?;
             }
             Call::DequantizeQ8 { n, m, stored } => {
                 let mut launch = stream.launch_builder(&functions.dequantize_q8);
@@ -582,8 +828,27 @@ impl Device {
                 bytes,
             } => {
                 if !bytes
+                    && !double
+                    && !transpose[0]
+                    && batch.count == 1
+                    && self.packed_product(
+                        inputs[0],
+                        inputs[1],
+                        out.values_mut(),
+                        [rows, k, m],
+                        [batch.a_start, batch.b_start],
+                        transpose[1],
+                    )?
+                {
+                    return Ok(());
+                }
+                // A left transpose prevents collapsing the batch into one
+                // tall GEMM. Stage each single-tile matrix in one block.
+                let one_tile = transpose[0] && batch.count > 1 && rows <= 64 && m <= 64;
+                if !bytes
+                    && !one_tile
                     && let Some(blas) = &self.blas
-                    && let Some(products) = Products::new(&batch, rows, k, m)
+                    && let Some(products) = Products::new(&batch, rows, k, m, transpose)
                 {
                     // SAFETY: the space covers the operands, whose sizes are
                     // checked above, and the output, a separate allocation.
@@ -607,7 +872,10 @@ impl Device {
                     );
                 }
                 let space = Space(batch);
-                let mut launch = stream.launch_builder(if double {
+                let flags = u32::from(transpose[0]) | (u32::from(transpose[1]) << 1);
+                let mut launch = stream.launch_builder(if flags != 0 {
+                    &functions.transposed
+                } else if double {
                     &functions.strided_matmul_f64
                 } else {
                     &functions.matmul
@@ -620,8 +888,22 @@ impl Device {
                     .arg(&rows)
                     .arg(&k)
                     .arg(&m);
+                let config = if flags != 0 {
+                    launch.arg(&flags);
+                    LaunchConfig {
+                        grid_dim: (
+                            m.div_ceil(64),
+                            rows.div_ceil(64).min(MAX_GRID),
+                            batch.count.min(MAX_GRID),
+                        ),
+                        block_dim: (16, 16, 1),
+                        shared_mem_bytes: 0,
+                    }
+                } else {
+                    threads(count)
+                };
                 // SAFETY: as above, for the matrices of the space.
-                launched(unsafe { launch.launch(threads(count)) })?;
+                launched(unsafe { launch.launch(config) })?;
             }
             Call::SelectedMatMul {
                 batch,
@@ -631,6 +913,11 @@ impl Device {
                 matrices,
                 bank,
             } => {
+                // An invalid selection skips writes. A later graph can
+                // consume this buffer before the status reaches the host.
+                stream
+                    .memset_zeros(out.values_mut())
+                    .map_err(|e| driver_error("initialize selected result", &e))?;
                 self.check_status = true;
                 let bank = Bank {
                     chosen: inputs[2].values().device_ptr(&stream).0,
@@ -954,6 +1241,11 @@ impl Device {
             return Ok(());
         }
 
+        if call.matrices != 0 && !accumulate {
+            stream
+                .memset_zeros(out.values_mut())
+                .map_err(|e| driver_error("initialize selected byte result", &e))?;
+        }
         self.check_status |= call.matrices != 0;
         let indices = inputs[inputs.len() - 1];
         let function = if call.is_q8 {

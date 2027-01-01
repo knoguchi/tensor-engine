@@ -59,9 +59,28 @@ can be an operand, and an operator that supports the encoding reads it as it is.
 | Encoding | Element types | Values | Size | Read as it is by |
 | --- | --- | --- | --- | --- |
 | `Plain` | all | exact | the bytes of the type for each element | every operator that accepts the type |
+| `Float16` | `Float32` | IEEE binary16 | 2 bytes per element | either side of `matmul`, `dequantize` |
+| `BFloat16` | `Float32` | bfloat16 | 2 bytes per element | either side of `matmul`, `dequantize` |
 | `Q8_0` | `Float32` | rounded to 8 bits | 34 bytes for 32 elements | `matmul` on the right, `gather`, `dequantize` |
 
-`Plain` elements are contiguous in row-major order.
+Plain and 16-bit floating storage use contiguous row-major order.
+The two-byte formats use native byte order and two-byte alignment.
+Use `Float16::from(x)` or `BFloat16::from(x)` to pack an `f32` before
+upload. The tuple field holds the raw `u16`. Use `f32::from(value)` to
+expand a stored value.
+
+Both conversions round to nearest with ties to even. Finite overflow
+rounds to signed infinity. Underflow can produce a subnormal or signed
+zero. Packing preserves the NaN sign and high payload bits and sets the
+quiet bit. Expanding a raw word preserves all stored bits, including
+signaling NaNs. Subsequent arithmetic may quiet NaNs or flush subnormals.
+
+Float16 has ten fraction bits and a largest finite value of 65504.
+BFloat16 has seven fraction bits and the exponent width of Float32.
+Both use Float32 products, accumulation and output. Rounding the inputs
+can still affect a dot product severely when terms nearly cancel.
+Use `dequantize` before operations that require plain storage. The
+runtime does not implicitly round their results back to 16 bits.
 
 The elements of a `Q8_0` tensor are `Float32` numbers, and `Q8Block` is how
 they are stored. Each matrix has shape `[n, m]` with `n` a multiple of 32. Store
@@ -132,7 +151,8 @@ through the graph API. The direct API batches with `TensorBatch::rows`.
 
 | Left | Right | Output |
 | --- | --- | --- |
-| `Float32` | `Float32`, also encoded as `Q8_0`, or `Int8` | `Float32` |
+| `Float32` with plain or 16-bit storage | `Float32` with plain or 16-bit storage | `Float32` |
+| Plain `Float32` | `Float32`, also encoded as `Q8_0`, or `Int8` | `Float32` |
 | `Float64` | `Float64` | `Float64` |
 | Any integer | Same integer | Same integer |
 

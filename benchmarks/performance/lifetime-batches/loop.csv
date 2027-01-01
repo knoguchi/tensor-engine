@@ -1,0 +1,3 @@
+backend,steps,k,queued_ns,batched_ns
+metal,8,128,643250,257667
+cuda,8,128,57281,19548

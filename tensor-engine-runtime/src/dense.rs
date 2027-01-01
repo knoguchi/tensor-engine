@@ -65,6 +65,24 @@ fn layout(input: &Operand<'_>, output: &TensorDescriptor) -> Option<Layout> {
     })
 }
 
+/// Exact one-to-one Float32 binary upload. Repeated operands would
+/// race with other lanes writing the same storage.
+pub fn binary_upload_code(op: &DeviceOp<'_>) -> Option<u32> {
+    if op.rows != 1
+        || op.operands.len() != 2
+        || op.operands.iter().any(|v| v.descriptor != op.output)
+    {
+        return None;
+    }
+    match Kernel::select(op)? {
+        Kernel::Elementwise {
+            op: code @ (Elementwise::Add | Elementwise::Mul),
+            ..
+        } => Some(code as u32),
+        _ => None,
+    }
+}
+
 impl Kernel {
     /// Return None for unsupported types, operations, offsets and dimensions.
     pub fn select(call: &DeviceOp<'_>) -> Option<Self> {

@@ -48,10 +48,25 @@ fn main() -> Result<(), TensorError> {
 
 ## Keep a packed matrix
 
-With 12 left rows or more, `matmul` first copies a floating-point matrix into
+With 12 left rows or more, a plain floating-point product can copy the right matrix into
 panels. To multiply many batches by one matrix, copy it once with
 `PackedMatrix::new` and pass the copy to `matmul_packed`. The result is the
 same to the last bit. The copy takes about as much memory as the matrix.
+
+## Half storage
+
+To store a matrix in two bytes per element, use
+`TensorDescriptor::encoded(DType::Float32, Encoding::Float16, shape)`
+with a slice of `Float16`, or use `Encoding::BFloat16` and `BFloat16`.
+Convert values with `Float16::from(x)` or `BFloat16::from(x)` for an
+`f32` input. Both formats use row-major order.
+
+Either side of a Float32 product can use either storage format. The
+portable CPU kernel widens values on load, multiplies and accumulates in
+Float32, and writes plain Float32 results. It needs no full-size decoded
+copy. For a half-encoded left operand, `matmul_packed` reads the original
+matrix instead of the packed panels. Use `ops::dequantize` to expand a
+tensor before passing it to an operator that needs plain Float32 values.
 
 ## Quantization scales
 

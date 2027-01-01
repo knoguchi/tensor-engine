@@ -57,6 +57,16 @@ matching floating types or a `TE_FLOAT32` left operand with `TE_INT8` or
 weights in the encoding `TE_Q8_0`. The latter paths round the input in groups of up to 32
 values and return `TE_FLOAT32`. Plain `TE_INT8` carries no weight scale.
 
+## Use two-byte floating storage
+
+Declare `Float16` or `BFloat16` in the graph. Supply `TE_FLOAT32` as
+the descriptor dtype and `TE_FLOAT16_STORAGE` (2) or
+`TE_BFLOAT16_STORAGE` (3) as its encoding. Each input element occupies
+one native-endian, two-byte aligned word. Supply prepacked data. Plain
+Float32 buffers use `TE_PLAIN` (0). The graph can multiply any two of
+these formats or expand a stored input with `dequantize`. Both return
+plain Float32. Existing descriptor layouts and encoding codes are unchanged.
+
 ## Run a model
 
 ```lisp
@@ -156,6 +166,36 @@ A negative index selects CPU on every build. Check the return code. A failed
 selection leaves the previous device and cache intact. A successful change
 waits for the current graph and drops the previous cache. Device selection
 applies to the whole process. Concurrent GPU calls take turns.
+
+On Metal, set `TE_METAL_BINDINGS=1` before `te_gpu_set_device` to reuse
+dispatch plans and prefer prior buffer slots for eligible graph values.
+Idle graph buffers can survive intervening model calls within the pool
+limit. Releasing the final model trims idle buffers.
+Set `TE_METAL_BINDING_TRACE=1` to print cumulative device counters on
+model release and device teardown. The teardown record uses the maximum
+UInt64 model ID. `allocations` and `peak_bytes` describe the graph buffer
+pool. `builds`, `hits` and `slot_hits` count new dispatch plans, repeated
+uses and successful matches to the prior physical slot. Read the latest
+record for a device instead of summing records.
+
+CUDA graph execution on a TE-owned stream reuses idle buffers of the
+same size even with direct submission. Views and retained outputs keep
+their allocations live. The pool releases idle storage under budget
+pressure and when the last graph model is released. Streams supplied
+through `te_gpu_set_stream` keep their existing allocation behavior.
+
+On CUDA, set `TE_CUDA_REGION_REPLAY=1` before `te_gpu_set_device` to let
+the runtime capture and replay eligible graph regions. The default is
+direct submission. Caller-owned streams selected by `te_gpu_set_stream`
+use direct submission. For diagnostics, set `TE_CUDA_REGION_TRACE=1`.
+When a model that used the GPU is released, stderr reports cumulative
+captures, replays and invalidations for the selected device immediately
+before discarding that model’s graphs. The trace also reports kernel
+argument blocks reused on replay (`reused`) and how many required a
+node update (`updated`). Releasing the last such model trims the idle
+buffer pool. For a group of models released
+together, read the first record to exclude teardown. Selecting a new
+device resets these counters.
 
 A model with shared inputs can keep them resident until model release or
 eviction. A step such as Float64 square root on Metal can run on the CPU

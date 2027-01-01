@@ -50,6 +50,22 @@ and exclude the initial weight upload. Speedup is CPU time divided by GPU time.
 When sharing results, include the terminal output, GPU model and ROCm version.
 For a small correctness check without timing, append `-- --smoke`.
 
+## Resident graph products
+
+Use `Device::new()?.with_bf16_cache(bytes)?` to reserve a bounded cache for
+BF16 copies of uploaded matrices and a shared conversion buffer. Subtract
+this allowance from the device budget passed to the graph executor. The
+minimum reservation is 32 KiB. Original Float32 matrices remain available
+for other operations. The optional cache can change rounding and predictions.
+
+Eligible products use Float32 accumulation. Column vectors keep their
+Float32 values. Matrix products round both operands to BF16 and use a
+tiled HIP kernel even when rocBLAS is unavailable. Narrow matrix-vector
+products and products outside the cache can run entirely in Float32.
+For a bank selected by UInt32 row IDs, the expression provider can also
+multiply the chosen matrices directly by shared or per-index Float32
+columns without materializing a gathered bank.
+
 ## Direct products
 
 Use `Device::new()` for device zero or `Device::with_ordinal(1)` for the

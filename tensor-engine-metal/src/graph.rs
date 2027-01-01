@@ -1,10 +1,146 @@
 use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
-use objc2_metal::{MTLBuffer, MTLResource};
+use objc2_metal::{MTLBuffer, MTLComputePipelineState, MTLResource};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
-use tensor_engine_runtime::{DeviceOp, dense::Kernel, strided::Call};
+use tensor_engine_runtime::{
+    DeviceOp, GroupedRows,
+    dense::{Kernel, binary_upload_code},
+    strided::Call,
+};
 
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
+
+    fn resident_fusion(
+        &self,
+        graph: &tensor_engine_ir::ResolvedGraph<'_>,
+        rows: usize,
+    ) -> Option<Box<dyn tensor_engine_runtime::Fusion<Self> + Send>> {
+        Some(Box::new(super::Expressions::new(graph, rows)))
+    }
+
+    fn supports_rank_one_scan(&self) -> bool {
+        self.scan_supported()
+    }
+
+    fn enqueue_scan(
+        &mut self,
+        shape: [usize; 4],
+        inputs: &[&Self::Buffer],
+        offsets: [usize; 6],
+    ) -> Result<(Self::Buffer, Self::Buffer), TensorError> {
+        let inputs = inputs.try_into().map_err(|_| {
+            error(
+                ErrorCode::InputMismatch,
+                "expected six rank-one scan inputs",
+            )
+        })?;
+        self.encode_rank_one_scan(shape, inputs, Some(offsets))
+    }
+
+    fn enqueue_update(
+        &mut self,
+        target: &mut std::sync::Arc<GraphBuffer>,
+        patch: &GraphBuffer,
+        update: tensor_engine_runtime::SliceUpdate,
+        available: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if !target.pool.same_queue(&self.pool)
+            || !patch.pool.same_queue(&self.pool)
+            || target.len != update.target_bytes()
+            || patch.len != update.patch_bytes()
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal slice update",
+            ));
+        }
+        if patch.len == 0 {
+            return Ok(None);
+        }
+        let unique = target.owner.is_none() && std::sync::Arc::get_mut(target).is_some();
+        let params = update.dispatch(unique, available)?;
+        if unique {
+            std::sync::Arc::get_mut(target).unwrap().packed = None;
+        }
+        let replacement = if unique {
+            None
+        } else {
+            Some(self.graph_buffer(target.len)?)
+        };
+        let (old, out) = match &replacement {
+            Some(new) => (&target.buffer, &new.buffer),
+            None => (&patch.buffer, &target.buffer),
+        };
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.resident_update,
+                &[old, &patch.buffer, out],
+                &params,
+                [params[0] as usize, 1, 1],
+            );
+            Ok(())
+        })?;
+        Ok(replacement)
+    }
+
+    fn shares_resident_slice(&self, source: &GraphBuffer, range: std::ops::Range<usize>) -> bool {
+        !range.is_empty() && (source.buffer.offset + range.start).is_multiple_of(4)
+    }
+
+    fn resident_slice(
+        &mut self,
+        source: &std::sync::Arc<GraphBuffer>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Option<tensor_engine_runtime::ResidentSlice<GraphBuffer>>, TensorError> {
+        use tensor_engine_runtime::ResidentSlice;
+        if !source.is_on(self) || range.start > range.end || range.end > source.len {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal resident slice",
+            ));
+        }
+        let len = range.len();
+        let offset = source.buffer.offset + range.start;
+        if !offset.is_multiple_of(4) || len == 0 {
+            // Device arguments need aligned binding offsets. Keep narrow
+            // byte slices on the GPU even when they cannot be bound directly.
+            let out = self.graph_buffer(len)?;
+            if len != 0 {
+                self.queued(|device, queue| {
+                    device.step(
+                        &*queue.encoder()?,
+                        &device.copy_slice,
+                        &[&source.buffer, &out.buffer],
+                        &(range.start as u64),
+                        [len, 1, 1],
+                    );
+                    Ok(())
+                })?;
+            }
+            return Ok(Some(ResidentSlice::Copy(out)));
+        }
+        Ok(Some(ResidentSlice::View(GraphBuffer {
+            slot: None,
+            buffer: SharedBuffer {
+                raw: source.buffer.raw.clone(),
+                offset,
+            },
+            len,
+            pool: source.pool.clone(),
+            identity: Default::default(),
+            packed: None,
+            owner: Some(source.owner.as_ref().unwrap_or(source).clone()),
+        })))
+    }
+
+    fn set_resident_pool_limit(&mut self, bytes: Option<usize>) {
+        self.pool.set_limit(bytes);
+    }
+
+    fn resident_pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats> {
+        Some(self.pool.stats_physical())
+    }
 
     fn supports_resident_queue(&self) -> bool {
         true
@@ -47,6 +183,7 @@ impl tensor_engine_runtime::Device for Device {
         )
         .ok_or_else(invalid)?;
         let out = match previous {
+            Some(b) if b.owner.is_some() => return Err(invalid()),
             Some(b) => b,
             None => self.graph_buffer(bytes)?,
         };
@@ -64,12 +201,53 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
+        if let Some(d) = GroupedRows::select(op) {
+            self.row_grid(d)?;
+            return Some(4);
+        }
         self.workspace(op)
+    }
+
+    fn supports_binary_upload(&self, op: &DeviceOp<'_>) -> bool {
+        binary_upload_code(op).is_some()
+    }
+
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        resident: &GraphBuffer,
+        upload: BufferView<'_>,
+        upload_first: bool,
+    ) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(1)?;
+        if !resident.is_on(self) || resident.len < bytes || upload.byte_len() != bytes {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal binary upload",
+            ));
+        }
+        let code = binary_upload_code(op)
+            .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported binary upload"))?;
+        let out = self.upload(upload)?;
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.binary_upload,
+                &[&resident.buffer, &out.buffer],
+                &[code, upload_first as u32],
+                [bytes / 4, 1, 1],
+            );
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
         let start = crate::timeline::start();
-        let buffer = self.graph_buffer_with(data.as_slice::<i8>()?)?;
+        let mut buffer = self.graph_buffer_with(data.as_slice::<i8>()?)?;
+        if self.packed_products.is_some() && buffer.len >= 32768 {
+            buffer.packed = Some(Default::default());
+        }
         crate::timeline::copied(start, "up", buffer.len);
         self.pool.upload(buffer.len);
         Ok(buffer)
@@ -122,6 +300,46 @@ impl tensor_engine_runtime::Device for Device {
             ));
         }
         let buffers: Vec<&SharedBuffer> = inputs.iter().map(|input| &input.buffer).collect();
+        if let Some(d) = GroupedRows::select(op) {
+            check_lengths(op, inputs)?;
+            if inputs.iter().any(|v| !v.pool.same_queue(&self.pool)) {
+                return Err(error(
+                    ErrorCode::InvalidBuffer,
+                    "selected rows belong to another queue",
+                ));
+            }
+            let (groups, grouped) = self
+                .row_grid(d)
+                .ok_or_else(|| error(ErrorCode::ShapeMismatch, "unsupported selected row grid"))?;
+            let out = self.graph_buffer(op.output.byte_size(1)?)?;
+            self.queued(|device, queue| {
+                let pipeline = if grouped {
+                    device
+                        .grouped_rows_simd
+                        .as_ref()
+                        .filter(|_| d.k.is_multiple_of(8) && d.n.is_multiple_of(32))
+                        .unwrap_or(&device.grouped_rows)
+                } else {
+                    &device.selected_rows
+                };
+                device.groups(
+                    &*queue.encoder()?,
+                    pipeline,
+                    &[
+                        buffers[0],
+                        buffers[1],
+                        buffers[2],
+                        &out.buffer,
+                        &device.invalid_index,
+                    ],
+                    &[d.matrices, d.choices, d.k, d.n, d.broadcast, d.pairs],
+                    groups,
+                );
+                Ok(())
+            })?;
+            self.grouped_dispatches += u64::from(grouped);
+            return Ok(out);
+        }
         if let Some(value) = super::double::scalar(op) {
             check_lengths(op, inputs)?;
             return self.graph_buffer_with(&[value]);
@@ -150,7 +368,7 @@ impl tensor_engine_runtime::Device for Device {
             check_lengths(op, inputs)?;
             let out = self.graph_buffer(op.output.byte_size(op.rows)?)?;
             self.queued(|device, queue| {
-                device.product(queue, &product, [buffers[0], buffers[1], &out.buffer])
+                device.graph_product(queue, &product, inputs[0], inputs[1], &out)
             })?;
             return Ok(out);
         }
@@ -173,7 +391,6 @@ impl tensor_engine_runtime::Device for Device {
                 rhs,
             } => {
                 let bytes = op.output.byte_size(op.rows)?;
-                let out = self.graph_buffer(bytes)?;
                 let params = [
                     code as u32,
                     width,
@@ -182,6 +399,26 @@ impl tensor_engine_runtime::Device for Device {
                     rhs.width,
                     rhs.stride,
                 ];
+                if self.bindings.enabled {
+                    let (slot, dispatch) =
+                        self.bindings
+                            .dense(&self.elementwise, op.id.index(), params, bytes / 4);
+                    let out = self.slot_buffer(bytes, Some(slot))?;
+                    self.queued(|d, q| {
+                        d.prepared_step(
+                            q,
+                            &d.elementwise,
+                            &[
+                                buffers[0],
+                                buffers.get(1).unwrap_or(&buffers[0]),
+                                &out.buffer,
+                            ],
+                            &dispatch,
+                        )
+                    })?;
+                    return Ok(out);
+                }
+                let out = self.graph_buffer(bytes)?;
                 self.queued(|device, queue| {
                     device.step(
                         &*queue.encoder()?,
@@ -202,6 +439,21 @@ impl tensor_engine_runtime::Device for Device {
         }
     }
 
+    fn commit_prefix(&mut self) -> bool {
+        self.pending.borrow_mut().commit();
+        true
+    }
+
+    fn wait_prefix(&mut self) -> Result<(), TensorError> {
+        // Leave the current encoder open. Only a full wait may advance
+        // the host-write epoch or inspect the shared invalid-index flag.
+        if self.pending.borrow().has_open_command() {
+            self.pending.borrow_mut().wait_committed()
+        } else {
+            self.wait()
+        }
+    }
+
     fn finish(&mut self) -> Result<(), TensorError> {
         let result = self.wait();
         self.pool.trim(&mut self.trimmed);
@@ -210,6 +462,24 @@ impl tensor_engine_runtime::Device for Device {
 }
 
 impl Device {
+    // Metal kernels flatten (column tile, matrix, route window) into a
+    // single uint threadgroup index. Never wrap the grid on large banks.
+    fn row_grid(&self, d: GroupedRows) -> Option<(usize, bool)> {
+        let tiles = d.n.div_ceil(32);
+        if self.group_rows
+            && d.prefer_grouped()
+            && self.grouped_rows.maxTotalThreadsPerThreadgroup() >= 256
+            && let Some(count) = tiles
+                .checked_mul(d.matrices)
+                .and_then(|v| v.checked_mul(d.pairs.div_ceil(32)))
+        {
+            return Some((count as usize, true));
+        }
+        let count = tiles.checked_mul(d.pairs)?;
+        (self.selected_rows.maxTotalThreadsPerThreadgroup() >= 256)
+            .then_some((count as usize, false))
+    }
+
     /// Waits for the queued operations of graphs.
     fn wait(&mut self) -> Result<(), TensorError> {
         if self.pending.borrow().is_idle() {
@@ -246,16 +516,25 @@ impl Device {
 
     /// For the result of an operation.
     pub(super) fn graph_buffer(&self, len: usize) -> Result<GraphBuffer, TensorError> {
-        let buffer = match self.pool.take(len, false) {
-            Some(buffer) => buffer,
-            None => self.empty_buffer(len)?,
+        self.slot_buffer(len, None)
+    }
+    pub(super) fn slot_buffer(
+        &self,
+        len: usize,
+        slot: Option<u64>,
+    ) -> Result<GraphBuffer, TensorError> {
+        let (buffer, fresh) = match self.pool.take_slot(len, false, slot) {
+            Some(buffer) => (buffer, false),
+            None => (self.empty_buffer(len)?, true),
         };
-        Ok(self.graph_value(buffer, len))
+        let mut value = self.graph_value(buffer, len, fresh);
+        value.slot = slot;
+        Ok(value)
     }
 
     fn graph_buffer_with<T: Copy>(&self, values: &[T]) -> Result<GraphBuffer, TensorError> {
         let len = size_of_val(values);
-        let buffer = match self.pool.take(len, !self.pending.borrow().is_idle()) {
+        let (buffer, fresh) = match self.pool.take(len, !self.pending.borrow().is_idle()) {
             Some(buffer) => {
                 // SAFETY: the buffer has at least `len` bytes, and the GPU
                 // has finished the operations that used it.
@@ -266,19 +545,23 @@ impl Device {
                         values.len(),
                     );
                 }
-                buffer
+                (buffer, false)
             }
-            None => self.buffer_with(values)?,
+            None => (self.buffer_with(values)?, true),
         };
-        Ok(self.graph_value(buffer, len))
+        Ok(self.graph_value(buffer, len, fresh))
     }
 
-    fn graph_value(&self, buffer: SharedBuffer, len: usize) -> GraphBuffer {
-        self.pool.allocate(len);
+    fn graph_value(&self, buffer: SharedBuffer, len: usize, fresh: bool) -> GraphBuffer {
+        self.pool.allocate(len, fresh.then(|| buffer.length()));
         GraphBuffer {
+            slot: None,
             buffer,
             len,
             pool: self.pool.clone(),
+            identity: Default::default(),
+            packed: None,
+            owner: None,
         }
     }
 }
@@ -303,6 +586,19 @@ pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Resul
     Ok(())
 }
 
+impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
+    fn storage(&self) -> (&tensor_engine_runtime::StorageIdentity, usize) {
+        let root = self.owner.as_deref().unwrap_or(self);
+        (&root.identity, root.len)
+    }
+    fn logical_bytes(&self) -> usize {
+        self.len
+    }
+    fn is_view(&self) -> bool {
+        self.owner.is_some()
+    }
+}
+
 impl GraphBuffer {
     /// Whether the buffer can be an input of this device.
     pub fn is_on(&self, device: &Device) -> bool {
@@ -323,7 +619,14 @@ impl GraphBuffer {
         // SAFETY: the GPU has finished all operations, so the shared storage
         // is initialized for this length, and nothing writes to it.
         let bytes = unsafe {
-            std::slice::from_raw_parts(self.buffer.contents().as_ptr().cast::<u8>(), data.len())
+            std::slice::from_raw_parts(
+                self.buffer
+                    .contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(self.buffer.offset),
+                data.len(),
+            )
         };
         let start = crate::timeline::start();
         data.copy_from_slice(bytes);

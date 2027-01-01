@@ -1,3 +1,4 @@
+pub(super) mod pool;
 use super::{BLOCK, Device, driver_error, error};
 use cudarc::cublas::Gemm;
 use cudarc::driver::{
@@ -8,8 +9,12 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use tensor_engine_core::{BufferView, ErrorCode, TensorError};
 use tensor_engine_ir::ValueId;
+use tensor_engine_runtime::GroupedRows;
 use tensor_engine_runtime::strided::Call;
-use tensor_engine_runtime::{DeviceOp, dense::Kernel};
+use tensor_engine_runtime::{
+    DeviceOp,
+    dense::{Kernel, binary_upload_code},
+};
 
 // Keep at most one same-size intermediate across synchronous calls.
 // Without the I/O allocations keeping the CUDA pool warm, synchronization
@@ -27,7 +32,7 @@ pub(super) enum Upload {
     Pageable,
     Pinned {
         host: PinnedHostSlice<i8>,
-        pending: bool,
+        used: usize,
     },
 }
 
@@ -113,8 +118,8 @@ impl Readback {
 
 impl Upload {
     fn completed(&mut self) {
-        if let Self::Pinned { pending, .. } = self {
-            *pending = false;
+        if let Self::Pinned { used, .. } = self {
+            *used = 0;
         }
     }
 }
@@ -173,8 +178,17 @@ impl InputQueue {
 
 enum Storage {
     Owned,
+    Pooled(pool::Lease),
     Borrowed,
+    // A pointer into an immutable graph result, on its original stream.
+    View(Arc<GraphBuffer>),
     Reusable(Scratch),
+}
+
+impl Storage {
+    fn writable(&self) -> bool {
+        matches!(self, Self::Owned | Self::Pooled(_))
+    }
 }
 
 // The producer and the pool share each slot until the last reader or
@@ -243,9 +257,26 @@ impl Prefetch {
     }
 }
 
+impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
+    fn storage(&self) -> (&tensor_engine_runtime::StorageIdentity, usize) {
+        match &self.storage {
+            Storage::View(root) => root.storage(),
+            _ => (&self.identity, self.bytes),
+        }
+    }
+    fn logical_bytes(&self) -> usize {
+        self.bytes
+    }
+    fn is_view(&self) -> bool {
+        !self.storage.writable() || self.pending.is_some()
+    }
+}
+
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
+    pub(super) packed: Option<Box<std::sync::OnceLock<super::bf16::Weight>>>,
+    identity: tensor_engine_runtime::StorageIdentity,
     words: ManuallyDrop<CudaSlice<f32>>,
     storage: Storage,
     pending: Option<Arc<PinnedHostSlice<u8>>>,
@@ -255,16 +286,15 @@ pub struct GraphBuffer {
 impl Drop for GraphBuffer {
     fn drop(&mut self) {
         // Also fence an abandoned read before recycling scratch on error.
-        if let Some(slot) = self.pending.take() {
-            let _ = slot.as_ptr();
-        }
+        let reusable = self.pending.take().is_none_or(|slot| slot.as_ptr().is_ok());
         crate::prepare_to_free(self.words.stream());
         // SAFETY: taken exactly once, only in Drop. leak releases cudarc's
         // stream and events without freeing the caller's allocation.
         let words = unsafe { ManuallyDrop::take(&mut self.words) };
         match &self.storage {
             Storage::Owned => (),
-            Storage::Borrowed => {
+            Storage::Pooled(lease) => lease.release(words, reusable),
+            Storage::Borrowed | Storage::View(_) => {
                 words.leak();
             }
             Storage::Reusable(slot) => {
@@ -291,6 +321,8 @@ impl GraphBuffer {
     pub fn from_values(values: CudaSlice<f32>) -> Self {
         let bytes = values.len() * 4;
         Self {
+            identity: Default::default(),
+            packed: None,
             words: ManuallyDrop::new(values),
             pending: None,
             storage: Storage::Owned,
@@ -305,6 +337,8 @@ impl GraphBuffer {
         let words = unsafe { stream.alloc::<f32>(bytes.div_ceil(4).max(1)) }
             .map_err(|e| driver_error("allocate graph output", &e))?;
         Ok(Self {
+            identity: Default::default(),
+            packed: None,
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Owned,
@@ -341,6 +375,7 @@ impl GraphBuffer {
     }
 
     pub(crate) fn values_mut(&mut self) -> &mut CudaSlice<f32> {
+        self.packed = None;
         &mut self.words
     }
 
@@ -396,6 +431,8 @@ impl Device {
         // relinquishes the pointer on all exits, including unwinding.
         let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
         Some(GraphBuffer {
+            identity: Default::default(),
+            packed: None,
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Borrowed,
@@ -438,17 +475,42 @@ impl Device {
         run(guard.0)
     }
 
+    pub(super) fn resident_buffer(&self, bytes: usize) -> Result<GraphBuffer, TensorError> {
+        Self::allocate_resident(
+            &self.stream,
+            self.graph_pool.as_ref(),
+            self.recording.is_some(),
+            bytes,
+        )
+    }
+
+    fn allocate_resident(
+        stream: &Arc<CudaStream>,
+        pool: Option<&pool::Pool>,
+        recording: bool,
+        bytes: usize,
+    ) -> Result<GraphBuffer, TensorError> {
+        if let Some(pool) = pool.filter(|_| !recording) {
+            return pool.allocate(stream, bytes);
+        }
+        GraphBuffer::uninit(stream, bytes)
+    }
+
     pub(super) fn graph_output(&mut self, op: &DeviceOp<'_>) -> Result<GraphBuffer, TensorError> {
         let bytes = op.output.byte_size(op.rows)?;
-        if let Some(i) = self
-            .graph_outputs
-            .iter()
-            .position(|(id, b)| *id == op.id && b.bytes == bytes && b.is_on(self))
-        {
+        if let Some(i) = self.graph_outputs.iter().position(|(id, b)| {
+            *id == op.id
+                && b.bytes == bytes
+                && b.is_on(self)
+                && !matches!(b.storage, Storage::View(_))
+        }) {
             return Ok(self.graph_outputs.swap_remove(i).1);
         }
-        if bytes > MAX_SCRATCH || !self.graph_outputs.iter().any(|(_, b)| b.bytes == bytes) {
-            return GraphBuffer::uninit(&self.stream, bytes);
+        if self.graph_pool.is_some()
+            || bytes > MAX_SCRATCH
+            || !self.graph_outputs.iter().any(|(_, b)| b.bytes == bytes)
+        {
+            return self.resident_buffer(bytes);
         }
         let saved = self
             .graph_scratch
@@ -598,6 +660,7 @@ impl Device {
             return Ok(false);
         };
         if self.recording.is_some()
+            || matches!(out.storage, Storage::View(_))
             || out.pending.is_some()
             || [m, k, n].iter().any(|&v| v == 0 || v > i32::MAX as usize)
         {
@@ -678,6 +741,184 @@ impl Device {
 
 impl tensor_engine_runtime::Device for Device {
     type Buffer = GraphBuffer;
+    #[cfg(not(te_rocm))]
+    fn region_stats(&self) -> tensor_engine_runtime::RegionStats {
+        self.regions.as_ref().map(|r| r.stats).unwrap_or_default()
+    }
+    #[cfg(not(te_rocm))]
+    fn region_replay_enabled(&self) -> bool {
+        self.regions.is_some() && self.recording.is_none() && self.graph_outputs.is_empty()
+    }
+    #[cfg(not(te_rocm))]
+    fn stage_region(
+        &mut self,
+        graph: u64,
+        op: &DeviceOp<'_>,
+        inputs: &[Arc<GraphBuffer>],
+    ) -> Result<Option<Arc<GraphBuffer>>, TensorError> {
+        self.stage_dense(graph, op, inputs)
+    }
+    #[cfg(not(te_rocm))]
+    fn flush_region(&mut self) -> Result<(), TensorError> {
+        if let Some(r) = &mut self.regions {
+            r.flush(&self.stream)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(te_rocm))]
+    fn forget_regions(&mut self, graph: u64) {
+        if let Some(r) = &mut self.regions {
+            r.forget(graph);
+        }
+    }
+    #[cfg(not(te_rocm))]
+    fn discard_region(&mut self) {
+        if let Some(r) = &mut self.regions {
+            r.discard();
+        }
+    }
+
+    fn resident_fusion(
+        &self,
+        graph: &tensor_engine_ir::ResolvedGraph<'_>,
+        _rows: usize,
+    ) -> Option<Box<dyn tensor_engine_runtime::Fusion<Self> + Send>> {
+        self.recording.is_none().then(|| {
+            Box::new(super::expression::Expressions::resident(graph))
+                as Box<dyn tensor_engine_runtime::Fusion<Self> + Send>
+        })
+    }
+
+    fn set_resident_pool_limit(&mut self, bytes: Option<usize>) {
+        self.graph_pool
+            .get_or_insert_with(Default::default)
+            .set_limit(bytes);
+    }
+
+    fn resident_pool_stats(&self) -> Option<tensor_engine_runtime::ResidentPoolStats> {
+        self.graph_pool.as_ref().map(pool::Pool::stats)
+    }
+
+    #[cfg(not(te_rocm))]
+    fn supports_resident_queue(&self) -> bool {
+        // GraphBuffer binds every operand to this stream. Async allocation
+        // orders frees and reuse after the last queued consumer, including
+        // when the last Rust handle is dropped between submissions.
+        self.recording.is_none() && self.stream.context().has_async_alloc()
+    }
+
+    fn supports_rank_one_scan(&self) -> bool {
+        self.recording.is_none()
+    }
+
+    fn enqueue_scan(
+        &mut self,
+        shape: [usize; 4],
+        inputs: &[&GraphBuffer],
+        offsets: [usize; 6],
+    ) -> Result<(GraphBuffer, GraphBuffer), TensorError> {
+        self.encode_rank_one_scan(shape, inputs, Some(offsets))
+    }
+
+    fn enqueue_update(
+        &mut self,
+        target: &mut Arc<GraphBuffer>,
+        patch: &GraphBuffer,
+        update: tensor_engine_runtime::SliceUpdate,
+        available: usize,
+    ) -> Result<Option<GraphBuffer>, TensorError> {
+        if self.recording.is_some()
+            || !target.is_on(self)
+            || !patch.is_on(self)
+            || target.bytes != update.target_bytes()
+            || patch.bytes != update.patch_bytes()
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA slice update"));
+        }
+        if patch.bytes == 0 {
+            return Ok(None);
+        }
+        let unique =
+            target.storage.writable() && target.pending.is_none() && Arc::get_mut(target).is_some();
+        let [count, pitch, start, width, unit, inplace] = update.dispatch(unique, available)?;
+        let mut replacement = if unique {
+            None
+        } else {
+            Some(self.resident_buffer(target.bytes)?)
+        };
+        let (old, out) = match &mut replacement {
+            Some(new) => (target.values(), new.values_mut()),
+            None => (patch.values(), Arc::get_mut(target).unwrap().values_mut()),
+        };
+        let mut launch = self.stream.launch_builder(&self.strided.resident_update);
+        launch
+            .arg(old)
+            .arg(patch.values())
+            .arg(out)
+            .arg(&count)
+            .arg(&pitch)
+            .arg(&start)
+            .arg(&width)
+            .arg(&unit)
+            .arg(&inplace);
+        // SAFETY: validated geometry and lengths. Only an exclusive, owned
+        // allocation may be reused. Each lane writes a distinct location.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: (count.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("update resident slice", &e))?;
+        Ok(replacement)
+    }
+
+    fn shares_resident_slice(&self, _source: &GraphBuffer, range: std::ops::Range<usize>) -> bool {
+        !range.is_empty() && range.start.is_multiple_of(4) && range.len().is_multiple_of(4)
+    }
+
+    fn resident_slice(
+        &mut self,
+        source: &Arc<GraphBuffer>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Option<tensor_engine_runtime::ResidentSlice<GraphBuffer>>, TensorError> {
+        use tensor_engine_runtime::ResidentSlice;
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid CUDA resident slice");
+        if !source.is_on(self) || range.start > range.end || range.end > source.bytes {
+            return Err(invalid());
+        }
+        let bytes = range.len();
+        let (ptr, _read) = source.values().device_ptr(&self.stream);
+        let address = ptr.checked_add(range.start as u64).ok_or_else(invalid)?;
+        // SAFETY: the range is inside the initialized logical value. Keep
+        // the original allocation alive across nested views. All accesses
+        // are ordered on the same stream. Views cannot be write targets.
+        if let Some(mut view) = unsafe { self.borrow_graph_buffer(address, bytes) } {
+            view.storage = Storage::View(match &source.storage {
+                Storage::View(root) => root.clone(),
+                _ => source.clone(),
+            });
+            return Ok(Some(ResidentSlice::View(view)));
+        }
+        // A CudaSlice<f32> cannot represent a fragment of a word.
+        let out = self.resident_buffer(bytes)?;
+        if bytes != 0 {
+            let (dst, _write) = out.values().device_ptr(&self.stream);
+            // SAFETY: distinct allocations, checked range and exact byte
+            // count. The graph stream orders this copy before consumption.
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    dst,
+                    address,
+                    bytes,
+                    self.stream.cu_stream(),
+                )
+            }
+            .map_err(|e| driver_error("copy resident slice", &e))?;
+        }
+        Ok(Some(ResidentSlice::Copy(out)))
+    }
 
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         if scalar64(op).is_some() {
@@ -707,9 +948,9 @@ impl tensor_engine_runtime::Device for Device {
     ) -> Result<GraphBuffer, TensorError> {
         let invalid = || error(ErrorCode::InvalidBuffer, "invalid integer panel");
         if inputs.iter().any(|b| !b.is_on(self))
-            || previous.as_ref().is_some_and(|b| {
-                !b.is_on(self) || b.pending.is_some() || !matches!(b.storage, Storage::Owned)
-            })
+            || previous
+                .as_ref()
+                .is_some_and(|b| !b.is_on(self) || b.pending.is_some() || !b.storage.writable())
         {
             return Err(invalid());
         }
@@ -721,7 +962,7 @@ impl tensor_engine_runtime::Device for Device {
         .ok_or_else(invalid)?;
         let mut out = match previous {
             Some(b) => b,
-            None => GraphBuffer::uninit(&self.stream, bytes)?,
+            None => self.resident_buffer(bytes)?,
         };
         self.strided_into(call, op, &inputs, &mut out)?;
         self.finish_graph_step()?;
@@ -729,7 +970,7 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        Selected::select(op)
+        GroupedRows::select(op)
             .map(|_| size_of::<u32>())
             .or_else(|| Call::select_with_float64(op).map(|call| call.workspace()))
     }
@@ -745,7 +986,11 @@ impl tensor_engine_runtime::Device for Device {
         let Some(Call::Bytes(call)) = Call::select_with_float64(op) else {
             return Ok(false);
         };
-        if call.matrices != 0 || self.recording.is_some() || out.pending.is_some() {
+        if call.matrices != 0
+            || self.recording.is_some()
+            || matches!(out.storage, Storage::View(_))
+            || out.pending.is_some()
+        {
             return Ok(false);
         }
         let [a, b] = op.operands else {
@@ -824,6 +1069,48 @@ impl tensor_engine_runtime::Device for Device {
         self.run_tiles(plan, x, w, out)
     }
 
+    fn supports_binary_upload(&self, op: &DeviceOp<'_>) -> bool {
+        self.recording.is_none() && binary_upload_code(op).is_some()
+    }
+
+    fn enqueue_binary_upload(
+        &mut self,
+        op: &DeviceOp<'_>,
+        resident: &GraphBuffer,
+        upload: BufferView<'_>,
+        upload_first: bool,
+    ) -> Result<GraphBuffer, TensorError> {
+        let bytes = op.output.byte_size(1)?;
+        if self.recording.is_some()
+            || !resident.is_on(self)
+            || resident.bytes < bytes
+            || upload.byte_len() != bytes
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid binary upload"));
+        }
+        let code = binary_upload_code(op)
+            .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported binary upload"))?;
+        let count = (bytes / 4) as u32;
+        let first = u32::from(upload_first);
+        let mut out = self.enqueue_input(upload)?;
+        let mut launch = self.kernel_stream().launch_builder(&self.binary_upload);
+        launch
+            .arg(resident.values())
+            .arg(out.values_mut())
+            .arg(&count)
+            .arg(&code)
+            .arg(&first);
+        let cfg = LaunchConfig {
+            grid_dim: (count.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: both buffers cover the validated u32 element count.
+        // Only the new allocation is written, once per in-range lane.
+        unsafe { launch.launch(cfg) }.map_err(|e| driver_error("binary upload", &e))?;
+        Ok(out)
+    }
+
     fn upload(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
         self.upload_panel(None, data)
     }
@@ -837,14 +1124,12 @@ impl tensor_engine_runtime::Device for Device {
         // UInt32 indices with __float_as_uint.
         let bytes = data.as_slice::<i8>()?;
         let mut buffer = match previous.filter(|b| {
-            b.is_on(self)
-                && b.bytes == bytes.len()
-                && b.pending.is_none()
-                && matches!(b.storage, Storage::Owned)
+            b.is_on(self) && b.bytes == bytes.len() && b.pending.is_none() && b.storage.writable()
         }) {
             Some(buffer) => buffer,
-            None => GraphBuffer::uninit(&self.stream, bytes.len())?,
+            None => self.resident_buffer(bytes.len())?,
         };
+        buffer.packed = None;
         if !bytes.is_empty() {
             // SAFETY: the allocation has at least `bytes.len()` bytes.
             let mut target = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
@@ -854,6 +1139,9 @@ impl tensor_engine_runtime::Device for Device {
                 .map_err(|e| driver_error("copy to the device", &e))?;
         }
         self.finish_graph_step()?;
+        if self.bf16.is_some() && bytes.len() >= 32768 {
+            buffer.packed = Some(Default::default());
+        }
         Ok(buffer)
     }
 
@@ -873,39 +1161,60 @@ impl tensor_engine_runtime::Device for Device {
                     host.as_mut_slice()
                         .map_err(|e| driver_error("initialize graph input", &e))?
                         .fill(0);
-                    Upload::Pinned {
-                        host,
-                        pending: false,
-                    }
+                    Upload::Pinned { host, used: 0 }
                 }
                 Err(_) => Upload::Pageable,
             };
         }
-        let Upload::Pinned { host, pending } = &mut self.graph_upload else {
+        let Upload::Pinned { host, used } = &mut self.graph_upload else {
             return self.upload(data);
         };
-        // The pinned slice's own event does not track a subslice copy.
-        // A download or session finish normally drains it first.
-        if *pending {
+        // Keep small varying inputs in disjoint ranges until completion.
+        // The pinned allocation's own event does not track subslices.
+        if bytes.len() > MAX_QUEUED_INPUT - *used {
             self.stream
                 .synchronize()
                 .map_err(|e| driver_error("wait for graph input", &e))?;
+            *used = 0;
         }
+        #[cfg(not(te_rocm))]
+        let staged = {
+            let ptr = host
+                .as_mut_ptr()
+                .map_err(|e| driver_error("stage graph input", &e))?;
+            // SAFETY: only borrow the unused tail. Earlier DMA reads may
+            // still use the prefix. Finish, wrap and device drop fence it.
+            unsafe { std::slice::from_raw_parts_mut(ptr.add(*used), bytes.len()) }
+        };
+        #[cfg(te_rocm)]
         let staged = &mut host
             .as_mut_slice()
             .map_err(|e| driver_error("stage graph input", &e))?[..bytes.len()];
         staged.copy_from_slice(bytes);
-        let mut buffer = GraphBuffer::uninit(&self.stream, bytes.len())?;
+        let mut buffer = Self::allocate_resident(
+            &self.stream,
+            self.graph_pool.as_ref(),
+            self.recording.is_some(),
+            bytes.len(),
+        )?;
         // SAFETY: GraphBuffer rounds up to a whole number of words.
         let mut dst = unsafe { buffer.words.transmute_mut::<i8>(bytes.len()) }
             .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid CUDA buffer length"))?;
-        *pending = true;
         #[cfg(te_rocm)]
-        // SAFETY: pending fences this slot before reuse and in Device::drop.
-        let sent = unsafe { self.stream.enqueue_staged(staged, &mut dst) };
+        let sent = {
+            *used = MAX_QUEUED_INPUT;
+            // SAFETY: fence the entire slot before reuse and in Device::drop.
+            unsafe { self.stream.enqueue_staged(staged, &mut dst) }
+        };
         #[cfg(not(te_rocm))]
-        let sent = self.stream.memcpy_htod(staged, &mut dst);
+        let sent = {
+            *used += bytes.len();
+            self.stream.memcpy_htod(staged, &mut dst)
+        };
         sent.map_err(|e| driver_error("queue graph input", &e))?;
+        if self.bf16.is_some() && bytes.len() >= 32768 {
+            buffer.packed = Some(Default::default());
+        }
         Ok(buffer)
     }
 
@@ -991,9 +1300,9 @@ impl tensor_engine_runtime::Device for Device {
         }
         self.graph_kernel = None;
         if let Some(value) = scalar64(op) {
-            return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
+            return self.enqueue_input(BufferView::from_slice(&[value]));
         }
-        if op.operands.len() == 3 && Selected::select(op).is_some() {
+        if op.operands.len() == 3 && GroupedRows::select(op).is_some() {
             return self.selected_product(op, inputs);
         }
         if select(op).is_none() {
@@ -1001,66 +1310,12 @@ impl tensor_engine_runtime::Device for Device {
         }
         let kernel = Kernel::bind(op, inputs.iter().map(|b| b.bytes))?;
         if let Kernel::Scalar(value) = kernel {
-            return tensor_engine_runtime::Device::upload(self, BufferView::from_slice(&[value]));
+            return self.enqueue_input(BufferView::from_slice(&[value]));
         }
         let count = (op.output.byte_size(op.rows)? / 4) as u32;
         let mut out = self.graph_output(op)?;
         self.dense_into(kernel, inputs, count, out.values_mut())?;
         Ok(out)
-    }
-}
-
-struct Selected {
-    pairs: u32,
-    matrices: u32,
-    choices: u32,
-    k: u32,
-    n: u32,
-    broadcast: u32,
-}
-
-impl Selected {
-    // A single logical batch contains a vector per token or per choice.
-    pub(super) fn select(op: &DeviceOp<'_>) -> Option<Self> {
-        use tensor_engine_core::DType::{Float32, UInt32};
-        let [x, bank, ids] = op.operands else {
-            return None;
-        };
-        if !matches!(op.node, tensor_engine_ir::Node::MatMul { .. })
-            || op.rows != 1
-            || !bank.is_constant
-            || op.operands.iter().any(|v| v.offset != 0)
-            || [x, bank, ids].map(|v| v.descriptor.plain()) != [Float32, Float32, UInt32].map(Some)
-            || op.output.dtype != Float32
-        {
-            return None;
-        }
-        let &[tokens, choices] = ids.descriptor.shape.as_slice() else {
-            return None;
-        };
-        let &[matrices, k, n] = bank.descriptor.shape.as_slice() else {
-            return None;
-        };
-        let broadcast = x.descriptor.shape == [tokens, 1, 1, k];
-        if (!broadcast && x.descriptor.shape != [tokens, choices, 1, k])
-            || op.output.shape != [tokens, choices, 1, n]
-            || [tokens, choices, matrices, k, n].contains(&0)
-        {
-            return None;
-        }
-        for v in op.operands {
-            v.descriptor.byte_size(1).ok()?;
-        }
-        op.output.byte_size(1).ok()?;
-        let pairs = u16::try_from(tokens.checked_mul(choices)?).ok()?;
-        Some(Self {
-            pairs: pairs.into(),
-            matrices: matrices.try_into().ok()?,
-            choices: choices.try_into().ok()?,
-            k: k.try_into().ok()?,
-            n: n.try_into().ok()?,
-            broadcast: broadcast.into(),
-        })
     }
 }
 
@@ -1070,7 +1325,7 @@ impl Device {
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
-        let dims = Selected::select(op)
+        let dims = GroupedRows::select(op)
             .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported selected product"))?;
         if inputs.len() != 3 {
             return Err(error(
@@ -1079,7 +1334,7 @@ impl Device {
             ));
         }
         for (buffer, operand) in inputs.iter().zip(op.operands) {
-            if buffer.words.len() < operand.descriptor.byte_size(1)? / 4 {
+            if buffer.bytes < operand.descriptor.byte_size(1)? {
                 return Err(error(
                     ErrorCode::InvalidBuffer,
                     "short selected product operand",
@@ -1087,16 +1342,24 @@ impl Device {
             }
         }
         let mut out = self.graph_output(op)?;
-        self.stream
-            .memset_zeros(out.values_mut())
-            .map_err(|e| driver_error("zero selected product", &e))?;
+        let grouped = self.grouped_rows_enabled && dims.prefer_grouped();
+        let tiles = dims.n.div_ceil(32);
+        let (kernel, grid_dim, block_dim) = if grouped {
+            // The grouped kernel initializes invalid routes too.
+            (&self.grouped_rows, (tiles, dims.pairs, 1), (256, 1, 1))
+        } else {
+            self.stream
+                .memset_zeros(out.values_mut())
+                .map_err(|e| driver_error("zero selected product", &e))?;
+            (&self.selected_f32, (tiles, dims.pairs, 1), (32, 8, 1))
+        };
         self.check_status = true;
         let cfg = LaunchConfig {
-            grid_dim: (dims.n.div_ceil(32), dims.pairs, 1),
-            block_dim: (32, 8, 1),
+            grid_dim,
+            block_dim,
             shared_mem_bytes: 0,
         };
-        let mut launch = self.stream.launch_builder(&self.selected_f32);
+        let mut launch = self.stream.launch_builder(kernel);
         launch
             .arg(inputs[0].values())
             .arg(inputs[1].values())
@@ -1108,9 +1371,16 @@ impl Device {
             .arg(&dims.k)
             .arg(&dims.n)
             .arg(&dims.broadcast);
-        // SAFETY: shapes and allocation lengths were checked above. The kernel
-        // checks every UInt32 index before addressing the matrix bank.
+        if grouped {
+            launch.arg(&dims.pairs);
+        }
+        // SAFETY: verified stream, descriptors and byte lengths. Both kernels
+        // bounds-check IDs and write disjoint output tiles on the graph stream.
         unsafe { launch.launch(cfg) }.map_err(|e| driver_error("launch selected product", &e))?;
+        if grouped {
+            self.grouped_row_dispatches += 1;
+            self.graph_kernel = Some("GroupedRows");
+        }
         Ok(out)
     }
 }
@@ -1209,6 +1479,19 @@ impl Device {
                 m,
                 lhs_period,
             } => {
+                if (lhs_period == 0 || lhs_period >= rows)
+                    && self.packed_product(
+                        inputs[0],
+                        inputs[1],
+                        out,
+                        [rows, n, m],
+                        [0, 0],
+                        false,
+                    )?
+                {
+                    self.graph_kernel = Some(if rows < 32 { "NarrowGEMV" } else { "BF16" });
+                    return Ok(());
+                }
                 self.graph_kernel = Some(self.product(
                     &inputs[0].words,
                     &inputs[1].words,

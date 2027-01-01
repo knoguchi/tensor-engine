@@ -1,5 +1,8 @@
 //! Metal implementation of the host-buffer and opaque-tensor C API.
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 use tensor_engine_core::{
     BufferView, DType, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
@@ -7,15 +10,41 @@ use tensor_engine_ir::ResolvedGraph;
 use tensor_engine_metal::Expressions;
 pub(crate) use tensor_engine_metal::GraphBuffer;
 use tensor_engine_metal::{Device, DeviceMatrix};
-use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, PlanCache};
+use tensor_engine_runtime::{Device as _, DeviceSession, EvictionPolicy, ModelCache, PlanCache};
 
 const LIMIT: usize = 4 << 30;
 
+// Generated kernels contain shape-specific dispatch constants. Keep each
+// provider paired with its own structural plans for the model lifetime.
+#[derive(Default)]
+struct ModelPlans {
+    variants: VecDeque<(u64, Expressions, PlanCache)>,
+    hits: u64,
+}
+
+impl ModelPlans {
+    fn select(&mut self, graph: &ResolvedGraph<'_>, rows: usize) -> (&Expressions, &mut PlanCache) {
+        let id = graph.graph().identity();
+        let entry = self
+            .variants
+            .iter()
+            .rposition(|(g, e, _)| *g == id && e.matches(graph, rows))
+            .and_then(|i| self.variants.remove(i))
+            .unwrap_or_else(|| (id, Expressions::new(graph, rows), PlanCache::default()));
+        if self.variants.len() == 4 {
+            self.variants.pop_front();
+        }
+        self.variants.push_back(entry);
+        let (_, expressions, cache) = self.variants.back_mut().unwrap();
+        (expressions, cache)
+    }
+}
+
 pub(crate) struct Gpu {
     device: Device,
-    trace: Option<HashMap<u64, (u64, u64)>>,
+    trace: Option<HashMap<u64, (u64, u64, u64)>>,
     weights: ModelCache<GraphBuffer>,
-    expressions: HashMap<u64, (Expressions, PlanCache)>,
+    expressions: HashMap<u64, ModelPlans>,
     // Direct products have no model lifetime. Keep the most recent RHS.
     matrix: Option<([u8; 16], DeviceMatrix, usize)>,
 }
@@ -54,11 +83,20 @@ impl Gpu {
         tensor_engine_metal::flush_timeline();
         self.weights.release(model);
         let entry = self.expressions.remove(&model);
-        if let Some((calls, dispatches)) = self.trace.as_mut().and_then(|t| t.remove(&model)) {
-            let hits = entry.map_or(0, |(_, cache)| cache.hits());
+        if entry.is_some() {
+            self.device.trace_bindings(model);
+            if self.expressions.is_empty() && self.device.persistent_bindings_enabled() {
+                self.device.set_resident_pool_limit(Some(0));
+            }
+        }
+        if let Some((calls, dispatches, products)) =
+            self.trace.as_mut().and_then(|t| t.remove(&model))
+        {
+            let hits = entry.map_or(0, |m| m.hits);
             let (up, down, peak) = self.device.graph_memory();
             eprintln!(
-                "metal,model={model},calls={calls},dispatches={dispatches},plan_hits={hits},device_up={up},device_down={down},device_peak={peak}"
+                "metal,model={model},calls={calls},dispatches={dispatches},plan_hits={hits},device_up={up},device_down={down},device_peak={peak},mps_products={products},reduction_dispatches={}",
+                self.device.reduction_dispatches()
             );
         }
     }
@@ -99,30 +137,37 @@ impl Gpu {
         keys: &[Option<[u8; 16]>],
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
-        let rows = inputs.first().map_or(1, |input| input.rows);
-        let (expressions, plans) = self
-            .expressions
-            .entry(model)
-            .or_insert_with(|| (Expressions::new(graph, rows), PlanCache::default()));
-        if !expressions.matches(graph, rows) {
-            *expressions = Expressions::new(graph, rows);
-            plans.invalidate();
+        // The C device owns the graph pool across models. A finite limit
+        // lets idle scratch survive intervening stages until pressure or
+        // the last model release. Cached graph weights already use this
+        // pool, while the standalone product matrix is allocated separately.
+        if self.device.persistent_bindings_enabled() {
+            let matrix = self.matrix.as_ref().map_or(0, |m| m.2);
+            self.device
+                .set_resident_pool_limit(Some(LIMIT.saturating_sub(matrix)));
         }
+        let rows = inputs.first().map_or(1, |input| input.rows);
+        let model_plans = self.expressions.entry(model).or_default();
+        let (expressions, plans) = model_plans.select(graph, rows);
+        let before = plans.hits();
         let start = self.device.dispatch_count();
+        let products = self.device.mps_product_count();
         let result = self.weights.with_session(
             &mut self.device,
             model,
             working_set(inputs, keys),
             |s, budget| {
-                s.set_fusion(&*expressions);
+                s.set_fusion(expressions);
                 s.set_plan_cache(plans);
                 run(s, budget)
             },
         );
+        model_plans.hits += plans.hits() - before;
         if let Some(trace) = self.trace.as_mut() {
             let entry = trace.entry(model).or_default();
             entry.0 += 1;
             entry.1 += self.device.dispatch_count() - start;
+            entry.2 += self.device.mps_product_count() - products;
         }
         result
     }
@@ -199,5 +244,57 @@ impl Gpu {
         let mut session = DeviceSession::new(&mut self.device);
         session.set_fusion(&expressions);
         run(&mut session, available)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensor_engine_core::{MutableBufferView, TensorDescriptor};
+
+    #[test]
+    fn dynamic_fusion_keeps_the_matching_provider_and_plan() {
+        let graph: tensor_engine_ir::Graph =
+            "(graph (per_row x Float32) (output (mul (add x x) x)))"
+                .parse()
+                .unwrap();
+        let mut gpu = Gpu::open(0).unwrap();
+        gpu.device = gpu.device.with_persistent_bindings();
+        for (width, rows) in [(7, 1), (17, 2), (7, 1), (17, 2)] {
+            let ty = TensorDescriptor::new(DType::Float32, [width]);
+            let g = graph.resolve(std::slice::from_ref(&ty)).unwrap();
+            let x: Vec<_> = (0..width * rows).map(|v| v as f32).collect();
+            let input = TensorBatch {
+                descriptor: ty.clone(),
+                rows,
+                is_constant: false,
+                data: BufferView::from_slice(&x),
+            };
+            let mut output = vec![0f32; x.len()];
+            gpu.execute(
+                1,
+                &g,
+                &[input],
+                &[],
+                &mut [TensorBatchOutput {
+                    descriptor: ty,
+                    rows,
+                    data: MutableBufferView::from_slice(&mut output),
+                }],
+            )
+            .unwrap();
+            for (a, b) in x.iter().zip(output) {
+                assert_eq!(b, 2. * a * a);
+            }
+        }
+        assert_eq!(gpu.expressions[&1].hits, 2);
+        let stats = gpu.device.binding_stats();
+        assert_eq!((stats.builds, stats.hits), (2, 2));
+        let pool = gpu.device.resident_pool_stats().unwrap();
+        assert_eq!(pool.allocations, 4);
+        assert!(pool.free_bytes > 0);
+        gpu.release(1);
+        assert_eq!(gpu.device.resident_pool_stats().unwrap().reserved_bytes, 0);
+        assert!(gpu.expressions.is_empty());
     }
 }

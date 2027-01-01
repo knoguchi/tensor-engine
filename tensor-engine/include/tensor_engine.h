@@ -45,7 +45,10 @@ enum {
      * are contiguous: unlike plain tensors, these are column-major. The number
      * of rows is a multiple of 32.
      */
-    TE_Q8_0 = 1
+    TE_Q8_0 = 1,
+    /* TE_FLOAT32 elements stored as native-endian uint16_t words. */
+    TE_FLOAT16_STORAGE = 2,
+    TE_BFLOAT16_STORAGE = 3
 };
 
 /* Return codes. New codes may be added; treat unknown ones as failure. */

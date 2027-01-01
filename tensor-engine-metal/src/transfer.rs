@@ -46,19 +46,31 @@ impl Readback {
 }
 
 #[derive(Default)]
-pub(super) struct Transfers(Vec<Weak<Request>>);
+pub(super) struct Transfers {
+    pending: Vec<Weak<Request>>,
+    next_sweep: usize,
+}
 
 impl Transfers {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
     pub fn submit(&mut self, fence: &Readback) {
-        self.0.retain(|w| w.strong_count() != 0);
-        self.0.push(Arc::downgrade(&fence.0));
+        // Avoid a quadratic scan when many fences stay live. Reclaim
+        // abandoned entries after at least as many new submissions as
+        // surviving entries, even if the queue has not drained yet.
+        if self.pending.len() >= self.next_sweep && !self.pending.is_empty() {
+            self.pending.retain(|w| w.strong_count() != 0);
+            self.next_sweep = self.pending.len().max(1) * 2;
+        }
+        self.pending.push(Arc::downgrade(&fence.0));
     }
-    pub fn drain(self) {
-        for request in self.0.into_iter().filter_map(|w| w.upgrade()) {
-            complete(&request);
+
+    pub fn drain(self, before_first: impl FnOnce()) {
+        let mut live = self.pending.into_iter().filter_map(|w| w.upgrade());
+        if let Some(first) = live.next() {
+            before_first();
+            complete(&first);
+            for request in live {
+                complete(&request);
+            }
         }
     }
 }

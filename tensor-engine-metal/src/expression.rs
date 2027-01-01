@@ -1,84 +1,53 @@
 //! Compile the shared expression plan to Metal, once per resolved model shape.
+mod column;
 mod source;
 use super::{Device, GraphBuffer, Pipeline, error, ns_error, product::Product};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLLibrary};
 use std::cell::{OnceCell, RefCell};
-use tensor_engine_core::{DType, ErrorCode, TensorDescriptor, TensorError};
-use tensor_engine_ir::{Node, ResolvedGraph, ValueId};
+use tensor_engine_core::{ErrorCode, TensorDescriptor, TensorError};
+use tensor_engine_ir::{ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
     DeviceOp, Fusion, Operand, Replacement,
-    expression::{Cones, EpilogueMode, Kernel, LEAVES},
+    expression::{Cones, EpilogueMode, Kernel, LEAVES, RmsNorm, stencil, transpose_product},
+    strided::ViewMap,
 };
 
 enum MetalKernel {
+    Column([u32; 4]),
+    RmsNorm(RmsNorm),
     Generated(Kernel),
+    View(ViewMap),
     Product {
         logical: [TensorDescriptor; 2],
         transpose: [bool; 2],
     },
 }
 
-// A transpose may change the physical order within each matrix, never
-// the batch axes. Keep externally visible transposes materialized.
-fn transpose_product(
-    g: &ResolvedGraph<'_>,
-    id: ValueId,
+// The provider already fixes graph, descriptors and leaf order. Batch
+// tails and operand sharing can still change strides between submissions.
+struct Prepared {
+    slot: u64,
     rows: usize,
-) -> Option<(Replacement, MetalKernel)> {
-    let Node::MatMul { lhs, rhs } = *g.node(id) else {
-        return None;
-    };
-    let mut inputs = [lhs, rhs];
-    let mut transpose = [false; 2];
-    for (side, v) in inputs.iter_mut().enumerate() {
-        if let Node::Transpose { input, permutation } = g.node(*v)
-            && let [batch @ .., a, b] = permutation.as_slice()
-            && *a == batch.len() + 1
-            && *b == batch.len()
-            && batch.iter().copied().eq(0..batch.len())
-            && !g.graph().outputs().contains(v)
-        {
-            *v = *input;
-            transpose[side] = true;
-        }
-    }
-    if !transpose.contains(&true) {
-        return None;
-    }
-    let logical = [g.descriptor(lhs)?.clone(), g.descriptor(rhs)?.clone()];
-    // Bound every possible row stride before pruning the original nodes.
-    for d in logical.iter().chain([g.descriptor(id)?]) {
-        if d.plain() != Some(DType::Float32)
-            || d.shape.contains(&0)
-            || d.rank() > tensor_engine_runtime::strided::AXES + 1
-            || d.byte_size(rows).ok()? > u32::MAX as usize
-        {
-            return None;
-        }
-    }
-    Some((
-        Replacement {
-            name: "TransposeMatMul",
-            inputs: inputs.to_vec(),
-        },
-        MetalKernel::Product { logical, transpose },
-    ))
+    shared: Vec<bool>,
+    parts: Vec<super::bindings::Dispatch<{ LEAVES + 1 }>>,
 }
-
 struct Selected {
+    prepared: Option<Prepared>,
     replacement: Replacement,
     kernel: MetalKernel,
     input_types: Vec<TensorDescriptor>,
     output: TensorDescriptor,
     pipelines: Vec<Pipeline>,
+    lookups: Vec<stencil::Lookup>,
 }
 
 /// Cache for one immutable graph. Register a reference with
 /// `DeviceSession::set_fusion`. Recreate it when `matches` returns false.
-/// This keeps only the latest shape for each model in the C API.
+/// The C API keeps each shape with its own structural and dispatch plans.
 pub struct Expressions {
     cones: Cones,
+    candidates: Vec<bool>,
     shapes: Vec<Option<TensorDescriptor>>,
     rows: usize,
     selections: Vec<OnceCell<Option<RefCell<Selected>>>>,
@@ -89,6 +58,7 @@ impl Expressions {
         let ir = graph.graph();
         Self {
             cones: Cones::new(ir),
+            candidates: stencil::candidates(graph),
             shapes: ir
                 .inputs()
                 .iter()
@@ -97,6 +67,15 @@ impl Expressions {
             rows,
             selections: ir.nodes().map(|_| OnceCell::new()).collect(),
         }
+    }
+
+    /// Set before selecting kernels for the first time.
+    pub fn with_reduction_fusion(mut self, enabled: bool) -> Self {
+        self.cones = self.cones.with_reduction_fusion(enabled);
+        self.selections.iter_mut().for_each(|s| {
+            s.take();
+        });
+        self
     }
 
     /// Check a new call to the same model, including dynamic dimensions.
@@ -111,11 +90,45 @@ impl Expressions {
     }
 
     fn plan(&self, graph: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<Selected> {
-        let (replacement, kernel) = transpose_product(graph, id, rows).or_else(|| {
-            self.cones
-                .select(graph, id, rows, EpilogueMode::Auto)
-                .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
-        })?;
+        let (mut replacement, mut kernel) = (rows == 1)
+            .then(|| column::select(graph, id))
+            .flatten()
+            .or_else(|| {
+                transpose_product(graph, id, rows).map(|(spec, logical, transpose)| {
+                    (spec, MetalKernel::Product { logical, transpose })
+                })
+            })
+            .or_else(|| {
+                RmsNorm::select(graph, id)
+                    // Short lines do not amortize a full threadgroup and barriers.
+                    .filter(|(_, norm)| norm.width > super::operators::THREADS)
+                    .map(|(r, p)| (r, MetalKernel::RmsNorm(p)))
+            })
+            .or_else(|| {
+                self.cones
+                    .select(graph, id, rows, EpilogueMode::Auto)
+                    .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
+            })
+            // A larger expression already folds its input views. A single
+            // consumer can read them directly with the built-in map kernel.
+            .or_else(|| ViewMap::select(graph, id, rows).map(|(r, p)| (r, MetalKernel::View(p))))?;
+        // Larger bare sums may require the dedicated multi-group tree.
+        if let MetalKernel::Generated(Kernel::Expression(program)) = &kernel
+            && program.parts.iter().any(|p| {
+                source::compensated(&p.expression)
+                    && p.expression.reduce_len > 256
+                    && p.expression.count < 2048
+            })
+        {
+            return None;
+        }
+        let lookups = if rows == 1
+            && let MetalKernel::Generated(program) = &mut kernel
+        {
+            stencil::fold(graph, &self.candidates, &mut replacement, program)
+        } else {
+            vec![]
+        };
         let output = graph.descriptor(id)?.clone();
         let input_types = replacement
             .inputs
@@ -132,22 +145,50 @@ impl Expressions {
             return None;
         }
         Some(Selected {
+            prepared: None,
             replacement,
             kernel,
             input_types,
             output,
             pipelines: Vec::new(),
+            lookups,
         })
     }
 }
 
+// A changing graph (for example a growing cache) can still reuse identical
+// Metal programs. Retain only compiled code, never the submitted tensors.
 fn compile(device: &Device, source: String) -> Result<Pipeline, TensorError> {
+    use std::collections::VecDeque;
+    thread_local! {
+        static PROGRAMS: RefCell<VecDeque<(String, Pipeline)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    PROGRAMS.with_borrow_mut(|entries| {
+        if let Some(i) = entries
+            .iter()
+            .rposition(|(s, p)| s == &source && p.device() == device.device)
+        {
+            let entry = entries.remove(i).unwrap();
+            let result = entry.1.clone();
+            entries.push_back(entry);
+            return Ok(result);
+        }
+        let result = build(device, &source)?;
+        if entries.len() == 256 {
+            entries.pop_front();
+        }
+        entries.push_back((source, result.clone()));
+        Ok(result)
+    })
+}
+
+fn build(device: &Device, source: &str) -> Result<Pipeline, TensorError> {
     let options = MTLCompileOptions::new();
     #[allow(deprecated)]
     options.setFastMathEnabled(false);
     let library = device
         .device
-        .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
+        .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
         .map_err(|e| ns_error("compile fused expression", &e))?;
     let function = library
         .newFunctionWithName(&NSString::from_str("fused"))
@@ -156,6 +197,31 @@ fn compile(device: &Device, source: String) -> Result<Pipeline, TensorError> {
         .device
         .newComputePipelineStateWithFunction_error(&function)
         .map_err(|e| ns_error("create fused pipeline", &e))
+}
+
+impl Fusion<Device> for Expressions {
+    fn select(&self, g: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+        <&Expressions as Fusion<Device>>::select(&self, g, id)
+    }
+    fn select_batch(&self, g: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<Replacement> {
+        <&Expressions as Fusion<Device>>::select_batch(&self, g, id, rows)
+    }
+    fn compute(
+        &self,
+        device: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        <&Expressions as Fusion<Device>>::compute(&self, device, op, inputs)
+    }
+    fn enqueue(
+        &self,
+        device: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        <&Expressions as Fusion<Device>>::enqueue(&self, device, op, inputs)
+    }
 }
 
 impl Fusion<Device> for &Expressions {
@@ -219,10 +285,56 @@ impl Fusion<Device> for &Expressions {
         }
         super::graph::check_lengths(op, inputs)?;
         let Selected {
-            kernel, pipelines, ..
+            kernel,
+            prepared,
+            pipelines,
+            lookups,
+            ..
         } = &mut *s;
         let kernel = match &*kernel {
             MetalKernel::Generated(kernel) => kernel,
+            MetalKernel::View(plan) => {
+                let call = plan.call(op).ok_or_else(invalid)?;
+                let buffers = [
+                    &inputs[0].buffer,
+                    &inputs.get(1).unwrap_or(&inputs[0]).buffer,
+                ];
+                let out = device.graph_buffer(op.output.byte_size(op.rows)?)?;
+                device.queued(|d, q| d.operator(&q.encoder()?, op, &call, &buffers, &out))?;
+                return Ok(out);
+            }
+            MetalKernel::Column(args) => {
+                if op.rows != 1 || op.operands.iter().any(|v| v.is_converted) {
+                    return Err(invalid());
+                }
+                if pipelines
+                    .first()
+                    .is_none_or(|p| p.device() != device.device)
+                {
+                    *pipelines = vec![compile(device, column::SOURCE.to_owned())?];
+                }
+                let pipeline = &pipelines[0];
+                let bytes = op.output.byte_size(1)?;
+                let out = device.graph_buffer(bytes)?;
+                device.queued(|d, q| {
+                    d.step(
+                        &*q.encoder()?,
+                        pipeline,
+                        &[
+                            &inputs[0].buffer,
+                            &inputs[1].buffer,
+                            &inputs[2].buffer,
+                            &out.buffer,
+                            &d.invalid_index,
+                        ],
+                        args,
+                        [pipeline.threadExecutionWidth(), bytes / 4, 1],
+                    );
+                    Ok(())
+                })?;
+                return Ok(out);
+            }
+            MetalKernel::RmsNorm(norm) => return device.enqueue_rms_norm(norm, op, inputs),
             MetalKernel::Product { logical, transpose } => {
                 let operands = [0, 1].map(|i| Operand {
                     descriptor: &logical[i],
@@ -239,13 +351,7 @@ impl Fusion<Device> for &Expressions {
                 )
                 .ok_or_else(invalid)?;
                 let out = device.graph_buffer(op.output.byte_size(op.rows)?)?;
-                device.queued(|d, q| {
-                    d.product(
-                        q,
-                        &product,
-                        [&inputs[0].buffer, &inputs[1].buffer, &out.buffer],
-                    )
-                })?;
+                device.queued(|d, q| d.graph_product(q, &product, inputs[0], inputs[1], &out))?;
                 return Ok(out);
             }
         };
@@ -253,19 +359,99 @@ impl Fusion<Device> for &Expressions {
             .first()
             .is_none_or(|p| p.device() != device.device)
         {
+            *prepared = None;
             *pipelines = match kernel {
                 Kernel::Expression(program) => program
                     .parts
                     .iter()
-                    .map(|p| compile(device, source::map(&p.expression, program.sums)))
+                    .map(|p| {
+                        compile(
+                            device,
+                            source::map(&p.expression, program.sums, lookups, self.rows == 1),
+                        )
+                    })
                     .collect::<Result<_, _>>()?,
                 Kernel::Projection(code) => vec![compile(device, source::product(Some(*code)))?],
                 Kernel::UInt8MatMul => vec![compile(device, source::product(None))?],
             };
         }
         let bytes = op.output.byte_size(op.rows)?;
+        if let Kernel::Expression(program) = kernel
+            && program.sums
+            && program.parts[0].expression.step[0].unused != 0
+        {
+            device
+                .reduction_dispatches
+                .set(device.reduction_dispatches.get() + 1);
+        }
+        if device.bindings.enabled
+            && let Kernel::Expression(program) = kernel
+        {
+            let plan = if let Some(plan) = prepared.as_ref().filter(|p| {
+                p.rows == op.rows
+                    && p.shared
+                        .iter()
+                        .copied()
+                        .eq(op.operands.iter().map(|a| a.is_constant))
+            }) {
+                device.bindings.hit();
+                plan
+            } else {
+                let mut parts = Vec::with_capacity(program.parts.len());
+                for (part, pipeline) in program.parts.iter().zip(pipelines.iter()) {
+                    let e = &part.expression;
+                    let mut args = [0u32; LEAVES + 1];
+                    for (i, leaf) in e.leaf[..e.leaves as usize].iter().enumerate() {
+                        let arg = &op.operands[part.inputs[i]];
+                        if !arg.is_constant {
+                            args[i] = (arg.descriptor.byte_size(1)?
+                                / if leaf.kind == 0 { 4 } else { 1 })
+                                as u32;
+                        }
+                    }
+                    args[e.leaves as usize] = (op.output.byte_size(1)? / 4) as u32;
+                    let count = e.count as usize * op.rows;
+                    let grid = if source::parallel(e, program.sums, lookups) {
+                        [pipeline.threadExecutionWidth(), count, 1]
+                    } else {
+                        [count, 1, 1]
+                    };
+                    parts.push(super::bindings::Dispatch::new(pipeline, args, grid));
+                }
+                prepared.insert(Prepared {
+                    slot: device.bindings.build(),
+                    rows: op.rows,
+                    shared: op.operands.iter().map(|a| a.is_constant).collect(),
+                    parts,
+                })
+            };
+            let out = device.slot_buffer(bytes, Some(plan.slot))?;
+            for ((part, pipeline), dispatch) in
+                program.parts.iter().zip(pipelines.iter()).zip(&plan.parts)
+            {
+                // Resolve live handles and slice offsets anew. Each lookup
+                // corresponds to one leaf, plus a shared invalid-index flag.
+                let mut buffers = [&out.buffer; 2 * LEAVES + 2];
+                let n = part.expression.leaves as usize;
+                for (b, &i) in buffers[..n].iter_mut().zip(&part.inputs) {
+                    *b = &inputs[i].buffer;
+                }
+                let mut len = n + 1;
+                if !lookups.is_empty() {
+                    for lookup in lookups.iter() {
+                        buffers[len] = &inputs[lookup.indices].buffer;
+                        len += 1;
+                    }
+                    buffers[len] = &device.invalid_index;
+                    len += 1;
+                }
+                device.queued(|d, q| d.prepared_step(q, pipeline, &buffers[..len], dispatch))?;
+            }
+            return Ok(out);
+        }
         let out = device.graph_buffer(bytes)?;
-        let mut buffers = Vec::with_capacity(LEAVES + 1);
+        let mut buffers =
+            Vec::with_capacity(LEAVES + 1 + lookups.len() + usize::from(!lookups.is_empty()));
         let mut params = [0u32; LEAVES + 1];
         if let Kernel::Expression(program) = kernel {
             for (part, pipeline) in program.parts.iter().zip(pipelines.iter()) {
@@ -283,13 +469,27 @@ impl Fusion<Device> for &Expressions {
                 }
                 params[buffers.len()] = (op.output.byte_size(1)? / 4) as u32;
                 buffers.push(&out.buffer);
+                if !lookups.is_empty() {
+                    for lookup in lookups.iter() {
+                        buffers.push(&inputs[lookup.indices].buffer);
+                    }
+                    buffers.push(&device.invalid_index);
+                }
                 device.queued(|d, q| {
                     d.step(
                         &*q.encoder()?,
                         pipeline,
                         &buffers,
                         &params,
-                        [e.count as usize * op.rows, 1, 1],
+                        if source::parallel(e, program.sums, lookups) {
+                            [
+                                pipeline.threadExecutionWidth(),
+                                e.count as usize * op.rows,
+                                1,
+                            ]
+                        } else {
+                            [e.count as usize * op.rows, 1, 1]
+                        },
                     );
                     Ok(())
                 })?;

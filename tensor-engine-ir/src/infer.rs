@@ -34,6 +34,36 @@ pub(crate) fn infer_type(node: &Node, operands: &[&TensorType]) -> Result<Tensor
                 check_known_rank("left", operands[0], 1)?;
                 check_known_rank("right", operands[1], 2)?;
             }
+            if let Node::Scatter { axis, .. } = node {
+                let rank = [0, 2]
+                    .into_iter()
+                    .find_map(|i| match &operands[i].shape {
+                        ShapeConstraint::Fixed(s) => Some(s.len()),
+                        ShapeConstraint::Unknown => None,
+                    })
+                    .unwrap_or(MAX_RANK);
+                let known = |i: usize| match &operands[i].shape {
+                    ShapeConstraint::Fixed(s) => s.iter().copied().map(Some).collect::<Vec<_>>(),
+                    ShapeConstraint::Unknown => vec![None; if i == 1 { 1 } else { rank }],
+                };
+                crate::partial::scatter(*axis, &known(0), &known(1), &known(2)).ok_or_else(
+                    || TensorError::new(ErrorCode::ShapeMismatch, "invalid scatter shapes"),
+                )?;
+            }
+            if let Node::Conv2d { params, .. } = node {
+                // Even with one dynamic input, reject impossible ranks and groups.
+                let known = |ty: &TensorType, rank| match &ty.shape {
+                    ShapeConstraint::Fixed(s) => s.iter().copied().map(Some).collect::<Vec<_>>(),
+                    ShapeConstraint::Unknown => vec![None; rank],
+                };
+                crate::partial::conv2d(params, &known(operands[0], 3), &known(operands[1], 4))
+                    .ok_or_else(|| {
+                        TensorError::new(
+                            ErrorCode::ShapeMismatch,
+                            "invalid conv2d input or filter shape",
+                        )
+                    })?;
+            }
             ShapeConstraint::Unknown
         }
     };
@@ -91,11 +121,11 @@ fn infer_element(
             let dtype = infer_matmul_dtype(operands[0], operands[1])?;
             return Ok((dtype, Encoding::Plain));
         }
-        Node::Gather { .. } if operands[1].1 == Encoding::Plain => {
+        Node::Gather { .. } if operands[1].1 == Encoding::Plain && !operands[0].1.is_half() => {
             infer_dtype(node, &[operands[0].0, operands[1].0])?;
             return Ok(operands[0]);
         }
-        Node::Dequantize { .. } if operands[0].1 == Encoding::Q8_0 => {
+        Node::Dequantize { .. } if operands[0].1 == Encoding::Q8_0 || operands[0].1.is_half() => {
             return Ok((operands[0].0, Encoding::Plain));
         }
         _ => {}
@@ -123,6 +153,16 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
     };
     match node {
         Node::Scalar { dtype, .. } => float(*dtype),
+        Node::Conv2d { params, .. } => {
+            params.validate()?;
+            if operands != [DType::Float32; 2] {
+                return Err(TensorError::new(
+                    ErrorCode::UnsupportedDType,
+                    "conv2d requires two Float32 operands",
+                ));
+            }
+            Ok(DType::Float32)
+        }
         Node::Binary { .. } | Node::Concat { .. } => {
             if operands[0] != operands[1] {
                 return Err(TensorError::new(
@@ -165,6 +205,15 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
             }
             Ok(DType::UInt32)
         }
+        Node::Scatter { .. } => {
+            if operands != [DType::Float32, DType::UInt32, DType::Float32] {
+                return Err(TensorError::new(
+                    ErrorCode::DTypeMismatch,
+                    "scatter requires Float32 data, UInt32 indices and Float32 updates",
+                ));
+            }
+            Ok(DType::Float32)
+        }
         Node::Gather { .. } => {
             if operands[1] != DType::UInt32 {
                 return Err(TensorError::new(
@@ -203,6 +252,7 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
     match node {
         Node::Input { .. } | Node::Scalar { .. } => Ok(Vec::new()),
         Node::MatMul { .. } => infer_matmul_shape(operands[0], operands[1]),
+        Node::Conv2d { params, .. } => params.output_shape(operands[0], operands[1]),
         Node::Unary { .. } | Node::Dequantize { .. } | Node::Convert { .. } => {
             Ok(operands[0].to_vec())
         }
@@ -256,6 +306,20 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
                 return Err(mismatch());
             }
             Ok(permutation.iter().map(|&axis| operands[0][axis]).collect())
+        }
+        Node::Scatter { axis, .. } => {
+            let mut expected = operands[0].to_vec();
+            let &[count] = operands[1] else {
+                return Err(mismatch());
+            };
+            if expected.contains(&0) || count == 0 {
+                return Err(mismatch());
+            }
+            *expected.get_mut(*axis).ok_or_else(mismatch)? = count;
+            if expected != operands[2] {
+                return Err(mismatch());
+            }
+            Ok(operands[0].to_vec())
         }
         Node::Gather { axis, .. } => {
             if *axis >= operands[0].len() {

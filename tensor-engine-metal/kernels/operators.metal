@@ -110,9 +110,58 @@ kernel void strided_map(
     }
 }
 
+// One thread owns each destination. Matching updates are applied in source
+// order, even on collisions. Invalid indices never match a destination.
+struct ScatterParams {
+    uint count, len, inner, selected, x_step, index_step, update_step, add, row_size;
+};
+
+kernel void scatter_f32(
+    device const float *x [[buffer(0)]],
+    device const uint *indices [[buffer(1)]],
+    device const float *updates [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant ScatterParams &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= p.count) return;
+    const ulong row = i / p.row_size;
+    const uint offset = i % p.row_size;
+    const uint position = offset / p.inner;
+    const uint dest = position % p.len;
+    const ulong outer = position / p.len;
+    const ulong first = row * p.update_step + outer * p.selected * p.inner + offset % p.inner;
+    float value = x[row * p.x_step + offset];
+    for (uint j = 0; j < p.selected; ++j) {
+        if (indices[row * p.index_step + j] == dest) {
+            const float v = updates[first + (ulong)j * p.inner];
+            value = p.add ? value + v : v;
+        }
+    }
+    out[i] = value;
+}
+
 struct Gather {
     uint outer, len, inner, selected, x_step, index_step;
 };
+
+// A single flat vector needs only its index map. No division by
+// dynamic strides or extraction of the batch and axis coordinates.
+kernel void gather_flat_32(
+    device const uint *x [[buffer(0)]],
+    device const uint *indices [[buffer(1)]],
+    device uint *out [[buffer(2)]],
+    device atomic_uint &invalid [[buffer(3)]],
+    constant Gather &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    const uint index = indices[i];
+    if (index >= p.len) {
+        atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        return;
+    }
+    out[i] = x[index];
+}
 
 template <typename T>
 kernel void gather(
@@ -187,31 +236,6 @@ inline float group_max(float value, threadgroup float *shared, uint simd, uint s
     value = -INFINITY;
     for (uint i = 0; i < simds; i++) value = fmax(value, shared[i]);
     return value;
-}
-
-// Keep a compensated pair and a power-of-two scale. Scaling only near
-// overflow lets a later opposite term bring a large sum back into range.
-inline float3 sum_pair(float3 a, float3 b) {
-    float scale = max(a.z,b.z);
-    float2 x = a.xy * (a.z/scale), y = b.xy * (b.z/scale);
-    float s = x.x + y.x;
-    if (isinf(s) && isfinite(x.x) && isfinite(y.x)) {
-        x *= 0.5f;
-        y *= 0.5f;
-        scale *= 2;
-        s = x.x + y.x;
-    }
-    if (!isfinite(s)) return float3(s,0,scale);
-    float v = s - x.x;
-    float error = ((x.x - (s-v)) + (y.x-v)) + (x.y+y.y);
-    float hi = s+error;
-    return float3(hi,error-(hi-s),scale);
-}
-
-inline float3 sum_lanes(float3 x, uint lanes) {
-    for (uint d=lanes/2; d; d/=2)
-        x = sum_pair(x, simd_shuffle_xor(x,ushort(d)));
-    return x;
 }
 
 kernel void sum_threads(
@@ -536,6 +560,15 @@ inline void select_top(
     for (uint i = range.x + t; i < range.y; i += 256) best = max(best, key(i));
     keys[t] = best;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // For both the partial and final argmax, reduce packed keys with
+    // the same comparison used for general TopK, including tied values.
+    if (k == 1) {
+        for (uint stride = 128; stride; stride >>= 1) {
+            if (t < stride) keys[t] = max(keys[t], keys[t + stride]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
     sort_keys(keys, 256, t);
     for (;;) {
         const ulong least = keys[k - 1];
@@ -776,3 +809,39 @@ template [[host_name("transpose_32")]] kernel void transpose_tile<uint>(
     device const uint *, device uint *, constant Strided &, uint, uint);
 template [[host_name("transpose_64")]] kernel void transpose_tile<ulong>(
     device const ulong *, device ulong *, constant Strided &, uint, uint);
+
+struct RMS {
+    uint width, lines, weights, per_row_x, per_row_w;
+    float scale, epsilon;
+};
+
+// Each group owns a complete line. Only partial sums cross SIMD groups.
+kernel void rms_norm(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant RMS &p [[buffer(3)]],
+    THREAD)
+{
+    const uint row = group / p.lines, line = group % p.lines;
+    x += ulong(row * p.per_row_x * p.lines + line) * p.width;
+    w += ulong(row * p.per_row_w * p.weights + line % p.weights) * p.width;
+    out += ulong(group) * p.width;
+    threadgroup float3 shared[SIMDS];
+    float3 sum(0,0,1);
+    for (uint j = thread_index; j < p.width; j += threads) {
+        const float v = x[j];
+        sum = sum_pair(sum, float3(v*v,0,1));
+    }
+    sum = sum_lanes(sum,lanes);
+    if (lane == 0) shared[simd] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index == 0) {
+        sum = shared[0];
+        for (uint j = 1; j < simds; j++) sum = sum_pair(sum,shared[j]);
+        shared[0].x = 1.0f / sqrt((sum.x * sum.z) * p.scale + p.epsilon);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = thread_index; j < p.width; j += threads)
+        out[j] = (x[j] * shared[0].x) * w[j];
+}

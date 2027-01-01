@@ -90,26 +90,101 @@ the input dtype. Parameters such as axes and lengths are integer literals.
 | `(reshape x dim ...)` | Preserve element count and order. Each dimension is a size, `(size axis)` from the input, or one inferred `_`. Plain types only. |
 | `(transpose x axis ...)` | List every input axis once in output order. Plain types only. |
 | `(gather x indices axis)` | Replace the selected axis with the shape of the `UInt32` indices. Indices must be in range. |
+| `(scatter x indices updates axis)` | [Replace selected slices](#scatter-updates) in a copy of `x`. The last update to each destination wins. |
+| `(scatter_add x indices updates axis)` | [Add selected slices](#scatter-updates) to a copy of `x` in index order. |
 | `(top_k_values x k)` | Largest `k` values along the last axis of a floating tensor, in descending order. With `k` equal to the length, a stable sort. |
 | `(top_k_indices x k)` | Corresponding `UInt32` positions. Ties favor earlier positions. NaNs come last. |
+| `(conv2d x w)` or `(conv2d x w pt pb pl pr sh sw dh dw groups)` | [Two-dimensional convolution](#two-dimensional-convolution) with optional padding, stride, dilation and channel groups. |
 | `(contains set x)` | For each `UInt32` element of `x`, one if `set` has it and zero otherwise, as `UInt32`. |
 | `(convert x dtype)` | The elements of a plain tensor as numbers of another plain type. See [element types](#element-types). |
 | `(to_uint32 x)` | The same as `(convert x UInt32)`. |
-| `(dequantize x)` | Convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
+| `(dequantize x)` | Expand `Float16` or `BFloat16` to plain `Float32`, convert `Q8_0` using its block scales or cast plain `Int8` values to `Float32`. For `Int8`, the same as `(convert x Float32)`. |
+
+## Scatter updates
+
+Each entry `indices[j]` selects the destination slice for slice `j` of
+`updates` along `axis`. Both operations preserve the shape of `x` and
+leave the original tensor unchanged. The data and updates must be nonempty
+Float32 tensors of the same shape except along `axis`, where the update
+count must equal the length of the nonempty UInt32 index vector.
+
+```text
+(graph
+  (per_row x Float32 (3))
+  (shared indices UInt32 (4))
+  (per_row updates Float32 (4))
+  (output (scatter x indices updates 0)
+          (scatter_add x indices updates 0)))
+```
+
+For `x = [10,20,30]`, `indices = [2,0,2,3]` and `updates = [1,2,4,8]`,
+the results are `[2,20,4]` and `[12,20,35]`. Index 3 is out of range,
+so both operations skip its update. Repeated destinations are processed
+in increasing order of `j`, including each Float32 addition to the initial value.
+
+## Two-dimensional convolution
+
+Each logical row holds a Float32 image `[C,H,W]` or a stack `[N,C,H,W]`.
+The Float32 filter has shape `[O,C/groups,KH,KW]`. Both channel counts
+`C` and `O` must divide evenly into groups. Each group reads its own
+contiguous range of input channels. For depthwise convolution set
+`groups = C`. Shared filters apply to every row.
+
+```text
+(graph
+  (per_row x Float32 (4 32 48))
+  (shared w Float32 (8 2 3 3))
+  (output (conv2d x w 1 1 1 1 2 2 1 1 2)))
+```
+
+This produces `[8,16,24]` per row. Each of the two groups maps two input
+channels to four output channels. The four padding values specify top,
+bottom, left and right. Stride and dilation each use height then width.
+Omit all nine options for zero padding, unit stride and dilation, and
+one group. Rust callers can use `GraphBuilder::conv2d(x, w, Conv2d::default())`.
+
+The operation preserves the optional image axis and computes cross-correlation
+without flipping the filter. It skips taps outside the image. The output height
+is `1 + floor((H + pt + pb - 1 - (KH - 1) * dh) / sh)`. Width follows the
+same rule. The dilated filter must fit the padded input. For bias, add a
+broadcastable tensor of shape `[O,1,1]` to the result.
 
 ## Element types
 
-| Operators | `Float32` | `Float64` | `UInt32` | `Int8` | `UInt8` | `Q8_0` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `slice`, `reshape`, `transpose`, `concat` | yes | yes | yes | yes | yes |  |
-| `gather` | yes | yes | yes | yes | yes | yes |
-| `convert`, from and to | yes | yes | yes | yes | yes |  |
-| `dequantize` |  |  |  | yes |  | yes |
-| `add`, `mul`, `reduce_sum`, same-type `matmul` | yes | yes | yes | yes | yes |  |
-| Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |
-| `matmul`, `Float32` on the left | yes |  |  | yes |  | yes |
-| `matmul`, `Float64` on the left |  | yes |  |  |  |  |
-| `contains`, and the indices of `gather` |  |  | yes |  |  |  |
+| Operators | `Float32` | `Float64` | `UInt32` | `Int8` | `UInt8` | `Q8_0` | `Float16` | `BFloat16` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `slice`, `reshape`, `transpose`, `concat` | yes | yes | yes | yes | yes |  |  |  |
+| `gather` | yes | yes | yes | yes | yes | yes |  |  |
+| `convert`, from and to | yes | yes | yes | yes | yes |  |  |  |
+| `dequantize` |  |  |  | yes |  | yes | yes | yes |
+| `add`, `mul`, `reduce_sum` | yes | yes | yes | yes | yes |  |  |  |
+| Other arithmetic, comparisons, reductions, cumulative operators, `softmax`, `top_k` | yes | yes |  |  |  |  |  |  |
+| `scatter`, `scatter_add` data and updates | yes |  |  |  |  |  |  |  |
+| `conv2d` | yes |  |  |  |  |  |  |  |
+| Same-storage `matmul` | yes | yes | yes | yes | yes |  | yes | yes |
+| `matmul`, `Float32` on the left | yes |  |  | yes |  | yes | yes | yes |
+| `matmul`, `Float64` on the left |  | yes |  |  |  |  |  |  |
+| `contains` and indices of `gather`, `scatter`, `scatter_add` |  |  | yes |  |  |  |  |  |
+
+`Float16` and `BFloat16` declare storage for Float32 elements. Either
+side of a matrix product can use either encoding or plain Float32.
+The result and accumulation are Float32. For other operators, explicitly
+expand the stored values first. For example, this graph computes a
+product and also sums each row of the input.
+
+```lisp
+(graph (per_row x Float16 (1 64))
+       (shared w BFloat16 (64 32))
+       (output (matmul x w) (reduce_sum (dequantize x) 1)))
+```
+
+Use the graph execution API on CUDA. The standalone CUDA
+`DeviceMatrix` interface rejects half storage. GPU graph execution
+requires zero-offset inputs and nonempty shapes within the kernel's
+index limits. When the device cannot run a product, a session with
+host inputs and CPU fallback enabled can use the portable CPU implementation.
+Strict resident execution reports an error. K-axis streaming of these
+encodings is unavailable.
 
 The integers without a column are like `UInt8`. `Q8_0` in the place of a type
 declares `Float32` elements with that [encoding](../../tensor-engine-core/docs/tensor-semantics.md#encodings).
@@ -221,6 +296,35 @@ it as a `Program`, whose `Graph` is a single step. The
 with `te_model_run`. On a CUDA device, inputs and states stay in its memory. After each
 step, the engine reads `until` if present. It reads history values only on sampled steps.
 
+### Batch projections across loop steps
+
+For example, given at least four rows of width 8, this loop returns
+four running sums of projected rows. Each projection uses the same
+matrix. The sum depends on the previous step.
+
+```text
+(graph (shared w Float32 (8 4)) (per_row x Float32)
+  (loop 4 ((tail x) (sum (zeros Float32 (1 4))))
+    (let* ((p (matmul (slice tail 0 0 1) w))
+           (updated (add sum p)))
+      (next (slice tail 0 1 (sub (size tail 0) 1)) updated)
+      (collect updated))))
+```
+
+`te_model_run` automatically batches eligible Float32 products and reuses
+invariant products. It caches the last input shapes and iteration count.
+The first call can cost more, and keeping results live may increase peak
+memory. Matrix kernels can change floating-point rounding. Loops with
+`until`, a cancellation callback, unsupported operations or excessive
+expansion use the step executor. The expansion limits are 8,192 input,
+operator and collection slots across iterations and 64 MiB of live
+operator results counted cumulatively, including views.
+
+Rust callers can call `batch_loop` on the resolved first step with the
+loop specification and trip count. Supply the first step's inputs and
+initial states to the returned graph. Its outputs follow sample order
+and then collection order. If the method returns `None`, run each step.
+
 ## When checks happen
 
 Parsing checks syntax, declarations, operator types and statically known
@@ -228,3 +332,122 @@ shapes. Resolution checks every input descriptor, including unused ones,
 and infers the shapes needed for the outputs. A change of input shape
 requires resolution again. Values such as gather indices are checked at
 execution. Use the error code for control flow and the message for context.
+
+## Eliminate redundant graph operations
+
+Call `ResolvedGraph::optimized()` after resolving the input shapes. Reuse
+the resulting graph with the same input descriptors. The pass is optional
+and runs before backend selection. It preserves positional inputs, shared
+inputs, output order and repeated outputs. Rebuild any value-ID bindings
+for the new graph.
+
+```rust
+use tensor_engine_core::{DType, TensorDescriptor, TensorError};
+use tensor_engine_ir::Graph;
+
+fn main() -> Result<(), TensorError> {
+    let graph: Graph = "(graph (per_row x Float32) (shared w Float32)
+        (output (mul x w) (abs (mul x w)) (mul x w)))".parse()?;
+    let inputs = [
+        TensorDescriptor::new(DType::Float32, [64, 128]),
+        TensorDescriptor::new(DType::Float32, [128]),
+    ];
+    let optimized = graph.resolve(&inputs)?.optimized()?;
+    let plan = optimized.resolve(&inputs)?;
+    assert_eq!(plan.output_descriptors().len(), 3);
+    assert_eq!(optimized.outputs()[0], optimized.outputs()[2]);
+    Ok(())
+}
+```
+
+The three products above share one result. The pass also composes adjacent
+transposes and skips identity permutations, full slices and unchanged
+reshapes. An output that would point directly to an input retains a copy
+operation. Scalar keys preserve the sign of zero and NaN payload bits.
+The pass keeps operand order and expressions such as `x * 0` and `x - x`
+because infinities and NaNs can change their results.
+
+## Batch independent vector products
+
+Call `auto_batch()` once after resolving shapes to find independent
+Float32 products that use the same matrix value on the right. The pass
+combines vectors of shape `[K]` or `[1, K]` within each logical row.
+It preserves input order, output order and output ranks. It never combines
+a product with another that depends on it.
+
+```rust
+use tensor_engine_core::{DType, TensorDescriptor, TensorError};
+use tensor_engine_ir::Graph;
+
+fn main() -> Result<(), TensorError> {
+    let graph: Graph = "(graph (per_row x Float32) (per_row y Float32)
+        (shared w Float32) (output (matmul x w) (matmul y w)))".parse()?;
+    let inputs = [
+        TensorDescriptor::new(DType::Float32, [8]),
+        TensorDescriptor::new(DType::Float32, [8]),
+        TensorDescriptor::new(DType::Float32, [8, 4]),
+    ];
+    let original = graph.resolve(&inputs)?;
+    let batched = original.auto_batch();
+    let plan = batched.as_ref().unwrap_or(&graph).resolve(&inputs)?;
+    assert_eq!(plan.output_descriptors(), original.output_descriptors());
+    Ok(())
+}
+```
+
+Reuse the returned graph for the same shapes. Consecutive rows sliced from
+one matrix can share their source. Separate buffers need packing and may
+raise peak memory. On CUDA, `session.set_fusion(tensor_engine_cuda::PackRows)`
+combines compatible concatenations of up to 256 rows for a single logical
+row. This selects the session's fusion provider. Matrix kernels may round
+differently from individual vector products.
+
+## Select a matrix for each row
+
+Use `GraphBuilder::grouped_matmul(rows, bank, ids)` or the equivalent
+graph below. A bank holds E matrices of shape K × N. Each of the T rows
+selects C matrices by zero-based UInt32 ID.
+
+```text
+(graph (per_row rows Float32 (16 1 1 64))
+       (shared bank Float32 (8 64 128))
+       (per_row ids UInt32 (16 2))
+       (output (matmul rows (gather bank ids 0))))
+```
+
+The output shape is `[16,2,1,128]`. Each pair of results follows the
+order of its IDs. Repeated IDs are valid and unused matrices are allowed.
+For separate vectors per choice use `[16,2,1,64]` as the input shape.
+An ID outside the bank produces an index error.
+
+With one logical batch row, a shared Float32 bank and contiguous inputs
+at offset zero, CUDA and Metal can consume resident IDs directly. Keep
+the gather private to the product. The grouped path accepts up to 65,535
+row-choice pairs. The GPU groups matching rows within windows of 32 and
+writes each product back to its original position. Floating-point sums
+can round differently from separate products.
+
+For eligible inputs the device uses individual products when T is one
+or when the number of matrix slots across windows, E × ceil(T × C / 32),
+is at least T × C. Use `Device::with_grouped_rows(false)` to request
+individual GPU products and `grouped_row_dispatches()` to count launches
+of the grouped path.
+
+## Read a slice or permutation directly
+
+With CUDA or Metal expression fusion enabled, a Float32 elementwise
+operation can read the original storage through a chain of transposes and
+fixed-start slices. For example, this graph selects columns 2 through 5,
+swaps the first two axes and adds a four-element bias.
+
+```text
+(graph (per_row x Float32 (3 8 7))
+       (shared bias Float32 (4))
+       (output (add (transpose (slice x 2 2 4) 1 0 2) bias)))
+```
+
+The result has shape `[8,3,4]`. The `StridedView` profile entry means
+the consumer used the original buffers. Either operand may be a view.
+A graph output or a reader that requires contiguous data can still cause
+a separate copy. For this path, count the logical batch as one extra axis
+when it has more than one row. The limit is eight axes.

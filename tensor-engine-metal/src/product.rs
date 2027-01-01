@@ -4,6 +4,7 @@
 use super::{Device, SharedBuffer, queue::Queue};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
+use objc2_metal::MTLComputePipelineState;
 use objc2_metal_performance_shaders::{
     MPSDataType, MPSMatrix, MPSMatrixDescriptor, MPSMatrixMultiplication,
 };
@@ -17,12 +18,12 @@ const F32: usize = size_of::<f32>();
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Product {
-    batch: Strided,
-    rows: u32,
-    k: u32,
-    m: u32,
-    period: u32,
-    transpose: [u32; 2],
+    pub(super) batch: Strided,
+    pub(super) rows: u32,
+    pub(super) k: u32,
+    pub(super) m: u32,
+    pub(super) period: u32,
+    pub(super) transpose: [u32; 2],
 }
 
 impl Product {
@@ -197,7 +198,43 @@ impl Device {
             );
             return Ok(());
         }
-        if let Some(calls) = Calls::new(product) {
+        // Device::step puts one complete SIMD group along each output row.
+        let lanes = self.product_vector.threadExecutionWidth();
+        if product.transpose[0] == 0 && m == 1 && k >= lanes && lanes <= 256 {
+            self.step(
+                &*queue.encoder()?,
+                &self.product_vector,
+                &buffers,
+                product,
+                [lanes, rows, count],
+            );
+            return Ok(());
+        }
+        // A row vector times a transposed weight matrix has the same
+        // contiguous output layout as W x v. Swap batch offsets and strides
+        // along with the operands, including broadcast axes.
+        if rows == 1 && product.transpose[1] != 0 && k >= lanes && lanes <= 256 {
+            let mut gemv = Product::new(product.m, product.k, 1, 0);
+            gemv.batch = Strided {
+                a_start: batch.b_start,
+                b_start: batch.a_start,
+                a: batch.b,
+                b: batch.a,
+                ..batch
+            };
+            self.step(
+                &*queue.encoder()?,
+                &self.product_vector,
+                &[buffers[1], buffers[0], buffers[2]],
+                &gemv,
+                [lanes, m, count],
+            );
+            return Ok(());
+        }
+        // Outer products and short, batched vector-matrix products in
+        // recurrent updates can stay on the current compute encoder.
+        let simple = k == 1 || (count > 1 && rows == 1 && k <= 128 && m <= 128);
+        if !simple && let Some(calls) = Calls::new(product) {
             // Metal Performance Shaders creates temporary objects.
             return autoreleasepool(|_| {
                 let command = queue.command()?;
@@ -231,7 +268,7 @@ impl Device {
                             MPSMatrix::initWithBuffer_offset_descriptor(
                                 MPSMatrix::alloc(),
                                 buffers[i],
-                                starts[i] * F32,
+                                buffers[i].offset + starts[i] * F32,
                                 &descriptors[i],
                             )
                         }
@@ -259,3 +296,6 @@ impl Device {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod bench;

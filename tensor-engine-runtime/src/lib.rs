@@ -6,6 +6,8 @@ mod buffer;
 mod cost;
 pub mod dense;
 mod device;
+mod grouped_rows;
+pub use grouped_rows::GroupedRows;
 pub mod expression;
 mod model_cache;
 mod packed;
@@ -13,9 +15,17 @@ mod placement;
 mod plan;
 mod query;
 pub use query::{ModelRequest, Query, QueryQueue, QueryReport, QueueStats};
+mod row_batch;
+pub use row_batch::RowBatch;
+mod scan;
+pub use scan::RankOneScan;
 mod scratch;
 pub mod strided;
 mod tiles;
+mod weight_blocks;
+#[cfg(unix)]
+pub use weight_blocks::WeightFile;
+pub use weight_blocks::{SelectedWeights, WeightBlocks};
 mod worker;
 pub use tiles::Tiles as MatmulTiles;
 pub use worker::WorkerStats;
@@ -26,10 +36,12 @@ pub use cost::{
     MatmulSharing, MatmulWorkload, Operation,
 };
 pub use device::{
-    Admission, BackendPlan, BackendStep, Device, DeviceCache, DeviceOp, DeviceSession, Fallback,
-    Fusion, FusionCandidate, HostStreamStats, OpProfile, Operand, PlanCache, PreparedRegions,
-    Replacement, ResidentOutputs, ResidentPipeline, SharedDeviceBudget, SharedModelCache,
-    StreamStats, TileIo, execute_on, rows_per_batch,
+    Admission, BackendPlan, BackendStep, BatchDecision, BatchStats, Device, DeviceCache, DeviceOp,
+    DeviceSession, Fallback, Fusion, FusionCandidate, HostStreamStats, OpProfile, Operand,
+    PlanCache, PlanCacheStats, PreparedRegions, RegionStats, RepeatResult, RepeatedRegion,
+    Replacement, ResidentChain, ResidentMemory, ResidentOutputs, ResidentPipeline,
+    ResidentPoolStats, ResidentSlice, ResidentStorage, SharedDeviceBudget, SharedModelCache,
+    SliceUpdate, StepBoundary, StorageIdentity, StreamStats, TileIo, execute_on, rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;
@@ -371,6 +383,25 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Convert { input, .. } => ops::convert(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
+            Node::Scatter {
+                input,
+                indices,
+                updates,
+                axis,
+                add,
+            } => ops::scatter(
+                &get(input)?,
+                &get(indices)?,
+                &get(updates)?,
+                axis,
+                add,
+                output,
+            ),
+            Node::Conv2d {
+                input,
+                filter,
+                params,
+            } => ops::conv2d(&get(input)?, &get(filter)?, params, output),
             Node::Contains { set, input } => ops::contains(&get(set)?, &get(input)?, output),
             _ => Err(internal(id, "is not computed by the backend")),
         }

@@ -65,6 +65,30 @@ fn cpu_operators() {
     let mut report = String::new();
     let mut check = |expr: &str, inputs: &[TensorBatch<'_>]| record(&mut report, expr, inputs);
     cases::matrix(&mut check);
+    for name in ["scatter", "scatter_add"] {
+        check(
+            &format!("({name} x y z 0)"),
+            &[
+                input(&[2f32, 16777216., 4., 5.], &[4], true),
+                input(&[1u32, 4, 1, u32::MAX, 3, 1, 0, 1, 2, 3, 2, 0], &[6], false),
+                input(&[1f32, 99., -16777216., 99., 7., 3.], &[6], true),
+            ],
+        );
+    }
+    let pixels = (0..ROWS * 2 * 5 * 7)
+        .map(|i| (i % 17) as f32 / 13.)
+        .collect::<Vec<_>>();
+    check(
+        "(conv2d x y 1 0 0 2 2 1 1 2 2)",
+        &[
+            input(&pixels, &[2, 5, 7], false),
+            input(
+                &[1f32, -2., 0.5, 3., -1., 0., 4., 0.25],
+                &[2, 1, 2, 2],
+                true,
+            ),
+        ],
+    );
 
     macro_rules! boundaries {
         ($t:ty) => {{

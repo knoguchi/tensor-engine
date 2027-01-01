@@ -170,7 +170,10 @@ fn multiplies_by_blocks_of_8_bit_numbers() {
         Err(1)
     );
     assert_eq!(resolve(&weights, &weights, 1), Err(1));
-    assert_eq!(resolve(&vector, &encoded(FLOAT32, 2, &[32, 1]), 1), Err(1));
+    assert_eq!(
+        resolve(&vector, &encoded(FLOAT32, u32::MAX, &[32, 1]), 1),
+        Err(1)
+    );
 }
 
 #[test]
@@ -329,4 +332,29 @@ fn metal_keyed_product_survives_failed_selection() {
     assert_eq!(out, [6.]);
     assert_eq!(te_device_constant_bytes(), 0);
     assert_eq!(select(-1), 0);
+}
+
+#[test]
+fn products_with_half_storage_return_plain_floats() {
+    // [1, -2] times [1, 2] in native binary16 and bfloat16 words.
+    for (encoding, one, two) in [(2, 0x3c00u16, 0x4000u16), (3, 0x3f80, 0x4000)] {
+        let x = [one, two | 0x8000];
+        let w = [one, two];
+        let mut a = batch(FLOAT32, &[2], &x, 1, 0);
+        let mut b = batch(FLOAT32, &[2, 1], &w, 1, 1);
+        a.descriptor.encoding = encoding;
+        b.descriptor.encoding = encoding;
+        let result = resolve(&a.descriptor, &b.descriptor, 1).unwrap();
+        assert_eq!((result.dtype, result.byte_len), (FLOAT32, 4));
+        let mut y = [0f32];
+        assert_eq!(
+            call(&a, &b, &output(FLOAT32, &[1], &mut y, 1)),
+            (0, String::new())
+        );
+        assert_eq!(y, [-3.0]);
+        assert_eq!(
+            resolve(&a.descriptor, &encoded(FLOAT64, encoding, &[2, 1]), 1),
+            Err(1)
+        );
+    }
 }

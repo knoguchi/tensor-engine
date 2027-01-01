@@ -1,0 +1,17 @@
+#!/bin/sh
+# Pin only the benchmark and its children. Linux lists P-cores in cpu_core.
+set -eu
+core=${TE_BLACK_CPU:-8}
+case "$core" in ''|*[!0-9]*) echo "Expected a logical CPU number" >&2; exit 2;; esac
+if ! awk -v n="$core" -F, '
+    { for (i=1; i<=NF; i++) {
+        count=split($i, a, "-")
+        if (n+0 >= a[1]+0 && n+0 <= a[count]+0) found=1
+    }}
+    END { exit !found }
+' /sys/devices/cpu_core/cpus; then
+    echo "Cannot verify CPU $core as a P-core" >&2
+    exit 1
+fi
+echo "Benchmark affinity: P-core CPU $core" >&2
+exec taskset --cpu-list "$core" "$@"

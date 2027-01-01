@@ -274,7 +274,7 @@ impl MatmulAccelerator for SharedDevice {
 /// Opens the device with the given ordinal, from 0.
 #[cfg(all(any(feature = "cuda", feature = "rocm"), target_os = "linux"))]
 fn open_device(ordinal: usize) -> Result<gpu::Gpu, TensorError> {
-    crate::accelerator::CachedDevice::with_ordinal(ordinal).map(gpu::Gpu::new)
+    gpu::Gpu::open(ordinal)
 }
 
 /// Opens the device with the given ordinal, from 0, on the caller's stream.

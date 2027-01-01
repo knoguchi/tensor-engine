@@ -1,0 +1,9 @@
+case,steps,mode,process_peak_bytes,samples
+wind,256,direct,266338304,699
+weather,1200,direct,268435456,2757
+wind,256,replay,266338304,704
+weather,1200,replay,276824064,2817
+wind,4096,direct,266338304,2285
+weather,2400,direct,276824064,6280
+wind,4096,replay,266338304,2336
+weather,2400,replay,276824064,5472

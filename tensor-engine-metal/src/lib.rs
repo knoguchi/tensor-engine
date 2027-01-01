@@ -9,6 +9,8 @@
 //!
 //! Products support same-type integers, pairs of Float64 operands and
 //! `Float32` times `Float32`, `Int8` or `Q8_0`.
+//! Either Float32 input may also use Float16 or BFloat16 storage with
+//! a plain or 16-bit Float32 counterpart. Products accumulate in Float32.
 //! Metal implements binary64 arithmetic in software. For Float32 times
 //! 8-bit weights the left rows are rounded to 8 bits in groups of 32 values,
 //! as the CPU does, and products are summed in integers. The GPU may fuse
@@ -17,6 +19,8 @@
 
 #![cfg(target_os = "macos")]
 
+mod bindings;
+pub use bindings::BindingStats;
 mod bytes;
 mod codec;
 mod costs;
@@ -26,8 +30,11 @@ mod expression;
 mod graph;
 pub use expression::Expressions;
 mod operators;
+mod packed;
 mod product;
 mod queue;
+mod scan;
+pub use scan::RankOneScan;
 mod transfer;
 pub use transfer::Readback;
 mod timeline;
@@ -52,8 +59,8 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use tensor_engine_core::{
-    DType, Encoding, ErrorCode, Q8Block, TensorBatch, TensorBatchOutput, TensorDescriptor,
-    TensorError, infer_matmul,
+    DType, Encoding, ErrorCode, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
+    infer_matmul,
 };
 use tensor_engine_runtime::strided::Bytes;
 
@@ -62,7 +69,18 @@ pub struct Device {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     elementwise: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    binary_upload: Pipeline,
     product_elements: Pipeline,
+    product_vector: Pipeline,
+    selected_rows: Pipeline,
+    grouped_rows: Pipeline,
+    grouped_rows_simd: Option<Pipeline>,
+    group_rows: bool,
+    grouped_dispatches: u64,
+    packed_products: Option<packed::Cache>,
+    copy_slice: Pipeline,
+    resident_update: Pipeline,
+    rank_one_scan: Pipeline,
     transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
@@ -75,7 +93,9 @@ pub struct Device {
     scratch: Scratch,
     /// Operations of graphs.
     pending: RefCell<Queue>,
+    bindings: bindings::Cache,
     pool: Pool,
+    reduction_dispatches: std::cell::Cell<u64>,
     dispatches: std::cell::Cell<u64>,
     mps_products: std::cell::Cell<u64>,
     /// When unused memory of the pool was released.
@@ -86,7 +106,20 @@ type Encoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
-type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+/// The binding offset is relative to the allocation, independent of
+/// operand offsets within this logical buffer.
+#[derive(Clone)]
+struct SharedBuffer {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    offset: usize,
+}
+
+impl std::ops::Deref for SharedBuffer {
+    type Target = ProtocolObject<dyn MTLBuffer>;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
 
 #[derive(Default)]
 struct Scratch {
@@ -97,7 +130,7 @@ struct Scratch {
 /// A constant matrix `[n, m]` that stays in device memory.
 pub struct DeviceMatrix {
     descriptor: TensorDescriptor,
-    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    buffer: SharedBuffer,
 }
 
 impl DeviceMatrix {
@@ -108,6 +141,17 @@ impl DeviceMatrix {
 }
 
 impl Device {
+    /// Disable grouping to run one direct product per selected row instead.
+    pub fn with_grouped_rows(mut self, enabled: bool) -> Self {
+        self.group_rows = enabled;
+        self
+    }
+
+    /// Encoded grouped row kernels, excluding direct per-row products.
+    pub fn grouped_row_dispatches(&self) -> u64 {
+        self.grouped_dispatches
+    }
+
     /// Number of compute dispatches encoded through the graph kernel helpers.
     /// Excludes internal commands of Metal Performance Shaders.
     pub fn dispatch_count(&self) -> u64 {
@@ -154,24 +198,36 @@ impl Device {
         // Use the same floating-point rules for dense and strided graph
         // operations. Approximate reciprocals drift in long time integrations.
         let elementwise = include_str!("../kernels/elementwise.metal");
+        let simd = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
         let operators = [
+            include_str!("../kernels/sum_pair.metal"),
             operators,
             "\n",
             tensor_engine_core::WIDE_KERNEL,
             "\n",
             elementwise,
             "\n",
+            include_str!("../kernels/conv2d.metal"),
+            "\n",
             include_str!("../kernels/codec.metal"),
             "\n",
             include_str!("../kernels/double.metal"),
+            "\n",
+            include_str!("../kernels/scan.metal"),
+            if simd {
+                "\n#define HALF_SIMD 1\n"
+            } else {
+                "\n"
+            },
+            include_str!("../kernels/half_storage.metal"),
+            "\n",
         ]
         .concat();
         let exact = library([STRIDED, &operators, bytes], Some(&exact))?;
-        let operators = Operators::new(|name| pipeline(&exact, name))?;
+        let operators = Operators::new(simd, |name| pipeline(&exact, name))?;
         let byte_products = bytes::Pipelines::new(&device, |name| pipeline(&exact, name))?;
         let elementwise = pipeline(&exact, "elementwise_f32")?;
         let products = include_str!("../kernels/product.metal");
-        let simd = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
         let tiles = if simd {
             include_str!("../kernels/transpose_product.metal")
         } else {
@@ -193,14 +249,32 @@ impl Device {
         };
         let invalid_index = device
             .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+            .map(|raw| SharedBuffer { raw, offset: 0 })
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))?;
         Ok(Self {
             elementwise,
+            binary_upload: pipeline(&exact, "binary_upload_f32")?,
             double: pipeline(&exact, "soft_double")?,
             column: pipeline(&exact, "column")?,
             merge_column: pipeline(&exact, "merge_column")?,
             transpose_product,
             product_elements: pipeline(&library, "product_elements")?,
+            resident_update: pipeline(&library, "resident_update")?,
+            rank_one_scan: pipeline(&exact, "rank_one_scan")?,
+            copy_slice: pipeline(&library, "copy_slice")?,
+            product_vector: pipeline(&library, "product_vector")?,
+            selected_rows: pipeline(&library, "selected_rows_f32")?,
+            grouped_rows: pipeline(&library, "grouped_rows_f32")?,
+            grouped_rows_simd: if simd {
+                let p = pipeline(&library, "grouped_rows_simd")?;
+                (p.threadExecutionWidth() == 32 && p.maxTotalThreadsPerThreadgroup() >= 256)
+                    .then_some(p)
+            } else {
+                None
+            },
+            group_rows: true,
+            grouped_dispatches: 0,
+            packed_products: None,
             byte_products,
             operators,
             invalid_index,
@@ -208,16 +282,17 @@ impl Device {
             pending: RefCell::new(Queue::new(queue.clone())),
             queue,
             scratch: Scratch::default(),
+            bindings: bindings::Cache::new(),
             pool: Pool::default(),
+            reduction_dispatches: std::cell::Cell::new(0),
             dispatches: std::cell::Cell::new(0),
             mps_products: std::cell::Cell::new(0),
             trimmed: 0,
         })
     }
 
-    /// Copies a constant matrix of shape `[n, m]` to the device. The element
-    /// type is `Float32`, also encoded as `Q8_0`, or any integer. The row count of `matrix` is not
-    /// kept: the matrix is shared by all rows.
+    /// Copies a constant matrix of shape `[n, m]` without changing its encoding.
+    /// The matrix is shared by all rows and has no stored row count.
     pub fn upload(&self, matrix: &TensorBatch<'_>) -> Result<DeviceMatrix, TensorError> {
         let descriptor = &matrix.descriptor;
         if descriptor.rank() != 2 {
@@ -233,13 +308,7 @@ impl Device {
             ));
         }
         matrix.check("matrix")?;
-        let buffer = match descriptor.dtype {
-            _ if descriptor.encoding == Encoding::Q8_0 => {
-                self.buffer_with(matrix.data.as_slice::<Q8Block>()?)?
-            }
-            DType::Float32 => self.buffer_with(matrix.data.as_slice::<f32>()?)?,
-            _ => self.buffer_with(matrix.data.as_slice::<i8>()?)?,
-        };
+        let buffer = self.buffer_with(matrix.data.as_slice::<u8>()?)?;
         Ok(DeviceMatrix {
             descriptor: descriptor.clone(),
             buffer,
@@ -324,13 +393,31 @@ impl Device {
             });
             return Ok(());
         }
-        let lhs_values = lhs.data.as_slice::<f32>()?;
-        let lhs_buffer = self.staged(&self.scratch.lhs, lhs_values)?;
+        let lhs_buffer = self.staged(&self.scratch.lhs, lhs.data.as_slice::<u8>()?)?;
         let out_buffer = self.reusable(&self.scratch.out, out_elements * size_of::<f32>())?;
 
         let mut queue = Queue::new(self.queue.clone());
         // `infer_matmul` has checked that the operand types are supported.
         match rhs.descriptor.plain() {
+            _ if lhs.descriptor.encoding.is_half() || rhs.descriptor.encoding.is_half() => {
+                let params = operators::HalfProduct {
+                    batch: tensor_engine_runtime::strided::Strided {
+                        count: 1,
+                        ..Default::default()
+                    },
+                    rows,
+                    k: n,
+                    m,
+                    period,
+                    lhs: lhs.descriptor.encoding as u32,
+                    rhs: rhs.descriptor.encoding as u32,
+                };
+                self.half_product(
+                    &queue.encoder()?,
+                    [&lhs_buffer, &rhs.buffer, &out_buffer],
+                    &params,
+                );
+            }
             Some(DType::Float32) => self.product(
                 &mut queue,
                 &Product::new(rows, n, m, period),
@@ -364,6 +451,20 @@ impl Device {
         for (slot, &value) in destination.iter_mut().zip(computed) {
             slot.write(value);
         }
+        Ok(())
+    }
+
+    fn prepared_step<const N: usize>(
+        &self,
+        q: &mut Queue,
+        pipeline: &Pipeline,
+        buffers: &[&SharedBuffer],
+        dispatch: &bindings::Dispatch<N>,
+    ) -> Result<(), TensorError> {
+        let encoder = q.encoder()?;
+        Self::bind(&encoder, pipeline, buffers, &dispatch.args);
+        self.dispatches.set(self.dispatches.get() + 1);
+        encoder.dispatchThreads_threadsPerThreadgroup(dispatch.grid, dispatch.group);
         Ok(())
     }
 
@@ -422,9 +523,9 @@ impl Device {
     ) {
         encoder.setComputePipelineState(pipeline);
         for (index, buffer) in buffers.iter().enumerate() {
-            // SAFETY: the buffer is bound at its index with no offset, and the
+            // SAFETY: the binding starts at a checked, aligned offset. The
             // kernel reads it with the type that it declares.
-            unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), 0, index) };
+            unsafe { encoder.setBuffer_offset_atIndex(Some(*buffer), buffer.offset, index) };
         }
         // SAFETY: callers supply the struct that the kernel declares. The
         // argument is copied when it is set.
@@ -439,10 +540,7 @@ impl Device {
 
     /// Copies `values` to a new buffer. An empty slice still gets a buffer,
     /// because Metal does not create zero-length ones.
-    fn buffer_with<T: Copy>(
-        &self,
-        values: &[T],
-    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, TensorError> {
+    fn buffer_with<T: Copy>(&self, values: &[T]) -> Result<SharedBuffer, TensorError> {
         if values.is_empty() {
             return self.empty_buffer(size_of::<f32>());
         }
@@ -458,6 +556,7 @@ impl Device {
                 MTLResourceOptions::StorageModeShared,
             )
         }
+        .map(|raw| SharedBuffer { raw, offset: 0 })
         .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))
     }
 
@@ -499,15 +598,13 @@ impl Device {
         Ok(buffer)
     }
 
-    fn empty_buffer(
-        &self,
-        bytes: usize,
-    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, TensorError> {
+    fn empty_buffer(&self, bytes: usize) -> Result<SharedBuffer, TensorError> {
         self.device
             .newBufferWithLength_options(
                 bytes.max(size_of::<f32>()),
                 MTLResourceOptions::StorageModeShared,
             )
+            .map(|raw| SharedBuffer { raw, offset: 0 })
             .ok_or_else(|| error(ErrorCode::ResourceExhausted, "cannot allocate a GPU buffer"))
     }
 }

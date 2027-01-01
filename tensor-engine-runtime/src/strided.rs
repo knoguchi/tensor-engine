@@ -1,9 +1,11 @@
 //! Selects a kernel for graph operations on tensors of any layout, for every
 //! device. `dense::Kernel` covers the layouts that need no index arithmetic,
 //! and is tried first.
+mod view;
 use crate::{DeviceOp, Operand};
 use tensor_engine_core::{DType, Encoding, TensorDescriptor};
 use tensor_engine_ir::{BinaryOp, CumulativeOp, Extent, Node, ReduceOp, UnaryOp};
+pub use view::ViewMap;
 
 /// The most axes of a [Strided].
 pub const AXES: usize = 8;
@@ -178,6 +180,25 @@ impl Wide {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Call {
+    /// Direct convolution. ABI shared by CUDA and Metal, see conv2d below.
+    Conv2d([u32; 20]),
+    /// Total, axis length, inner span, index count, three operand row strides,
+    /// accumulation flag and output row length. Shared operands have stride zero.
+    Scatter([u32; 9]),
+    /// Stored elements repeat when a shared tensor supplies multiple rows.
+    HalfDecode {
+        count: u32,
+        encoding: u32,
+    },
+    /// Matrix strides are in elements. Zero denotes a plain Float32 operand.
+    HalfMatMul {
+        batch: Strided,
+        rows: u32,
+        k: u32,
+        m: u32,
+        lhs: u32,
+        rhs: u32,
+    },
     Wide(Wide),
     Contains {
         len: u32,
@@ -451,6 +472,66 @@ impl LargeTopK {
     }
 }
 
+/// Both kernels index spatial coordinates in u32 and buffer addresses in
+/// size_t. Check the largest *padded* coordinate, even for tiny outputs.
+fn conv2d(op: &DeviceOp<'_>, p: &tensor_engine_core::Conv2d) -> Option<Call> {
+    let [x, w] = op.operands else { return None };
+    if op.output.plain() != Some(DType::Float32)
+        || op.operands.iter().any(|v| {
+            v.offset != 0 || v.is_converted || v.descriptor.plain() != Some(DType::Float32)
+        })
+    {
+        return None;
+    }
+    let input = &x.descriptor.shape;
+    let filter = &w.descriptor.shape;
+    if p.output_shape(input, filter).ok()? != op.output.shape {
+        return None;
+    }
+    let &[ref images @ .., c, h, width] = input.as_slice() else {
+        return None;
+    };
+    let &[o, _, kh, kw] = filter.as_slice() else {
+        return None;
+    };
+    let &[.., oh, ow] = op.output.shape.as_slice() else {
+        return None;
+    };
+    for (axis, (out, k)) in [(oh, kh), (ow, kw)].into_iter().enumerate() {
+        let last = (out - 1)
+            .checked_mul(p.stride[axis])?
+            .checked_add((k - 1).checked_mul(p.dilation[axis])?)?;
+        u32::try_from(last).ok()?;
+    }
+    let fields = [
+        elements(op.output, op.rows),
+        images.first().copied().unwrap_or(1),
+        c,
+        h,
+        width,
+        o,
+        kh,
+        kw,
+        oh,
+        ow,
+        p.padding[0],
+        p.padding[2],
+        p.stride[0],
+        p.stride[1],
+        p.dilation[0],
+        p.dilation[1],
+        p.groups,
+        row_step(x),
+        row_step(w),
+        0,
+    ];
+    let mut args = [0; 20];
+    for (to, v) in args.iter_mut().zip(fields) {
+        *to = v.try_into().ok()?;
+    }
+    Some(Call::Conv2d(args))
+}
+
 impl Call {
     /// None if the CPU has to compute the operation.
     pub fn select(op: &DeviceOp<'_>) -> Option<Self> {
@@ -516,6 +597,32 @@ impl Call {
                 .byte_size(if operand.is_constant { 1 } else { op.rows })
                 .ok()?;
             u32::try_from(elements(operand.descriptor, op.rows)).ok()?;
+        }
+        let half = op.operands.iter().any(|a| a.descriptor.encoding.is_half());
+        if half {
+            if op.output.plain() != Some(DType::Float32)
+                || op.operands.iter().any(|a| {
+                    let d = a.descriptor;
+                    a.offset != 0
+                        || a.is_converted
+                        || d.dtype != DType::Float32
+                        || !(d.encoding.is_half() || d.encoding == Encoding::Plain)
+                        || !matches!(d.byte_size(op.rows), Ok(1..=4_294_967_295))
+                })
+            {
+                return None;
+            }
+            match (op.node, op.operands) {
+                (Node::Dequantize { .. }, [a]) if a.descriptor.shape == op.output.shape => {
+                    return Some(Self::HalfDecode {
+                        count: elements(a.descriptor, if a.is_constant { 1 } else { op.rows })
+                            as u32,
+                        encoding: a.descriptor.encoding as u32,
+                    });
+                }
+                (Node::MatMul { .. }, [_, _]) => {}
+                _ => return None,
+            }
         }
         let shape = &op.output.shape;
         let rank = shape.len();
@@ -649,7 +756,12 @@ impl Call {
                 // use the same matrix on the right.
                 let mut a = a.to_vec();
                 let mut batches = op.rows;
-                if bytes && a.len() == 2 && b.len() == 2 && rhs.is_constant && !lhs.is_constant {
+                if (bytes || half)
+                    && a.len() == 2
+                    && b.len() == 2
+                    && rhs.is_constant
+                    && !lhs.is_constant
+                {
                     a[0] *= batches;
                     batches = 1;
                 }
@@ -677,6 +789,16 @@ impl Call {
                         m as u32,
                     ));
                 }
+                if half {
+                    return Some(Self::HalfMatMul {
+                        batch,
+                        rows: rows as u32,
+                        k: k as u32,
+                        m: m as u32,
+                        lhs: lhs.descriptor.encoding as u32,
+                        rhs: rhs.descriptor.encoding as u32,
+                    });
+                }
                 Some(Self::MatMul {
                     batch,
                     rows: rows as u32,
@@ -692,6 +814,39 @@ impl Call {
             (Node::Unary { op: code, .. }, [a]) if op.output.dtype.is_float() => {
                 map(unary_code(*code)?.into(), batched(a), start(a)?, None)
             }
+            (Node::Scatter { axis, add, .. }, [x, ids, updates])
+                if op.output.plain() == Some(DType::Float32)
+                    && x.descriptor == op.output
+                    && plain(1) == Some(DType::UInt32)
+                    && plain(2) == Some(DType::Float32)
+                    && op.operands.iter().all(|v| v.offset == 0 && !v.is_converted) =>
+            {
+                let &[n] = ids.descriptor.shape.as_slice() else {
+                    return None;
+                };
+                let len = *shape.get(*axis)?;
+                if n == 0
+                    || updates.descriptor.shape.len() != rank
+                    || !shape.iter().enumerate().all(|(i, &d)| {
+                        updates.descriptor.shape[i] == if i == *axis { n } else { d }
+                    })
+                {
+                    return None;
+                }
+                // select_precision already checked all element counts fit u32.
+                Some(Self::Scatter([
+                    elements(op.output, op.rows) as u32,
+                    len as u32,
+                    shape[axis + 1..].iter().product::<usize>() as u32,
+                    n as u32,
+                    row_step(x) as u32,
+                    row_step(ids) as u32,
+                    row_step(updates) as u32,
+                    u32::from(*add),
+                    elements(op.output, 1) as u32,
+                ]))
+            }
+            (Node::Conv2d { params, .. }, _) => conv2d(op, params),
             (Node::Contains { .. }, [set, input]) if whole(0) && whole(1) => Some(Self::Contains {
                 len: elements(set.descriptor, 1) as u32,
                 queries: elements(input.descriptor, 1) as u32,

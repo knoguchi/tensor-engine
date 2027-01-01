@@ -1,5 +1,423 @@
 # Cross-platform validation
 
+## v0.6.0 release candidate
+
+The [#244 results](../../benchmarks/stress/v0.6.0/README.md) cover the
+four stress tests on Mac CPU, Metal, black CPU and CUDA at 4d00e49.
+The strict long test still fails. The [archive audit](../../benchmarks/stress/v0.6.0/review.py)
+distinguishes unchanged errors from new deviations without relaxing that test.
+
+Both hosts linked the C99 and C++17 clients from v0.5.0 and the current
+tree against the new release static library with the corresponding GPU
+feature enabled. All eight runs passed. The command sequence for the
+old client starts with these files in a separate include directory.
+
+```sh
+git show v0.5.0:tensor-engine/include/tensor_engine.h > "$old/tensor_engine.h"
+git show v0.5.0:tensor-engine/tests/c/test.c > "$old/test.c"
+```
+
+Compile with `cc -std=c99` or `c++ -std=c++17 -x c++`, use `-I"$old"`
+and reset the language with `-x none` before linking the static library.
+Use the same platform link flags as the simulation runner.
+The c_abi, half_storage and shape_plans suites with ignored tests enabled
+passed 15 cases on Metal and 14 on CUDA. These cover Float16 and BFloat16
+storage codes, all storage bit patterns, device budgets and output reversal.
+The separate default-feature Linux release workspace run passed 330 tests
+and skipped 182. All nine workspace packages built and verified offline
+at the existing version. No AMD hardware or multi-GPU peer test was run.
+
+## Plans for varying shapes
+
+[Hardware test](../../tensor-engine/tests/shape_plans.rs) · [Per-call samples](../../benchmarks/performance/resident-pipeline/shape-plans.csv)
+
+Run `cargo test --release --locked -p tensor-engine --features metal --test shape_plans -- --include-ignored --nocapture --test-threads=1`
+on Apple silicon. For black build with `--features cuda --no-run`
+and launch the resulting test executable via `benchmarks/performance/on-black`
+with the same test arguments. The CUDA samples use logical CPU 8.
+
+Each pass alternates (rows, width) through (1, 127), (8, 127), (8, 257)
+and (64, 512) for 32 cycles. The budget alternates between three and
+eight times the input bytes on successive cycles, from 1,524 to
+1,048,576 bytes. Capacities run in order 0, 1, 4, 4, 1, 0. Zero builds
+a fresh plan and one reproduces last-shape retention for this graph.
+Each pass ends by reversing the two outputs under the same graph ID.
+
+The hit column includes the first four calls per pass. Times are medians
+of the remaining 248 calls, excluding the output reversal. Plan time
+covers lookup and binding or structural construction. Wall time includes
+submission, validation, placement, uploads, execution and completion.
+Graph parsing, CPU reference execution and output downloads are outside
+the wall timer. Timing is opt-in and includes timer overhead.
+
+| Device | Capacity | Hits / 256 | LRU evictions | Plan ns | Wall µs |
+|---|---:|---:|---:|---:|---:|
+| M4 Pro Metal | 0 | 0 | 0 | 292 | 119.90 |
+| M4 Pro Metal | 1 | 0 | 254 | 333 | 124.19 |
+| M4 Pro Metal | 4 | 248 | 0 | 125 | 125.17 |
+| black CUDA | 0 | 0 | 0 | 515 | 16.33 |
+| black CUDA | 1 | 0 | 254 | 542.5 | 16.57 |
+| black CUDA | 4 | 248 | 0 | 176.5 | 15.38 |
+
+At capacity four every recurring shape hit, including after budget
+changes. Reordering the outputs invalidated all four entries in each
+pass. Strict resident execution produced both GPU buffers in CPU order
+and matched every Float32 sum and product exactly. Each call uploaded
+one input, stayed within budget and performed no readbacks before
+verification. Compared with fresh plans, wall time increased 4.4% on
+Metal and decreased 5.8% on CUDA. The observed planning savings alone
+do not explain those wall-time differences.
+
+Runtime tests also cover constant flags, budget-sensitive sessions,
+cross-ID LRU promotion, explicit invalidation and failed admission.
+The Metal C adapter test alternates fused shapes, verifies two hits
+and checks provider cleanup at model release.
+
+## Shared resident memory
+
+### Reusing a fresh upload for the result
+
+[Wall samples](../../benchmarks/performance/resident-pipeline/shared-upload.csv) · [Metal waits](../../benchmarks/performance/resident-pipeline/shared-upload-trace.csv)
+
+For the three Add graphs below, a 10 MiB budget covers a 4 MiB input
+owner, two cached 2 MiB weights and one 2 MiB slot. In steady state
+the first graph uploads its missing weight into that slot and writes
+the result there in place. The other graphs reuse the slot in GPU
+order after the caller drops each output. The first weight stays
+uncached. All three results are checked during warmup and the last
+queued result is checked after timing.
+
+The two backends share the eligibility check. A single direct Float32
+Add or Mul can consume a fresh keyed host upload at an idle queue
+boundary when shapes match, there is one row, and allocating a separate
+result would exceed the budget. The resident operand is read-only.
+Tests repeat a key, reverse operands, read a sibling view and verify a
+broadcast is rejected when a separate allocation would exceed budget.
+
+Each timing column is the median in µs of 84 cycles. Manual and Previous
+are saved runs from f5b0fe0 (manual) and 8fadf79 (shared). Control runs
+the manual API alongside New. Deltas compare New to those three columns
+in order. The last columns show new upload MiB, evictions and logical
+peak MiB. Downloads were zero. Live and reservation peaks matched.
+
+| GPU | Wait | MiB | Manual | Previous | Control | New | vs Manual | vs Previous | vs Control | H2D | Evict | Peak |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| metal | End | 10 | 314.96 | 380.98 | 257.08 | 183.04 | -41.9% | -52.0% | -28.8% | 2 | 0 | 10 |
+| cuda | End | 10 | 455.19 | 461.39 | 605.61 | 213.46 | -53.1% | -53.7% | -64.8% | 2 | 0 | 10 |
+| metal | End | 11 | 302.25 | 413.10 | 254.25 | 185.90 | -38.5% | -55.0% | -26.9% | 2 | 0 | 10 |
+| cuda | End | 11 | 454.32 | 462.43 | 604.64 | 211.07 | -53.5% | -54.4% | -65.1% | 2 | 0 | 10 |
+| metal | End | 12 | 329.00 | 219.12 | 261.62 | 175.90 | -46.5% | -19.7% | -32.8% | 0 | 0 | 12 |
+| cuda | End | 12 | 451.49 | 15.93 | 600.51 | 23.90 | -94.7% | +50.0% | -96.0% | 0 | 0 | 12 |
+| metal | End | 13 | 349.75 | 231.60 | 266.00 | 182.40 | -47.8% | -21.2% | -31.4% | 0 | 0 | 12 |
+| cuda | End | 13 | 453.80 | 15.88 | 612.68 | 24.00 | -94.7% | +51.1% | -96.1% | 0 | 0 | 12 |
+| metal | End | 14 | 225.94 | 219.98 | 172.58 | 182.77 | -19.1% | -16.9% | +5.9% | 0 | 0 | 12 |
+| cuda | End | 14 | 15.93 | 15.96 | 22.35 | 23.88 | +49.9% | +49.6% | +6.8% | 0 | 0 | 12 |
+| metal | End | 16 | 219.69 | 222.13 | 177.02 | 173.96 | -20.8% | -21.7% | -1.7% | 0 | 0 | 12 |
+| cuda | End | 16 | 15.90 | 15.96 | 23.08 | 24.54 | +54.3% | +53.7% | +6.3% | 0 | 0 | 12 |
+| metal | Each | 10 | 893.31 | 795.94 | 544.75 | 637.04 | -28.7% | -20.0% | +16.9% | 2 | 0 | 10 |
+| cuda | Each | 10 | 465.55 | 469.03 | 594.47 | 213.18 | -54.2% | -54.5% | -64.1% | 2 | 0 | 10 |
+| metal | Each | 11 | 633.56 | 642.17 | 497.33 | 437.04 | -31.0% | -31.9% | -12.1% | 2 | 0 | 10 |
+| cuda | Each | 11 | 467.55 | 468.20 | 602.33 | 212.60 | -54.5% | -54.6% | -64.7% | 2 | 0 | 10 |
+| metal | Each | 12 | 624.23 | 461.71 | 471.42 | 408.67 | -34.5% | -11.5% | -13.3% | 0 | 0 | 12 |
+| cuda | Each | 12 | 466.97 | 26.35 | 602.72 | 36.56 | -92.2% | +38.8% | -93.9% | 0 | 0 | 12 |
+| metal | Each | 13 | 613.56 | 484.31 | 474.15 | 388.44 | -36.7% | -19.8% | -18.1% | 0 | 0 | 12 |
+| cuda | Each | 13 | 466.73 | 26.27 | 641.12 | 35.86 | -92.3% | +36.5% | -94.4% | 0 | 0 | 12 |
+| metal | Each | 14 | 472.48 | 447.04 | 387.08 | 392.13 | -17.0% | -12.3% | +1.3% | 0 | 0 | 12 |
+| cuda | Each | 14 | 25.65 | 26.40 | 36.53 | 38.41 | +49.8% | +45.5% | +5.2% | 0 | 0 | 12 |
+| metal | Each | 16 | 392.73 | 413.96 | 384.81 | 392.33 | -0.1% | -5.2% | +2.0% | 0 | 0 | 12 |
+| cuda | Each | 16 | 25.58 | 26.56 | 33.38 | 36.74 | +43.6% | +38.3% | +10.1% | 0 | 0 | 12 |
+
+On Metal, every traced steady-state cycle at 10 and 11 MiB waited once
+(20 trials per budget, TE_METAL_TIMELINE=1). Median wait time fell from
+225 to 139 µs and from 269 to 161 µs. Explicit waits after every graph
+still occur in Each mode. Metal Each at 10 MiB was 16.9% slower than
+its contemporary manual control.
+
+On black the manual control also slowed substantially against the
+saved runs. At 16 MiB queued CUDA rose from 15.90 to 23.08 µs for the
+manual API. Shared execution rose from 15.96 to 24.54 µs. The upload
+optimization is inactive once all weights fit. These runs do not
+isolate the cause of the timing shift. The Metal wait count does not
+describe CUDA host uploads.
+
+### Queue pressure follow-up
+
+[New samples](../../benchmarks/performance/resident-pipeline/shared-pressure.csv) · [Metal timeline summaries](../../benchmarks/performance/resident-pipeline/shared-metal-trace.csv)
+
+Compare shared mode at f5b0fe0 (saved below) with the revised scheduler,
+using the same graphs, run order and 84 samples per cell. End waits at
+the end of three submissions and Each waits after every graph.
+All transfer, eviction, live peak and reservation peak counters matched
+the original shared run on both GPUs in every condition.
+
+| Wait | Budget MiB | M4 Pro Metal µs | black CUDA µs |
+|---|---:|---:|---:|
+| End | 10 | 531.37 → 380.98 (-28.3%) | 462.83 → 461.39 (-0.3%) |
+| End | 11 | 523.88 → 413.10 (-21.1%) | 463.06 → 462.43 (-0.1%) |
+| End | 12 | 228.35 → 219.12 (-4.0%) | 15.82 → 15.93 (+0.7%) |
+| End | 13 | 221.23 → 231.60 (+4.7%) | 15.86 → 15.88 (+0.1%) |
+| End | 14 | 221.85 → 219.98 (-0.8%) | 15.87 → 15.96 (+0.6%) |
+| End | 16 | 219.69 → 222.13 (+1.1%) | 15.80 → 15.96 (+1.0%) |
+| Each | 10 | 883.06 → 795.94 (-9.9%) | 462.04 → 469.03 (+1.5%) |
+| Each | 11 | 643.60 → 642.17 (-0.2%) | 468.28 → 468.20 (-0.0%) |
+| Each | 12 | 505.00 → 461.71 (-8.6%) | 26.20 → 26.35 (+0.6%) |
+| Each | 13 | 492.00 → 484.31 (-1.6%) | 26.24 → 26.27 (+0.1%) |
+| Each | 14 | 466.17 → 447.04 (-4.1%) | 26.18 → 26.40 (+0.8%) |
+| Each | 16 | 427.52 → 413.96 (-3.2%) | 26.33 → 26.56 (+0.9%) |
+
+At 10 and 11 MiB the original scheduler drained the queue before it
+tried to evict idle weights. An upload also prevented reuse of the
+previous GPU output reservation. Those choices serialized all three
+graphs. With TE_METAL_TIMELINE=1 the original 11 MiB run spent 377 µs
+waiting across three command buffers. GPU work took 65 µs and uploads
+115 µs. The manual run waited 161 µs on one command buffer with
+63 µs of GPU work and 113 µs of uploads.
+
+The revision reserves uploads separately, recycles output space in
+queue order and evicts idle weights before waiting. Metal starts the
+first graph during the second upload. If the third upload needs the
+first weight’s space, it waits for the committed commands and leaves
+the second graph open. A later reader of a shared root moves its last
+use past that boundary. CUDA uses the full completion fallback if
+eviction alone cannot release enough space.
+
+In a separate trace the revised Metal run waited twice, totaling
+225 µs at 10 MiB and 269 µs at 11 MiB (previously 351 and 377 µs).
+Trace medians use trials 4–23 to exclude the first timeline flush
+after warmup. GPU intervals can overlap waits and copies. Timings in
+the table exclude tracing. Compared with the original manual path
+(315 and 302 µs), the shared path still takes 21% and 37% longer.
+Three different 2 MiB weights plus the 4 MiB owner and 2 MiB output
+require 12 MiB to stay resident. Each tight-budget cycle still uploads
+6 MiB and evicts three models. Logical peak stays at 10 MiB.
+
+### Initial comparison at f5b0fe0
+
+[Hardware test](../../tensor-engine/tests/resident_budget.rs) · [Raw samples](../../benchmarks/performance/resident-pipeline/shared-budget.csv)
+
+Run `cargo test --release --locked -p tensor-engine --features metal --test resident_budget -- --ignored --exact measure_budget --nocapture`
+on M4 Pro or substitute `cuda` on black. Runs a and d used the original order.
+Runs b and c set `TE_UNIFIED_FIRST=1`. Each cell reports the median of
+84 cycles across four runs after three warmup cycles per run.
+
+Each cycle submits three Float32 Add graphs under different model IDs.
+They alternate between overlapping 2 MiB views of one 4 MiB allocation
+and rotate through three 2 MiB weights with LRU eviction. Drop each
+2 MiB output before the next submission. The #212 API reserves the
+4 MiB owner manually and includes the 2 MiB input in each 6 MiB working
+set. The shared budget charges the owner once across graphs.
+Times sum submission and completion waits, including pressure waits.
+Each waits after every graph. End waits explicitly only after graph three.
+Parsing, setup and exact result checks are outside timing.
+
+Values run from manual to shared. Transfers, model evictions and memory
+counts matched on both machines. D2H was zero outside verification.
+Metal transfers count logical uploads. Live peak samples the owner,
+distinct cached weights and current result after each submission.
+The last column includes queued reservations and workspace in shared
+mode. Neither measure includes driver or allocator pool overhead.
+
+| Wait | Budget MiB | Metal µs | CUDA µs | H2D MiB | Evictions | Live peak MiB | Shared peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Each | 10 | 893.31 → 883.06 (-1.1%) | 465.55 → 462.04 (-0.8%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| Each | 11 | 633.56 → 643.60 (+1.6%) | 467.55 → 468.28 (+0.2%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| Each | 12 | 624.23 → 505.00 (-19.1%) | 466.97 → 26.20 (-94.4%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| Each | 13 | 613.56 → 492.00 (-19.8%) | 466.73 → 26.24 (-94.4%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| Each | 14 | 472.48 → 466.17 (-1.3%) | 25.65 → 26.18 (+2.1%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+| Each | 16 | 392.73 → 427.52 (+8.9%) | 25.58 → 26.33 (+2.9%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+| End | 10 | 314.96 → 531.37 (+68.7%) | 455.19 → 462.83 (+1.7%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| End | 11 | 302.25 → 523.88 (+73.3%) | 454.32 → 463.06 (+1.9%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| End | 12 | 329.00 → 228.35 (-30.6%) | 451.49 → 15.82 (-96.5%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| End | 13 | 349.75 → 221.23 (-36.7%) | 453.80 → 15.86 (-96.5%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| End | 14 | 225.94 → 221.85 (-1.8%) | 15.93 → 15.87 (-0.4%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+| End | 16 | 219.69 → 219.69 (+0.0%) | 15.90 → 15.80 (-0.6%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+
+The full working set fits at 12 MiB instead of 14 MiB. At 10–11 MiB
+each weight still misses. The shared path drains queued readers before
+reclaiming space for a host upload, costing up to 73.3% on queued Metal.
+At 14–16 MiB both paths keep all weights and queued times differ by
+less than 2%. These thresholds depend on the working set.
+
+Both devices passed checks for a root held by two cache entries and
+multiple views, copy-on-write at the budget boundary, compact byte
+exports, and release after the final queued reader. A dropped 32-byte
+owner stayed pending until completion. Releasing the last result then
+left zero registered allocations.
+
+## Dependent CUDA graphs
+
+On black (RTX 4070 Ti SUPER), compare the #211 per-graph wait policy
+with #212 using the same release binary. Each step doubles the preceding
+Float32 result with `(add x x)`. Inputs are already resident. Both modes
+use one stream, one cached plan and a 256 MiB budget. A test device
+delegates to CUDA and times each call to `Device::finish`. The baseline
+disables ordered submission to exercise the previous DeviceSession path.
+The new path issues one finish for the whole chain. The kernels remain
+ordered by their dependencies.
+
+[Raw measurements](../../benchmarks/performance/resident-pipeline/cuda-chain.csv)
+include two opposite execution orders and 21 timed samples per mode
+and order after excluding three warmups. Run the [hardware benchmark](../../tensor-engine-cuda/tests/resident_chain.rs)
+once with `TE_QUEUE_FIRST` unset and once with `TE_QUEUE_FIRST=1`.
+
+```sh
+cargo test --release --locked -p tensor-engine-cuda --test resident_chain \
+  -- --ignored --exact measure_chains --nocapture
+```
+
+Medians below cover 42 chains per mode. Wall time includes plan lookup,
+submission and completion, excluding parsing, initial upload and final
+verification. Wait is the summed host time in finish calls, including
+time waiting for kernels. It excludes any blocking inside other driver
+calls. Peak is TE logical device memory, including the retained test
+input, the preceding intermediate and the new result. It excludes driver
+reserves. The two modes had identical peaks and zero H2D and D2H bytes
+during execution. All final elements matched the CPU reference in both
+orders at every shape and depth.
+
+| Shape | Graphs | Wall µs before → after | Change | Wait µs before → after | Peak bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64×64 | 1 | 5.91 → 5.81 | -1.7% | 3.59 → 3.49 | 32,768 |
+| 64×64 | 2 | 11.78 → 7.41 | -37.1% | 6.45 → 2.18 | 49,152 |
+| 64×64 | 4 | 24.39 → 13.16 | -46.0% | 13.82 → 2.77 | 49,152 |
+| 64×64 | 8 | 49.25 → 23.79 | -51.7% | 28.61 → 2.76 | 49,152 |
+| 64×64 | 16 | 98.75 → 44.68 | -54.8% | 57.19 → 2.80 | 49,152 |
+| 64×64 | 32 | 198.64 → 88.13 | -55.6% | 113.09 → 2.87 | 49,152 |
+| 257×129 | 1 | 5.98 → 5.83 | -2.5% | 3.67 → 3.53 | 265,224 |
+| 257×129 | 2 | 11.89 → 7.53 | -36.7% | 6.63 → 2.34 | 397,836 |
+| 257×129 | 4 | 24.74 → 13.38 | -45.9% | 14.10 → 2.90 | 397,836 |
+| 257×129 | 8 | 50.22 → 23.85 | -52.5% | 29.19 → 2.90 | 397,836 |
+| 257×129 | 16 | 101.15 → 45.30 | -55.2% | 59.57 → 3.04 | 397,836 |
+| 257×129 | 32 | 202.43 → 87.46 | -56.8% | 118.50 → 3.05 | 397,836 |
+| 1024×1024 | 1 | 11.45 → 11.13 | -2.7% | 9.22 → 8.87 | 8,388,608 |
+| 1024×1024 | 2 | 22.95 → 18.35 | -20.0% | 17.23 → 13.06 | 12,582,912 |
+| 1024×1024 | 4 | 46.55 → 32.28 | -30.7% | 35.12 → 21.99 | 12,582,912 |
+| 1024×1024 | 8 | 93.33 → 62.90 | -32.6% | 72.92 → 40.15 | 12,582,912 |
+| 1024×1024 | 16 | 184.11 → 122.45 | -33.5% | 142.28 → 77.36 | 12,582,912 |
+| 1024×1024 | 32 | 371.36 → 240.03 | -35.4% | 288.17 → 155.00 | 12,582,912 |
+| 4096×4096 | 1 | 221.34 → 221.24 | 0.0% | 218.99 → 218.85 | 134,217,728 |
+| 4096×4096 | 2 | 1593.04 → 1347.25 | -15.4% | 1021.17 → 779.60 | 201,326,592 |
+| 4096×4096 | 4 | 1997.79 → 1782.40 | -10.8% | 1437.93 → 1209.78 | 201,326,592 |
+| 4096×4096 | 8 | 2886.64 → 2655.65 | -8.0% | 2315.83 → 2072.91 | 201,326,592 |
+| 4096×4096 | 16 | 4663.20 → 4396.23 | -5.7% | 4070.28 → 3793.53 | 201,326,592 |
+| 4096×4096 | 32 | 8213.30 → 7879.98 | -4.1% | 7578.41 → 7241.39 | 201,326,592 |
+
+At depth 32, finish calls fell from 32 to one. For 257×129 most of
+the accumulated wait disappeared. For 4096×4096 the remaining final
+wait includes the large kernels and wall time fell only 4.1%. These
+results describe a chain of additions. Other graphs may have internal
+waits for uploads, staging reuse or host-visible checks.
+
+Hardware tests also changed and immediately reused a host input across
+19 submissions, crossed the staging capacity twice, dropped the queue,
+and read back each result. A failing gather fed a second graph before
+download reported the deferred error without touching the destination.
+A clean retry succeeded. Cancellation between submissions and a separate
+invalid submission both released cached weights. A runtime test checks
+that cancellation before publication releases the result allocation.
+
+## Resident Slice updates
+
+Compare the existing Slice and Concat graph from #210 (develop
+`dd44936`) with #211 on Apple M4 Pro and black (RTX 4070 Ti SUPER).
+Both paths run in the same release binary with a 256 MiB pipeline budget.
+The baseline joins the nonempty prefix, patch and suffix in order.
+The new kernel writes only changed lanes in exclusive storage and
+assembles a replacement in one pass when an overlapping view is live.
+
+Each timing cell gives **exclusive baseline → update**, then
+**shared baseline → update**, in µs. The peak column gives **baseline
+(either ownership) / exclusive update / shared update**, in MiB.
+These are TE logical device peaks including one input and one patch,
+excluding allocator caches. Views retain the source once. All modes
+recorded zero host staging and zero H2D and D2H bytes during the update.
+
+| Logical rows × shape | Axis [start,end) | Metal (µs) | CUDA (µs) | Device peak (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| 1 × 64×64 | 0 [0,1) | 151.42 → 142.73, 160.94 → 154.88 | 8.45 → 3.89, 8.25 → 5.21 | 0.0315 / 0.0159 / 0.0315 |
+| 1 × 257×129 | 0 [17,80) | 170.90 → 140.15, 200.71 → 144.42 | 12.79 → 3.92, 12.55 → 5.29 | 0.3233 / 0.1575 / 0.2839 |
+| 1 × 1024×1024 | 0 [512,768) | 243.37 → 154.98, 352.12 → 161.38 | 22.87 → 4.85, 22.58 → 8.88 | 12.0000 / 5.0000 / 9.0000 |
+| 1 × 4096×4096 | 0 [0,1) | 953.08 → 139.42, 790.38 → 758.75 | 225.01 → 4.08, 774.93 → 767.04 | 128.0156 / 64.0156 / 128.0156 |
+| 1 × 4096×4096 | 0 [2033,2065) | 1096.35 → 146.85, 1934.19 → 758.27 | 810.33 → 4.54, 801.93 → 763.77 | 160.7656 / 64.5000 / 128.5000 |
+| 1 × 4096×4096 | 0 [2048,4096) | 916.31 → 466.21, 808.71 → 780.21 | 223.61 → 103.75, 760.48 → 752.56 | 160.0000 / 96.0000 / 160.0000 |
+| 1 × 1024×1024 | 1 [5,36) | 282.02 → 135.69, 434.40 → 165.58 | 31.78 → 4.03, 31.64 → 9.51 | 12.1211 / 4.1211 / 8.1211 |
+| 8 × 128×256 | 0 [1,65) | 205.94 → 139.42, 247.31 → 147.88 | 20.81 → 4.50, 20.68 → 6.37 | 3.5000 / 1.5000 / 2.5000 |
+
+The 4096×4096 center update reduced live storage from 160.77 MiB to
+64.50 MiB with exclusive ownership and 128.50 MiB while shared.
+Holding a view changes the lifetime of the original allocation. Compare
+against a baseline that holds the same view. For instance, the CUDA
+first-row baseline took 225.01 µs exclusive and 774.93 µs shared. The
+shared update still has to write 64 MiB, even for a 16 KiB patch.
+Small timing differences in that case may be noise.
+
+[Raw samples](../../benchmarks/performance/cross-platform/resident-updates.csv)
+contain four rotations of the [benchmark](../../tensor-engine/tests/resident_views.rs).
+Set `TE_UPDATE_ROTATION` to 0, 1, 2 and 3 in turn. Add `--features cuda`
+before `--test` on Linux.
+
+```sh
+cargo test --release --locked -p tensor-engine --test resident_views \
+  -- --ignored --exact measure_updates --nocapture
+```
+
+Each median pools 84 samples (four runs of 21 after three warmups).
+Time includes submission and completion. Parsing, initial uploads, view
+creation and verification downloads are outside the timer. Each run
+reuses the same resident Float32 patch. The complete first and last
+outputs matched CPU indexing exactly. Every retained view kept its
+previous values. Separate hardware tests cover overlapping source and
+destination ranges, writes to a view, an unaligned UInt8 patch, a chained
+consumer, insufficient budget, cancellation before submission and retry.
+A runtime test injects cancellation during completion to check publication.
+
+## Resident Slice outputs
+
+Compare develop `764bef3` with #210 on Apple M4 Pro and black (RTX 4070 Ti
+SUPER). [Raw samples](../../benchmarks/performance/cross-platform/resident-slices.csv)
+include both versions. Each row contains one process run and nanosecond
+samples. Run the [same test](../../tensor-engine/tests/resident_views.rs)
+in each checkout, copying the test file to the baseline. Add
+`--features cuda` before `--test` on Linux.
+
+```sh
+cargo test --release --locked -p tensor-engine --test resident_views \
+  -- --ignored --exact measure_slices --nocapture
+```
+
+Run before, after, after, before, before, after. Each shape uses a new
+session with a 256 MiB budget, three warmups and 21 timed calls. Times
+below are medians of 63 wall times per version in microseconds. Measure
+`execute_batch_resident` with an already uploaded Float32 input. Exclude
+the initial upload, consumer work and verification download. Each run
+compared all elements of its final output with CPU indexing. All matched.
+View creation only constructs metadata and retains the original buffer.
+
+| Shape per row | Axis and half-open range | Metal before → after (µs) | CUDA before → after (µs) | D2H + H2D before (bytes) | Device peak before → after (bytes) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64×64 | 0 [0,1) | 1.042 → 0.500 | 13.432 → 0.639 | 16,384 + 256 | 16,640 → 16,384 |
+| 257×129 | 0 [17,80) | 7.833 → 0.458 | 29.820 → 0.641 | 132,612 + 32,508 | 165,120 → 132,612 |
+| 1024×1024 | 0 [512,768) | 125.292 → 0.459 | 644.693 → 0.643 | 4,194,304 + 1,048,576 | 5,242,880 → 4,194,304 |
+| 4096×4096 | 0 [0,1) | 1,644.417 → 0.458 | 22,132.585 → 0.633 | 67,108,864 + 16,384 | 67,125,248 → 67,108,864 |
+| 4096×4096 | 0 [2033,2065) | 2,027.709 → 0.458 | 22,280.142 → 0.637 | 67,108,864 + 524,288 | 67,633,152 → 67,108,864 |
+| 4096×4096 | 0 [2048,4096) | 2,290.125 → 0.417 | 24,843.119 → 0.641 | 67,108,864 + 33,554,432 | 100,663,296 → 67,108,864 |
+| 1024×1024 | 1 [5,36) | 223.000 → 188.958 | 6.305 → 6.327 | 0 | 4,321,280 unchanged |
+| 128×256, 8 logical rows | 0 [1,65) | 483.542 → 462.833 | 7.058 → 7.142 | 0 | 1,572,864 unchanged |
+| 1024×1024 | 0 [0,1024) | 0.417 → 0.417 | 0.487 → 0.489 | 0 | 4,194,304 unchanged |
+
+Both directions were zero after the change in every case. On Metal the
+counters represent logical copies in unified memory. The last three
+controls already avoided host staging. Inner columns and multiple rows
+still use device kernels, and the full range reuses its owner directly.
+
+TE peak counters include the source once and any extra live device
+outputs. Host staging peaked at the owner size rounded up to eight bytes
+before and zero after. These counters exclude test vectors, driver pools
+and unrelated process allocations. A view retains its full backing store
+until the last reference drops. Tests on both devices also verified this
+lifetime, nested and sibling outputs, matrix multiplication at a nonzero
+offset and GPU compaction of an unaligned three-byte UInt8 range.
+
 ## v0.5.0 release validation
 
 The final run used develop `715ecc3`. Release workspace suites passed
@@ -552,7 +970,7 @@ less conclusive.
 Metal uses unified memory. Transfers count explicit graph payload copies
 at upload and readback, excluding shader arguments and internal GPU traffic.
 
-The Metal C adapter caches one plan per model. The runtime rebinds
+In #181 the Metal C adapter cached one plan per model. The runtime rebinds
 fusion, storage and last-use tables to the current resolved graph and
 validates new inputs. It checks graph identity, descriptors, row count,
 constant flags, output residency, conversion support and budget. Device

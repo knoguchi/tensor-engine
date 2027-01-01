@@ -11,7 +11,9 @@ use tensor_engine_core::{
     BufferView, ErrorCode, MatmulAccelerator, TensorBatch, TensorBatchOutput, TensorError,
 };
 use tensor_engine_ir::ResolvedGraph;
-use tensor_engine_runtime::{DeviceSession, EvictionPolicy, ModelCache, rows_per_batch};
+use tensor_engine_runtime::{
+    Device as _, DeviceSession, EvictionPolicy, ModelCache, rows_per_batch,
+};
 
 pub(crate) fn read(buffer: &GraphBuffer, data: &mut [u8]) -> Result<(), TensorError> {
     buffer.read(data)
@@ -28,14 +30,33 @@ const WORKING_BYTES: usize = LIMIT / 4;
 pub(crate) struct Gpu {
     /// Runs products of graphs without shared inputs, and `te_matmul`.
     products: CachedDevice,
+    // Direct execution on TE-owned CUDA streams can recycle graph buffers
+    // without capturing commands or borrowing a caller's stream.
+    pool_direct: bool,
     weights: ModelCache<GraphBuffer>,
-    cones: HashMap<u64, Cones>,
+    cones: HashMap<u64, (u64, Cones)>,
 }
 
 impl Gpu {
+    pub fn open(ordinal: usize) -> Result<Self, TensorError> {
+        let gpu = Self::new(CachedDevice::with_ordinal(ordinal)?);
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        let gpu = {
+            let mut gpu = gpu;
+            if std::env::var_os("TE_CUDA_REGION_REPLAY").as_deref() == Some("1".as_ref()) {
+                gpu.products.device_mut().enable_region_replay();
+            } else {
+                gpu.pool_direct = true;
+            }
+            gpu
+        };
+        Ok(gpu)
+    }
+
     pub fn new(products: CachedDevice) -> Self {
         Self {
             products,
+            pool_direct: false,
             weights: ModelCache::new(LIMIT, EvictionPolicy::Lru),
             cones: HashMap::new(),
         }
@@ -48,7 +69,29 @@ impl Gpu {
 
     pub fn release(&mut self, model: u64) {
         self.weights.release(model);
-        self.cones.remove(&model);
+        let Some((identity, _)) = self.cones.remove(&model) else {
+            return;
+        };
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        if std::env::var_os("TE_CUDA_REGION_TRACE").as_deref() == Some("1".as_ref()) {
+            let stats = self.products.device_mut().region_stats();
+            let bindings = self.products.device_mut().binding_stats();
+            eprintln!(
+                "cuda_regions,model={model},captures={},replays={},invalidations={},reused={},updated={},reduction_dispatches={}",
+                stats.captures,
+                stats.replays,
+                stats.invalidations,
+                bindings.reused,
+                bindings.updated,
+                self.products.device_mut().reduction_dispatches()
+            );
+        }
+        self.products.device_mut().forget_regions(identity);
+        if self.cones.is_empty()
+            && (self.pool_direct || self.products.device_mut().region_replay_enabled())
+        {
+            self.products.device_mut().set_resident_pool_limit(Some(0));
+        }
     }
 
     pub fn execute(
@@ -107,10 +150,25 @@ impl Gpu {
         destinations: Vec<(tensor_engine_ir::ValueId, GraphBuffer)>,
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
-        let cones = self
+        if self.pool_direct {
+            // Graph weights already occupy this pool. The standalone
+            // matrix cache allocates separately and shares the same limit.
+            let limit = LIMIT.saturating_sub(self.products.cached_bytes());
+            self.products
+                .device_mut()
+                .set_resident_pool_limit(Some(limit));
+        }
+        // One model can alternate the step graph and a specialized loop.
+        let identity = graph.graph().identity();
+        let (key, cones) = self
             .cones
             .entry(model)
-            .or_insert_with(|| Cones::new(graph.graph()));
+            .or_insert_with(|| (identity, Cones::new(graph.graph())));
+        if *key != identity {
+            self.products.device_mut().forget_regions(*key);
+            *cones = Cones::new(graph.graph());
+            *key = identity;
+        }
         let working_set = inputs
             .iter()
             .zip(cache_keys)
@@ -305,4 +363,65 @@ impl Gpu {
         session.set_fusion(Expressions::new(&cones));
         run(&mut session, available)
     }
+}
+
+#[cfg(all(test, feature = "cuda", not(feature = "rocm")))]
+#[test]
+#[ignore = "requires CUDA with TE_CUDA_REGION_REPLAY unset"]
+fn direct_graphs_reuse_idle_storage_and_preserve_live_outputs() {
+    use tensor_engine_core::{DType, MutableBufferView, TensorDescriptor};
+    let mut gpu = Gpu::open(0).unwrap();
+    assert!(!gpu.products.device_mut().region_replay_enabled());
+    let g: tensor_engine_ir::Graph = "(graph (per_row x Float32) (output (mul (add x x) x)))"
+        .parse()
+        .unwrap();
+    let ty = TensorDescriptor::new(DType::Float32, [32]);
+    let graph = g.resolve(std::slice::from_ref(&ty)).unwrap();
+    let mut snapshot = None;
+    let mut cold = 0;
+    for i in 1..=6 {
+        let data = [i as f32; 32];
+        let x = TensorBatch {
+            descriptor: ty.clone(),
+            rows: 1,
+            is_constant: false,
+            data: BufferView::from_slice(&data),
+        };
+        let y = gpu
+            .run(if i == 1 { 1 } else { 2 }, &graph, &[x], &[None], &[None])
+            .unwrap();
+        let device = gpu.products.device_mut();
+        let mut host = [0f32; 32];
+        device
+            .download_output(&y[0], &mut MutableBufferView::from_slice(&mut host))
+            .unwrap();
+        assert_eq!(host, [2. * (i * i) as f32; 32]);
+        let stats = device.resident_pool_stats().unwrap();
+        match i {
+            1 => snapshot = Some(y[0].clone()),
+            2 => cold = stats.allocations,
+            _ => assert_eq!(stats.allocations, cold),
+        }
+    }
+    gpu.release(1);
+    assert!(
+        gpu.products
+            .device_mut()
+            .resident_pool_stats()
+            .unwrap()
+            .free_bytes
+            > 0
+    );
+    gpu.release(2);
+    let device = gpu.products.device_mut();
+    assert_eq!(device.resident_pool_stats().unwrap().reserved_bytes, 128);
+    let mut host = [0f32; 32];
+    device
+        .download_output(
+            &snapshot.unwrap(),
+            &mut MutableBufferView::from_slice(&mut host),
+        )
+        .unwrap();
+    assert_eq!(host, [2.; 32]);
+    assert_eq!(device.resident_pool_stats().unwrap().reserved_bytes, 0);
 }

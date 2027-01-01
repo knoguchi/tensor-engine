@@ -1,0 +1,9 @@
+case,steps,mode,allocations,syncs,syncs_before_last_alloc
+wind,256,direct,39443,5997,5994
+weather,1200,direct,391244,133222,133208
+wind,256,replay,25,5997,550
+weather,1200,replay,84,133222,139
+wind,4096,direct,229388,33030,33027
+weather,2400,direct,782444,266422,266408
+wind,4096,replay,25,33030,8262
+weather,2400,replay,84,266422,139

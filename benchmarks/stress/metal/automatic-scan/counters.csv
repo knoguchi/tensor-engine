@@ -1,0 +1,15 @@
+device,case,size,counter,value
+mac-metal,qwen,32,cached_bytes,282080896
+mac-metal,qwen,32,device_graphs,2316
+mac-metal,qwen,32,downloaded_bytes,1896
+mac-metal,qwen,32,matched_weight_bytes,17237526656
+mac-metal,qwen,32,plan_hits,2185
+mac-metal,qwen,32,resident_bytes,800768
+mac-metal,qwen,32,uploaded_bytes,301284184
+mac-metal,qwen,128,cached_bytes,286802048
+mac-metal,qwen,128,device_graphs,2532
+mac-metal,qwen,128,downloaded_bytes,6504
+mac-metal,qwen,128,matched_weight_bytes,18712298752
+mac-metal,qwen,128,plan_hits,2291
+mac-metal,qwen,128,resident_bytes,1009664
+mac-metal,qwen,128,uploaded_bytes,339820376

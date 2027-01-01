@@ -1,0 +1,17 @@
+backend,case,op,rows,input_shape,axis,index_count,index_cardinality,cpu_ns,gpu_ns,uploaded_bytes,downloaded_bytes,cpu_peak_bytes,gpu_peak_bytes,max_abs_error
+metal,tiny,scatter,1,4,0,6,shared,1042,389167,64,16,80,80,0
+metal,rows,scatter,2,128x512,0,32,shared,16333,518250,655488,524288,1179776,1179776,0
+metal,middle,scatter,3,7x33x65,1,45,per_row,11583,456458,426420,180180,606600,606600,0
+metal,last,scatter,4,128x64,1,16,per_row,10792,487709,164096,131072,295168,295168,0
+metal,tiny,scatter_add,1,4,0,6,shared,917,161209,64,16,80,80,0
+metal,rows,scatter_add,2,128x512,0,32,shared,16750,217542,655488,524288,1179776,1179776,0
+metal,middle,scatter_add,3,7x33x65,1,45,per_row,13000,174458,426420,180180,606600,606600,0
+metal,last,scatter_add,4,128x64,1,16,per_row,14708,541958,164096,131072,295168,295168,0
+cuda,tiny,scatter,1,4,0,6,shared,519,18052,64,16,80,80,0
+cuda,rows,scatter,2,128x512,0,32,shared,9558,128522,655488,524288,1179776,1179776,0
+cuda,middle,scatter,3,7x33x65,1,45,per_row,7272,69910,426420,180180,606600,606600,0
+cuda,last,scatter,4,128x64,1,16,per_row,10080,63462,164096,131072,295168,295168,0
+cuda,tiny,scatter_add,1,4,0,6,shared,517,17849,64,16,80,80,0
+cuda,rows,scatter_add,2,128x512,0,32,shared,10238,127408,655488,524288,1179776,1179776,0
+cuda,middle,scatter_add,3,7x33x65,1,45,per_row,8653,70024,426420,180180,606600,606600,0
+cuda,last,scatter_add,4,128x64,1,16,per_row,10913,63722,164096,131072,295168,295168,0

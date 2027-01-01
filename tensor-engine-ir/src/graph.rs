@@ -1,9 +1,10 @@
+mod optimize;
 use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorError};
 
 use crate::infer::infer_type;
 use crate::{
-    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, MAX_RANK, Node, ReduceOp, ShapeConstraint,
-    TensorType, UnaryOp,
+    BinaryOp, Cardinality, Conv2d, CumulativeOp, Dim, Extent, MAX_RANK, Node, ReduceOp,
+    ShapeConstraint, TensorType, UnaryOp,
 };
 
 /// A value in a graph: the position of the node that defines it.
@@ -51,6 +52,34 @@ impl GraphBuilder {
         self.operator(Node::Scalar { dtype, value })
     }
 
+    /// Multiply rows by matrices selected by UInt32 IDs, preserving route order.
+    /// For IDs `[T,C]`, use a shared bank `[E,K,N]` and rows `[T,1,1,K]` or
+    /// `[T,C,1,K]`. The result is `[T,C,1,N]`. Uses ordinary gather and matmul
+    /// semantics so other backends can also execute the graph.
+    pub fn grouped_matmul(
+        &mut self,
+        rows: ValueId,
+        bank: ValueId,
+        ids: ValueId,
+    ) -> Result<ValueId, TensorError> {
+        let weights = self.gather(bank, ids, 0)?;
+        self.matmul(rows, weights)
+    }
+
+    /// Spatial cross-correlation of plain Float32 CHW or NCHW data with OIHW filters.
+    pub fn conv2d(
+        &mut self,
+        input: ValueId,
+        filter: ValueId,
+        params: Conv2d,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Conv2d {
+            input,
+            filter,
+            params,
+        })
+    }
+
     pub fn matmul(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, TensorError> {
         self.operator(Node::MatMul { lhs, rhs })
     }
@@ -96,6 +125,25 @@ impl GraphBuilder {
         axis: usize,
     ) -> Result<ValueId, TensorError> {
         self.operator(Node::Concat { lhs, rhs, axis })
+    }
+
+    /// Concatenate values in order with a balanced tree of ordinary
+    /// concatenations. Each input is copied at most ceil(log2(n)) times.
+    /// One input passes through unchanged. An empty list has no shape.
+    pub fn concat_many(&mut self, inputs: &[ValueId], axis: usize) -> Result<ValueId, TensorError> {
+        match inputs {
+            [] => Err(TensorError::new(
+                ErrorCode::InvalidGraph,
+                "empty concatenation",
+            )),
+            &[value] => Ok(value),
+            _ => {
+                let (a, b) = inputs.split_at(inputs.len() / 2);
+                let left = self.concat_many(a, axis)?;
+                let right = self.concat_many(b, axis)?;
+                self.concat(left, right, axis)
+            }
+        }
     }
 
     pub fn slice(
@@ -156,6 +204,40 @@ impl GraphBuilder {
             input,
             indices,
             axis,
+        })
+    }
+
+    /// Replace slices in index order. Skip out-of-range destinations.
+    pub fn scatter(
+        &mut self,
+        input: ValueId,
+        indices: ValueId,
+        updates: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Scatter {
+            input,
+            indices,
+            updates,
+            axis,
+            add: false,
+        })
+    }
+
+    /// Add slices to the initial values in index order. Skip out-of-range destinations.
+    pub fn scatter_add(
+        &mut self,
+        input: ValueId,
+        indices: ValueId,
+        updates: ValueId,
+        axis: usize,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Scatter {
+            input,
+            indices,
+            updates,
+            axis,
+            add: true,
         })
     }
 
