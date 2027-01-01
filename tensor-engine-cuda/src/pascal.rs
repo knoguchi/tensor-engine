@@ -2,15 +2,19 @@ use super::{
     Arc, CudaFunction, CudaSlice, CudaStream, DType, Encoding, ErrorCode, LaunchConfig, Ptx,
     PushKernelArg, TensorError, driver_error, error, open_context,
 };
+use std::{cell::RefCell, collections::HashMap};
 use tensor_engine_core::BufferView;
-use tensor_engine_ir::{BinaryOp, Node};
-use tensor_engine_runtime::{Device, DeviceOp};
+use tensor_engine_ir::{BinaryOp, Node, ResolvedGraph, ValueId};
+use tensor_engine_runtime::strided::{self, Strided, ViewReduction};
+use tensor_engine_runtime::{Device, DeviceOp, Fusion, Replacement};
 
 /// Small, synchronous driver-only backend for SM 6.1 and newer.
-/// Supports contiguous Float32 addition and rank-2 products with a shared
-/// right matrix. Use strict backend planning to reject unsupported operations.
+/// Supports Float32 addition, rank-2 products with a shared right matrix,
+/// slices, transposes and line reductions. Use strict backend planning to
+/// reject unsupported operations.
 pub struct PascalDevice {
     stream: Arc<CudaStream>,
+    lines: CudaFunction,
     add: CudaFunction,
     matmul: CudaFunction,
     compact: CudaFunction,
@@ -39,6 +43,7 @@ impl PascalDevice {
         };
         Ok(Self {
             stream: context.default_stream(),
+            lines: kernel("pascal_lines")?,
             add: kernel("pascal_add")?,
             matmul: kernel("pascal_matmul")?,
             compact: kernel("pascal_compact")?,
@@ -138,10 +143,119 @@ impl PascalDevice {
         Ok(out)
     }
 
+    fn run_lines(
+        &mut self,
+        inputs: &[&CudaSlice<u8>],
+        (space, len, stride): (Strided, u32, u32),
+    ) -> Result<CudaSlice<u8>, TensorError> {
+        let &[input] = inputs else {
+            return Err(invalid());
+        };
+        const { assert!(strided::AXES == 8) };
+        if space.count == 0 || len == 0 {
+            return Err(invalid());
+        }
+        // Limit every element address to the range of this allocation,
+        // including the trailing terms of the last reduction line.
+        let mut last = u32::try_from(space.a_start).map_err(|_| invalid())?;
+        for axis in 0..space.axes as usize {
+            last = (space.dims[axis] - 1)
+                .checked_mul(space.a[axis])
+                .and_then(|n| last.checked_add(n))
+                .ok_or_else(invalid)?;
+        }
+        last = (len - 1)
+            .checked_mul(stride)
+            .and_then(|n| last.checked_add(n))
+            .ok_or_else(invalid)?;
+        if !self.local(input, input.len() / 4) || last as usize >= input.len() / 4 {
+            return Err(invalid());
+        }
+        let start = space.a_start as u32;
+        // SAFETY: each in-range thread writes its entire four-byte result.
+        let mut output = unsafe { self.stream.alloc::<u8>(space.count as usize * 4) }
+            .map_err(|e| driver_error("allocate Pascal line output", &e))?;
+        let mut launch = self.stream.launch_builder(&self.lines);
+        launch
+            .arg(input)
+            .arg(&mut output)
+            .arg(&space.count)
+            .arg(&space.axes)
+            .arg(&space.dims)
+            .arg(&space.a)
+            .arg(&start)
+            .arg(&space.op)
+            .arg(&len)
+            .arg(&stride);
+        // SAFETY: bounds and stream checked above. Both arrays are passed
+        // by value, with the eight u32 entries expected by pascal_lines.
+        unsafe { launch.launch(lanes(space.count)) }
+            .map_err(|e| driver_error("pascal_lines", &e))?;
+        self.sync()?;
+        self.last = Some(if space.op == strided::COPY {
+            "pascal_view_copy"
+        } else {
+            "pascal_reduce"
+        });
+        Ok(output)
+    }
+
     fn sync(&self) -> Result<(), TensorError> {
         self.stream
             .synchronize()
             .map_err(|e| driver_error("wait for Pascal device", &e))
+    }
+}
+
+/// Fuses fixed Float32 slices and transposes into reductions. Bind one
+/// instance to each resolved graph, as value IDs are local to that graph.
+#[derive(Default)]
+pub struct PascalExpressions {
+    programs: RefCell<HashMap<ValueId, ViewReduction>>,
+}
+
+impl Fusion<PascalDevice> for PascalExpressions {
+    fn select(&self, graph: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+        self.select_batch(graph, id, 1)
+    }
+
+    fn select_batch(
+        &self,
+        graph: &ResolvedGraph<'_>,
+        id: ValueId,
+        rows: usize,
+    ) -> Option<Replacement> {
+        let (spec, plan) = ViewReduction::select(graph, id, rows)?;
+        self.programs.borrow_mut().insert(id, plan);
+        Some(spec)
+    }
+
+    fn compute(
+        &self,
+        device: &mut PascalDevice,
+        op: &DeviceOp<'_>,
+        inputs: &[&CudaSlice<u8>],
+    ) -> Result<CudaSlice<u8>, TensorError> {
+        let call = self
+            .programs
+            .borrow()
+            .get(&op.id)
+            .and_then(|plan| plan.call(op))
+            .ok_or_else(invalid)?;
+        device.run_lines(inputs, call)
+    }
+}
+
+fn lines(op: &DeviceOp<'_>) -> Option<(Strided, u32, u32)> {
+    if !matches!(op.node, Node::Slice { .. } | Node::Transpose { .. }) {
+        return ViewReduction::dense(op);
+    }
+    if op.output.plain() != Some(DType::Float32) {
+        return None;
+    }
+    match strided::Call::select(op)? {
+        strided::Call::Map(space, None) if space.op == strided::COPY => Some((space, 1, 0)),
+        _ => None,
     }
 }
 
@@ -449,7 +563,7 @@ impl Device for PascalDevice {
         Ok((pairs, total, ranks))
     }
     fn workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
-        plan(op).map(|_| 0)
+        lines(op).map(|_| 0).or_else(|| plan(op).map(|_| 0))
     }
     fn last_kernel(&self) -> Option<&'static str> {
         self.last
@@ -478,6 +592,9 @@ impl Device for PascalDevice {
         inputs: &[&Self::Buffer],
     ) -> Result<Self::Buffer, TensorError> {
         self.last = None;
+        if let Some(call) = lines(op) {
+            return self.run_lines(inputs, call);
+        }
         let call = plan(op).ok_or_else(invalid)?;
         let &[a, b] = inputs else {
             return Err(invalid());

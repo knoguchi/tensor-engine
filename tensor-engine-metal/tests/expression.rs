@@ -337,3 +337,66 @@ fn selected_columns_match_cpu_and_check_indices() {
         }
     }
 }
+
+#[test]
+fn strided_reduction_trees() {
+    for len in [7, 65, 513, 4097] {
+        check(
+            &format!(
+                "(graph (per_row x Float32) (output (reduce_sum (transpose (slice x 0 1 {len}) 1 0) 1)))"
+            ),
+            &[&[len + 2, 3]],
+            1,
+        );
+    }
+    for op in ["reduce_min", "reduce_max", "reduce_prod"] {
+        for len in [7, 65] {
+            check(
+                &format!(
+                    "(graph (per_row x Float32) (output ({op} (slice (transpose x 1 0) 0 1 2) 1)))"
+                ),
+                &[&[len, 4]],
+                1,
+            );
+        }
+    }
+}
+
+#[test]
+fn strided_extrema_keep_nan_and_operand_offset() {
+    use tensor_engine_runtime::{Device as Backend, DeviceOp, Fusion, Operand};
+    let mut gpu = Device::new().unwrap();
+    let graph: Graph = "(graph (per_row x Float32) (output (reduce_min (transpose x 1 0) 1) (reduce_max (transpose x 1 0) 1)))".parse().unwrap();
+    for n in [7, 65] {
+        let types = [TensorDescriptor::new(DType::Float32, vec![n, 2])];
+        let g = graph.resolve(&types).unwrap();
+        let cache = Expressions::new(&g, 1);
+        // A sentinel before a matrix with an all-NaN column and a mixed one.
+        let mut data = vec![f32::NAN; 1 + 2 * n];
+        data[0] = 100.;
+        data[2] = -1.;
+        data[2 * n] = 3.;
+        let input = Backend::upload(&mut gpu, BufferView::from_slice(&data)).unwrap();
+        for (&id, expected) in graph.outputs().iter().zip([-1., 3.]) {
+            assert_eq!(cache.select(&g, id).unwrap().name, "StridedReduction");
+            let op = DeviceOp {
+                id,
+                node: g.node(id),
+                rows: 1,
+                output: g.descriptor(id).unwrap(),
+                operands: &[Operand {
+                    descriptor: &types[0],
+                    offset: 4,
+                    is_constant: false,
+                    is_converted: false,
+                }],
+            };
+            let out = cache.compute(&mut gpu, &op, &[&input]).unwrap();
+            let mut actual = [0f32; 2];
+            gpu.download_output(&out, &mut MutableBufferView::from_slice(&mut actual))
+                .unwrap();
+            assert!(actual[0].is_nan());
+            assert_eq!(actual[1], expected);
+        }
+    }
+}

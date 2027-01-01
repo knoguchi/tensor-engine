@@ -25,6 +25,8 @@ use tensor_engine_runtime::expression::{
     Expression, Kernel, LEAVES, RmsNorm, stencil, transpose_product,
 };
 use tensor_engine_runtime::strided::ViewMap;
+#[cfg(not(te_rocm))]
+use tensor_engine_runtime::strided::ViewReduction;
 use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
@@ -179,6 +181,8 @@ unsafe impl DeviceRepr for Indices {}
 
 enum Program {
     View(ViewMap),
+    #[cfg(not(te_rocm))]
+    ViewReduction(ViewReduction),
     Column(selected_column::Column),
     RmsNorm(RmsNorm),
     Standard(Kernel, Vec<stencil::Lookup>),
@@ -281,6 +285,13 @@ impl<'a> Expressions<'a> {
             };
             (spec, Program::Standard(kernel, lookups))
         } else {
+            #[cfg(not(te_rocm))]
+            if let Some((spec, plan)) = ViewReduction::select(graph, id, rows) {
+                self.programs
+                    .borrow_mut()
+                    .insert(id, Program::ViewReduction(plan));
+                return Some(spec);
+            }
             // Larger expression cones already fold views. A single consumer
             // with only views below it can instead use the strided map.
             let (spec, plan) = ViewMap::select(graph, id, rows)?;
@@ -400,6 +411,13 @@ impl Expressions<'_> {
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
+            #[cfg(not(te_rocm))]
+            Program::ViewReduction(plan) => {
+                let call = plan
+                    .call(op)
+                    .ok_or_else(|| error(ErrorCode::InvalidGraph, "invalid strided reduction"))?;
+                return device.strided_reduction(call, op, inputs);
+            }
             Program::View(plan) => {
                 if inputs.iter().any(|b| !b.is_on(device)) {
                     return Err(error(

@@ -73,7 +73,10 @@ nvcc nor cuBLAS. The full `Device` keeps its existing hardware requirements.
 
 The synchronous Pascal backend accepts nonempty, contiguous Float32 inputs
 at offset zero. It supports equal-shape addition and rank-two matrix
-multiplication. With multiple logical rows, supply both addition inputs
+multiplication. It also supports Slice, Transpose and single-axis sum,
+maximum, minimum and product. Attach a fresh `PascalExpressions::default()`
+to each resolved graph with `DeviceSession::set_fusion` to reduce sliced
+or transposed Float32 inputs directly. With multiple logical rows, supply both addition inputs
 per row and share the right matrix across rows for multiplication. Inspect
 `prepare_backend` and call `require_device()` or execute with strict mode
 to reject CPU fallback before submitting any work.

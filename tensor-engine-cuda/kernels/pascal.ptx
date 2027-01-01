@@ -503,3 +503,75 @@ copy_feature:
     atom.global.exch.b32 tid, [ptr], value;
     ret;
 }
+
+// A dense output element owns a line of the original allocation. Reuse
+// its coordinate calculation for materialization (op 5, one raw word).
+.visible .entry pascal_lines(
+    .param .u64 src, .param .u64 dst, .param .u32 count, .param .u32 axes,
+    .param .align 4 .b8 dims[32], .param .align 4 .b8 steps[32],
+    .param .u32 first, .param .u32 code, .param .u32 terms, .param .u32 stride
+) {
+    .reg .pred done, copy_word, sum_op, max_op, min_op, prod_op;
+    .reg .u32 tid, block, size, i, len, axis, dim, step, index, coord, pos, op, delta;
+    .reg .u64 a, b, off, d, s;
+    .reg .f32 acc, x;
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mad.lo.u32 i, block, size, tid;
+    ld.param.u32 len, [count];
+    setp.ge.u32 done, i, len;
+    @done ret;
+    ld.param.u64 a, [src];
+    ld.param.u64 b, [dst];
+    mul.wide.u32 off, i, 4;
+    add.u64 b, b, off;
+    ld.param.u32 pos, [first];
+    ld.param.u32 axis, [axes];
+    mov.u32 index, i;
+    setp.eq.u32 done, axis, 0;
+    @done bra LINE_START;
+LINE_AXIS:
+    sub.u32 axis, axis, 1;
+    mul.wide.u32 off, axis, 4;
+    mov.u64 d, dims;
+    mov.u64 s, steps;
+    add.u64 d, d, off;
+    add.u64 s, s, off;
+    ld.param.u32 dim, [d];
+    ld.param.u32 step, [s];
+    rem.u32 coord, index, dim;
+    div.u32 index, index, dim;
+    mad.lo.u32 pos, coord, step, pos;
+    setp.ne.u32 done, axis, 0;
+    @done bra LINE_AXIS;
+LINE_START:
+    ld.param.u32 op, [code];
+    ld.param.u32 len, [terms];
+    ld.param.u32 delta, [stride];
+    setp.eq.u32 copy_word, op, 5;
+    setp.eq.u32 sum_op, op, 0;
+    setp.eq.u32 max_op, op, 1;
+    setp.eq.u32 min_op, op, 2;
+    setp.eq.u32 prod_op, op, 3;
+    // min/max prefer a number over a NaN. Starting from NaN preserves
+    // the all-NaN case without a separate validation pass.
+    mov.f32 acc, 0f7fc00000;
+    @sum_op mov.f32 acc, 0f00000000;
+    @prod_op mov.f32 acc, 0f3f800000;
+LINE_TERM:
+    mul.wide.u32 off, pos, 4;
+    add.u64 off, a, off;
+    ld.global.f32 x, [off];
+    @copy_word mov.f32 acc, x;
+    @sum_op add.rn.f32 acc, acc, x;
+    @max_op max.f32 acc, acc, x;
+    @min_op min.f32 acc, acc, x;
+    @prod_op mul.rn.f32 acc, acc, x;
+    add.u32 pos, pos, delta;
+    sub.u32 len, len, 1;
+    setp.ne.u32 done, len, 0;
+    @done bra LINE_TERM;
+    st.global.f32 [b], acc;
+    ret;
+}

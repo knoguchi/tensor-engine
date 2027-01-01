@@ -200,6 +200,14 @@ struct Lines {
     indices: u32,
 }
 
+/// A zero view count selects dense addressing.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Reduction {
+    lines: Lines,
+    view: Strided,
+}
+
 /// Element strides remain in logical elements regardless of storage width.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -427,34 +435,19 @@ impl Device {
                     [count, 1, 1],
                 );
             }
-            Call::ReduceSum { len, inner } => {
-                let params = Lines {
-                    count: count as u32,
-                    len,
-                    inner,
-                    parts: 1,
-                    k: 0,
-                    indices: 0,
+            Call::ReduceSum { len, inner } | Call::Reduce { len, inner, .. } => {
+                let op = match *call {
+                    Call::Reduce { op, .. } => Some(op),
+                    _ => None,
                 };
-                self.sums(encoder, params, inputs[0], out)?;
-            }
-            Call::Reduce { op, len, inner } => {
-                let params = Lines {
-                    count: count as u32,
-                    len,
-                    inner,
-                    parts: 1,
-                    k: op,
-                    indices: 0,
-                };
-                let buffers = [inputs[0], out];
-                // Many results keep the device busy with a thread each.
-                if len < 64 || count >= 4096 {
-                    let grid = [count, 1, 1];
-                    self.step(encoder, &kernels.reduce_threads, &buffers, &params, grid);
-                } else {
-                    self.groups(encoder, &kernels.reduce_groups, &buffers, &params, count);
-                }
+                self.reduce_lines(
+                    encoder,
+                    inputs[0],
+                    out,
+                    [count as u32, len, inner],
+                    op,
+                    Strided::default(),
+                )?;
             }
             Call::Cumulative { op, lines, len } => {
                 let params = Lines {
@@ -628,15 +621,48 @@ impl Device {
         Ok(())
     }
 
-    fn sums(
+    /// Sum (None) keeps the same compensated tree for dense and view inputs.
+    pub(super) fn reduce_lines(
         &self,
         encoder: &Encoder,
-        params: Lines,
         x: &SharedBuffer,
         out: &SharedBuffer,
+        [count, len, inner]: [u32; 3],
+        op: Option<u32>,
+        view: Strided,
     ) -> Result<(), TensorError> {
         let kernels = &self.operators;
-        let Lines { count, len, .. } = params;
+        let lines = Lines {
+            count,
+            len,
+            inner,
+            parts: 1,
+            k: op.unwrap_or_default(),
+            indices: 0,
+        };
+        let params = Reduction { lines, view };
+        if op.is_some() {
+            let buffers = [x, out];
+            // Many results keep the device busy with a thread each.
+            if len < 64 || count >= 4096 {
+                self.step(
+                    encoder,
+                    &kernels.reduce_threads,
+                    &buffers,
+                    &params,
+                    [count as usize, 1, 1],
+                );
+            } else {
+                self.groups(
+                    encoder,
+                    &kernels.reduce_groups,
+                    &buffers,
+                    &params,
+                    count as usize,
+                );
+            }
+            return Ok(());
+        }
         let simds = |count: u32| {
             (count as usize).div_ceil(THREADS / kernels.sum_simds.threadExecutionWidth())
         };
@@ -659,7 +685,8 @@ impl Device {
             );
         } else {
             let parts = (128 / count.max(1)).min(len.div_ceil(2048)).max(1);
-            let params = Lines { parts, ..params };
+            let lines = Lines { parts, ..lines };
+            let params = Reduction { lines, view };
             let groups = (count * parts) as usize;
             if parts == 1 {
                 self.groups(encoder, &kernels.sum_groups, &[x, out], &params, groups);
@@ -673,10 +700,13 @@ impl Device {
                 &params,
                 groups,
             );
-            let join = Lines {
-                len: parts,
-                inner: 1,
-                ..params
+            let join = Reduction {
+                lines: Lines {
+                    len: parts,
+                    inner: 1,
+                    ..lines
+                },
+                view: Strided::default(),
             };
             self.groups(
                 encoder,

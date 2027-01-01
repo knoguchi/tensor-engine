@@ -10,7 +10,7 @@ use tensor_engine_ir::{ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
     DeviceOp, Fusion, Operand, Replacement,
     expression::{Cones, EpilogueMode, Kernel, LEAVES, RmsNorm, stencil, transpose_product},
-    strided::ViewMap,
+    strided::{ViewMap, ViewReduction},
 };
 
 enum MetalKernel {
@@ -18,6 +18,7 @@ enum MetalKernel {
     RmsNorm(RmsNorm),
     Generated(Kernel),
     View(ViewMap),
+    Reduction(ViewReduction),
     Product {
         logical: [TensorDescriptor; 2],
         transpose: [bool; 2],
@@ -111,6 +112,9 @@ impl Expressions {
             })
             // A larger expression already folds its input views. A single
             // consumer can read them directly with the built-in map kernel.
+            .or_else(|| {
+                ViewReduction::select(graph, id, rows).map(|(r, p)| (r, MetalKernel::Reduction(p)))
+            })
             .or_else(|| ViewMap::select(graph, id, rows).map(|(r, p)| (r, MetalKernel::View(p))))?;
         // Larger bare sums may require the dedicated multi-group tree.
         if let MetalKernel::Generated(Kernel::Expression(program)) = &kernel
@@ -275,11 +279,10 @@ impl Fusion<Device> for &Expressions {
             || inputs.len() != s.input_types.len()
             || op.operands.len() != inputs.len()
             || inputs.iter().any(|b| !b.is_on(device))
-            || op
-                .operands
-                .iter()
-                .zip(&s.input_types)
-                .any(|(arg, ty)| arg.offset != 0 || arg.descriptor != ty)
+            || op.operands.iter().zip(&s.input_types).any(|(arg, ty)| {
+                arg.descriptor != ty
+                    || (arg.offset != 0 && !matches!(s.kernel, MetalKernel::Reduction(_)))
+            })
         {
             return Err(invalid());
         }
@@ -293,6 +296,21 @@ impl Fusion<Device> for &Expressions {
         } = &mut *s;
         let kernel = match &*kernel {
             MetalKernel::Generated(kernel) => kernel,
+            MetalKernel::Reduction(plan) => {
+                let (view, len, stride) = plan.call(op).ok_or_else(invalid)?;
+                let out = device.graph_buffer(op.output.byte_size(op.rows)?)?;
+                device.queued(|d, q| {
+                    d.reduce_lines(
+                        &q.encoder()?,
+                        &inputs[0].buffer,
+                        &out.buffer,
+                        [view.count, len, stride],
+                        view.op.checked_sub(1),
+                        view,
+                    )
+                })?;
+                return Ok(out);
+            }
             MetalKernel::View(plan) => {
                 let call = plan.call(op).ok_or_else(invalid)?;
                 let buffers = [

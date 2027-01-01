@@ -1260,6 +1260,24 @@ Unaligned byte ranges may require a compact copy on the GPU. Inner-axis
 slices and slices across multiple logical rows can also require a device
 kernel to pack the result. Host outputs still require a download.
 
+<a id="reduce-a-view"></a>
+**Reduce a view.** Within a graph, enable the Metal or CUDA `Expressions`
+pass with `DeviceSession::set_fusion`. On Pascal, use a separate
+`PascalExpressions::default()` per resolved graph. For example, on an
+input of shape `[5, 9]`, this sums rows 1 through 3 for each of columns
+2 through 6 and returns a `[5, 1]` tensor per logical row.
+
+```text
+(graph (per_row x Float32)
+  (output (reduce_sum (slice (transpose (slice x 1 2 5) 1 0) 1 1 3) 1)))
+```
+
+The profiler reports `StridedReduction` when the operation reads the
+original allocation directly. This works for plain Float32, fixed-start
+slices and permutations with `reduce_sum`, `reduce_min`, `reduce_max`
+and `reduce_prod`. If the graph also returns the input view of the
+reduction, the reduction consumes the copy needed for that output.
+
 Metal and CUDA with stream-ordered allocation queue dependent graphs
 without waiting at each graph boundary. The GPU runs the producer before
 its consumer on the same queue. Drop intermediate handles after submitting

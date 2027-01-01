@@ -26,7 +26,7 @@ establishes physical GPU performance or correctness.**
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
-| Pascal Float32 kernels | N/A | HW | No | No | MX250 and RTX 4070 Ti SUPER. Equal-shape Add and rank-two MatMul with shared right operand. The direct API also supports ID compaction and one selected matrix per vector. |
+| Pascal Float32 kernels | N/A | HW | No | No | MX250 and RTX 4070 Ti SUPER. Equal-shape Add, rank-two MatMul with shared right operand, Slice, Transpose and reductions. The direct API also supports ID compaction and one selected matrix per vector. |
 | Float32 graph execution | HW | HW | HW | Sim | Dense arithmetic, products and reductions |
 | Float64 matrix products | HW | HW | HW | Sim | Metal uses software arithmetic |
 | Float64 softmax and top-k | HW | HW | No | Code | Metal host graphs can fall back to CPU |
@@ -69,6 +69,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
 | Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
 | Strided view consumers | N/A | HW | HW | Code | Float32 unary and binary maps can read permutations and fixed-start slices directly, including broadcast operands. |
+| Strided view reductions | N/A | HW | HW | No | [Float32 sum, maximum, minimum and product](../tensor-engine-runtime/docs/memory-management.md#reduce-a-view) on fixed-start slices and permutations. Includes Pascal via PascalExpressions. |
 | Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
 | Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
 | Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections |
