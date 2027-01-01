@@ -15,6 +15,10 @@ pub struct StorageIdentity(OnceLock<Arc<()>>);
 /// Report the root allocation and its full logical byte length.
 pub trait ResidentStorage {
     fn storage(&self) -> (&StorageIdentity, usize);
+    /// Logical bytes available through this handle. Views must override this.
+    fn logical_bytes(&self) -> usize {
+        self.storage().1
+    }
     fn is_view(&self) -> bool;
 }
 
