@@ -23,6 +23,27 @@ The small integer-valued Float32 inputs allow exact comparison.
   measures elapsed time. Kernel launches remain unmeasured. The path requires `with_batch_stages()`.
   Existing model pipelines without this option keep their original plans.
 
+## v0.7.0 release candidate
+
+The [black rerun](../../benchmarks/stress/v0.7.0/idle/README.md) supersedes
+the original black timings. It reused the Mac data. Run
+`python3 benchmarks/stress/v0.7.0/idle/compare.py` for the three-way
+comparison and matched controls.
+
+The [#263 archive](../../benchmarks/stress/v0.7.0/README.md) covers develop
+at `12233b0`. Run `python3 benchmarks/stress/v0.7.0/review.py` to compare
+the two releases. Reproduce the original absolute checks with the
+[shared runner](../../benchmarks/stress/README.md). Run both short and long
+reports even when one fails.
+
+The short check passed. Long weather still fails 48 comparisons. The
+maximum errors, tolerances, conservation records and ordered predictions
+match #244 on both hosts. The instrumented long replay reproduced each
+backend's snapshots. Scheduled operations and fused counts stayed the
+same across all 20 stage and backend pairs. Keep the timing controls
+separate from the saved-run comparison because black had concurrent
+CPU and memory load.
+
 ## Resident indices and storage
 
 The [selection benchmark](../../benchmarks/performance/resident-weight-blocks/README.md)

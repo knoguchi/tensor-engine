@@ -1,0 +1,5 @@
+order,revision,device,workload,size,phase,median_ms
+1,baseline,cpu,granite,128,prefill,3498.677822
+1,baseline,cpu,granite,128,decode,7050.2263465
+2,candidate,cpu,granite,128,prefill,3462.6577415
+2,candidate,cpu,granite,128,decode,7153.272755
