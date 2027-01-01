@@ -62,8 +62,21 @@ integer types use the same wide accumulation as graph products.
 Use `Float32` with `Float32`, `Int8` or `Q8_0` weights, or `Float64` with
 `Float64` weights. The build script compiles kernels to PTX. Set `NVCC`
 if nvcc is outside `PATH` and `/usr/local/cuda/bin`. A build without nvcc
-can run CPU tests, but opening a device requires embedded PTX and a working
-CUDA driver.
+can run CPU tests and the limited Pascal backend.
+
+### Pascal GPUs
+
+Use `PascalDevice::new()` or `PascalDevice::with_ordinal(index)` with
+`tensor_engine_runtime::DeviceSession` on a GPU with compute capability
+6.1 or later. The driver compiles embedded PTX. This path requires neither
+nvcc nor cuBLAS. The full `Device` keeps its existing hardware requirements.
+
+The synchronous Pascal backend accepts nonempty, contiguous Float32 inputs
+at offset zero. It supports equal-shape addition and rank-two matrix
+multiplication. With multiple logical rows, supply both addition inputs
+per row and share the right matrix across rows for multiplication. Inspect
+`prepare_backend` and call `require_device()` or execute with strict mode
+to reject CPU fallback before submitting any work.
 
 ## Dense F32 products
 

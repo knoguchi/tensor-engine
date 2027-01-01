@@ -48,7 +48,7 @@ fn main() {
         // with an error that names the cause, see `Device::open`.
         if !nvcc.is_file() {
             println!(
-                "cargo:warning=nvcc not found at {}: the CUDA kernels are not compiled, and the CUDA device cannot be opened",
+                "cargo:warning=nvcc not found at {}: only PascalDevice will be available",
                 nvcc.display()
             );
             std::fs::write(&ptx, "").expect("cannot write the empty PTX");

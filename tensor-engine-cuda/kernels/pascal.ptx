@@ -1,0 +1,78 @@
+// Keep this module independent of nvcc's minimum target and CUDA libraries.
+// Each thread owns one output element. Rust validates all extents before launch.
+.version 6.0
+.target sm_61
+.address_size 64
+
+.visible .entry pascal_add(
+    .param .u64 lhs, .param .u64 rhs, .param .u64 dst, .param .u32 count
+) {
+    .reg .pred done;
+    .reg .u32 tid, block, size, i, len;
+    .reg .u64 a, b, c, off;
+    .reg .f32 x, y;
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mad.lo.u32 i, block, size, tid;
+    ld.param.u32 len, [count];
+    setp.ge.u32 done, i, len;
+    @done ret;
+    ld.param.u64 a, [lhs];
+    ld.param.u64 b, [rhs];
+    ld.param.u64 c, [dst];
+    mul.wide.u32 off, i, 4;
+    add.u64 a, a, off;
+    add.u64 b, b, off;
+    add.u64 c, c, off;
+    ld.global.f32 x, [a];
+    ld.global.f32 y, [b];
+    add.rn.f32 x, x, y;
+    st.global.f32 [c], x;
+    ret;
+}
+
+// [rows * M,K] times one shared [K,N] matrix.
+.visible .entry pascal_matmul(
+    .param .u64 lhs, .param .u64 rhs, .param .u64 dst, .param .u32 count,
+    .param .u32 inner_dim, .param .u32 cols
+) {
+    .reg .pred done;
+    .reg .u32 tid, block, size, i, len, row, col, k, n;
+    .reg .u64 a, b, c, off, stride;
+    .reg .f32 x, y, acc;
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 size, %ntid.x;
+    mad.lo.u32 i, block, size, tid;
+    ld.param.u32 len, [count];
+    setp.ge.u32 done, i, len;
+    @done ret;
+    ld.param.u64 a, [lhs];
+    ld.param.u64 b, [rhs];
+    ld.param.u64 c, [dst];
+    ld.param.u32 k, [inner_dim];
+    ld.param.u32 n, [cols];
+    div.u32 row, i, n;
+    rem.u32 col, i, n;
+    mul.lo.u32 row, row, k;
+    mul.wide.u32 off, row, 4;
+    add.u64 a, a, off;
+    mul.wide.u32 off, col, 4;
+    add.u64 b, b, off;
+    mul.wide.u32 off, i, 4;
+    add.u64 c, c, off;
+    mul.wide.u32 stride, n, 4;
+    mov.f32 acc, 0f00000000;
+dot_loop:
+    ld.global.f32 x, [a];
+    ld.global.f32 y, [b];
+    fma.rn.f32 acc, x, y, acc;
+    add.u64 a, a, 4;
+    add.u64 b, b, stride;
+    sub.u32 k, k, 1;
+    setp.ne.u32 done, k, 0;
+    @done bra dot_loop;
+    st.global.f32 [c], acc;
+    ret;
+}
