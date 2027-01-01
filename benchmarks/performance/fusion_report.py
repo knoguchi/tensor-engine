@@ -8,10 +8,10 @@ from pathlib import Path
 
 def report(log, database):
     lines = Path(log).read_text().splitlines()
-    header = next(line[line.index("case,n,") :] for line in lines if "case,n," in line)
+    header = next(line[line.index("case,") :] for line in lines if "case," in line)
     trials = list(
         csv.DictReader(
-            [header, *(line for line in lines if line.startswith("stencil,"))]
+            [header, *(line for line in lines if line.startswith(("stencil,", "rms,")))]
         )
     )
     db = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)
@@ -42,7 +42,12 @@ def report(log, database):
     )
     writer.writeheader()
     for trial in trials:
-        remaining = 4 * int(trial["n"])
+        if trial["case"] == "rms":
+            lines = int(trial["lines"]) * int(trial["rows"])
+            width = int(trial["width"])
+            remaining = 4 * lines * width
+        else:
+            remaining = 4 * int(trial["n"])
         while remaining > 0:
             end, size = next(copies)
             remaining -= size
@@ -67,15 +72,28 @@ def report(log, database):
             if op == 0:
                 peak = max(peak, live)
             event = next(events)
-        # The caller keeps three inputs live. The separate path allocates
-        # two gather outputs and the final expression output concurrently.
-        separate = trial["variant"] == "separate"
-        expected = 4 * int(trial["n"]) * (6 if separate else 4)
-        if count != int(trial["graph_ops"]) or names[:count] != (
-            ["gather_32", "gather_32", "expression_map"]
-            if separate
-            else ["expression_stencil"]
-        ):
+        if trial["case"] == "rms":
+            fused = trial["fusion"] == "RmsNorm"
+            # Two full arrays plus a shared vector. The baseline also
+            # materializes a single sum per line on the graph stream.
+            expected = 4 * (2 * lines * width + width + (0 if fused else lines))
+            if fused:
+                valid = names[:count] == ["expression_rms_norm"]
+            else:
+                valid = names[:count] in (
+                    ["expression_long_sum", "expression_join_sums", "expression_map"],
+                    ["expression_long_sum", "expression_map"],
+                    ["expression_warp_sum", "expression_map"],
+                )
+        else:
+            separate = trial["variant"] == "separate"
+            expected = 4 * int(trial["n"]) * (6 if separate else 4)
+            valid = names[:count] == (
+                ["gather_32", "gather_32", "expression_map"]
+                if separate
+                else ["expression_stencil"]
+            )
+        if not valid:
             raise ValueError(f"unexpected kernels {names[:count]}")
         if peak != expected or peak < int(trial["peak_device_bytes"]):
             raise ValueError(f"unexpected allocation peak {peak}, expected {expected}")
@@ -88,7 +106,7 @@ def report(log, database):
             )
         )
         start = end
-    if next(copies, None) or len(trials) != 6:
+    if next(copies, None) or len(trials) != (14 if trials[0]["case"] == "rms" else 6):
         raise ValueError("incomplete sweep")
 
 

@@ -48,7 +48,7 @@ pin=benchmarks/performance/on-black
 "$pin" "$bin" --ignored --exact measure --nocapture >timing.log
 "$pin" nsys profile -t cuda --sample=none --cpuctxsw=none --cuda-memory-usage=true \
     --export=sqlite -o stencil "$bin" --ignored --exact measure --nocapture
-python3 benchmarks/performance/stencil-fusion/report.py timing.log stencil.sqlite
+python3 benchmarks/performance/fusion_report.py timing.log stencil.sqlite
 ```
 
 Run `ci/pantheonsim.sh` for mi300x and rx6900xt with the ROCm SDK and

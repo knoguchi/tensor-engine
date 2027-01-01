@@ -4,10 +4,11 @@ use super::{Device, Encoder, GraphBuffer, Pipeline, SharedBuffer};
 use objc2_metal::MTLComputePipelineState;
 use tensor_engine_core::TensorError;
 use tensor_engine_runtime::DeviceOp;
+use tensor_engine_runtime::expression::RmsNorm;
 use tensor_engine_runtime::strided::{COPY, COPY_8, COPY_16, COPY_64, Call, Strided, elements};
 
 /// Threads of a threadgroup. The kernels of `top_k` rely on it.
-const THREADS: usize = 256;
+pub(super) const THREADS: usize = 256;
 
 pub(super) struct Operators {
     sum_partial: Pipeline,
@@ -546,103 +547,27 @@ impl Device {
         }
         Ok(())
     }
-}
 
-/// Last-axis Float32 RMS normalization. Preserve the scale from the graph
-/// and round intermediate results in the same order as the source operators.
-pub(super) struct RmsNorm {
-    width: usize,
-    scale: f32,
-    epsilon: f32,
-}
-
-impl RmsNorm {
-    pub(super) fn select(
-        g: &tensor_engine_ir::ResolvedGraph<'_>,
-        id: tensor_engine_ir::ValueId,
-    ) -> Option<(tensor_engine_runtime::Replacement, Self)> {
-        use tensor_engine_core::DType;
-        use tensor_engine_ir::{
-            BinaryOp::{Add, Mul},
-            Node,
-            UnaryOp::{Reciprocal, Sqrt},
-        };
-        let binary = |v, op| match *g.node(v) {
-            Node::Binary {
-                op: actual,
-                lhs,
-                rhs,
-            } if actual == op => Some((lhs, rhs)),
-            _ => None,
-        };
-        let unary = |v, op| match *g.node(v) {
-            Node::Unary { op: actual, input } if actual == op => Some(input),
-            _ => None,
-        };
-        let scalar = |v| match *g.node(v) {
-            Node::Scalar {
-                dtype: DType::Float32,
-                value,
-            } => Some(value as f32),
-            _ => None,
-        };
-        let (normalized, weight) = binary(id, Mul)?;
-        let (x, inv) = binary(normalized, Mul)?;
-        let (mean, eps) = binary(unary(unary(inv, Reciprocal)?, Sqrt)?, Add)?;
-        let (sum, scale) = binary(mean, Mul)?;
-        let Node::ReduceSum { input, axis } = *g.node(sum) else {
-            return None;
-        };
-        let ty = g.descriptor(x)?;
-        let w = g.descriptor(weight)?;
-        let width = *ty.shape.last()?;
-        if binary(input, Mul)? != (x, x)
-            || axis + 1 != ty.rank()
-            // Short lines do not amortize a full threadgroup and barriers.
-            || width <= THREADS
-            || ty.shape.contains(&0)
-            || ty.plain() != Some(DType::Float32)
-            || g.descriptor(id)? != ty
-            || w.plain() != Some(DType::Float32)
-            || !(w == ty
-                || w.shape.last() == Some(&width)
-                    && w.byte_size(1).ok()? == width.checked_mul(4)?)
-        {
-            return None;
-        }
-        Some((
-            tensor_engine_runtime::Replacement {
-                name: "RmsNorm",
-                inputs: vec![x, weight],
-            },
-            Self {
-                width,
-                scale: scalar(scale)?,
-                epsilon: scalar(eps)?,
-            },
-        ))
-    }
-
-    pub(super) fn enqueue(
+    pub(super) fn enqueue_rms_norm(
         &self,
-        device: &Device,
+        norm: &RmsNorm,
         op: &DeviceOp<'_>,
         inputs: &[&GraphBuffer],
     ) -> Result<GraphBuffer, TensorError> {
         let bytes = op.output.byte_size(op.rows)?;
-        let out = device.graph_buffer(bytes)?;
-        let lines = op.output.byte_size(1)? / 4 / self.width;
-        let weights = op.operands[1].descriptor.byte_size(1)? / 4 / self.width;
+        let out = self.graph_buffer(bytes)?;
+        let lines = op.output.byte_size(1)? / 4 / norm.width;
+        let weights = op.operands[1].descriptor.byte_size(1)? / 4 / norm.width;
         let params = [
-            self.width as u32,
+            norm.width as u32,
             lines as u32,
             weights as u32,
             u32::from(!op.operands[0].is_constant),
             u32::from(!op.operands[1].is_constant),
-            self.scale.to_bits(),
-            self.epsilon.to_bits(),
+            norm.scale.to_bits(),
+            norm.epsilon.to_bits(),
         ];
-        device.queued(|d, q| {
+        self.queued(|d, q| {
             d.groups(
                 &*q.encoder()?,
                 &d.operators.rms_norm,

@@ -46,7 +46,7 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
 | MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |
 | UInt8 conversion inside MatMul | N/A | HW | HW | Code | Convert to Float32 while reading the left operand |
-| Wide RMS normalization | N/A | No | HW | No | Single-dispatch Float32 expression, last axis wider than 256 |
+| Wide RMS normalization | N/A | HW | HW | Sim | Single-dispatch Float32 expression, last axis wider than 256 |
 | Packed row concatenation | N/A | HW | No | Code | `PackRows` for separate input allocations |
 | Int8 dequantization inside MatMul | N/A | HW | No | Code | Graph conversion folded into a product |
 | Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
@@ -65,6 +65,13 @@ provider. Look for `GatherExpression` in the session profile. Returning
 a gathered vector as an additional output keeps that gather separate.
 On CUDA and ROCm, `Expressions::with_stencil(false)` disables this
 optimization while retaining pointwise fusion.
+
+For wide RMS normalization, the expression provider recognizes
+`(x * reciprocal(sqrt(reduce_sum(x*x) * scale + epsilon))) * weight`
+along the last axis. Supply a weight vector or a tensor matching the input.
+Look for `RmsNorm` in the profile. Shorter vectors keep the ordinary
+expression path. CUDA and ROCm expose `Expressions::with_rms_norm(false)`
+to disable this fusion independently.
 
 ## Resident execution and memory
 
