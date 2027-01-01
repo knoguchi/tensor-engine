@@ -87,7 +87,9 @@ sequential. It queues up to four tokens between waits for resident
 weights and drains after each token for streamed weights. All paths
 check for deferred device errors and reset the sequence on failure.
 With a device attached, `Session::device_stats` reports plan reuse in
-`DeviceStats::plan_hits`. A missing kernel or insufficient
+`DeviceStats::plan_hits` and `plan_misses`. The separate `resolution_hits`
+field counts reuse of inferred shapes while binding current tokens and
+expert IDs. A missing kernel or insufficient
 device memory fails the step and resets the sequence. The default device
 budget is 512 MiB. Increase it for larger models or longer contexts.
 

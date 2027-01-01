@@ -106,3 +106,60 @@ fn measure_shapes() {
         sweep(capacity, 32, true);
     }
 }
+
+/// The two model slots intentionally use the same local weight key.
+/// A plan hit must bind both the current model and the current route values.
+#[test]
+#[ignore = "requires Metal or CUDA"]
+fn dynamic_indices_rebind_models_and_reject_bad_ids() {
+    let mut pipe = ResidentPipeline::new(Gpu::new().unwrap(), 1 << 20, EvictionPolicy::Lru, 4)
+        .with_batch_stages()
+        .with_fusion();
+    let mut run = |model: u64,
+                   indices: &[u32]|
+     -> Result<Vec<f32>, tensor_engine_core::TensorError> {
+        let graph: Graph =
+            "(graph (shared w Float32) (per_row ids UInt32) (output (gather w ids 0)))".parse()?;
+        let w = [model as f32, 2., 3., 4.];
+        let args = [
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::Float32, [4, 1]),
+                rows: 1,
+                is_constant: true,
+                data: BufferView::from_slice(&w),
+            },
+            TensorBatch {
+                descriptor: TensorDescriptor::new(DType::UInt32, [indices.len()]),
+                rows: 1,
+                is_constant: false,
+                data: BufferView::from_slice(indices),
+            },
+        ];
+        let out = pipe.submit(
+            model,
+            graph,
+            &args,
+            &[None, None],
+            &[Some([7; 16]), None],
+            1,
+            4096,
+        )?;
+        let mut actual = vec![0.; indices.len()];
+        pipe.download_output(
+            &out.buffers[0],
+            &mut MutableBufferView::from_slice(&mut actual),
+        )?;
+        Ok(actual)
+    };
+    assert_eq!(run(10, &[0, 2, 0]).unwrap(), [10., 3., 10.]);
+    assert_eq!(run(20, &[3, 0, 1]).unwrap(), [4., 20., 2.]);
+    assert_eq!(run(10, &[0, 1]).unwrap(), [10., 2.]);
+    assert_eq!(run(10, &[3, 3, 0]).unwrap(), [4., 4., 10.]);
+    assert_eq!(
+        run(10, &[0, 4, 0]).unwrap_err().code(),
+        tensor_engine_core::ErrorCode::IndexOutOfRange
+    );
+    assert_eq!(run(20, &[1, 0, 2]).unwrap(), [2., 20., 3.]);
+    assert!(pipe.plan_hits() >= 3);
+    assert!(pipe.resolution_hits() >= 3);
+}

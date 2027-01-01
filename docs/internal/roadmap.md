@@ -19,6 +19,7 @@ Review all four columns when changing a backend. Follow the
 | S | [Implemented](../../benchmarks/performance/shared-input-products/README.md#dispatch-aware-selection) | Account for packing and output materialization when combining products | CUDA prices extra launches using measured map spacing. The former +17.81% case now stays independent (0.00% paired change). Seven other cases retained batching. Revalidate the calibration on other GPU families. |
 | S | [Implemented](validation.md#qwen4-shared-projections) | Apply shared-input batching to Qwen4 resident graphs | Cache ordered weight banks, preserve plans across equivalent memory budgets and check predictions against #263 on Metal and CUDA. |
 | S | [Implemented](../../benchmarks/stress/qwen-routing/README.md) | Keep Qwen4 prefill routing on device | Two grouped products per Wide prompt on Metal and CUDA. Verify route order and only 17 token IDs downloaded per sequence. Track cold layout conversion and Metal decode variability. |
+| S | [Implemented](../../benchmarks/stress/qwen-plans/README.md) | Reuse plans with dynamic indices | Bind current indices and model weights to cached shape and execution plans. Metal and CUDA checked repeated IDs, changed shapes, out-of-range IDs, retry and Qwen4 predictions against #266. |
 
 ## v0.7.0 priorities
 

@@ -2269,3 +2269,22 @@ rows. The tile count includes all passes and the final graph. Memory
 must accommodate the summaries on the host and each pass can recompute
 its upstream graph. Unsupported layouts still use existing placement
 and may materialize intermediates.
+
+## Reuse plans with dynamic indices
+
+Pass changing IDs and scores as ordinary tensor inputs. A resident pipeline
+can reuse inferred shapes and slice extents when the graph and descriptors
+match. It still checks index bounds and binds current buffers on each call.
+An out-of-range index can surface at `finish()` on asynchronous devices.
+Discard the pending results on error.
+
+With `with_batch_stages()`, structurally equivalent submissions across
+model IDs may share a shape-specific program. The weights stay keyed by
+model ID. Input roles, output order, scalar bits, batching limits and
+workspace decisions must remain compatible. Region replay keeps separate
+programs per ID to avoid sharing captured bindings across models.
+
+Use `resolution_hits()` to count shape inference reuse. For structural
+plans, compute the hit rate from `plan_stats().hits` divided by the sum
+of hits and misses when that sum is positive. Standalone scans skip
+this lookup. A structural hit does not imply a CUDA Graph replay.

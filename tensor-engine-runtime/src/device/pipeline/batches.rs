@@ -351,8 +351,11 @@ impl<D: Device> ResidentPipeline<D> {
             workspace: batch.workspace,
             unified: self.ledger.is_some(),
         };
-        if let Some(i) = self.slots.iter().position(|s| {
-            s.id == id
+        // Separate execution identity from the model ID used to look up
+        // weights. Keep captured command sequences private to each ID.
+        let share = !self.device.region_replay_enabled();
+        if let Some(i) = self.slots.iter().rposition(|s| {
+            (s.id == id || share)
                 && s.variant.as_ref().is_some_and(|v| {
                     v.rows == rows
                         && v.types == types
@@ -366,7 +369,8 @@ impl<D: Device> ResidentPipeline<D> {
                         && (Arc::ptr_eq(&v.source, &source) || equivalent(&v.source, &source))
                 })
         }) {
-            let slot = self.slots.remove(i).unwrap();
+            let mut slot = self.slots.remove(i).unwrap();
+            slot.id = id;
             batch.stats = BatchStats {
                 hits: batch.stats.hits + 1,
                 builds: batch.stats.builds,
@@ -396,6 +400,7 @@ impl<D: Device> ResidentPipeline<D> {
         Ok(Slot {
             id,
             graph,
+            resolution: None,
             variant: Some(Box::new(Variant {
                 source,
                 available,

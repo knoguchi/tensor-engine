@@ -70,6 +70,7 @@ fn binary_upload<D: Device>(
 struct Slot<D: Device> {
     id: u64,
     graph: Arc<Graph>,
+    resolution: Option<tensor_engine_ir::Resolution>,
     fusion: Option<Programs<D>>,
     variant: Option<Box<batches::Variant>>,
 }
@@ -165,6 +166,7 @@ pub struct ResidentPipeline<D: Device> {
     batch: Option<Box<batches::Batcher>>,
     capacity: usize,
     plans: PlanCache,
+    resolution_hits: u64,
     pending: bool,
     scan_dispatches: u64,
     ledger: Option<memory::Ledger<D::Buffer>>,
@@ -182,6 +184,7 @@ impl<D: Device> ResidentPipeline<D> {
             fusion: false,
             batch: None,
             capacity,
+            resolution_hits: 0,
             plans: PlanCache::with_capacity(capacity),
             pending: false,
             scan_dispatches: 0,
@@ -293,6 +296,11 @@ impl<D: Device> ResidentPipeline<D> {
     pub fn region_stats(&self) -> super::RegionStats {
         self.device.region_stats()
     }
+    /// Submissions that reused shape inference and fixed slice extents.
+    pub fn resolution_hits(&self) -> u64 {
+        self.resolution_hits
+    }
+
     pub fn plan_hits(&self) -> u64 {
         self.plans.hits()
     }
@@ -425,12 +433,23 @@ impl<D: Device> ResidentPipeline<D> {
                         id,
                         graph: graph.into(),
                         variant: None,
+                        resolution: None,
                         fusion: None,
                     }
                 }
             }
         };
-        let result = slot.graph.resolve(&types).and_then(|resolved| {
+        let resolved = if let Some(cached) = slot
+            .resolution
+            .take()
+            .and_then(|r| r.bind(&slot.graph, &types))
+        {
+            self.resolution_hits += 1;
+            Ok(cached)
+        } else {
+            slot.graph.resolve(&types)
+        };
+        let result = resolved.and_then(|resolved| {
             if self.fusion {
                 if slot
                     .fusion
@@ -451,7 +470,9 @@ impl<D: Device> ResidentPipeline<D> {
                         });
                 }
             }
-            run(self, &resolved, &mut slot.fusion)
+            let result = run(self, &resolved, &mut slot.fusion);
+            slot.resolution = Some(resolved.into_resolution());
+            result
         });
         if result.is_err() {
             self.device.forget_regions(slot.graph.identity());

@@ -11,6 +11,10 @@ pub struct DeviceStats {
     pub device_graphs: usize,
     /// Resident submissions that reused a cached execution plan.
     pub plan_hits: u64,
+    /// Structural lookups requiring a fresh plan.
+    pub plan_misses: u64,
+    /// Graphs that reused resolved shapes independently of plan hits.
+    pub resolution_hits: u64,
     /// GPU command reuse counters, separate from structural plan hits.
     pub regions: tensor_engine_runtime::RegionStats,
     /// High-water mark for the resident graph-buffer pool, excluding driver resources.
