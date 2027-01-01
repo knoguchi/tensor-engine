@@ -40,7 +40,7 @@ mod q81;
 mod tile_pipeline;
 pub use q81::Q81Gemm;
 mod strided;
-pub use expression::{Cones, EpilogueMode, Expressions};
+pub use expression::{Cones, EpilogueMode, Expressions, PackRows};
 pub use graph::GraphBuffer;
 
 use std::collections::HashMap;

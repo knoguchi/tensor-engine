@@ -24,6 +24,7 @@ use tensor_engine_runtime::expression::{Expression, Kernel};
 use tensor_engine_runtime::{DeviceOp, Fusion, Replacement};
 
 pub(super) struct Functions {
+    pack: CudaFunction,
     gemv_u8: CudaFunction,
     gemm_u8: CudaFunction,
     gemv_bias: CudaFunction,
@@ -44,6 +45,7 @@ impl Functions {
                 .map_err(|e| driver_error("find a kernel", &e))
         };
         Ok(Self {
+            pack: function("pack_rows_f32")?,
             gemv_u8: function("gemv_u8_f32")?,
             gemm_u8: function("gemm_u8_f32")?,
             gemv_bias: function("gemv_bias")?,
@@ -241,6 +243,109 @@ impl Fusion<Device> for Expressions<'_> {
                 unsafe { launch.launch(blocks(expression.0.count)) }.map_err(failed)?;
             }
         }
+        Ok(out)
+    }
+}
+
+/// Fuse leading-axis concatenations of up to 256 equal-width Float32
+/// rows. Use with DeviceSession::set_fusion on an auto-batched graph.
+pub struct PackRows;
+
+#[repr(transparent)]
+struct Pointers([u64; 256]);
+// SAFETY: same layout as RowPointers on 64-bit CUDA.
+unsafe impl DeviceRepr for Pointers {}
+
+impl Fusion<Device> for PackRows {
+    fn select(&self, g: &ResolvedGraph<'_>, id: ValueId) -> Option<Replacement> {
+        use tensor_engine_core::{DType, Encoding};
+        use tensor_engine_ir::Node;
+        let t = g.descriptor(id)?;
+        let &[rows, width] = t.shape.as_slice() else {
+            return None;
+        };
+        if !(2..=256).contains(&rows)
+            || width == 0
+            || width > u32::MAX as usize
+            || t.dtype != DType::Float32
+            || t.encoding != Encoding::Plain
+            || !matches!(g.node(id), Node::Concat { axis: 0, .. })
+        {
+            return None;
+        }
+        let mut pending = vec![id];
+        let mut inputs = Vec::with_capacity(rows);
+        while let Some(v) = pending.pop() {
+            match *g.node(v) {
+                Node::Concat { lhs, rhs, axis: 0 } => {
+                    pending.push(rhs);
+                    pending.push(lhs);
+                }
+                Node::Reshape { input, .. } => {
+                    if g.descriptor(v)?.shape != [1, width] {
+                        return None;
+                    }
+                    inputs.push(input)
+                }
+                _ if g.descriptor(v)?.shape == [1, width] => inputs.push(v),
+                _ => return None,
+            }
+            if pending.len() + inputs.len() > rows {
+                return None;
+            }
+        }
+        (inputs.len() == rows).then_some(Replacement {
+            name: "pack_rows_f32",
+            inputs,
+        })
+    }
+    fn compute(
+        &self,
+        d: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        let out = self.enqueue(d, op, inputs)?;
+        tensor_engine_runtime::Device::finish(d)?;
+        Ok(out)
+    }
+    fn enqueue(
+        &self,
+        d: &mut Device,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        let invalid = || error(ErrorCode::InvalidGraph, "invalid packed rows");
+        let &[rows, width] = op.output.shape.as_slice() else {
+            return Err(invalid());
+        };
+        if rows != inputs.len()
+            || !(2..=256).contains(&rows)
+            || op.rows != 1
+            || op.output.dtype != tensor_engine_core::DType::Float32
+            || op.output.encoding != tensor_engine_core::Encoding::Plain
+            || width == 0
+            || width > u32::MAX as usize
+            || inputs.iter().any(|x| x.byte_len() < width * 4)
+        {
+            return Err(invalid());
+        }
+        let mut out = d.graph_output(op)?;
+        let mut ptrs = Pointers([0; 256]);
+        for (p, x) in ptrs.0.iter_mut().zip(inputs) {
+            *p = x.values().device_ptr(&d.stream).0;
+        }
+        let width = width as u32;
+        let mut launch = d.stream.launch_builder(&d.expression.pack);
+        launch.arg(&ptrs).arg(out.values_mut()).arg(&width);
+        let cfg = LaunchConfig {
+            grid_dim: (width.div_ceil(256), rows as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: one grid row per checked buffer, covering every output
+        // exactly once. Inputs stay live through submission on this stream.
+        unsafe { launch.launch(cfg) }.map_err(|e| driver_error("pack rows", &e))?;
         Ok(out)
     }
 }
