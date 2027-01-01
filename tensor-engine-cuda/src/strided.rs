@@ -34,6 +34,7 @@ pub(super) struct Functions {
     top_k_f64: CudaFunction,
     sum_partial: CudaFunction,
     contains: CudaFunction,
+    conv2d: CudaFunction,
     dequantize_q8: CudaFunction,
     decode_half: CudaFunction,
     matmul_half: CudaFunction,
@@ -88,6 +89,7 @@ impl Functions {
             top_k_f64: function("top_k_f64")?,
             sum_partial: function("sum_partial")?,
             contains: function("set_contains")?,
+            conv2d: function("conv2d_f32")?,
             dequantize_q8: function("dequantize_q8")?,
             decode_half: function("decode_half_storage")?,
             matmul_half: function("matmul_half_storage")?,
@@ -137,6 +139,12 @@ unsafe impl DeviceRepr for Wide {}
 
 // SAFETY: plain integers, with the layout of the C struct.
 unsafe impl DeviceRepr for Space {}
+
+#[repr(transparent)]
+struct Convolution([u32; 20]);
+
+// SAFETY: exactly the twenty unsigned fields of Conv2dParams in matmul.cu.
+unsafe impl DeviceRepr for Convolution {}
 
 /// `Bank` in the kernels: the matrices that a product selects, or zeros.
 #[repr(C)]
@@ -661,6 +669,23 @@ impl Device {
                     .arg(&query_step);
                 // SAFETY: checked UInt32 rows, with zero steps for shared inputs.
                 launched(unsafe { launch.launch(threads(count)) })?;
+            }
+            Call::Conv2d(params) => {
+                self.graph_kernel = Some("Conv2d");
+                // Keep a tile inside one group. The kernel uses the same
+                // width when it maps the thread index to output channels.
+                let per_group = params[5] / params[16];
+                let lanes = if per_group.is_multiple_of(4) { 4 } else { 1 };
+                let shape = Convolution(params);
+                let mut launch = stream.launch_builder(&functions.conv2d);
+                launch
+                    .arg(inputs[0].values())
+                    .arg(inputs[1].values())
+                    .arg(out.values_mut())
+                    .arg(&shape);
+                // SAFETY: Call validated NCHW/OIHW extents and group divisibility.
+                // Each thread owns distinct output words and skips padded taps.
+                launched(unsafe { launch.launch(threads(count / lanes)) })?;
             }
             Call::HalfDecode {
                 count: stored,

@@ -3,6 +3,8 @@
 //! Each acts on every row of its operands. Shapes and dtypes must already
 //! fit together, as graph resolution ensures: a mismatch panics.
 
+mod conv;
+pub use conv::conv2d;
 use std::mem::MaybeUninit;
 
 use tensor_engine_core::memory::{Space, hold};

@@ -2,8 +2,8 @@ use tensor_engine_core::{DType, Encoding, ErrorCode, TensorDescriptor, TensorErr
 
 use crate::infer::infer_type;
 use crate::{
-    BinaryOp, Cardinality, CumulativeOp, Dim, Extent, MAX_RANK, Node, ReduceOp, ShapeConstraint,
-    TensorType, UnaryOp,
+    BinaryOp, Cardinality, Conv2d, CumulativeOp, Dim, Extent, MAX_RANK, Node, ReduceOp,
+    ShapeConstraint, TensorType, UnaryOp,
 };
 
 /// A value in a graph: the position of the node that defines it.
@@ -63,6 +63,20 @@ impl GraphBuilder {
     ) -> Result<ValueId, TensorError> {
         let weights = self.gather(bank, ids, 0)?;
         self.matmul(rows, weights)
+    }
+
+    /// Spatial cross-correlation of plain Float32 CHW or NCHW data with OIHW filters.
+    pub fn conv2d(
+        &mut self,
+        input: ValueId,
+        filter: ValueId,
+        params: Conv2d,
+    ) -> Result<ValueId, TensorError> {
+        self.operator(Node::Conv2d {
+            input,
+            filter,
+            params,
+        })
     }
 
     pub fn matmul(&mut self, lhs: ValueId, rhs: ValueId) -> Result<ValueId, TensorError> {

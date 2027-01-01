@@ -65,6 +65,20 @@ fn cpu_operators() {
     let mut report = String::new();
     let mut check = |expr: &str, inputs: &[TensorBatch<'_>]| record(&mut report, expr, inputs);
     cases::matrix(&mut check);
+    let pixels = (0..ROWS * 2 * 5 * 7)
+        .map(|i| (i % 17) as f32 / 13.)
+        .collect::<Vec<_>>();
+    check(
+        "(conv2d x y 1 0 0 2 2 1 1 2 2)",
+        &[
+            input(&pixels, &[2, 5, 7], false),
+            input(
+                &[1f32, -2., 0.5, 3., -1., 0., 4., 0.25],
+                &[2, 1, 2, 2],
+                true,
+            ),
+        ],
+    );
 
     macro_rules! boundaries {
         ($t:ty) => {{

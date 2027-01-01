@@ -64,6 +64,7 @@ const OPERATORS: &[(&str, &[&str])] = &[
             "(top_k_indices x 1)",
         ],
     ),
+    ("`conv2d`", &["(conv2d x x)"]),
     ("Same-storage `matmul`", &["(matmul x x)"]),
     ("`matmul`, `Float32` on the left", &["(matmul f x)"]),
     ("`matmul`, `Float64` on the left", &["(matmul d x)"]),

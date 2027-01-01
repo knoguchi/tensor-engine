@@ -34,6 +34,20 @@ pub(crate) fn infer_type(node: &Node, operands: &[&TensorType]) -> Result<Tensor
                 check_known_rank("left", operands[0], 1)?;
                 check_known_rank("right", operands[1], 2)?;
             }
+            if let Node::Conv2d { params, .. } = node {
+                // Even with one dynamic input, reject impossible ranks and groups.
+                let known = |ty: &TensorType, rank| match &ty.shape {
+                    ShapeConstraint::Fixed(s) => s.iter().copied().map(Some).collect::<Vec<_>>(),
+                    ShapeConstraint::Unknown => vec![None; rank],
+                };
+                crate::partial::conv2d(params, &known(operands[0], 3), &known(operands[1], 4))
+                    .ok_or_else(|| {
+                        TensorError::new(
+                            ErrorCode::ShapeMismatch,
+                            "invalid conv2d input or filter shape",
+                        )
+                    })?;
+            }
             ShapeConstraint::Unknown
         }
     };
@@ -123,6 +137,16 @@ fn infer_dtype(node: &Node, operands: &[DType]) -> Result<DType, TensorError> {
     };
     match node {
         Node::Scalar { dtype, .. } => float(*dtype),
+        Node::Conv2d { params, .. } => {
+            params.validate()?;
+            if operands != [DType::Float32; 2] {
+                return Err(TensorError::new(
+                    ErrorCode::UnsupportedDType,
+                    "conv2d requires two Float32 operands",
+                ));
+            }
+            Ok(DType::Float32)
+        }
         Node::Binary { .. } | Node::Concat { .. } => {
             if operands[0] != operands[1] {
                 return Err(TensorError::new(
@@ -203,6 +227,7 @@ fn infer_any_shape(node: &Node, operands: &[&[usize]]) -> Result<Vec<usize>, Ten
     match node {
         Node::Input { .. } | Node::Scalar { .. } => Ok(Vec::new()),
         Node::MatMul { .. } => infer_matmul_shape(operands[0], operands[1]),
+        Node::Conv2d { params, .. } => params.output_shape(operands[0], operands[1]),
         Node::Unary { .. } | Node::Dequantize { .. } | Node::Convert { .. } => {
             Ok(operands[0].to_vec())
         }

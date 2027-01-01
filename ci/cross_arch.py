@@ -9,7 +9,7 @@ from pathlib import Path
 FORMATS = dict(Int8="b", UInt8="B", Int16="h", UInt16="H", Int32="i",
                UInt32="I", Int64="q", UInt64="Q", Float32="f", Float64="d")
 TOL = {"Float32": 1e-5, "Float64": 1e-12}
-OPS = set("""scalar matmul exp sqrt reciprocal abs add sub mul max min less equal keep
+OPS = set("""scalar matmul conv2d exp sqrt reciprocal abs add sub mul max min less equal keep
 sum_partial reduce_sum reduce_max reduce_min reduce_prod cumulative_sum cumulative_max
 cumulative_min softmax concat slice reshape transpose gather dequantize convert
 top_k_values top_k_indices contains""".split())

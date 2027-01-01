@@ -379,6 +379,11 @@ impl<'a, 'd> State<'a, 'd> {
             Node::Convert { input, .. } => ops::convert(&get(input)?, output),
             Node::TopKValues { input, .. } => ops::top_k_values(&get(input)?, output),
             Node::TopKIndices { input, .. } => ops::top_k_indices(&get(input)?, output),
+            Node::Conv2d {
+                input,
+                filter,
+                params,
+            } => ops::conv2d(&get(input)?, &get(filter)?, params, output),
             Node::Contains { set, input } => ops::contains(&get(set)?, &get(input)?, output),
             _ => Err(internal(id, "is not computed by the backend")),
         }
