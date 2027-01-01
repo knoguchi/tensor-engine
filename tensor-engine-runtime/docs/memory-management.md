@@ -4,6 +4,42 @@ The caller owns all input and output buffers. The runtime borrows them for
 one synchronous call to `execute`, `execute_with`, `execute_packed` or `execute_on`. It allocates
 temporary storage for intermediate results and releases it before returning.
 
+## Check a resource snapshot
+
+Supply the resources available to your application with
+`tensor_engine_runtime::resources::ResourceGraph`. Give each worker a new
+incarnation when it restarts. Assign a single pool to CPU and GPU endpoints
+that share physical memory. For discrete GPUs use separate pools.
+
+```rust
+use tensor_engine_runtime::resources::*;
+let worker = WorkerId { node: 1, incarnation: 1 };
+let id = ResourceId { worker, local: 0 };
+let pool = PoolId { worker, local: 0 };
+let memory = MemoryPool {
+    id: pool, capacity: 8192, budget: 4096, live: 1024, reserved: 512, evictable: 256,
+};
+let cpu = Resource {
+    id, backend: Backend::Cpu, pool, available: true, queue_ns: 0,
+    capabilities: vec![Capability { key: "sum-f32-256", measured_ns: None }],
+};
+let graph = ResourceGraph::new(1, [memory], [cpu], []).unwrap();
+assert_eq!(graph.candidates(&"sum-f32-256", 2048).count(), 1);
+assert!(!graph.fits(&[(id, 2048), (id, 1024)]));
+```
+
+Use the built-in `Kernel` key for dense operations or supply keys that
+distinguish all relevant input layouts and precision requirements.
+Advertise only signatures supported by the selected backend. An absent
+timing means the cost is unknown. Candidates are ordered by ID.
+Pass each additional physical allocation once to `fits`. Live bytes include
+evictable allocations until they are released.
+
+Use `route` to find a path with the fewest directed links through available
+CPU staging points. Check staging space separately. The host refreshes
+the snapshot, reserves memory and dispatches work. Queries do not perform
+discovery, transfers or reservations.
+
 ## Scheduling concurrent queries
 
 Create a shared `QueryQueue::new(devices, total_bytes, max_waiting)`

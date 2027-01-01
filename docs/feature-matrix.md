@@ -14,7 +14,11 @@ the recurrence in a resident graph or run it through a standalone API.
 | **N/A** | A device-specific operation has no CPU counterpart. |
 
 Hardware coverage includes x86-64 and ARM64 CPUs, NVIDIA RTX 4070 Ti SUPER
-and Apple M4 Pro. ROCm is experimental. The AMD simulator covers MI300X
+and Apple M4 Pro. CUDA entries refer to the full backend unless marked
+Pascal. On the GeForce MX250, explicitly select `PascalDevice` in Rust
+and call `require_device()` on the prepared plan to reject CPU fallback.
+
+ROCm is experimental. The AMD simulator covers MI300X
 and RX 6900 XT profiles with rocBLAS disabled. **No ROCm result here
 establishes physical GPU performance or correctness.**
 
@@ -22,6 +26,7 @@ establishes physical GPU performance or correctness.**
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
+| Pascal Float32 kernels | N/A | HW | No | No | MX250 and RTX 4070 Ti SUPER. Equal-shape Add and rank-two MatMul with shared right operand. |
 | Float32 graph execution | HW | HW | HW | Sim | Dense arithmetic, products and reductions |
 | Float64 matrix products | HW | HW | HW | Sim | Metal uses software arithmetic |
 | Float64 softmax and top-k | HW | HW | No | Code | Metal host graphs can fall back to CPU |
@@ -120,6 +125,7 @@ to disable this fusion independently.
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
+| Resource graph | HW | HW | HW | Code | Host-supplied pools, directed routes and capability queries. ROCm topology tested only with synthetic data. |
 | ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
 | Ordered resident graph repetition | N/A | HW | HW | Code | `ResidentPipeline::repeat` carries fixed-shape state, samples observations and supports early termination. ROCm waits between graphs. |
 | Lifetime-based resident batching | N/A | HW | HW | Code | `with_batch_stages()` for independent Float32 projections and fixed loops. Shape-specific programs share the pipeline capacity. |

@@ -18,12 +18,17 @@
 //! use either encoding. Tiles are widened on load and summed in Float32.
 //!
 //! The CUDA driver is loaded when `Device::new` runs. Building the crate
-//! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
+//! for the full backend needs nvcc from the CUDA toolkit. The limited PascalDevice
+//! uses embedded PTX and requires only a driver. The GPU may fuse operations differently
 //! from the CPU, so floating-point results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.
 
 #![cfg(any(target_os = "linux", te_rocm))]
 
+#[cfg(not(te_rocm))]
+mod pascal;
+#[cfg(not(te_rocm))]
+pub use pascal::PascalDevice;
 mod codec;
 pub use codec::{Decoder, EncodedBlock};
 mod expression;

@@ -165,6 +165,11 @@ impl Device {
         self.mps_products.get()
     }
 
+    /// Whether CPU and GPU allocations draw on the same physical memory.
+    pub fn has_unified_memory(&self) -> bool {
+        self.device.hasUnifiedMemory()
+    }
+
     /// Opens the default Metal device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
         // On some Macs with two GPUs the default device is missing for a
