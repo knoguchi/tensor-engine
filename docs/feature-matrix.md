@@ -125,6 +125,7 @@ to disable this fusion independently.
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
+| Partition and exchange planning | HW | HW | HW | Code | Host plans row and K splits. Float32 MatMul checked across Metal and two CUDA workers including Pascal. Halo exchange tested on logical CPU workers. |
 | Ordered streaming tasks | HW | HW | HW | Code | Host-managed backpressure and restart from an atomic sink cursor. Float32 MatMul verified on Metal and both CUDA paths, including Pascal. |
 | Resource graph | HW | HW | HW | Code | Host-supplied pools, directed routes and capability queries. ROCm topology tested only with synthetic data. |
 | ResidentPipeline expression fusion | N/A | HW | HW | Sim | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |

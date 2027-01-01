@@ -13,9 +13,8 @@ Review all four columns when changing a backend. Follow the
 ## v0.7.0 priorities
 
 Use the [distributed execution design](distributed-execution.md) to
-guide work on bounded execution. The next proposed PR is **Partition and
-exchange planning**. ClickHouse or another
-host owns coordination and transport. The full distributed design spans
+guide work on bounded execution. The next proposed PR is **Placement and
+reservations**. ClickHouse or another host owns coordination and transport. The full distributed design spans
 multiple releases.
 
 ### Execution foundations
@@ -24,7 +23,8 @@ multiple releases.
 | --- | --- | --- | --- |
 | S | [Implemented in #247](../../benchmarks/performance/resource-graph/README.md) | Resource graph | Identify workers, devices, shared physical pools and directed links. Separate capabilities from measured costs and changing availability. Validate local and heterogeneous fixtures without RPC. |
 | S | [Implemented in #248](../../benchmarks/performance/logical-stream/README.md) | Logical tasks and streaming sources and sinks | Give output ranges stable identities across retries. Bound in-flight work under both source and sink stalls. |
-| S | Open | Partition and exchange planning | Derive tile dependencies and partial merges. Check multiple logical workers against a single-worker reference. |
+| S | [Implemented in #249](../../benchmarks/performance/partition-exchange/README.md) | Partition and exchange planning | Derive row, halo and MatMul dependencies and merge partials in logical order. Compare logical and physical workers with unsplit results. |
+| S | Open | Placement and reservations | Select workers using transfer and compute costs. Compare small placements with exhaustive search. Reject stale generations, competing reservations and device loss. |
 
 Use the [implementation sequence](distributed-execution.md#implementation-sequence-and-evidence)
 for later distributed placement, reservations, recovery and host integration.

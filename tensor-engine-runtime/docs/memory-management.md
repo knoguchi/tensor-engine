@@ -105,6 +105,34 @@ atomically while checking the active attempt. The example only keeps
 state in process. A plain append followed by a separate cursor update
 cannot provide that guarantee.
 
+## Partition an output range across workers
+
+Use `tensor_engine_runtime::partition::Partition::plan` with one
+`streaming::Task`, a resource snapshot, an ordered list of workers
+and a function that maps each fragment to its required capability.
+The host selects the workers. Each plan covers just that output range.
+
+- `Split::Rows` divides output rows and extends each input by the requested
+  preceding and following rows. Halos stop at the full tensor boundaries.
+- `Split::MatMul` with `split_k: false` gives each worker a slice of the
+  left input and the whole right matrix.
+- With `split_k: true`, each worker receives matching columns of the left
+  input and rows of the right input. Each produces a full partial output.
+
+Inspect `plan.parts()` for the required rectangles, directed routes and
+byte counts. The planner checks the combined fragment inputs and results
+against the worker pools. The host still needs to reserve space for those
+buffers, staging, workspace and merging. Use the same dense element width
+for inputs and partials. Keep the task boundaries and partitioning fixed
+when retrying a fragment.
+
+Return each result with its `PartialKey`. Call `plan.merge` with the
+replies, an output slice and a reduction function such as `|a, b| a + b`.
+It checks all replies before writing. Row fragments are concatenated.
+Partial products are combined in increasing K order. Apply any bias or
+activation once after merging. Floating-point rounding can differ from an
+unsplit product. Publish only the complete merged range to the sink.
+
 ## Scheduling concurrent queries
 
 Create a shared `QueryQueue::new(devices, total_bytes, max_waiting)`

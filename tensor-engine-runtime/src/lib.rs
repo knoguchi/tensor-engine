@@ -11,6 +11,7 @@ pub use grouped_rows::GroupedRows;
 pub mod expression;
 mod model_cache;
 mod packed;
+pub mod partition;
 mod placement;
 mod plan;
 mod query;

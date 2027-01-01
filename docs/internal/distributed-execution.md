@@ -205,6 +205,7 @@ Keep the existing single-device path as the control.
 | Recovery and exchange | Inject short reads, lost acknowledgements, late replies and worker death. Verify committed ranges, output hashes, peak memory and released resources. |
 | Host integration | Test a host-provided transport between machines. Report real hardware, actual kernels, exchange bytes, synchronization time and local-only controls. |
 
-For the first implementation, stop at a validated resource snapshot,
-resource and link queries, and deterministic fixtures. Keep remote
-execution, durable recovery and transport adapters as follow-up work.
+The runtime now exposes resource snapshots, ordered streaming and
+per-task partition plans. The [three-host fixture](../../benchmarks/performance/partition-exchange/README.md)
+uses explicit placements and host-owned SSH pipes. Automatic placement,
+distributed reservations and durable recovery remain follow-up work.
