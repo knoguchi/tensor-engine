@@ -976,6 +976,18 @@ and working set. Pass a returned buffer directly to a later submission
 on the same pipeline. Subtract caller-owned live outputs from the budget
 with `set_budget` before the next submission.
 
+On Metal and CUDA, a contiguous `slice` of a resident tensor can share
+its storage with the next graph. For example, with one logical row,
+`(slice x 0 2 4)` on a Float32 tensor of shape `[8, 64]` exposes rows
+2 through 5. Use the returned descriptor `[4, 64]` and buffer together
+as the next input. The buffer keeps the original allocation alive even
+if you drop the input. Count the entire allocation once when budgeting
+for several views. A small view can retain a large tensor.
+
+Unaligned byte ranges may require a compact copy on the GPU. Inner-axis
+slices and slices across multiple logical rows can also require a device
+kernel to pack the result. Host outputs still require a download.
+
 On Metal, submissions stay ordered on the device. Call `finish()` at a
 logical boundary such as the end of a token. `download_output` also drains
 the queue before host access. On any error, discard outputs since the

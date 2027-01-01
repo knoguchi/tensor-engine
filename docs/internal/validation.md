@@ -1,5 +1,52 @@
 # Cross-platform validation
 
+## Resident Slice outputs
+
+Compare develop `764bef3` with #210 on Apple M4 Pro and black (RTX 4070 Ti
+SUPER). [Raw samples](../../benchmarks/performance/cross-platform/resident-slices.csv)
+include both versions. Each row contains one process run and nanosecond
+samples. Run the [same test](../../tensor-engine/tests/resident_views.rs)
+in each checkout, copying the test file to the baseline. Add
+`--features cuda` before `--test` on Linux.
+
+```sh
+cargo test --release --locked -p tensor-engine --test resident_views \
+  -- --ignored --exact measure_slices --nocapture
+```
+
+Run before, after, after, before, before, after. Each shape uses a new
+session with a 256 MiB budget, three warmups and 21 timed calls. Times
+below are medians of 63 wall times per version in microseconds. Measure
+`execute_batch_resident` with an already uploaded Float32 input. Exclude
+the initial upload, consumer work and verification download. Each run
+compared all elements of its final output with CPU indexing. All matched.
+View creation only constructs metadata and retains the original buffer.
+
+| Shape per row | Axis and half-open range | Metal before → after (µs) | CUDA before → after (µs) | D2H + H2D before (bytes) | Device peak before → after (bytes) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64×64 | 0 [0,1) | 1.042 → 0.500 | 13.432 → 0.639 | 16,384 + 256 | 16,640 → 16,384 |
+| 257×129 | 0 [17,80) | 7.833 → 0.458 | 29.820 → 0.641 | 132,612 + 32,508 | 165,120 → 132,612 |
+| 1024×1024 | 0 [512,768) | 125.292 → 0.459 | 644.693 → 0.643 | 4,194,304 + 1,048,576 | 5,242,880 → 4,194,304 |
+| 4096×4096 | 0 [0,1) | 1,644.417 → 0.458 | 22,132.585 → 0.633 | 67,108,864 + 16,384 | 67,125,248 → 67,108,864 |
+| 4096×4096 | 0 [2033,2065) | 2,027.709 → 0.458 | 22,280.142 → 0.637 | 67,108,864 + 524,288 | 67,633,152 → 67,108,864 |
+| 4096×4096 | 0 [2048,4096) | 2,290.125 → 0.417 | 24,843.119 → 0.641 | 67,108,864 + 33,554,432 | 100,663,296 → 67,108,864 |
+| 1024×1024 | 1 [5,36) | 223.000 → 188.958 | 6.305 → 6.327 | 0 | 4,321,280 unchanged |
+| 128×256, 8 logical rows | 0 [1,65) | 483.542 → 462.833 | 7.058 → 7.142 | 0 | 1,572,864 unchanged |
+| 1024×1024 | 0 [0,1024) | 0.417 → 0.417 | 0.487 → 0.489 | 0 | 4,194,304 unchanged |
+
+Both directions were zero after the change in every case. On Metal the
+counters represent logical copies in unified memory. The last three
+controls already avoided host staging. Inner columns and multiple rows
+still use device kernels, and the full range reuses its owner directly.
+
+TE peak counters include the source once and any extra live device
+outputs. Host staging peaked at the owner size rounded up to eight bytes
+before and zero after. These counters exclude test vectors, driver pools
+and unrelated process allocations. A view retains its full backing store
+until the last reference drops. Tests on both devices also verified this
+lifetime, nested and sibling outputs, matrix multiplication at a nonzero
+offset and GPU compaction of an unaligned three-byte UInt8 range.
+
 ## v0.5.0 release validation
 
 The final run used develop `715ecc3`. Release workspace suites passed
