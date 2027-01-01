@@ -1,7 +1,9 @@
 //! Sparse access to immutable banks. Source offsets are relative to one TileIo slot.
 mod device;
+mod partition;
 use crate::{Device, Pool, Scratch, TileIo};
 pub use device::{DeviceWeightBlocks, ResidentWeights, WeightPipelineStats};
+pub use partition::{PartitionBudget, PartitionStats, WeightPartition};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tensor_engine_core::{
@@ -169,6 +171,23 @@ impl<S: TileIo> WeightBlocks<S> {
         staging_budget: usize,
         workspace_budget: usize,
     ) -> Result<SelectedWeights<Arc<D::Buffer>>, TensorError> {
+        let (unique, ranks, bytes) = self.compact(device, ids, count, workspace_budget)?;
+        if unique.len() > staging_budget / self.block {
+            return Err(TensorError::new(
+                ErrorCode::ResourceExhausted,
+                "selected weights exceed staging budget",
+            ));
+        }
+        self.load(unique.into_iter(), Arc::new(ranks), bytes)
+    }
+
+    fn compact<D: Device>(
+        &self,
+        device: &mut D,
+        ids: &D::Buffer,
+        count: usize,
+        workspace_budget: usize,
+    ) -> Result<(Vec<u32>, D::Buffer, usize), TensorError> {
         self.check_cancel()?;
         let blocks = self.descriptor.shape[0];
         if count == 0 || u32::try_from(count).is_err() || u32::try_from(blocks).is_err() {
@@ -201,13 +220,7 @@ impl<S: TileIo> WeightBlocks<S> {
                 "invalid compact index list",
             ));
         }
-        if unique.len() > staging_budget / self.block {
-            return Err(TensorError::new(
-                ErrorCode::ResourceExhausted,
-                "selected weights exceed staging budget",
-            ));
-        }
-        self.load(unique.into_iter(), Arc::new(ranks), bytes)
+        Ok((unique, ranks, bytes))
     }
 
     // Both paths share exactly the same cache ordering and read transaction.

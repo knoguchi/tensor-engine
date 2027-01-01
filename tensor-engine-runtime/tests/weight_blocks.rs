@@ -227,11 +227,50 @@ impl tensor_engine_runtime::Device for Routes {
     fn workspace(&self, _: &tensor_engine_runtime::DeviceOp<'_>) -> Option<usize> {
         None
     }
-    fn upload(
+    fn selection_bytes(&self, b: &Vec<u32>) -> Option<usize> {
+        Some(b.len() * 4)
+    }
+    fn weight_bank(&mut self, len: usize) -> Result<Vec<u32>, TensorError> {
+        Ok(vec![0; len / 4])
+    }
+    fn upload(&mut self, data: BufferView<'_>) -> Result<Vec<u32>, TensorError> {
+        // Each mock block contains three bytes. Model one weight by its first byte.
+        Ok(data
+            .as_slice::<u8>()?
+            .chunks(3)
+            .map(|v| u32::from(v[0]))
+            .collect())
+    }
+    fn pack_rows(
         &mut self,
-        _: tensor_engine_core::BufferView<'_>,
-    ) -> Result<Self::Buffer, TensorError> {
-        unreachable!()
+        x: &Vec<u32>,
+        ranks: &Vec<u32>,
+        rows: usize,
+        range: std::ops::Range<u32>,
+    ) -> Result<(usize, Vec<u32>, Vec<u32>, Vec<u32>), TensorError> {
+        let mut values = vec![];
+        let mut indices = vec![];
+        let mut positions = vec![];
+        for i in (0..rows).rev() {
+            if range.contains(&ranks[i]) {
+                values.push(x[i]);
+                indices.push(ranks[i] - range.start);
+                positions.push(i as u32);
+            }
+        }
+        Ok((values.len(), values, indices, positions))
+    }
+    fn scatter_rows(
+        &mut self,
+        out: &mut Vec<u32>,
+        pos: &Vec<u32>,
+        values: &Vec<u32>,
+        n: usize,
+    ) -> Result<(), TensorError> {
+        for i in 0..n {
+            out[pos[i] as usize] = values[i];
+        }
+        Ok(())
     }
     fn download(&mut self, _: &Self::Buffer, _: &mut [u8]) -> Result<(), TensorError> {
         unreachable!()
@@ -553,4 +592,94 @@ fn pipeline_cannot_patch_a_bank_retained_by_the_consumer() {
     let retry = cache.select(&miss, 1, 3, 48).unwrap();
     assert_eq!((retry.misses, retry.read_bytes), (1, 0));
     assert_eq!(&retry.bank[..3], [6, 7, 8]);
+}
+
+#[test]
+fn partition_checks_budgets_errors_and_order_before_publishing() {
+    use tensor_engine_runtime::{PartitionBudget, WeightPartition};
+    let mut gpu = Routes {
+        unique: vec![0, 2, 3],
+        flushes: 0,
+    };
+    let (mut weights, trace) = bank(9);
+    let ids = vec![2, 0, 2, 3];
+    let x = Arc::new(vec![10, 20, 30, 40]);
+    let budget = PartitionBudget {
+        device_weights: 6,
+        host_staging: 6,
+        device_workspace: 72,
+    };
+    let product = |_: &mut Routes, p: WeightPartition<Vec<u32>>| {
+        Ok(Arc::new(
+            p.features
+                .iter()
+                .zip(p.indices.iter())
+                .map(|(&a, &b)| a + p.bank[b as usize])
+                .collect::<Vec<_>>(),
+        ))
+    };
+    for small in [
+        PartitionBudget {
+            device_weights: 2,
+            ..budget
+        },
+        PartitionBudget {
+            host_staging: 2,
+            ..budget
+        },
+        PartitionBudget {
+            device_workspace: 71,
+            ..budget
+        },
+    ] {
+        let err = weights
+            .partition_resident(&mut gpu, x.clone(), &ids, 4, 4, small, product)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ResourceExhausted);
+    }
+    assert!(trace.reads.borrow().is_empty());
+    let failed = weights
+        .partition_resident(&mut gpu, x.clone(), &ids, 4, 4, budget, |_, _| {
+            Ok(Arc::new(vec![]))
+        })
+        .unwrap_err();
+    assert_eq!(failed.code(), ErrorCode::InvalidBuffer);
+    let mut pinned = None;
+    let failed = weights
+        .partition_resident(&mut gpu, x.clone(), &ids, 4, 4, budget, |gpu, p| {
+            pinned = Some(p.bank.clone());
+            product(gpu, p)
+        })
+        .unwrap_err();
+    assert_eq!(failed.code(), ErrorCode::ResourceExhausted);
+    drop(pinned);
+    trace.fail_at.set(Some(9));
+    assert!(
+        weights
+            .partition_resident(&mut gpu, x.clone(), &ids, 4, 4, budget, product)
+            .is_err()
+    );
+    trace.fail_at.set(None);
+    let err = weights
+        .partition_resident(&mut gpu, x.clone(), &ids, 4, 4, budget, |gpu, p| {
+            trace.cancelled.set(true);
+            product(gpu, p)
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Cancelled);
+    trace.cancelled.set(false);
+    for slots in [1, 2, 3] {
+        let b = PartitionBudget {
+            device_weights: 3 * slots,
+            host_staging: 9,
+            ..budget
+        };
+        let (out, stats) = weights
+            .partition_resident(&mut gpu, x.clone(), &ids, 4, 4, b, product)
+            .unwrap();
+        assert_eq!(*out, [16, 20, 36, 49]);
+        assert_eq!(stats.partitions, 3usize.div_ceil(slots));
+        assert_eq!(stats.weight_upload_bytes, 9);
+        assert!(stats.workspace_peak_bytes <= budget.device_workspace);
+    }
 }

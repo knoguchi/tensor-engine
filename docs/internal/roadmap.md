@@ -37,10 +37,11 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The next proposed PR is **Partition oversized selections**. Split a single
-request whose distinct blocks exceed the cache budget. Keep duplicate IDs
-and scatter results back to the original row order. The current pipeline
-requires each individual request to fit.
+The next proposed PR is **Plan traffic across storage, host and GPU**.
+Compare keeping a fitting bank, chunking rows and partitioning by distinct
+ID. Include the cost of packing and scattering, and the separate allocation
+for a full resident output. Row chunks can have the lower total peak even
+when both strategies use the same weight budget.
 
 ### Execution foundations
 
@@ -67,7 +68,7 @@ and pin black to a P-core.
 | S | [Implemented in #246](../../benchmarks/performance/resident-weight-blocks/README.md) | Select stored weights from resident IDs | Return only distinct IDs to the host. Reuse the device inverse map, coalesce reads and compare cold, warm and failed requests with the host route. |
 | S | [Implemented](../../benchmarks/performance/device-weight-blocks/README.md) | Cache immutable blocks on device | Key entries by source, layout and block. Return only device misses to the host. Verify zero warm weight uploads, eviction, overlapping users and release on cancellation. |
 | S | [Implemented](../../benchmarks/performance/weight-block-pipeline/README.md) | Pipeline storage, staging and GPU execution | Overlap bounded reads and staging with products and output downloads. Weight uploads serialize with users of the same bank. Check ordering, backpressure, short reads and safe buffer reuse. |
-| S | Open | Partition oversized selections | Stream subsets smaller than the distinct set, scatter to original positions and preserve repeated IDs. Exercise physical RAM and VRAM limits. |
+| S | [Implemented](../../benchmarks/performance/partition-selections/README.md) | Partition oversized selections | Stream distinct weights once and restore repeated rows on device. Verified on a 1 TiB sparse source with bounded staging and device weights. The selected payload exceeded the configured budgets, not physical RAM or VRAM. |
 | S | Open | Plan traffic across storage, host and GPU | Choose full reads, selected ranges, recomputation or retention using measured costs. Compare with exhaustive small cases and fixed policies. |
 | A | Open | Extend strided consumers | Propagate offsets and strides through more consumers. Measure avoided materializations and check aliases. |
 | A | Open | Fuse across graph submissions | Respect observations and intervening writes. Verify output lifetimes and compare launches. |

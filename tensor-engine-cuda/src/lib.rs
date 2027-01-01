@@ -118,6 +118,12 @@ pub struct Device {
     compact_indices: CudaFunction,
     #[cfg(not(te_rocm))]
     lookup_blocks: CudaFunction,
+    #[cfg(not(te_rocm))]
+    window_positions: CudaFunction,
+    #[cfg(not(te_rocm))]
+    pack_rows: CudaFunction,
+    #[cfg(not(te_rocm))]
+    scatter_rows: CudaFunction,
     grouped_rows_enabled: bool,
     grouped_row_dispatches: u64,
     elementwise: CudaFunction,
@@ -532,6 +538,12 @@ impl Device {
             compact_indices: function("compact_indices")?,
             #[cfg(not(te_rocm))]
             lookup_blocks: function("lookup_blocks")?,
+            #[cfg(not(te_rocm))]
+            window_positions: function("window_positions")?,
+            #[cfg(not(te_rocm))]
+            pack_rows: function("pack_rows")?,
+            #[cfg(not(te_rocm))]
+            scatter_rows: function("scatter_rows")?,
             grouped_rows_enabled: true,
             grouped_row_dispatches: 0,
             elementwise: function("elementwise_f32")?,

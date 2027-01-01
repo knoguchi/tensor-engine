@@ -952,6 +952,149 @@ impl tensor_engine_runtime::Device for Device {
     }
 
     #[cfg(not(te_rocm))]
+    fn selection_bytes(&self, buffer: &GraphBuffer) -> Option<usize> {
+        buffer.is_on(self).then_some(buffer.byte_len())
+    }
+
+    #[cfg(not(te_rocm))]
+    fn pack_rows(
+        &mut self,
+        features: &GraphBuffer,
+        ranks: &GraphBuffer,
+        rows: usize,
+        window: std::ops::Range<u32>,
+    ) -> Result<(usize, GraphBuffer, GraphBuffer, GraphBuffer), TensorError> {
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid CUDA row selection");
+        let n = u32::try_from(rows).map_err(|_| invalid())?;
+        let index_bytes = rows.checked_mul(4).ok_or_else(invalid)?;
+        if rows == 0
+            || window.is_empty()
+            || self.recording.is_some()
+            || !features.is_on(self)
+            || !ranks.is_on(self)
+            || ranks.byte_len() != index_bytes
+            || features.byte_len() == 0
+            || !features.byte_len().is_multiple_of(index_bytes)
+        {
+            return Err(invalid());
+        }
+        self.flush_region()?;
+        let width = features.byte_len() / index_bytes;
+        let mut list = self
+            .stream
+            .alloc_zeros::<u32>(rows + 1)
+            .map_err(|e| driver_error("allocate CUDA row positions", &e))?;
+        let mut launch = self.stream.launch_builder(&self.window_positions);
+        launch
+            .arg(ranks.values())
+            .arg(&mut list)
+            .arg(&n)
+            .arg(&window.start)
+            .arg(&window.end);
+        // SAFETY: each input row contributes at most one position. The list
+        // has one extra word for the initially zero count.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: (n.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("select CUDA row positions", &e))?;
+        let mut header = [0u32];
+        self.stream
+            .memcpy_dtoh(&list.slice(..1), &mut header[..])
+            .map_err(|e| driver_error("read CUDA row count", &e))?;
+        self.finish_graph_step()?;
+        let count = header[0];
+        if count == 0 || count > n {
+            return Err(invalid());
+        }
+        let bytes = count as usize * 4;
+        let mut packed = GraphBuffer::uninit(&self.stream, bytes * width)?;
+        let mut local = GraphBuffer::uninit(&self.stream, bytes)?;
+        let mut positions = GraphBuffer::uninit(&self.stream, bytes)?;
+        let mut launch = self.stream.launch_builder(&self.pack_rows);
+        launch
+            .arg(features.values())
+            .arg(ranks.values())
+            .arg(&list)
+            .arg(packed.values_mut())
+            .arg(local.values_mut())
+            .arg(positions.values_mut())
+            .arg(&count)
+            .arg(&window.start)
+            .arg(&width);
+        // SAFETY: the completed prefix contains only in-range source rows.
+        // One warp writes each packed row and both corresponding UInt32s.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: (count.div_ceil(8).min(65535), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("pack CUDA rows", &e))?;
+        self.finish_graph_step()?;
+        self.graph_kernel = Some("pack_rows");
+        Ok((count as usize, packed, local, positions))
+    }
+
+    #[cfg(not(te_rocm))]
+    fn scatter_rows(
+        &mut self,
+        output: &mut GraphBuffer,
+        positions: &GraphBuffer,
+        values: &GraphBuffer,
+        count: usize,
+    ) -> Result<(), TensorError> {
+        let invalid = || error(ErrorCode::InvalidBuffer, "invalid CUDA row destinations");
+        let n = u32::try_from(count).map_err(|_| invalid())?;
+        let index_bytes = count.checked_mul(4).ok_or_else(invalid)?;
+        if count == 0
+            || self.recording.is_some()
+            || !output.is_on(self)
+            || !output.storage.writable()
+            || output.pending.is_some()
+            || !positions.is_on(self)
+            || !values.is_on(self)
+            || positions.byte_len() != index_bytes
+            || values.byte_len() == 0
+            || !values.byte_len().is_multiple_of(index_bytes)
+        {
+            return Err(invalid());
+        }
+        let width = values.byte_len() / index_bytes;
+        let rows = output.byte_len() / (width * 4);
+        if rows < count || !output.byte_len().is_multiple_of(width * 4) {
+            return Err(invalid());
+        }
+        self.flush_region()?;
+        let mut launch = self.stream.launch_builder(&self.scatter_rows);
+        launch
+            .arg(output.values_mut())
+            .arg(positions.values())
+            .arg(values.values())
+            .arg(&n)
+            .arg(&rows)
+            .arg(&width);
+        // SAFETY: checked dense row widths bound the reads. The kernel
+        // checks the destination row and uses atomic stores so even malformed
+        // duplicate positions cannot cause racing non-atomic writes.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: (n.div_ceil(8).min(65535), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|e| driver_error("scatter CUDA rows", &e))?;
+        self.finish_graph_step()?;
+        self.graph_kernel = Some("scatter_rows");
+        Ok(())
+    }
+
+    #[cfg(not(te_rocm))]
     fn weight_bank(&mut self, bytes: usize) -> Result<GraphBuffer, TensorError> {
         if bytes == 0 || self.recording.is_some() {
             return Err(error(ErrorCode::InvalidBuffer, "invalid CUDA weight bank"));

@@ -16,6 +16,9 @@ pub struct PascalDevice {
     compact: CudaFunction,
     lookup: CudaFunction,
     selected: CudaFunction,
+    window_positions: CudaFunction,
+    pack: CudaFunction,
+    scatter: CudaFunction,
     last: Option<&'static str>,
 }
 
@@ -41,6 +44,9 @@ impl PascalDevice {
             compact: kernel("pascal_compact")?,
             lookup: kernel("pascal_lookup")?,
             selected: kernel("pascal_cached_product")?,
+            window_positions: kernel("pascal_window_positions")?,
+            pack: kernel("pascal_pack_rows")?,
+            scatter: kernel("pascal_scatter_rows")?,
             last: None,
         })
     }
@@ -49,6 +55,15 @@ impl PascalDevice {
         u32::try_from(words).is_ok()
             && words.checked_mul(4) == Some(buf.len())
             && Arc::ptr_eq(buf.stream(), &self.stream)
+    }
+
+    // Row and element addressing in these kernels both use u32.
+    fn partition_width(&self, buf: &CudaSlice<u8>, rows: usize) -> Result<u32, TensorError> {
+        let words = buf.len() / 4;
+        if rows == 0 || words == 0 || !self.local(buf, words) || !words.is_multiple_of(rows) {
+            return Err(invalid());
+        }
+        Ok((words / rows) as u32)
     }
 
     fn read_words(
@@ -193,6 +208,14 @@ fn invalid() -> TensorError {
     )
 }
 
+fn lanes(count: u32) -> LaunchConfig {
+    LaunchConfig {
+        block_dim: (128, 1, 1),
+        grid_dim: (count.div_ceil(128), 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 const ONE_GROUP: LaunchConfig = LaunchConfig {
     grid_dim: (1, 1, 1),
     block_dim: (128, 1, 1),
@@ -267,6 +290,95 @@ impl Device for PascalDevice {
             return Err(invalid());
         }
         Ok((self.read_words(&list, 1, total)?, ranks))
+    }
+
+    fn selection_bytes(&self, buffer: &Self::Buffer) -> Option<usize> {
+        Arc::ptr_eq(buffer.stream(), &self.stream).then_some(buffer.len())
+    }
+
+    fn pack_rows(
+        &mut self,
+        features: &Self::Buffer,
+        ranks: &Self::Buffer,
+        rows: usize,
+        window: std::ops::Range<u32>,
+    ) -> Result<(usize, Self::Buffer, Self::Buffer, Self::Buffer), TensorError> {
+        let width = self.partition_width(features, rows)?;
+        if !self.local(ranks, rows) || window.is_empty() {
+            return Err(invalid());
+        }
+        let n = rows as u32;
+        let mut selected = self.weight_bank(rows * 4)?;
+        let mut count = self
+            .stream
+            .alloc_zeros::<u32>(1)
+            .map_err(|e| driver_error("allocate Pascal row count", &e))?;
+        let mut find = self.stream.launch_builder(&self.window_positions);
+        find.arg(ranks)
+            .arg(&mut selected)
+            .arg(&mut count)
+            .arg(&n)
+            .arg(&window.start)
+            .arg(&window.end);
+        // SAFETY: one rank per row. At most one unique ticket per lane,
+        // so the selected positions fit in the rows-word scratch buffer.
+        unsafe { find.launch(lanes(n)) }
+            .map_err(|e| driver_error("select Pascal rank window", &e))?;
+        let size = self.read_words(&count, 0, 1)?[0];
+        if size == 0 || size > n {
+            return Err(invalid());
+        }
+        let words = size * width;
+        let mut packed = self.weight_bank(words as usize * 4)?;
+        let mut local_ranks = self.weight_bank(size as usize * 4)?;
+        let mut positions = self.weight_bank(size as usize * 4)?;
+        let mut pack = self.stream.launch_builder(&self.pack);
+        pack.arg(features)
+            .arg(ranks)
+            .arg(&selected)
+            .arg(&mut packed)
+            .arg(&mut local_ranks)
+            .arg(&mut positions)
+            .arg(&window.start)
+            .arg(&words)
+            .arg(&width);
+        // SAFETY: selected was filled by the completed pass above. The
+        // prefix is in range and size*width cannot exceed the input extent.
+        unsafe { pack.launch(lanes(words)) }.map_err(|e| driver_error("pack Pascal rows", &e))?;
+        self.sync()?;
+        Ok((size as usize, packed, local_ranks, positions))
+    }
+
+    fn scatter_rows(
+        &mut self,
+        output: &mut Self::Buffer,
+        positions: &Self::Buffer,
+        values: &Self::Buffer,
+        count: usize,
+    ) -> Result<(), TensorError> {
+        let width = self.partition_width(values, count)?;
+        let rows = output.len() / 4 / width as usize;
+        if count > rows
+            || !self.local(positions, count)
+            || self.partition_width(output, rows)? != width
+        {
+            return Err(invalid());
+        }
+        let rows = rows as u32;
+        let words = (values.len() / 4) as u32;
+        let mut scatter = self.stream.launch_builder(&self.scatter);
+        scatter
+            .arg(output)
+            .arg(positions)
+            .arg(values)
+            .arg(&rows)
+            .arg(&words)
+            .arg(&width);
+        // SAFETY: lengths and stream identity checked above. The kernel
+        // also guards the destination row before computing a word offset.
+        unsafe { scatter.launch(lanes(words)) }
+            .map_err(|e| driver_error("scatter Pascal rows", &e))?;
+        self.sync()
     }
 
     fn lookup_blocks(

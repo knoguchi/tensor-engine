@@ -554,6 +554,55 @@ extern "C" __global__ void compact_indices(
     if (!t) requests[0] = total;
 }
 
+// Reserve one span per matching warp. The order of spans is immaterial:
+// every packed row keeps its original position through the product.
+extern "C" __global__ void window_positions(
+    const unsigned *ranks, unsigned *list, unsigned rows,
+    unsigned first, unsigned end)
+{
+    const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned lane = threadIdx.x & 31;
+    const bool keep = row < rows && ranks[row] >= first && ranks[row] < end;
+    const unsigned mask = __ballot_sync(~0u, keep);
+    if (!mask) return;
+    unsigned base = 0;
+    if (lane == 0) base = atomicAdd(list, __popc(mask));
+    base = __shfl_sync(~0u, base, 0);
+    if (keep) list[1ull + base + __popc(mask & ((1u << lane) - 1))] = row;
+}
+
+extern "C" __global__ void pack_rows(
+    const unsigned *x, const unsigned *ranks, const unsigned *list,
+    unsigned *packed, unsigned *local, unsigned *positions,
+    unsigned count, unsigned first, size_t width)
+{
+    const unsigned lane = threadIdx.x & 31;
+    for (size_t i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+         i < count; i += gridDim.x * (blockDim.x / 32)) {
+        const size_t row = list[1 + i];
+        if (!lane) {
+            positions[i] = (unsigned)row;
+            local[i] = ranks[row] - first;
+        }
+        for (size_t j = lane; j < width; j += 32)
+            packed[i * width + j] = x[row * width + j];
+    }
+}
+
+extern "C" __global__ void scatter_rows(
+    unsigned *out, const unsigned *positions, const unsigned *values,
+    unsigned count, size_t rows, size_t width)
+{
+    const unsigned lane = threadIdx.x & 31;
+    for (size_t i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+         i < count; i += gridDim.x * (blockDim.x / 32)) {
+        const size_t row = positions[i];
+        if (row >= rows) continue;
+        for (size_t j = lane; j < width; j += 32)
+            atomicExch(out + row * width + j, values[i * width + j]);
+    }
+}
+
 // One block protects all requested hits before assigning any victim. Only
 // the two counts and (missing key, physical slot) pairs leave the GPU.
 extern "C" __global__ void lookup_blocks(

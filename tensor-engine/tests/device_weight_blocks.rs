@@ -64,6 +64,7 @@ trait Consumer: Device {
         bank: Arc<Self::Buffer>,
         indices: Arc<Self::Buffer>,
         rows: usize,
+        slots: usize,
     ) -> (Arc<Self::Buffer>, usize);
 }
 impl Consumer for Full {
@@ -73,11 +74,12 @@ impl Consumer for Full {
         bank: Arc<Self::Buffer>,
         indices: Arc<Self::Buffer>,
         rows: usize,
+        slots: usize,
     ) -> (Arc<Self::Buffer>, usize) {
         let graph:Graph="(graph (per_row x Float32) (shared bank Float32) (per_row ids UInt32) (output (matmul x (gather bank ids 0))))".parse().unwrap();
         let types = [
             TensorDescriptor::new(DType::Float32, [rows, 1, 1, K]),
-            TensorDescriptor::new(DType::Float32, [S, K, N]),
+            TensorDescriptor::new(DType::Float32, [slots, K, N]),
             TensorDescriptor::new(DType::UInt32, [rows, 1]),
         ];
         let resolved = graph.resolve(&types).unwrap();
@@ -111,11 +113,12 @@ impl Consumer for tensor_engine_cuda::PascalDevice {
         bank: Arc<Self::Buffer>,
         indices: Arc<Self::Buffer>,
         rows: usize,
+        slots: usize,
     ) -> (Arc<Self::Buffer>, usize) {
         let y = self
-            .cached_product(&x, &bank, &indices, [rows, S, K, N])
+            .cached_product(&x, &bank, &indices, [rows, slots, K, N])
             .unwrap();
-        (Arc::new(y), CACHE + 4 * (rows * (K + N + 1) + 1))
+        (Arc::new(y), slots * B + 4 * (rows * (K + N + 1) + 1))
     }
 }
 
@@ -328,7 +331,9 @@ fn compare<D: Consumer>(mut gpu: D) {
                             selected.index_device_bytes,
                         )
                     };
-                    let (y, peak) = cache.device().product(features.clone(), bank, ranks, rows);
+                    let (y, peak) = cache
+                        .device()
+                        .product(features.clone(), bank, ranks, rows, S);
                     cache
                         .device()
                         .download_output(&y, &mut MutableBufferView::from_slice(&mut actual))
@@ -434,7 +439,7 @@ fn stream<D: Consumer>(mut gpu: D) {
                         uploaded += sel.weight_upload_bytes;
                         index += sel.index_upload_bytes + sel.index_download_bytes;
                         let (y, live) =
-                            device.product(features.clone(), sel.bank, sel.indices, rows);
+                            device.product(features.clone(), sel.bank, sel.indices, rows, S);
                         peak = peak
                             .max(live + rows * 4 * (3 + usize::from(piped && step + 1 < STEPS)));
                         device.download_output(
@@ -505,6 +510,196 @@ fn pipeline_weights() {
             stream(tensor_engine_cuda::PascalDevice::new().unwrap());
         } else {
             stream(Full::new().unwrap().with_grouped_rows(true));
+        }
+    }
+}
+
+fn oversized<D: Consumer>(mut gpu: D) {
+    use std::os::unix::fs::FileExt;
+    use tensor_engine_runtime::PartitionBudget;
+    const DISTINCT: usize = 17;
+    const BLOCKS: usize = 1 << 24;
+    let f = file();
+    f.set_len(0).unwrap();
+    f.set_len((BLOCKS * B) as u64).unwrap();
+    let address = |v: usize| v * (BLOCKS - 1) / (DISTINCT - 1);
+    for id in 0..DISTINCT {
+        let data: Vec<_> = (0..K * N).map(|i| weight(id, i)).collect();
+        f.write_all_at(
+            BufferView::from_slice(&data).as_slice().unwrap(),
+            (address(id) * B) as u64,
+        )
+        .unwrap();
+    }
+    f.sync_all().unwrap();
+    let source = || {
+        WeightBlocks::new(
+            WeightFile::new(f.try_clone().unwrap(), 0),
+            0,
+            TensorDescriptor::new(DType::Float32, [BLOCKS, K, N]),
+            0,
+        )
+        .unwrap()
+    };
+    for rows in [97, 513] {
+        let x: Vec<_> = (0..rows * K)
+            .map(|i| (((i * 17 + i / K) % 127) as f32 - 63.) / 64.)
+            .collect();
+        let order: Vec<_> = (0..rows)
+            .map(|i| {
+                if i >= DISTINCT && i % 3 == 0 {
+                    16
+                } else {
+                    i * 7 % DISTINCT
+                }
+            })
+            .collect();
+        let ids: Vec<_> = order.iter().map(|&id| address(id) as u32).collect();
+        let mut expected = vec![0f32; rows * N];
+        for (r, &id) in order.iter().enumerate() {
+            for k in 0..K {
+                for j in 0..N {
+                    expected[r * N + j] += x[r * K + k] * weight(id, k * N + j);
+                }
+            }
+        }
+        for slots in [1, 4, 9, DISTINCT] {
+            let budget = slots * B;
+            let mut samples = vec![];
+            for path in ["partition", "chunks"] {
+                let step = if path == "partition" || slots == DISTINCT {
+                    rows
+                } else {
+                    slots
+                };
+                let chunks: Vec<_> = (0..rows)
+                    .step_by(step)
+                    .map(|start| {
+                        let end = (start + step).min(rows);
+                        let features = Arc::new(
+                            gpu.upload(BufferView::from_slice(&x[start * K..end * K]))
+                                .unwrap(),
+                        );
+                        let input = gpu
+                            .upload(BufferView::from_slice(&ids[start..end]))
+                            .unwrap();
+                        (features, input, start, end)
+                    })
+                    .collect();
+                if path == "partition" && slots < DISTINCT {
+                    let mut cache = source().on_device(&mut gpu, budget).unwrap();
+                    assert_eq!(
+                        cache
+                            .select(&chunks[0].1, rows, budget, usize::MAX)
+                            .err()
+                            .unwrap()
+                            .code(),
+                        ErrorCode::ResourceExhausted
+                    );
+                }
+                for trial in 0..6 {
+                    let mut weights = source();
+                    let mut output = vec![0f32; rows * N];
+                    let mut peak = 0;
+                    let mut read = 0;
+                    let mut up = 0;
+                    let mut down = 0;
+                    memory::reset_peaks();
+                    let start_time = Instant::now();
+                    let parts = if path == "partition" {
+                        let (x, input, _, _) = &chunks[0];
+                        let (out, stats) = weights
+                            .partition_resident(
+                                &mut gpu,
+                                x.clone(),
+                                input,
+                                rows,
+                                N * 4,
+                                PartitionBudget {
+                                    device_weights: budget,
+                                    host_staging: budget,
+                                    device_workspace: rows * (K + N + 8) * 4,
+                                },
+                                |gpu, part| {
+                                    let (y, _) = gpu.product(
+                                        part.features,
+                                        part.bank,
+                                        part.indices,
+                                        part.rows,
+                                        part.descriptor.shape[0],
+                                    );
+                                    Ok(y)
+                                },
+                            )
+                            .unwrap();
+                        gpu.download_output(&out, &mut MutableBufferView::from_slice(&mut output))
+                            .unwrap();
+                        read = stats.read_bytes;
+                        up = stats.weight_upload_bytes;
+                        down = stats.index_download_bytes;
+                        peak = stats.device_peak_bytes + 4;
+                        assert_eq!(stats.partitions, DISTINCT.div_ceil(slots));
+                        assert_eq!(stats.distinct, DISTINCT);
+                        assert_eq!(up, DISTINCT * B);
+                        stats.partitions
+                    } else {
+                        let mut cache = weights.on_device(&mut gpu, budget).unwrap();
+                        let inputs = 4 * rows * (K + 1);
+                        for (features, input, start, end) in &chunks {
+                            let n = end - start;
+                            let prior = cache.allocated_bytes();
+                            let sel = cache.select(input, n, budget, usize::MAX).unwrap();
+                            peak = peak.max(inputs + prior + sel.index_device_bytes);
+                            read += sel.read_bytes;
+                            up += sel.weight_upload_bytes + sel.index_upload_bytes;
+                            down += sel.index_download_bytes;
+                            let (y, live) = cache.device().product(
+                                features.clone(),
+                                sel.bank,
+                                sel.indices,
+                                n,
+                                slots,
+                            );
+                            peak = peak.max(inputs + live - 4 * n * K);
+                            cache
+                                .device()
+                                .download_output(
+                                    &y,
+                                    &mut MutableBufferView::from_slice(
+                                        &mut output[start * N..end * N],
+                                    ),
+                                )
+                                .unwrap();
+                        }
+                        chunks.len()
+                    };
+                    let ns = start_time.elapsed().as_nanos();
+                    let host = memory::peak(Space::Host);
+                    assert_eq!(output, expected);
+                    if trial > 0 {
+                        samples.push(format!("partition254,{rows},{slots},{path},{trial},{parts},{ns},{read},{up},{},{host},{peak}",down+rows*N*4));
+                    }
+                }
+            }
+            for line in samples {
+                println!("{line}")
+            }
+        }
+    }
+}
+#[test]
+#[ignore = "requires a physical GPU"]
+fn partition_weights() {
+    #[cfg(target_os = "macos")]
+    oversized(Full::new().unwrap().with_grouped_rows(true));
+    #[cfg(target_os = "linux")]
+    {
+        let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+        println!("gpu,{}", ctx.name().unwrap());
+        if ctx.compute_capability().unwrap() == (6, 1) {
+            oversized(tensor_engine_cuda::PascalDevice::new().unwrap());
+        } else {
+            oversized(Full::new().unwrap().with_grouped_rows(true));
         }
     }
 }

@@ -9,6 +9,7 @@ SUPPORTED = {"HW", "Sim", "Code"}
 # Each entry names all required hooks for one user-visible implementation.
 HOOKS = {
     "Resident index compaction for storage": "compact_indices",
+    "Partition oversized selections": "selection_bytes pack_rows scatter_rows",
     "Immutable weight block cache": "lookup_blocks weight_bank write_blocks",
     "Automatic CUDA graph regions": "region_replay_enabled stage_region flush_region discard_region forget_regions region_stats",
     "ResidentPipeline expression fusion": "resident_fusion",
