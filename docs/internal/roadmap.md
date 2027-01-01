@@ -8,10 +8,11 @@ The [backend guide](../backends.md) lists supported operations and types.
 
 ## v0.6.0 priorities
 
-Make graph boundaries inexpensive. Start with read-only resident values,
-then handle updates, asynchronous dependencies and memory budgets. Check
-CPU results and actual placement on Apple silicon and Linux CUDA for
-each change. Keep tuning experiments separate from feature acceptance.
+Use **Granite, Qwen4, the D2Q9 wind tunnel and the weather simulation**
+as the four standard stress tests. The first runtime priority is to reuse
+physical storage across repeated graph submissions. A cached plan alone
+does not establish that buffers or GPU commands were reused. Start with
+the [four baseline cases](#standard-stress-tests) before changing execution.
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
@@ -20,10 +21,15 @@ each change. Keep tuning experiments separate from feature acceptance.
 | S | [Implemented in #212](validation.md#dependent-cuda-graphs) | Queue dependent CUDA graphs | Defer waits to explicit boundaries. Check cross-graph hazards, delayed errors and cancellation against synchronous execution. |
 | S | [Implemented in #213](validation.md#shared-resident-memory) | Account for shared allocations across graphs | Charge each backing allocation once across views, cached weights and in-flight submissions. Verify release at the last use under a tight budget. |
 | S | [Implemented in #214](validation.md#plans-for-varying-shapes) | Reuse plans across varying shapes | Alternate shapes and budgets. Check cache hits, invalidation, planning time and output order against fresh plans. |
+| S | Open | Establish comparable traces for all four workloads | Save the [baseline and correctness checks](#validation-protocol) for the current revision. Distinguish selected optimizations from executed work. |
+| S | Open | Reuse physical buffers in resident graph sequences | Start with Qwen4 decode and weather stages. After warm-up, reuse scratch for stable shapes. Account for retained outputs, views and in-flight users under #213. Test cancellation, retry and budget cuts. |
+| S | Open | Replay stable regions around dynamic work | Reuse CUDA Graphs between input, shape and observation boundaries. Test changed indices, bindings and shapes against direct submission. Count captures, replays and invalidations separately from #214 plan hits. Check equivalent Metal plan and buffer reuse. |
+| A | Open | Fuse elementwise operations across compatible reductions | Cover normalization, gated sums and field diagnostics. Preserve axes, accumulator type, shared outputs and exceptional values. Compare launches and intermediate bytes with fusion disabled. |
+| A | Open | Carry state through repeated graph regions | Define ordered scan semantics for state, per-step inputs and sampled outputs. Compare sequential updates with a fused rank-one update and a grid loop. Preserve observation order, alias safety and early exits. |
 | A | [Implemented in #216](../../benchmarks/performance/auto-batch/README.md) | Batch independent Float32 vector projections | Compare dependency levels, result order, packing, launches and peak live bytes on Metal and CUDA. |
-| A | Open | Choose batching within a memory budget | Price packing and extra live buffers, reuse matrix results across adjacent projections and test smaller chunks under pressure. |
+| A | Open | Choose batching within a memory budget | Expose independent work in resident submissions to #216 and #217 where legal. Price packing and extra live buffers, reuse matrix results across adjacent projections and test smaller chunks under pressure. |
 | A | [Implemented in #217](../../benchmarks/performance/loop-batch/README.md) | Lift independent work out of bounded Float32 loops | Separate loop-carried state from projections that can run across iterations. Preserve early termination and sampled outputs. |
-| A | Open | Group rows by device-resident indices | Form groups, run grouped products and restore order without host readback. Check empty groups and repeated indices. |
+| A | Open | Group rows by device-resident indices | #218 remains on hold. Form groups, run grouped products and restore order without host readback. Check empty groups and repeated indices. |
 | A | Open | Extend views to strided consumers | Propagate strides through permutations and inner slices. Materialize only at incompatible consumers and compare device copy bytes. |
 | A | Open | Float16 and BFloat16 storage | Define conversion, accumulation and fallback rules. Test exceptions and rounding across backends. |
 | A | Open | Convolution | Check padding, strides, dilation and groups against a direct CPU reference. Bound temporary storage. |
@@ -33,16 +39,68 @@ each change. Keep tuning experiments separate from feature acceptance.
 | B | Open | Validate ROCm on AMD hardware | Compare results and actual placement against CPU and record unsupported paths. |
 | B | On hold | Physical CUDA peer transfers | Resume when two physical CUDA GPUs are available on one host. |
 
-### From prefill to general graph execution
+### Standard stress tests
 
-[Prefill measurements](../../benchmarks/qwen4/metal-prefill.csv) motivated
-batching independent work before tuning individual kernels. A recurrent
-update can still have independent projections on either side. Preserve the
-dependency boundary and measure the cost of assembling rows separately.
-The loop pass now specializes bounded Float32 loops and reuses the
-projection pass. Loops with per-step cancellation or early termination
-keep their original execution order. Device-side grouping remains open.
-Qwen4 uses a separate Rust loop and still reads route IDs back to the host.
+Use the same application inputs on either side of a runtime change. Each
+case exposes a different way of expressing repeated work. Keep a direct
+or unoptimized control even when a specialized path is faster.
+
+| Workload and fixed inputs | Current execution path | Correctness and performance signals |
+| --- | --- | --- |
+| [Granite 3.1 1B A400M](../../benchmarks/granite/README.md), Q8_0, prompts 128 and 4096, 128 fixed decode steps | [PreparedQ8](../../tensor-engine-llm/src/prepared.rs) binds input, output and shared scratch for serial CUDA execution. Compare prepared direct and replay with the existing path. | Check top-1 IDs and KV growth. Separate setup, prefill and decode rates, scratch bytes and graph replays. |
+| [Qwen4 Wide](../../tensor-engine-llm/examples/qwen4/README.md), synthetic two-layer model, prompts 32 and 128, 16 fixed decode steps | [Resident execution](../../tensor-engine-llm/src/qwen4/resident/mod.rs) caches plans. [Prefill](../../tensor-engine-llm/src/qwen4/resident/prefill.rs) chunks projections, unrolls state updates and reads routing IDs on the host. | Check prediction IDs, recurrent state and routed row order. Separate projections, recurrence and expert work. Count allocations, events and host reads per token. |
+| [Wind tunnel](../../examples/lbm/lbm.py), D2Q9 cylinder, 256 × 96, Re 100 | A TE loop gathers neighbors, updates nine populations and samples through collect. Run 256 steps sampling every 8, then 4096 every 64. | Compare every sampled population, boundaries and sample order against the original loop. Record time per step, lattice updates/s and history bytes separately from scratch. |
+| [Weather](../../examples/weather/run.py), 16³ warm bubble, 0.5 s steps, 1200 and 2400 steps | A host loop invokes three Runge–Kutta graphs and Kessler physics. The GPU runner defaults to resident fields on macOS. Check actual transfers on CUDA. | Compare fields every 600 steps, water inventory and Courant decisions. Record time per stage and step, readbacks and waits. Use the [Float64 diagnostic](../../examples/weather/diagnose.py) to investigate the first divergence. |
+
+### Shared patterns and missing optimizations
+
+| Pattern | Evidence across applications | Generalization still needed |
+| --- | --- | --- |
+| Stable work with changing data | Granite reuses bound scratch. Qwen4 changes token IDs and routes. Wind changes populations. Weather alternates stage inputs. | Extend [ResidentPipeline](../../tensor-engine-runtime/src/device/pipeline.rs) with lifetime-based scratch reuse, then replay stable regions. Preserve live snapshots and invalidate stale bindings. |
+| State passed from step to step | KV appends, DeltaNet rank-one updates, lattice streaming and RK stages depend on previous results. | Represent state and observation boundaries explicitly. A scan must respect sequential dependence. Grid updates must read the old grid until all neighboring reads finish. |
+| Independent work around state | Prompt projections and independent grid sites can run together. Qwen4 constructs a Rust loop while wind uses a TE loop. | #216 and #217 need visible, eligible operations. Report why a region was skipped. Batch only independent work and include packing and temporary storage in the decision. |
+| Reduction and pointwise chains | Attention normalization, Qwen4 channel mixing, D2Q9 moments and weather diagnostics combine many small operations. | Reuse the existing fusion machinery across compatible producer and consumer operations. Test shared intermediates and reductions whose result controls host execution. |
+| Indexed reads and layout | Expert selection and KV lookup vary with data. Wind links and weather neighbor tables usually stay fixed. | Distinguish dynamic grouping from reusable index maps. Keep indices resident, propagate strides and avoid materializing full permutations when a consumer can read the layout. |
+| Observation and synchronization | Token predictions, sampled populations and stability checks expose selected values to the caller. | Wait only for required outputs. Discard speculative stage results after a failed check and prevent stale output publication on retry. |
+
+### First controlled experiment
+
+Use Qwen4 decode and the weather stage sequence to separate three effects.
+Run the same graph and inputs with cached plans alone, then add persistent
+scratch with direct submission, then enable replay where supported. Record
+allocations and reserved bytes per step after warm-up. Require zero new
+scratch allocations for repeated eligible shapes at full budget. Report
+growing state and caller-owned outputs separately. Under pressure, verify
+that fallback preserves results and respects the budget. Use Granite
+prepared direct versus replay as a control and wind checkpoints to catch
+overwrites of retained outputs.
+
+### Validation protocol
+
+1. Use the [Granite controls](../../benchmarks/granite/README.md),
+   [Qwen4 inputs](../../benchmarks/qwen4/README.md) and
+   [simulation fixtures](../../benchmarks/performance/cross-platform/simulations.py).
+   Record revision, input hashes, precision, backend, hardware, driver,
+   affinity, budget and sampling policy. Pin black benchmarks with
+   [on-black](../../benchmarks/performance/on-black). Keep saved results when
+   conditions match. Treat llama.cpp as a separate external reference.
+2. Run the short cases on both host CPUs, M4 Pro Metal and black CUDA
+   where supported. Record unsupported paths and actual fallback. Use
+   long cases for release validation. Compare each backend with its own
+   baseline and a CPU reference. Record exact mismatches, absolute and
+   relative errors, non-finite values and the first differing step.
+3. Separate initialization, first execution and warm median with spread.
+   Collect timings without tracing. In diagnostic runs record plan hits,
+   buffer allocations, graph captures, launches, waits, transfer counts
+   and bytes by direction, and peak live host and device bytes. Distinguish
+   logical Metal copies from physical bus traffic and graph operations
+   from hardware dispatches.
+4. For a shared runtime optimization, demonstrate the mechanism in two
+   applicable workloads, including a simulation whenever applicable.
+   Report all four outcomes, including unchanged or ineligible cases.
+   Check full and constrained budgets. Explain regressions before closing
+   the item. Keep model-specific kernels in tensor-engine-llm and test
+   shared optimizations without model-name checks or application rewrites.
 
 ## v0.5.0 priorities
 
@@ -323,8 +381,7 @@ and matrix products. Conversions to and from other types still use CPU.
    including empty and uneven shards and fully masked rows.
 
 Application-specific tuning and query scheduling are deferred while the
-general runtime advances. Keep [Granite](../../benchmarks/granite/README.md)
-as a stress test with separate prefill and decode results. Keep specialized
+general runtime advances. Use the [four standard stress tests](#standard-stress-tests). Keep specialized
 kernels in [tensor-engine-llm](../../tensor-engine-llm/README.md) and retain
 the portable graph for correctness comparisons.
 
