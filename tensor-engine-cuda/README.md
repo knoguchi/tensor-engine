@@ -87,6 +87,30 @@ For an immutable matrix bank, use `WeightBlocks::select_resident` or
 vectors and matrices and one resident UInt32 slot per row. This path
 does not extend the set of operations accepted by the graph planner.
 
+## Specialize repeated expressions
+
+On the full CUDA backend, call `Device::enable_expression_specialization()`
+before submitting work or set `TE_PTX=1` before device creation. The default
+is off because the first use can be expensive. Reuse the same device for
+many executions and inspect `Device::specialization_stats()` for module
+loads, cache hits, failures and time spent generating and loading PTX.
+Set `TE_PTX_STATS=1` to print those five counters (compiled, hits, misses,
+failures and nanoseconds) to stderr at device teardown.
+
+The CUDA driver loads generated PTX directly. No NVRTC library is needed.
+The expression provider can specialize pointwise programs, checked stencil
+gathers, and thread or warp sums with a Float64 accumulator and an optional
+Float32 consumer. Programs containing exp, block reductions and unsupported
+operations retain their existing kernels. A driver load failure also falls
+back. Launch errors still propagate to the caller.
+
+Each device retains up to 256 specializations including failed attempts.
+Instructions, shape, strides and operand types identify a specialization.
+Input addresses, offsets and scalar constants can change between launches.
+A full cache still serves hits and uses existing kernels for new programs.
+CUDA graph replay can bypass selection, so hits count dispatch selections
+only. The driver may separately cache compiled code across processes.
+
 ## Dense F32 products
 
 Direct calls and graph execution share the same dispatch for a left

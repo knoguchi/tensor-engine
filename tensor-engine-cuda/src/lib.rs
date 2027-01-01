@@ -32,6 +32,10 @@ pub use pascal::{PascalDevice, PascalExpressions};
 mod codec;
 pub use codec::{Decoder, EncodedBlock};
 mod expression;
+#[cfg(not(te_rocm))]
+mod specialize;
+#[cfg(not(te_rocm))]
+pub use specialize::SpecializationStats;
 mod graph;
 mod graph_pipeline;
 #[cfg(not(te_rocm))]
@@ -139,6 +143,8 @@ pub struct Device {
     recording: Option<Arc<CudaStream>>,
     strided: strided::Functions,
     expression: expression::Functions,
+    #[cfg(not(te_rocm))]
+    specialization: specialize::Cache,
     /// Set to 1 by a kernel that finds an index out of range.
     status: CudaSlice<u32>,
     /// Whether a kernel that writes `status` was queued since the last check.
@@ -513,6 +519,8 @@ impl Device {
             partial_sums,
             strided: strided::Functions::load(&module)?,
             expression: expression::Functions::load(&module)?,
+            #[cfg(not(te_rocm))]
+            specialization: specialize::Cache::default(),
             status,
             check_status: false,
             blas: product::open_blas(&stream),
