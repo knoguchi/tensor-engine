@@ -13,10 +13,13 @@ OUT = Path("target/stress")
 SIM = Path("benchmarks/performance/cross-platform/simulations.py")
 
 
-def run(name, cmd, *, trace=False, stdin=None):
+def run(name, cmd, *, trace=False, stdin=None, long_run=False):
     env = os.environ.copy()
     env.pop("TE_METAL_TIMELINE", None)
     env.pop("TE_LONG", None)
+    if long_run:
+        env["TE_LONG"] = "1"
+        name += "-long"
     if trace:
         name += "-trace"
         if MAC:
@@ -70,8 +73,13 @@ if __name__ == "__main__":
     parser.add_argument("case", choices=["qwen", "sim", "granite", "stages"])
     parser.add_argument("device", choices=["cpu", GPU])
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument(
+        "--long", action="store_true", help="long simulation trajectories"
+    )
     parser.add_argument("--wide", default="target/qwen4/wide")
     args = parser.parse_args()
+    if args.long and args.case != "sim":
+        parser.error("--long applies only to sim")
     if args.trace and args.device == "cpu":
         parser.error("use a GPU for tracing")
     if args.trace and args.case == "sim":
@@ -117,5 +125,6 @@ if __name__ == "__main__":
         run(
             f"{HOST}-{args.device}-sim",
             [sys.executable, SIM, "measure", args.device],
+            long_run=args.long or os.environ.get("TE_LONG") == "1",
             trace=args.trace,
         )

@@ -84,7 +84,16 @@ def measure(wind_trials=trials, weather_trials=3):
         with (out / f"{label}.csv").open("w") as f:
             writer = csv.writer(f, lineterminator="\n")
             writer.writerow(
-                ["backend", "case", "trial", "ms", "host_bytes", "device_bytes"]
+                [
+                    "backend",
+                    "case",
+                    "trial",
+                    "ms",
+                    "host_bytes",
+                    "device_bytes",
+                    "steps",
+                    "interval",
+                ]
             )
             logs = subprocess.check_output(
                 ["./wind", device, str(interval)], cwd=out, text=True
@@ -93,7 +102,9 @@ def measure(wind_trials=trials, weather_trials=3):
             if len(records) != wind_trials:
                 raise ValueError(f"{label} incomplete wind run")
             for row in records:
-                writer.writerow([label, "wind", *row[2:]])
+                if row[:2] != [device, str(interval)]:
+                    raise ValueError(f"{label} unexpected wind output {row}")
+                writer.writerow([label, "wind", *row[2:], steps, interval])
             (out / "checkpoints.bin").replace(out / f"{label}.bin")
             weather(label, device == gpu, writer, f, weather_trials)
 
@@ -123,7 +134,16 @@ def weather(label, gpu, writer, f, count):
         if bool(device_bytes) != gpu:
             raise ValueError(f"{label} unexpected device memory {device_bytes}")
         writer.writerow(
-            [label, "weather", trial, seconds * 1000, host_bytes, device_bytes]
+            [
+                label,
+                "weather",
+                trial,
+                seconds * 1000,
+                host_bytes,
+                device_bytes,
+                weather_steps,
+                checkpoints.step,
+            ]
         )
         f.flush()
         if trial == count:
@@ -168,7 +188,7 @@ def stability():
             f.flush()
 
 
-def conservation(backends):
+def conservation(backends, failures):
     with np.load(out / "initial.npz") as data:
         baseline = inventory(data, 500)
     with (out / "drift.csv").open("w") as f:
@@ -181,7 +201,7 @@ def conservation(backends):
                     drift = inventory(state, 500) / baseline - 1
                     writer.writerow([backend, step, *drift])
                     if not np.isfinite(drift).all() or np.max(abs(drift)) > 1e-4:
-                        raise ValueError(f"{backend} conservation failure at {step}")
+                        failures.append((backend, "conservation", step))
 
 
 def compare():
@@ -191,11 +211,14 @@ def compare():
             rows = (out / f"{name}.csv").read_text().splitlines(keepends=True)
             if len(rows) != 1 + trials + 3:
                 raise ValueError(f"incomplete timing report for {name}")
+            for r in csv.DictReader(rows):
+                if r["backend"] != name:
+                    raise ValueError(f"mislabelled timing report for {name}")
             f.writelines(rows[int(i > 0) :])
 
-    if long_run:
-        conservation(backends)
     failures = []
+    if long_run:
+        conservation(backends, failures)
     with (out / "errors.csv").open("w") as f:
         writer = csv.writer(f, lineterminator="\n")
         writer.writerow(["left", "right", "field", "step", "max_abs", "atol"])

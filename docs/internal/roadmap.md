@@ -45,8 +45,29 @@ Qwen4 Wide still runs faster with direct submission. Keep replay opt-in.
 | A | [Implemented for Float32](../../benchmarks/performance/scatter/README.md) | Scatter and scatter-add | CPU, Metal and CUDA apply updates in index order. Tested collisions, out-of-bounds indices and repeatability across axes. GPU scans each index vector per output element. |
 | A | [Implemented in the IR](../../benchmarks/performance/redundant-ops/README.md) | Eliminate redundant graph operations | Explicit shape-specialized common subexpression elimination and layout simplification. Checked shared values, multiple outputs, numerical exceptions, kernel counts and peaks on CPU, Metal and CUDA. |
 | A | [Implemented in the runtime](../../benchmarks/performance/weight-blocks/README.md) | Fetch selected weight blocks from storage | Compact host-selected axis-zero slices, coalesce adjacent reads and retain complete ranges in a bounded host cache. Measured physical reads, transfers, retry cost and peaks on Metal and CUDA. |
-| B | Open | Validate ROCm on AMD hardware | Compare results and actual placement against CPU and record unsupported paths. |
+| B | On hold | Validate ROCm on AMD hardware | Resume when a physical AMD GPU is available. Keep simulator and hardware evidence separate. |
 | B | On hold | Physical CUDA peer transfers | Resume when two physical CUDA GPUs are available on one host. |
+
+### v0.6.0 release review (#244)
+
+The eight S and fifteen A entries have implementation or baseline evidence
+within their stated scope. Both B hardware checks remain on hold. Keep the
+feature set fixed through release. See the [four-workload results](../../benchmarks/stress/v0.6.0/README.md)
+and [validation record](validation.md#v060-release-candidate).
+
+| Area | Status | Evidence and next action |
+| --- | --- | --- |
+| Common benchmark | Verified | The runner separates short and long trials. Release reports require all four backends, check sampling intervals and preserve numerical failures. |
+| Numerical accuracy | Known exceptions | All 312 short comparisons pass. The 48 long weather failures and two Granite CUDA token differences match the reference. Keep the original tolerances and disclose the exceptions. |
+| Performance | Monitor | Qwen4 Wide 128 CUDA prefill did not reproduce the reported sustained 3–4% drop. Paired decode throughput fell 0.73–0.96% vs #240. Keep these data as the next comparison point. |
+| Compatibility | Verified before version bump | ABI 3 callers with old and current headers, new storage codes, package verification, handbook and feature matrix passed. Repeat package verification on the versioned tree before publishing. |
+
+After release, consider connecting device-resident row selection to
+storage-backed weights. [Grouped rows](../../benchmarks/performance/grouped-rows/README.md)
+can consume device IDs, while [sparse reads](../../benchmarks/performance/weight-blocks/README.md)
+require host IDs. A useful experiment would transfer only distinct misses,
+keep the inverse mapping on device and compare sparse and dense requests
+under bounded host and GPU budgets.
 
 ### Standard stress tests
 
@@ -88,8 +109,9 @@ and ordered projections. The [explicit scan API](../../benchmarks/performance/ex
 also runs on all three backends with the same resident input layout.
 [Single-row stencil fusion](../../benchmarks/performance/stencil-fusion/README.md)
 and [wide RMS normalization](../../benchmarks/performance/rms-fusion/README.md)
-use shared matchers across Metal, CUDA and HIP. AMD hardware validation, sampled observations,
-early exits, grid loops and multi-row stencil fusion remain open.
+use shared matchers across Metal, CUDA and HIP. The [repeated region tests](../../benchmarks/performance/repeated-region/README.md)
+cover sampled observations, early exits and grid loops. Multi-row stencil
+fusion is a possible follow-up. AMD hardware validation is on hold.
 
 ### Follow-up on persistent bindings
 

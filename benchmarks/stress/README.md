@@ -1,5 +1,7 @@
 # Shared runtime benchmarks
 
+See the [v0.6.0 release review](v0.6.0/README.md) for current timings, known numerical errors and the paired CUDA comparison.
+
 See [automatic CUDA region replay](replay/README.md) for a direct comparison on all four workloads.
 
 Start with the [Metal component probes](metal/README.md) or the short stage
@@ -104,3 +106,47 @@ under target. [Trials](baseline/trials.csv) include run 0 when available.
 runs. Simulation peaks are per TE call. Device cache size, Metal buffer
 footprint and live allocation peaks have different scopes. Missing counters
 are unavailable. Keep these distinctions when comparing revisions.
+
+## Release validation
+
+Use a clean workspace on each host at the same revision. Run the build and
+model commands above once. The same fresh model trials serve both schedules.
+For short trajectories, keep the defaults and run the report with
+`--release`. For long trajectories, run these commands on each host.
+
+```sh
+sim=benchmarks/performance/cross-platform/simulations.py
+TE_LONG=1 python3 "$sim" fixtures
+for device in cpu "$gpu"; do
+    python3 benchmarks/stress/run.py sim "$device" --long
+done
+```
+
+The runner also accepts `TE_LONG=1` for simulations. On black it verifies
+the requested P-core before starting each benchmark. Long trajectories
+write to `target/long` with separate `*-sim-long` logs under `target/stress`.
+Merge the host-prefixed files in both directories on the reporting host.
+Keep its matching fixtures. Run both checks even if comparisons fail.
+
+```sh
+status=0
+TE_LONG=1 python3 "$sim" compare || status=1
+python3 benchmarks/stress/report.py --long --release || status=1
+test "$status" -eq 0
+```
+
+| Schedule | Wind steps / interval / trials | Weather steps / interval / trials | Comparisons | Report under target/stress |
+| --- | --- | --- | ---: | --- |
+| Short | 256 / 8 / 10 | 1200 / 600 / 3 | 312 | report |
+| Long | 4096 / 64 / 3 | 2400 / 600 / 3 | 624 | report-long |
+
+Each timing row in `times.csv` carries its step count and sampling interval.
+The report uses the former as trajectory size and records the latter in
+`counters.csv` as `sample_interval`. Release mode requires fresh model runs
+including the CUDA direct control, all simulation trials, each pairwise
+checkpoint at the original tolerance and long-run conservation records.
+It rejects missing, duplicate and mixed schedules. Check
+`predictions.csv` against the reference revision separately. A mismatch
+across devices can predate this run. Numerical failures return a nonzero
+status after writing the metrics and `failed-checkpoints.csv`. Archive
+`times.csv`, `errors.csv` and the long run's `drift.csv` with the report.
