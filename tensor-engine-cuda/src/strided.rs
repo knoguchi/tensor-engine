@@ -488,6 +488,17 @@ impl Device {
     ) -> Result<GraphBuffer, TensorError> {
         let call = Call::select_with_float64(op)
             .ok_or_else(|| error(ErrorCode::InvalidGraph, "unsupported CUDA graph operation"))?;
+        self.strided_call(call, op, inputs, transpose)
+    }
+
+    /// Validate the physical inputs for both ordinary and view-aware layouts.
+    pub(super) fn strided_call(
+        &mut self,
+        call: Call,
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+        transpose: [bool; 2],
+    ) -> Result<GraphBuffer, TensorError> {
         if inputs.len() != op.operands.len() {
             return Err(error(
                 ErrorCode::InputMismatch,
@@ -496,7 +507,11 @@ impl Device {
         }
         for (buffer, operand) in inputs.iter().zip(op.operands) {
             let rows = if operand.is_constant { 1 } else { op.rows };
-            if buffer.byte_len() < operand.offset + operand.descriptor.byte_size(rows)? {
+            if operand
+                .offset
+                .checked_add(operand.descriptor.byte_size(rows)?)
+                .is_none_or(|end| end > buffer.byte_len())
+            {
                 return Err(error(
                     ErrorCode::InvalidBuffer,
                     "device operand is too short",

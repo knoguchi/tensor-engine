@@ -10,12 +10,14 @@ use tensor_engine_ir::{ResolvedGraph, ValueId};
 use tensor_engine_runtime::{
     DeviceOp, Fusion, Operand, Replacement,
     expression::{Cones, EpilogueMode, Kernel, LEAVES, RmsNorm, stencil, transpose_product},
+    strided::ViewMap,
 };
 
 enum MetalKernel {
     Column([u32; 4]),
     RmsNorm(RmsNorm),
     Generated(Kernel),
+    View(ViewMap),
     Product {
         logical: [TensorDescriptor; 2],
         transpose: [bool; 2],
@@ -106,7 +108,10 @@ impl Expressions {
                 self.cones
                     .select(graph, id, rows, EpilogueMode::Auto)
                     .map(|(spec, kernel)| (spec, MetalKernel::Generated(kernel)))
-            })?;
+            })
+            // A larger expression already folds its input views. A single
+            // consumer can read them directly with the built-in map kernel.
+            .or_else(|| ViewMap::select(graph, id, rows).map(|(r, p)| (r, MetalKernel::View(p))))?;
         // Larger bare sums may require the dedicated multi-group tree.
         if let MetalKernel::Generated(Kernel::Expression(program)) = &kernel
             && program.parts.iter().any(|p| {
@@ -288,6 +293,16 @@ impl Fusion<Device> for &Expressions {
         } = &mut *s;
         let kernel = match &*kernel {
             MetalKernel::Generated(kernel) => kernel,
+            MetalKernel::View(plan) => {
+                let call = plan.call(op).ok_or_else(invalid)?;
+                let buffers = [
+                    &inputs[0].buffer,
+                    &inputs.get(1).unwrap_or(&inputs[0]).buffer,
+                ];
+                let out = device.graph_buffer(op.output.byte_size(op.rows)?)?;
+                device.queued(|d, q| d.operator(&q.encoder()?, op, &call, &buffers, &out))?;
+                return Ok(out);
+            }
             MetalKernel::Column(args) => {
                 if op.rows != 1 || op.operands.iter().any(|v| v.is_converted) {
                     return Err(invalid());

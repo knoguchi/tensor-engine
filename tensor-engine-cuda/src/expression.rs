@@ -24,6 +24,7 @@ pub use tensor_engine_runtime::expression::{Cones, EpilogueMode};
 use tensor_engine_runtime::expression::{
     Expression, Kernel, LEAVES, RmsNorm, stencil, transpose_product,
 };
+use tensor_engine_runtime::strided::ViewMap;
 use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
@@ -177,6 +178,7 @@ struct Indices([u64; LEAVES]);
 unsafe impl DeviceRepr for Indices {}
 
 enum Program {
+    View(ViewMap),
     Column(selected_column::Column),
     RmsNorm(RmsNorm),
     Standard(Kernel, Vec<stencil::Lookup>),
@@ -270,8 +272,7 @@ impl<'a> Expressions<'a> {
                     output: graph.descriptor(id)?.clone(),
                 },
             )
-        } else {
-            let (mut spec, mut kernel) = self.cones.select(graph, id, rows, mode)?;
+        } else if let Some((mut spec, mut kernel)) = self.cones.select(graph, id, rows, mode) {
             let lookups = if self.stencil && rows == 1 {
                 let candidates = self.candidates.get_or_init(|| stencil::candidates(graph));
                 stencil::fold(graph, candidates, &mut spec, &mut kernel)
@@ -279,6 +280,11 @@ impl<'a> Expressions<'a> {
                 Vec::new()
             };
             (spec, Program::Standard(kernel, lookups))
+        } else {
+            // Larger expression cones already fold views. A single consumer
+            // with only views below it can instead use the strided map.
+            let (spec, plan) = ViewMap::select(graph, id, rows)?;
+            (spec, Program::View(plan))
         };
         self.programs.borrow_mut().insert(id, kernel);
         Some(replacement)
@@ -394,6 +400,18 @@ impl Expressions<'_> {
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
+            Program::View(plan) => {
+                if inputs.iter().any(|b| !b.is_on(device)) {
+                    return Err(error(
+                        ErrorCode::InvalidBuffer,
+                        "view belongs to another stream",
+                    ));
+                }
+                let call = plan.call(op).ok_or_else(|| {
+                    error(ErrorCode::InvalidGraph, "invalid strided view operands")
+                })?;
+                return device.strided_call(call, op, inputs, [false; 2]);
+            }
             Program::Column(layout) => return layout.run(device, op, inputs),
             Program::RmsNorm(norm) => return launch_rms_norm(norm, device, op, inputs),
             Program::Product {

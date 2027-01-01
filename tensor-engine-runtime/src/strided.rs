@@ -1,9 +1,11 @@
 //! Selects a kernel for graph operations on tensors of any layout, for every
 //! device. `dense::Kernel` covers the layouts that need no index arithmetic,
 //! and is tried first.
+mod view;
 use crate::{DeviceOp, Operand};
 use tensor_engine_core::{DType, Encoding, TensorDescriptor};
 use tensor_engine_ir::{BinaryOp, CumulativeOp, Extent, Node, ReduceOp, UnaryOp};
+pub use view::ViewMap;
 
 /// The most axes of a [Strided].
 pub const AXES: usize = 8;
