@@ -221,6 +221,35 @@ it as a `Program`, whose `Graph` is a single step. The
 with `te_model_run`. On a CUDA device, inputs and states stay in its memory. After each
 step, the engine reads `until` if present. It reads history values only on sampled steps.
 
+### Batch projections across loop steps
+
+For example, given at least four rows of width 8, this loop returns
+four running sums of projected rows. Each projection uses the same
+matrix. The sum depends on the previous step.
+
+```text
+(graph (shared w Float32 (8 4)) (per_row x Float32)
+  (loop 4 ((tail x) (sum (zeros Float32 (1 4))))
+    (let* ((p (matmul (slice tail 0 0 1) w))
+           (updated (add sum p)))
+      (next (slice tail 0 1 (sub (size tail 0) 1)) updated)
+      (collect updated))))
+```
+
+`te_model_run` automatically batches eligible Float32 products and reuses
+invariant products. It caches the last input shapes and iteration count.
+The first call can cost more, and keeping results live may increase peak
+memory. Matrix kernels can change floating-point rounding. Loops with
+`until`, a cancellation callback, unsupported operations or excessive
+expansion use the step executor. The expansion limits are 8,192 input,
+operator and collection slots across iterations and 64 MiB of live
+operator results counted cumulatively, including views.
+
+Rust callers can call `batch_loop` on the resolved first step with the
+loop specification and trip count. Supply the first step's inputs and
+initial states to the returned graph. Its outputs follow sample order
+and then collection order. If the method returns `None`, run each step.
+
 ## When checks happen
 
 Parsing checks syntax, declarations, operator types and statically known
