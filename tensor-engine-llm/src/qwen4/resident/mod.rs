@@ -13,7 +13,7 @@ use graph::{Build, Engine, Tensor};
 
 pub(super) trait Resident {
     fn reset(&mut self);
-    fn prefill(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<()>;
+    fn prefill(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<u32>;
     fn stats(&self) -> DeviceStats;
     fn step(
         &mut self,
@@ -62,15 +62,26 @@ impl<D: Device> Resident for Sequence<D> {
         self.history.clear();
         self.layers.fill_with(Layer::empty)
     }
-    fn prefill(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<()> {
-        if self.can_batch(w, c, ids) {
-            for chunk in ids.chunks(32) {
-                let result = self.batch(w, c, chunk);
-                let finished = self.engine.device.finish();
-                result?;
-                finished?;
+    fn prefill(&mut self, w: &mut Weights, c: &Config, mut ids: &[u32]) -> Result<u32> {
+        while ids.len() > 1 && self.can_batch(w, c, ids) {
+            let rows = self.prefix_rows(w, c, ids.len())?;
+            if rows < 2 {
+                break;
             }
-            return Ok(());
+            let (chunk, rest) = ids.split_at(rows);
+            let result = self.batch(w, c, chunk, rest.is_empty());
+            let result = match result {
+                Ok(Some(x)) => self.finish_prompt(w, c, x).map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let finished = self.engine.device.finish();
+            let next = result?;
+            finished?;
+            if let Some(id) = next {
+                return Ok(id);
+            }
+            ids = rest;
         }
         // Bound in-flight host uploads. A streamed model can replace a
         // device's worth of weights in one step, so drain it per token.
@@ -79,6 +90,7 @@ impl<D: Device> Resident for Sequence<D> {
         } else {
             1
         };
+        let (&last, ids) = ids.split_last().ok_or("missing final token")?;
         for tokens in ids.chunks(chunk) {
             let result = tokens
                 .iter()
@@ -87,7 +99,9 @@ impl<D: Device> Resident for Sequence<D> {
             result?;
             finished?;
         }
-        Ok(())
+        let mut id = 0;
+        self.step(w, c, last, true, Some(&mut id))?;
+        Ok(id)
     }
     fn stats(&self) -> DeviceStats {
         DeviceStats {
@@ -130,7 +144,14 @@ impl<D: Device> Sequence<D> {
         self.history.push(token);
         let e = &mut self.engine;
         let mut b = Build::new();
-        let row = b.row(w, "embed_tokens.weight", token as usize, c.hidden_size)?;
+        let row = b.input_rc(
+            w.range(
+                "embed_tokens.weight",
+                token as usize * c.hidden_size,
+                c.hidden_size,
+            )?,
+            [1, c.hidden_size],
+        );
         let copies = b.input(vec![1.; c.hc_count], [c.hc_count, 1]);
         let repeated = b.g.binary(Mul, row, copies)?;
         let [mut x] = e.run("embedding", b, [repeated])?;
@@ -164,32 +185,68 @@ impl<D: Device> Sequence<D> {
                 }
                 return Ok(None);
             }
-            for kind in ["attn", "mlp"] {
-                let name = format!("{root}.{kind}_hyper_connection");
-                let [z, gain] = e.mix(w, c, &name, &x)?;
-                let y = if kind == "mlp" {
-                    e.moe(w, c, &format!("{root}.mlp"), &z)?
-                } else {
-                    match c.layer_types[i].as_str() {
-                        "linear_attention" => {
-                            e.linear(w, c, &format!("{root}.linear_attn"), &z, state)?
-                        }
-                        "full_attention" | "indexed_attention" => {
-                            e.indexed(w, c, &format!("{root}.self_attn"), &z, state, pos)?
-                        }
-                        _ => return Err("unknown layer type".into()),
-                    }
-                };
-                let mut b = Build::new();
-                let residual = b.resident(&x);
-                let y = b.resident(&y);
-                let y = b.shape(y, &[1, c.hidden_size])?;
-                let gain = b.resident(&gain);
-                let update = b.g.binary(Mul, y, gain)?;
-                let sum = b.g.binary(Add, residual, update)?;
-                [x] = e.run("residual", b, [sum])?;
-            }
+            x = e.layer(w, c, i, state, pos, x)?;
         }
+        e.scores(w, c, x, greedy)
+    }
+
+    fn finish_prompt(&mut self, w: &mut Weights, c: &Config, x: Tensor<D::Buffer>) -> Result<u32> {
+        let i = c.num_hidden_layers - 1;
+        let x = self
+            .engine
+            .layer(w, c, i, &mut self.layers[i], self.history.len() - 1, x)?;
+        let mut id = 0;
+        self.engine.scores(w, c, x, Some(&mut id))?;
+        Ok(id)
+    }
+}
+impl<D: Device> Engine<D> {
+    fn layer(
+        &mut self,
+        w: &mut Weights,
+        c: &Config,
+        i: usize,
+        state: &mut Layer<D::Buffer>,
+        pos: usize,
+        mut x: Tensor<D::Buffer>,
+    ) -> Result<Tensor<D::Buffer>> {
+        let root = format!("layers.{i}");
+        let e = self;
+        for kind in ["attn", "mlp"] {
+            let name = format!("{root}.{kind}_hyper_connection");
+            let [z, gain] = e.mix(w, c, &name, &x)?;
+            let y = if kind == "mlp" {
+                e.moe(w, c, &format!("{root}.mlp"), &z)?
+            } else {
+                match c.layer_types[i].as_str() {
+                    "linear_attention" => {
+                        e.linear(w, c, &format!("{root}.linear_attn"), &z, state)?
+                    }
+                    "full_attention" | "indexed_attention" => {
+                        e.indexed(w, c, &format!("{root}.self_attn"), &z, state, pos)?
+                    }
+                    _ => return Err("unknown layer type".into()),
+                }
+            };
+            let mut b = Build::new();
+            let residual = b.resident(&x);
+            let y = b.resident(&y);
+            let y = b.shape(y, &[1, c.hidden_size])?;
+            let gain = b.resident(&gain);
+            let update = b.g.binary(Mul, y, gain)?;
+            let sum = b.g.binary(Add, residual, update)?;
+            [x] = e.run("residual", b, [sum])?;
+        }
+        Ok(x)
+    }
+    fn scores(
+        &mut self,
+        w: &mut Weights,
+        c: &Config,
+        x: Tensor<D::Buffer>,
+        greedy: Option<&mut u32>,
+    ) -> Result<Option<Vec<f32>>> {
+        let e = self;
         let mut b = Build::new();
         let (mixed, _) = b.mix(w, c, "hyper_connection_mixer", &x)?;
         let [hidden] = e.run("final", b, [mixed])?;
@@ -237,19 +294,6 @@ impl<D: Device> Sequence<D> {
     }
 }
 impl<B> Build<B> {
-    // Upload a small contiguous page, so a lookup never requires loading the
-    // full n-gram table. Row numbers are metadata from the token history.
-    fn row(&mut self, w: &mut Weights, name: &str, row: usize, width: usize) -> Result<Id> {
-        let first = row / 16 * 16;
-        let rows = w.shape(name)?[0]
-            .checked_sub(first)
-            .ok_or("invalid embedding index")?
-            .min(16);
-        let page = w.range(name, first * width, rows * width)?;
-        let table = self.input_rc(page, [rows, width]);
-        let index = self.ids(vec![(row - first) as u32]);
-        Ok(self.g.gather(table, index, 0)?)
-    }
     fn mix(&mut self, w: &mut Weights, c: &Config, p: &str, x: &Tensor<B>) -> Result<(Id, Id)> {
         let h = c.hidden_size;
         let n = c.hc_count;

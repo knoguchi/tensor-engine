@@ -13,6 +13,8 @@ mod placement;
 mod plan;
 mod query;
 pub use query::{ModelRequest, Query, QueryQueue, QueryReport, QueueStats};
+mod row_batch;
+pub use row_batch::RowBatch;
 mod scan;
 pub use scan::RankOneScan;
 mod scratch;

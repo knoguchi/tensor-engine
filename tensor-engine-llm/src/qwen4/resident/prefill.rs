@@ -14,7 +14,86 @@ impl<D: Device> Sequence<D> {
             && w.total.saturating_mul(2) <= (self.engine.budget / 2) as u64
     }
 
-    pub(super) fn batch(&mut self, w: &mut Weights, c: &Config, ids: &[u32]) -> Result<()> {
+    // Model the live frontiers of the layer-major graphs in F32 elements.
+    // The standalone scan keeps two states regardless of sequence length.
+    // Reserve a state per row only for the unrolled fallback.
+    pub(super) fn prefix_rows(&self, w: &Weights, c: &Config, rows: usize) -> Result<usize> {
+        use tensor_engine_runtime::RowBatch;
+        let weights = usize::try_from(w.total)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2);
+        let live = self.engine.live_bytes();
+        // Cache append can hold the previous cache and its replacement.
+        let persistent = weights.saturating_add(live.saturating_mul(2));
+        let mut batch = RowBatch::new(rows, self.engine.budget, persistent);
+        let product = |dims: &[usize]| dims.iter().copied().fold(1usize, usize::saturating_mul);
+        let h = c.hidden_size;
+        let residual = product(&[h, c.hc_count]);
+        let state = product(&[
+            c.linear_num_value_heads,
+            c.linear_key_head_dim,
+            c.linear_value_head_dim,
+        ]);
+        let kv = product(&[2, c.num_key_value_heads, c.head_dim]);
+        let index = product(&[c.indexer_head_dim, c.indexer_n_heads.saturating_add(1)]);
+        let mut stage = |fixed: usize, parts: &[usize]| {
+            let row = parts.iter().copied().fold(residual, usize::saturating_add);
+            batch.stage(fixed.saturating_mul(4), row.saturating_mul(4));
+        };
+        // Normalization, mixing and residual update.
+        stage(0, &[residual, residual, residual, h, h]);
+        for i in 0..c.num_hidden_layers {
+            let terminal = i + 1 == c.num_hidden_layers;
+            for (kind, dilation, enabled) in [
+                ("ple", c.ngram_size, c.ple_layer_ids.contains(&(i + 1))),
+                ("linear_attn", 1, !terminal),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let [width, 1, taps] = *w.shape(&format!("layers.{i}.{kind}.conv1d.weight"))?
+                else {
+                    return Err("invalid convolution shape".into());
+                };
+                let history = product(&[width, taps.saturating_sub(1), dilation]);
+                // Concatenated input, gathered windows and filter products.
+                stage(
+                    history,
+                    &[residual, width, product(&[2, taps, width]), taps],
+                );
+            }
+            if !terminal {
+                let heads = c.linear_num_value_heads;
+                let qk = product(&[2, heads, c.linear_key_head_dim]);
+                let value = product(&[heads, c.linear_value_head_dim]);
+                if self.engine.device.supports_scan() && c.linear_key_head_dim <= 128 {
+                    stage(
+                        state.saturating_mul(2),
+                        &[qk, value, value, heads, heads, h],
+                    );
+                } else {
+                    stage(state, &[state, qk, value, value, heads, heads, h]);
+                }
+                let [_, pair, _] = *w.shape(&format!("layers.{i}.mlp.experts.gate_up_proj"))?
+                else {
+                    return Err("expected packed experts".into());
+                };
+                let routed = product(&[c.num_experts_per_tok, h]);
+                let gates = product(&[c.num_experts_per_tok, pair]);
+                stage(0, &[h, c.num_experts, routed, routed, routed, gates, gates]);
+            }
+        }
+        stage(0, &[h, kv, kv, index, index]);
+        Ok(batch.rows())
+    }
+
+    pub(super) fn batch(
+        &mut self,
+        w: &mut Weights,
+        c: &Config,
+        ids: &[u32],
+        final_chunk: bool,
+    ) -> Result<Option<Tensor<D::Buffer>>> {
         let t = ids.len();
         let start = self.history.len();
         if start.saturating_add(t) > c.max_position_embeddings
@@ -26,12 +105,19 @@ impl<D: Device> Sequence<D> {
         let h = c.hidden_size;
         let n = c.hc_count;
         let e = &mut self.engine;
-        let mut rows = Vec::with_capacity(t * h);
-        for &i in ids {
-            rows.extend_from_slice(&w.range("embed_tokens.weight", i as usize * h, h)?);
-        }
         let mut b = Build::new();
-        let row = b.input(rows, [t, 1, h]);
+        let row = if w.fits_decoded() {
+            let table = b.constant(w.get("embed_tokens.weight")?, [c.vocab_size, h]);
+            let ids = b.ids(ids.to_vec());
+            let rows = b.g.gather(table, ids, 0)?;
+            b.shape(rows, &[t, 1, h])?
+        } else {
+            let mut rows = Vec::with_capacity(t * h);
+            for &i in ids {
+                rows.extend_from_slice(&w.range("embed_tokens.weight", i as usize * h, h)?);
+            }
+            b.input(rows, [t, 1, h])
+        };
         let copies = b.input(vec![1.; n], [1, n, 1]);
         let repeated = b.g.binary(Mul, row, copies)?;
         let [mut x] = e.run("prefix.embed", b, [repeated])?;
@@ -46,6 +132,22 @@ impl<D: Device> Sequence<D> {
                     &self.history,
                     &mut state.ple,
                 )?;
+            }
+            // The last token shares all upstream work, including the
+            // ordered recurrence. Only terminal attention needs its query.
+            let mut last = None;
+            let mut t = t;
+            if final_chunk && i + 1 == c.num_hidden_layers {
+                let mut b = Build::new();
+                let full = b.resident(&x);
+                let prefix = b.g.slice(full, 0, 0, t - 1)?;
+                let id = b.ids(vec![(t - 1) as u32]);
+                let tail = b.g.gather(full, id, 0)?;
+                let tail = b.shape(tail, &[n, h])?;
+                let [prev, row] = e.run("prefix.split", b, [prefix, tail])?;
+                x = prev;
+                last = Some(row);
+                t -= 1;
             }
             for kind in ["attn", "mlp"] {
                 let p = format!("{root}.{kind}_hyper_connection");
@@ -68,7 +170,8 @@ impl<D: Device> Sequence<D> {
                 let mix = b.g.transpose(mix, [1, 0])?;
                 if i + 1 == c.num_hidden_layers {
                     let [mix] = e.run(&format!("{p}.prefix"), b, [mix])?;
-                    return e.cache_batch(w, c, &format!("{root}.self_attn"), &mix, state, start);
+                    e.cache_batch(w, c, &format!("{root}.self_attn"), &mix, state, start)?;
+                    return Ok(last);
                 }
                 let gain = b.matrix(w, &format!("{p}.block_inject_weight"), flat)?;
                 let gain = scale(&mut b.g, gain, 1. / n as f64)?;
@@ -184,13 +287,8 @@ impl<D: Device> Engine<D> {
         state: &mut Option<Tensor<D::Buffer>>,
     ) -> Result<Tensor<D::Buffer>> {
         let (t, n, h) = (x.desc.shape[0], c.hc_count, c.hidden_size);
-        let mut rows = Vec::new();
-        // Each n-gram sees only its own prefix, including prior chunks.
-        for end in history.len() - t + 1..=history.len() {
-            for (name, row, width) in lexical_rows(w, c, p, &history[..end])? {
-                rows.extend_from_slice(&w.range(&name, row * width, width)?);
-            }
-        }
+        let table = super::super::model::LexicalTable::load(w, c, p)?;
+        let rows = table.batch(w, c, history, t)?;
         let mut b = Build::new();
         let len = rows.len() / t;
         let emb = b.input(rows, [t, len]);
@@ -233,6 +331,7 @@ impl<D: Device> Engine<D> {
         );
         let t = x.desc.shape[1];
         let mut b = Build::new();
+        let original = x;
         let x = b.resident(x);
         let qkv = b.matrix(w, &format!("{p}.in_proj_qkv"), x)?;
         let qkv = b.g.transpose(qkv, [1, 0])?;
@@ -261,18 +360,45 @@ impl<D: Device> Engine<D> {
             Some(v) => b.resident(v),
             None => b.input(vec![0.; h * d * n], [h, d, n]),
         };
-        let mut results = Vec::new();
-        for i in 0..t {
-            let q = b.token(q, i, &[h, 1, d])?;
-            let key = b.token(key, i, &[h, d, 1])?;
-            let v = b.token(v, i, &[h, 1, n])?;
-            let decay = b.token(decay, i, &[h, 1, 1])?;
-            let beta = b.token(beta, i, &[h, 1, 1])?;
-            let (y, next) = b.delta(s, q, key, v, decay, beta)?;
-            s = next;
-            results.push(y);
-        }
-        let y = b.g.concat_many(&results, 0)?;
+        // A single queue operation avoids building an O(T) recurrence
+        // graph when the backend supports the same two-output primitive.
+        let mut saved = None;
+        let mut x = x;
+        let y = if self.device.supports_scan() && d <= 128 {
+            let s = b.shape(s, &[h * d, n])?;
+            let [q, key, v, decay, beta, history, initial] =
+                self.run(&format!("{p}.inputs"), b, [q, key, v, decay, beta, conv, s])?;
+            let scan = tensor_engine_runtime::RankOneScan {
+                shape: [t, h, d, n],
+                initial: initial.buffer.as_ref(),
+                key: key.buffer.as_ref(),
+                target: v.buffer.as_ref(),
+                query: q.buffer.as_ref(),
+                decay: decay.buffer.as_ref(),
+                gain: beta.buffer.as_ref(),
+            };
+            let out = self.device.submit_scan(scan)?;
+            let [next, y] = self.track(out)?;
+
+            b = Build::new();
+            x = b.resident(original);
+            let id = b.resident(&y);
+            saved = Some((history, next, y));
+            id
+        } else {
+            let mut results = Vec::new();
+            for i in 0..t {
+                let q = b.token(q, i, &[h, 1, d])?;
+                let key = b.token(key, i, &[h, d, 1])?;
+                let v = b.token(v, i, &[h, 1, n])?;
+                let decay = b.token(decay, i, &[h, 1, 1])?;
+                let beta = b.token(beta, i, &[h, 1, 1])?;
+                let (y, next) = b.delta(s, q, key, v, decay, beta)?;
+                s = next;
+                results.push(y);
+            }
+            b.g.concat_many(&results, 0)?
+        };
         let y = b.shape(y, &[t * h, n])?;
         let y = b.rms(w, &format!("{p}.norm"), y, n, c.rms_norm_eps, false)?;
         let gate = b.matrix(w, &format!("{p}.in_proj_z"), x)?;
@@ -285,7 +411,12 @@ impl<D: Device> Engine<D> {
         let y = b.g.transpose(y, [1, 0])?;
         let y = b.g.binary(Mul, y, gate)?;
         let y = b.matrix(w, &format!("{p}.out_proj"), y)?;
-        let [out, conv, next] = self.run(&format!("{p}.prefix"), b, [y, conv, s])?;
+        let [out, conv, next] = if let Some((history, next, _projections)) = saved {
+            let [out] = self.run(&format!("{p}.projection"), b, [y])?;
+            [out, history, next]
+        } else {
+            self.run(&format!("{p}.prefix"), b, [y, conv, s])?
+        };
         state.conv = Some(conv);
         state.delta = Some(next);
         Ok(out)
@@ -428,8 +559,17 @@ impl<D: Device> Engine<D> {
         let group = c.indexer_compress_ratio;
         let keys = scale(&mut b.g, keys, 1. / group as f64)?;
         let mut tail = state.pending.as_ref().map(|v| b.resident(v));
+        // Only the leading and trailing partial groups need state.
+        // Reduce complete groups together, keeping the same time order.
         let mut done = vec![];
-        for i in 0..t {
+        let first = if tail.is_some() {
+            t.min(group - start % group)
+        } else {
+            0
+        };
+        let groups = (t - first) / group;
+        let end = first + groups * group;
+        for i in (0..first).chain(end..t) {
             let key = b.g.slice(keys, 0, i, 1)?;
             let next = match tail {
                 Some(old) => b.g.binary(Add, old, key)?,
@@ -442,10 +582,22 @@ impl<D: Device> Engine<D> {
                 tail = Some(next);
             }
         }
+        let count = done.len() + groups;
+        if groups > 0 {
+            let rows = if first == 0 {
+                b.g.slice(keys, 0, 0, end)?
+            } else {
+                // Reduction kernels require a base-aligned input.
+                let indices = b.ids((first..end).map(|i| i as u32).collect());
+                b.g.gather(keys, indices, 0)?
+            };
+            let rows = b.shape(rows, &[groups, group, width])?;
+            let sums = b.g.reduce_sum(rows, 1)?;
+            done.push(b.shape(sums, &[groups, width])?);
+        }
         let mut pool = None;
-        if !done.is_empty() {
+        if count != 0 {
             pool = state.pool.as_ref().map(|v| b.resident(v));
-            let count = done.len();
             let keys = b.g.concat_many(&done, 0)?;
             let keys = b.rms(
                 w,
@@ -466,11 +618,11 @@ impl<D: Device> Engine<D> {
                 None => keys,
             });
         }
-        if (start + t) % group == 1
-            && let Some(last) = tail
-        {
-            let row = b.ids(vec![0]);
-            tail = Some(b.g.gather(last, row, 0)?);
+        if (start + t) % group == 1 && tail.is_some() {
+            // Gather requires a whole input. Read the final key directly
+            // instead of gathering from a slice with a nonzero offset.
+            let row = b.ids(vec![(t - 1) as u32]);
+            tail = Some(b.g.gather(keys, row, 0)?);
         }
         let slot = format!("{p}.prefix.{}.{}", pool.is_some(), tail.is_some());
         match (pool, tail) {

@@ -28,7 +28,8 @@ pub(super) struct Engine<D: Device> {
 impl<D: Device> Engine<D> {
     pub fn new(device: D, budget: usize) -> Self {
         Self {
-            device: ResidentPipeline::new(device, budget, EvictionPolicy::SecondChance, 128),
+            device: ResidentPipeline::new(device, budget, EvictionPolicy::SecondChance, 128)
+                .with_fusion(),
             slots: Default::default(),
             budget,
             live: Default::default(),
@@ -86,6 +87,12 @@ impl<D: Device> Engine<D> {
             .device
             .submit(slot, graph, &args, &b.buffers, &keys, 1, reserve)
             .map_err(|e| format!("{name}: {e}"))?;
+        self.track(out)
+    }
+    pub(super) fn track<const N: usize>(
+        &mut self,
+        out: tensor_engine_runtime::ResidentOutputs<D::Buffer>,
+    ) -> Result<[Tensor<D::Buffer>; N]> {
         let stats = out.resources;
         self.stats.device_graphs += 1;
         self.stats.uploaded_bytes += stats.uploaded_bytes;

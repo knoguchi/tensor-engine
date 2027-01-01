@@ -35,6 +35,8 @@ pub use grouped_graph::{
 };
 mod on_device;
 pub use on_device::DeviceProduct;
+#[cfg(not(te_rocm))]
+mod bf16;
 mod product;
 mod q81;
 mod tile_pipeline;
@@ -83,6 +85,8 @@ impl Scalar for f64 {}
 /// A CUDA device with a stream and the compiled kernels.
 pub struct Device {
     stream: Arc<CudaStream>,
+    #[cfg(not(te_rocm))]
+    bf16: Option<bf16::Policy>,
     kernel_f32: CudaFunction,
     graph_scratch: graph::Scratch,
     graph_pool: Option<graph::pool::Pool>,
@@ -475,6 +479,8 @@ impl Device {
             graph_outputs: Vec::new(),
             graph_kernel: None,
             gemv: function("gemv_f32")?,
+            #[cfg(not(te_rocm))]
+            bf16: None,
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,
             elementwise: function("elementwise_f32")?,

@@ -153,6 +153,9 @@ impl Weights {
             .map(|b| i64::from_le_bytes(*b))
             .collect())
     }
+    pub fn fits_decoded(&self) -> bool {
+        self.total.saturating_mul(2) <= self.limit as u64
+    }
     pub fn get(&mut self, name: &str) -> Result<Rc<Vec<f32>>> {
         self.range(name, 0, self.shape(name)?.iter().product())
     }

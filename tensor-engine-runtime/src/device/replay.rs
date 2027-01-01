@@ -96,9 +96,11 @@ impl PlanCache {
         &mut self,
         mode: Mode,
         inputs: &[TensorBatch<'_>],
+        budget: usize,
     ) -> Option<(Signature, PlanWith<()>)> {
         let found = self.entries.iter().rposition(|e| {
             e.mode == mode
+                && e.tables.fusion_budget.contains(&budget)
                 && e.inputs
                     .iter()
                     .map(|(d, c)| (d, *c))

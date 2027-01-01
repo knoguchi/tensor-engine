@@ -79,6 +79,20 @@ pub struct ResidentPoolStats {
 pub trait Device {
     type Buffer;
 
+    /// Build a deterministic fusion provider for one resident graph shape.
+    /// The provider must not retain input data or device buffers. Pipelines
+    /// opt in explicitly and reuse the provider with cached structural plans.
+    fn resident_fusion(
+        &self,
+        _graph: &ResolvedGraph<'_>,
+        _rows: usize,
+    ) -> Option<Box<dyn Fusion<Self> + Send>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Accept ordered Float32 scans with 1..=128 state rows.
     fn supports_rank_one_scan(&self) -> bool {
         false
@@ -1321,9 +1335,13 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let mode = replay::Mode {
             graph: ir.identity(),
             rows,
-            // Pipeline scans are structural and budget-independent. The
-            // placement pass still checks both outputs on every call.
-            budget: if self.pipeline { 0 } else { budget },
+            // Resident placement runs again on every call. Positive
+            // budgets can reuse a plan within its fusion decision interval.
+            budget: if self.pipeline {
+                usize::from(budget > 0)
+            } else {
+                budget
+            },
             resident: resident.is_some(),
             converts: self.device.converts_matrices(),
             fused: self.fusion.is_some(),
@@ -1341,7 +1359,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 .as_ref()
                 .filter(|c| c.timing)
                 .map(|_| Instant::now());
-            let plan = match self.replay.as_mut().and_then(|c| c.take(mode, inputs)) {
+            let plan = match self
+                .replay
+                .as_mut()
+                .and_then(|c| c.take(mode, inputs, budget))
+            {
                 Some((key, tables)) => {
                     signature = Some(key);
                     tables.bind(graph)

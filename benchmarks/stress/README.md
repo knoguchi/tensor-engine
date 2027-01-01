@@ -6,6 +6,9 @@ paths before the Metal component changes. It uses develop a2dbb0b
 (runtime identical to c423e98), Apple M4 Pro and black's RTX 4070 Ti SUPER.
 Black uses logical P-core 8 for fresh runs. #218 is excluded.
 
+The [Qwen4 CUDA comparison](qwen-cuda/README.md) breaks down prefill and decode
+by operation and measures prefix batching and CUDA graph replay.
+
 ## Fixed inputs and results
 
 Medians in tokens/s for prefill and decode, then wall time for each trajectory.

@@ -1221,6 +1221,20 @@ __device__ __forceinline__ void select_top(
     // thread, and usually few more.
     unsigned long long best = 0;
     for (unsigned int i = from + t; i < to; i += 256) best = max(best, key(i));
+    // An argmax only needs the largest packed key. Preserve the same
+    // tie and NaN ordering across partitions and their final merge.
+    if (k == 1) {
+        for (int d = 16; d; d >>= 1) best = max(best, __shfl_down_sync(0xffffffff, best, d));
+        if (t % 32 == 0) keys[t / 32] = best;
+        __syncthreads();
+        if (t < 32) {
+            best = t < 8 ? keys[t] : 0;
+            for (int d = 4; d; d >>= 1) best = max(best, __shfl_down_sync(0xffffffff, best, d));
+            if (t == 0) keys[0] = best;
+        }
+        __syncthreads();
+        return;
+    }
     keys[t] = best;
     __syncthreads();
     sort_keys(keys, 256);
@@ -1545,6 +1559,165 @@ extern "C" __global__ void expression_chain(Expression e)
         }
     }
     ((float *)e.out)[out + (long long)i * e.row_step] = v;
+}
+
+// Separate multiply and add rounding matches the interpreted steps.
+__device__ __forceinline__ float expr_mul(float x, float y) {
+#ifdef __HIP_PLATFORM_AMD__
+    #pragma clang fp contract(off)
+    return x * y;
+#else
+    return __fmul_rn(x, y);
+#endif
+}
+
+__device__ __forceinline__ float expr_normalize(float x, float sum, float scale, const Expression &e) {
+    const float inv = 1.f / sqrtf(expr_mul(sum, e.step[2].constant)+e.step[4].constant);
+    return (x * inv) * (scale + e.step[10].constant);
+}
+
+// Small expression programs use a fixed register per input. All strides,
+// offsets and constants remain kernel parameters, independent of shape.
+// A single logical row lets the outermost dimension skip division.
+template<int N> struct ExprPosition {
+    long long base[N];
+    long long out;
+
+    __device__ __forceinline__ ExprPosition(const Expression &e, unsigned i) {
+        out = e.out_start;
+        #pragma unroll
+        for (int l = 0; l < N; ++l) base[l] = e.leaf[l].start;
+        for (int a = (int)e.axes - 1; a >= 0; --a) {
+            const unsigned p = a ? i % e.dims[a] : i;
+            if (a) i /= e.dims[a];
+            out += (long long)p * e.out_steps[a];
+            #pragma unroll
+            for (int l = 0; l < N; ++l)
+                base[l] += (long long)p * e.leaf[l].steps[a];
+        }
+    }
+
+    __device__ __forceinline__ float read(const Expression &e, int l, unsigned j = 0) const {
+        const Leaf &x = e.leaf[l];
+        return ((const float *)x.data)[base[l] + (long long)j * x.reduce_step];
+    }
+};
+
+extern "C" __global__ void expression_register_map(Expression e, unsigned op)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    float *out = (float *)e.out;
+    switch (op) {
+    case 0: {
+        ExprPosition<1> p(e, i);
+        out[p.out] = p.read(e, 0);
+        break;
+    }
+    case 1: {
+        ExprPosition<2> p(e, i);
+        out[p.out] = p.read(e, 0) * p.read(e, 1);
+        break;
+    }
+    case 2: {
+        ExprPosition<2> p(e, i);
+        out[p.out] = p.read(e, 0) + p.read(e, 1);
+        break;
+    }
+    case 3: {
+        ExprPosition<3> p(e, i);
+        const float product = expr_mul(p.read(e, 1), p.read(e, 2));
+        out[p.out] = p.read(e, 0) + product;
+        break;
+    }
+    case 4: {
+        ExprPosition<3> p(e, i);
+        out[p.out] = expr_normalize(p.read(e, 0), p.read(e, 1), p.read(e, 2), e);
+        break;
+    }
+    case 5: {
+        ExprPosition<2> p(e, i);
+        const float x = p.read(e, 1) * e.step[3].constant;
+        const float y = sqrtf(fmaxf(fabsf(x), e.step[6].constant));
+        const float z = e.step[9].constant, a = e.step[12].constant;
+        const float sign = (float)(z < x) + expr_mul((float)(x < z), a);
+        out[p.out] = p.read(e, 0) * (1.f / (e.step[1].constant + expf(y*sign*a)));
+        break;
+    }
+    case 6: {
+        ExprPosition<3> p(e, i);
+        const float z = p.read(e, 2);
+        const float gate = 1.f / (e.step[4].constant + expf(z*e.step[5].constant));
+        out[p.out] = (p.read(e, 0)+p.read(e, 1)) + expr_mul(z, gate);
+        break;
+    }
+    case 7: {
+        ExprPosition<1> p(e, i);
+        out[p.out] = p.read(e, 0)*e.step[1].constant;
+        break;
+    }
+    case 8: {
+        ExprPosition<1> p(e, i);
+        out[p.out] = p.read(e, 0)+e.step[1].constant;
+        break;
+    }
+    case 9: {
+        ExprPosition<1> p(e, i);
+        const float x = p.read(e, 0);
+        out[p.out] = x * (1.f/(e.step[1].constant+expf(x*e.step[2].constant)));
+        break;
+    }
+    case 10: {
+        ExprPosition<2> p(e, i);
+        out[p.out] = p.read(e, 0) * (1.f/(e.step[1].constant+expf(p.read(e, 1)*e.step[3].constant)));
+        break;
+    }
+    }
+}
+
+// Reduction selector 1 squares one leaf, 2 takes a product, 3 gates
+// a product with a sigmoid, and 6 multiplies normalized inputs. Selector
+// 3 has only two inputs. The classifier rejects all other reductions.
+template<int N>
+__device__ __forceinline__ float expr_item(const Expression &e, const ExprPosition<N == 3 ? 2 : N> &p, unsigned j) {
+    const float x = p.read(e, 0, j);
+    if (N == 1) return x * x;
+    if (N == 2) return x * p.read(e, 1, j);
+    if (N == 6) return expr_normalize(x, p.read(e, 1, j), p.read(e, 2, j), e)
+        * expr_normalize(p.read(e, 3, j), p.read(e, 4, j), p.read(e, 5, j), e);
+    return x*(1.f/(e.step[1].constant+expf(p.read(e, 1, j)*e.step[3].constant)));
+}
+
+template<int N>
+__device__ __forceinline__ void expr_short(const Expression &e, unsigned i) {
+    ExprPosition<N == 3 ? 2 : N> p(e, i);
+    double sum = 0;
+    for (unsigned j = 0; j < e.reduce_len; ++j) sum += expr_item<N>(e, p, j);
+    ((float *)e.out)[p.out] = sum;
+}
+
+extern "C" __global__ void expression_register_sum(Expression e, unsigned op) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= e.count) return;
+    if (op == 2) expr_short<2>(e, i);
+    else expr_short<3>(e, i);
+}
+
+template<int N>
+__device__ __forceinline__ void expr_long(const Expression &e, double *partial, unsigned parts) {
+    ExprPosition<N> p(e, blockIdx.x / parts);
+    const double sum = block_sum<double>(e.reduce_len, parts, blockIdx.x % parts,
+        [&](unsigned j) { return expr_item<N>(e, p, j); });
+    if (!threadIdx.x) {
+        if (parts > 1) partial[blockIdx.x] = sum;
+        else ((float *)e.out)[p.out] = sum;
+    }
+}
+
+extern "C" __global__ void expression_register_long_sum(Expression e, unsigned op, double *partial, unsigned parts) {
+    if (op == 1) expr_long<1>(e, partial, parts);
+    else if (op == 2) expr_long<2>(e, partial, parts);
+    else expr_long<6>(e, partial, parts);
 }
 
 extern "C" __global__ void expression_map(Expression e)
@@ -1916,3 +2089,84 @@ extern "C" __global__ void rank_one_scan_f32(
         }
     }
 }
+
+#ifndef __HIPCC__
+// Round to nearest even while preserving NaN payload classification.
+extern "C" __global__ void pack_bf16(const float *src, unsigned short *dst,
+                                    unsigned long long start, unsigned count) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned bits = __float_as_uint(src[start + i]);
+    dst[i] = (bits & 0x7fffffff) > 0x7f800000 ? 0x7fc0 :
+        (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
+}
+
+// Small output, long reduction. Eight warps cooperate on a single row.
+extern "C" __global__ void narrow_f32_gemv(
+    const float *w, const float *x, float *out, unsigned k,
+    unsigned long long start, unsigned long long offset) {
+    w += start + (size_t)blockIdx.x*k;
+    x += offset;
+    const unsigned tid = threadIdx.x;
+    float sum = 0.f;
+    #pragma unroll 4
+    for (unsigned i=tid; i<k; i+=256) sum = fmaf(w[i], x[i], sum);
+    for (int d=16; d; d>>=1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    __shared__ float partial[8];
+    if (!(tid%32)) partial[tid/32] = sum;
+    __syncthreads();
+    if (tid < 32) {
+        sum = tid < 8 ? partial[tid] : 0.f;
+        for (int d=4; d; d>>=1) sum += __shfl_down_sync(0xffffffff, sum, d);
+        if (!tid) out[blockIdx.x] = sum;
+    }
+}
+
+extern "C" __global__ void bf16_gemv(
+    const unsigned short *w, const float *x, float *out, unsigned rows,
+    unsigned k, unsigned long long start, unsigned long long offset) {
+    const unsigned r = blockIdx.x * blockDim.y + threadIdx.y;
+    if (r >= rows) return;
+    const uint2 *matrix = (const uint2 *)(w + start + (size_t)r * k);
+    const float4 *v = (const float4 *)(x + offset);
+    float accum = 0.f;
+    #pragma unroll 4
+    for (unsigned i = threadIdx.x; i < k/4; i += 32) {
+        uint2 a = matrix[i];
+        const float *p = x + offset + 4*i;
+        float4 b = ((size_t)p & 15) ? make_float4(p[0], p[1], p[2], p[3]) : v[i];
+        accum = fmaf(__uint_as_float(a.x << 16), b.x, accum);
+        accum = fmaf(__uint_as_float(a.x & 0xffff0000), b.y, accum);
+        accum = fmaf(__uint_as_float(a.y << 16), b.z, accum);
+        accum = fmaf(__uint_as_float(a.y & 0xffff0000), b.w, accum);
+    }
+    for (int d=16; d; d>>=1) accum += __shfl_down_sync(0xffffffff, accum, d);
+    if (threadIdx.x == 0) out[r] = accum;
+}
+#endif
+
+#ifndef __HIPCC__
+extern "C" __global__ void selected_column_f32(
+    const float *bank, const float *indices, const float *vectors, float *out,
+    unsigned *invalid, unsigned matrices, unsigned rows, unsigned k, unsigned step) {
+    const unsigned choice = blockIdx.y;
+    const unsigned row = 4*blockIdx.x + threadIdx.y;
+    if (row >= rows) return;
+    const unsigned id = __float_as_uint(indices[choice]);
+    const size_t dst = (size_t)choice * rows + row;
+    if (id >= matrices) {
+        if (!threadIdx.x) {
+            if (row == 0) atomicExch(invalid, 1u);
+            out[dst] = 0.f;
+        }
+        return;
+    }
+    const float *w = bank + ((size_t)id*rows + row)*k;
+    const float *x = vectors + (size_t)choice*step;
+    float sum=0.f;
+    #pragma unroll 4
+    for (size_t i=threadIdx.x; i<k; i+=32) sum=fmaf(w[i],x[i],sum);
+    for (int d=16; d; d>>=1) sum+=__shfl_down_sync(0xffffffff,sum,d);
+    if (!threadIdx.x) out[dst]=sum;
+}
+#endif

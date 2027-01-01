@@ -41,6 +41,7 @@ struct Mock {
     drains: usize,
     workspace: usize,
     matmul: bool,
+    fusion_builds: Rc<Cell<usize>>,
     fail: Option<&'static str>,
 }
 
@@ -63,6 +64,72 @@ impl Mock {
 }
 
 impl Device for Mock {
+    fn resident_fusion(
+        &self,
+        graph: &tensor_engine_ir::ResolvedGraph<'_>,
+        rows: usize,
+    ) -> Option<Box<dyn tensor_engine_runtime::Fusion<Self> + Send>> {
+        use tensor_engine_runtime::{Fusion, Replacement};
+        struct Double {
+            input: ValueId,
+            root: ValueId,
+            width: usize,
+            rows: usize,
+            compiled: Cell<bool>,
+        }
+        impl Fusion<Mock> for Double {
+            fn select(
+                &self,
+                _: &tensor_engine_ir::ResolvedGraph<'_>,
+                id: ValueId,
+            ) -> Option<Replacement> {
+                (id == self.root).then(|| {
+                    self.compiled.set(true);
+                    Replacement {
+                        name: "double",
+                        inputs: vec![self.input, self.input],
+                    }
+                })
+            }
+            fn select_batch(
+                &self,
+                graph: &tensor_engine_ir::ResolvedGraph<'_>,
+                id: ValueId,
+                rows: usize,
+            ) -> Option<Replacement> {
+                assert_eq!(rows, self.rows);
+                self.select(graph, id)
+            }
+            fn compute(
+                &self,
+                device: &mut Mock,
+                op: &DeviceOp<'_>,
+                buffers: &[&Allocation],
+            ) -> Result<Allocation, TensorError> {
+                assert!(self.compiled.get(), "cached plan lost its compiled program");
+                assert_eq!(op.output.shape, [self.width]);
+                assert_eq!(op.rows, self.rows);
+                assert_eq!(buffers.len(), 2);
+                Ok(device.allocate(buffers[0].values.iter().map(|v| 2. * v).collect(), 0))
+            }
+        }
+        let root = graph.graph().outputs()[0];
+        let Node::Binary { lhs, rhs, op: Add } = *graph.graph().node(root) else {
+            return None;
+        };
+        if lhs != rhs {
+            return None;
+        }
+        self.fusion_builds.set(self.fusion_builds.get() + 1);
+        Some(Box::new(Double {
+            input: lhs,
+            root,
+            width: graph.descriptor(root)?.shape[0],
+            rows,
+            compiled: Cell::new(false),
+        }))
+    }
+
     fn supports_resident_queue(&self) -> bool {
         true
     }
@@ -3973,6 +4040,72 @@ fn resident_slice_counts_the_owner_download_and_view_upload() {
     assert_eq!(result.buffers[0].values, [4., 6.]);
     assert_eq!(result.resources.downloaded_bytes, 16);
     assert_eq!(result.resources.uploaded_bytes, 16 + 8);
+}
+
+#[test]
+fn resident_programs_follow_shape_rows_and_graph_identity() {
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let mock = Mock::default();
+    let builds = mock.fusion_builds.clone();
+    let mut p = ResidentPipeline::new(mock, 128, EvictionPolicy::Lru, 1).with_fusion();
+    let add = "(graph (per_row x Float32) (output (add x x)))";
+    let triple = "(graph (per_row x Float32) (output (add (add x x) x)))";
+    for (graph, width, rows, expected, hits, factor) in [
+        (add, 1, 1, 1, 0, 2.),
+        (add, 1, 1, 1, 1, 2.),
+        (add, 2, 1, 2, 1, 2.),
+        (add, 2, 2, 3, 1, 2.),
+        (add, 2, 1, 4, 1, 2.),
+        (triple, 2, 1, 4, 1, 3.),
+        (add, 2, 1, 5, 1, 2.),
+    ] {
+        let values = vec![expected as f32; width * rows];
+        let result = p
+            .submit(
+                1,
+                graph.parse().unwrap(),
+                &[batch(&values, rows, false)],
+                &[None],
+                &[],
+                rows,
+                128,
+            )
+            .unwrap();
+        assert_eq!(
+            result.buffers[0].values,
+            vec![factor * expected as f32; width * rows]
+        );
+        assert_eq!(builds.get(), expected);
+        assert_eq!(p.plan_hits(), hits);
+    }
+    p.finish().unwrap();
+}
+
+#[test]
+fn resident_plans_reuse_only_equivalent_fusion_budgets() {
+    use tensor_engine_runtime::{EvictionPolicy, ResidentPipeline};
+    let mut p = ResidentPipeline::new(Mock::default(), 128, EvictionPolicy::Lru, 2).with_fusion();
+    // The selector checks both argument byte lengths plus the result (12).
+    // Physical placement charges the repeated argument only once (8).
+    for (budget, hits) in [(8, 0), (11, 1), (12, 1), (128, 2), (8, 3)] {
+        p.set_budget(budget);
+        let result = p
+            .submit(
+                1,
+                "(graph (per_row x Float32) (output (add x x)))"
+                    .parse()
+                    .unwrap(),
+                &[batch(&[3.], 1, false)],
+                &[None],
+                &[],
+                1,
+                budget,
+            )
+            .unwrap();
+        assert_eq!(result.buffers[0].values, [6.]);
+        assert_eq!(p.plan_hits(), hits, "budget {budget}");
+        p.finish().unwrap();
+    }
 }
 
 #[test]

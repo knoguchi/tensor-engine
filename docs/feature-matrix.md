@@ -43,6 +43,8 @@ no compute step. A CPU fallback never counts as GPU support here.
 | --- | --- | --- | --- | --- | --- |
 | Independent projection batching | Code | HW | HW | Code | Explicit `ResolvedGraph::auto_batch` rewrite |
 | Loop projection batching | Code | HW | HW | Code | `batch_loop` on eligible bounded loops |
+| Cached BF16 matrix products | N/A | HW | No | No | CUDA SM80+ with cuBLAS, explicit `Device::with_bf16_cache` budget and Float32 accumulation |
+| Gathered matrix bank times column vectors | N/A | HW | No | No | CUDA Expressions, axis-zero UInt32 indices with shared or per-index Float32 vectors |
 | Elementwise expression fusion | N/A | HW | HW | Sim | GPU `Expressions` provider |
 | MatMul with bias and activation | N/A | HW | HW | Code | GPU expression epilogue for eligible projections |
 | UInt8 conversion inside MatMul | N/A | HW | HW | Code | Convert to Float32 while reading the left operand |
@@ -101,6 +103,7 @@ to disable this fusion independently.
 
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
+| ResidentPipeline expression fusion | N/A | HW | No | Code | Opt in with `ResidentPipeline::with_fusion()` before submitting graphs |
 | Resident plan reuse | N/A | HW | HW | Sim | Same graph and compatible input metadata |
 | Shared allocation accounting | N/A | HW | HW | Code | Views, weights and pending submissions |
 | Contiguous slice views | N/A | HW | HW | Code | Reuse the backing allocation |

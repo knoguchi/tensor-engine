@@ -328,40 +328,49 @@ pub fn lexical_rows(
     p: &str,
     history: &[u32],
 ) -> Result<Vec<(String, usize, usize)>> {
-    let root = format!("{p}.ple_embedding");
-    let factors = w.multipliers(&format!("{root}.layer_multipliers"))?;
-    if factors.len() != c.ngram_size {
-        return Err("invalid ngram multipliers".into());
-    }
-    let mut mixed = 0i64;
-    let offsets = w.multipliers(&format!("{root}.ngram_heads_offsets"))?;
-    let sizes = w.multipliers(&format!("{root}.ngram_heads_vocab_sizes"))?;
-    if sizes.len() != offsets.len()
-        || sizes.len() != (c.ngram_size - 1) * c.heads_per_ngram
-        || sizes.iter().any(|&s| s <= 0)
-    {
-        return Err("invalid ngram head tables".into());
-    }
-    let mut embedding = Vec::new();
-    let mut previous = history
-        .iter()
-        .rev()
-        .copied()
-        .take_while(|t| *t != c.eos_token_id);
-    let mut shard = 0;
-    let mut start = 0;
-    for (i, m) in factors.into_iter().enumerate() {
-        mixed ^= i64::from(previous.next().unwrap_or(c.eos_token_id)).wrapping_mul(m);
-        if i == 0 {
-            continue;
+    LexicalTable::load(w, c, p)?.rows(w, c, history)
+}
+
+pub(super) struct LexicalTable {
+    root: String,
+    factors: Vec<i64>,
+    offsets: Vec<i64>,
+    sizes: Vec<i64>,
+}
+impl LexicalTable {
+    pub(super) fn load(w: &mut Weights, c: &Config, p: &str) -> Result<Self> {
+        let root = format!("{p}.ple_embedding");
+        let factors = w.multipliers(&format!("{root}.layer_multipliers"))?;
+        if factors.len() != c.ngram_size {
+            return Err("invalid ngram multipliers".into());
         }
-        for j in 0..c.heads_per_ngram {
-            let head = (i - 1) * c.heads_per_ngram + j;
-            let row = usize::try_from(
-                offsets[head]
-                    .checked_add(mixed.rem_euclid(sizes[head]))
-                    .ok_or("ngram overflow")?,
-            )?;
+
+        let offsets = w.multipliers(&format!("{root}.ngram_heads_offsets"))?;
+        let sizes = w.multipliers(&format!("{root}.ngram_heads_vocab_sizes"))?;
+        if sizes.len() != offsets.len()
+            || sizes.len() != (c.ngram_size - 1) * c.heads_per_ngram
+            || sizes.iter().any(|&s| s <= 0)
+        {
+            return Err("invalid ngram head tables".into());
+        }
+        Ok(Self {
+            root,
+            factors,
+            offsets,
+            sizes,
+        })
+    }
+    pub(super) fn rows(
+        &self,
+        w: &Weights,
+        c: &Config,
+        history: &[u32],
+    ) -> Result<Vec<(String, usize, usize)>> {
+        let mut embedding = Vec::new();
+        let mut start = 0;
+        let mut shard = 0;
+        let root = &self.root;
+        self.visit(c, history, |row| {
             if row < start {
                 return Err("unordered ngram offsets".into());
             }
@@ -380,7 +389,97 @@ pub fn lexical_rows(
                 start += rows;
                 shard += 1;
             }
-        }
+            Ok(())
+        })?;
+        Ok(embedding)
     }
-    Ok(embedding)
+
+    fn visit(
+        &self,
+        c: &Config,
+        history: &[u32],
+        mut emit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        let Self {
+            root: _,
+            factors,
+            offsets,
+            sizes,
+        } = self;
+        let mut mixed = 0i64;
+
+        let mut previous = history
+            .iter()
+            .rev()
+            .copied()
+            .take_while(|t| *t != c.eos_token_id);
+
+        for (i, m) in factors.iter().copied().enumerate() {
+            mixed ^= i64::from(previous.next().unwrap_or(c.eos_token_id)).wrapping_mul(m);
+            if i == 0 {
+                continue;
+            }
+            for j in 0..c.heads_per_ngram {
+                let head = (i - 1) * c.heads_per_ngram + j;
+                let row = usize::try_from(
+                    offsets[head]
+                        .checked_add(mixed.rem_euclid(sizes[head]))
+                        .ok_or("ngram overflow")?,
+                )?;
+                emit(row)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Load a small dense shard once if the batch would otherwise visit
+    // a comparable number of rows. Large tables remain range reads.
+    pub(super) fn batch(
+        &self,
+        w: &mut Weights,
+        c: &Config,
+        history: &[u32],
+        t: usize,
+    ) -> Result<Vec<f32>> {
+        let mut shards = Vec::new();
+        let mut values = Vec::new();
+        for end in history.len() - t + 1..=history.len() {
+            let mut start = 0;
+            let mut i = 0;
+            self.visit(c, &history[..end], |row| {
+                loop {
+                    if i >= c.split_ngram_parts || row < start {
+                        return Err("invalid ngram offset".into());
+                    }
+                    if i == shards.len() {
+                        let key = format!("{}.ngram_embedding.shard_{i}.weight", self.root);
+                        let [rows, width] = *w.shape(&key)? else {
+                            return Err("invalid ngram shard".into());
+                        };
+                        let data = if rows <= t.saturating_mul(self.sizes.len())
+                            && rows * width <= t.saturating_mul(c.hidden_size)
+                        {
+                            Some(w.get(&key)?)
+                        } else {
+                            None
+                        };
+                        shards.push((key, rows, width, data));
+                    }
+                    let (name, rows, width, data) = &shards[i];
+                    if row - start < *rows {
+                        let offset = (row - start) * width;
+                        if let Some(data) = data {
+                            values.extend_from_slice(&data[offset..offset + width]);
+                        } else {
+                            values.extend_from_slice(&w.range(name, offset, *width)?);
+                        }
+                        return Ok(());
+                    }
+                    start += rows;
+                    i += 1;
+                }
+            })?;
+        }
+        Ok(values)
+    }
 }

@@ -129,10 +129,11 @@ impl Session {
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
         let (&last, prefix) = tokens.split_last().ok_or("empty token sequence")?;
         if let Some(r) = &mut self.resident {
-            if let Err(error) = r.prefill(&mut self.model.weights, &self.model.c, prefix) {
+            let result = r.prefill(&mut self.model.weights, &self.model.c, tokens);
+            if result.is_err() {
                 self.reset();
-                return Err(error);
             }
+            return result;
         } else {
             for &id in prefix {
                 self.step(id, false)?;
@@ -361,9 +362,13 @@ mod tests {
                 }
                 assert_eq!(
                     session.device_stats().unwrap().downloaded_bytes - stats.downloaded_bytes,
-                    // The first layer routes two experts per prefix token.
+                    // Batching includes the final token in the first layer.
                     // Only the streamed path also reads selectors in decode.
-                    (11 * 2 + 8 * selectors + 8) * 4
+                    if selectors == 0 {
+                        (12 * 2 + 8) * 4
+                    } else {
+                        (11 * 2 + 8 * selectors + 8) * 4
+                    }
                 );
                 assert!(session.device_stats().unwrap().plan_hits > stats.plan_hits);
                 session.reset();
