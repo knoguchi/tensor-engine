@@ -18,7 +18,7 @@ each change. Keep tuning experiments separate from feature acceptance.
 | S | [Implemented in #210](validation.md#resident-slice-outputs) | Export contiguous resident Slice views | Check nested views, sibling lifetimes, unaligned bytes and a matrix consumer. Measure transfers, wall time and live bytes on Metal and CUDA. |
 | S | [Implemented in #211](validation.md#resident-slice-updates) | Update a resident slice | Reuse exclusive storage, preserve aliases on shared writes and verify cancellation and retry without a host round trip. |
 | S | [Implemented in #212](validation.md#dependent-cuda-graphs) | Queue dependent CUDA graphs | Defer waits to explicit boundaries. Check cross-graph hazards, delayed errors and cancellation against synchronous execution. |
-| S | Open | Account for shared allocations across graphs | Charge each backing allocation once across views, cached weights and in-flight submissions. Verify release at the last use under a tight budget. |
+| S | [Implemented in #213](validation.md#shared-resident-memory) | Account for shared allocations across graphs | Charge each backing allocation once across views, cached weights and in-flight submissions. Verify release at the last use under a tight budget. |
 | S | Open | Reuse plans across varying shapes | Alternate shapes and budgets. Check cache hits, invalidation, planning time and output order against fresh plans. |
 | A | Open | Extend views to strided consumers | Propagate strides through permutations and inner slices. Materialize only at incompatible consumers and compare device copy bytes. |
 | A | Open | Float16 and BFloat16 storage | Define conversion, accumulation and fallback rules. Test exceptions and rounding across backends. |

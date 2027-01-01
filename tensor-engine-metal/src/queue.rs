@@ -226,6 +226,7 @@ impl Pool {
 
 /// A Metal allocation owned by the runtime for one graph value.
 pub struct GraphBuffer {
+    pub(super) identity: tensor_engine_runtime::StorageIdentity,
     pub(super) buffer: SharedBuffer,
     /// Bytes of the value. The allocation can be longer.
     pub(super) len: usize,

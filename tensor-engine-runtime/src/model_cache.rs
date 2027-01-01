@@ -87,6 +87,43 @@ impl<B> ModelCache<B> {
         self.take(id);
     }
 
+    pub(crate) fn buffers(&self, id: Option<u64>) -> impl Iterator<Item = &Arc<B>> {
+        self.queue
+            .iter()
+            .filter(move |e| id.is_none_or(|id| e.id == id))
+            .flat_map(|e| e.cache.buffers())
+    }
+    pub(crate) fn retain_matching(
+        &mut self,
+        id: u64,
+        keep: impl Fn(usize, [u8; 16], &tensor_engine_core::TensorDescriptor) -> bool,
+    ) -> usize {
+        let Some(e) = self.queue.iter_mut().find(|e| e.id == id) else {
+            return 0;
+        };
+        let old = e.cache.bytes();
+        e.cache.retain_matching(keep);
+        self.bytes -= old - e.cache.bytes();
+        let remaining = e.cache.bytes();
+        if remaining == 0 {
+            self.release(id);
+        }
+        remaining
+    }
+    // Preserve the active model while reclaiming idle weights. A trim
+    // may release no root if another slot or caller still owns it.
+    pub(crate) fn trim_idle(&mut self, active: Option<u64>, deficit: usize) -> bool {
+        let saved = active.and_then(|id| self.take(id));
+        let before = self.bytes;
+        self.trim(before.saturating_sub(deficit));
+        let trimmed = self.bytes < before;
+        if let Some(e) = saved {
+            self.bytes += e.cache.bytes();
+            self.queue.push_back(e);
+        }
+        trimmed
+    }
+
     fn trim(&mut self, limit: usize) {
         if self.policy == EvictionPolicy::WeightFrequency && self.bytes > limit {
             self.trim_frequency(limit);

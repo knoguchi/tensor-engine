@@ -1,4 +1,6 @@
 //! Ordered, device-only graph chains with explicit host boundaries.
+mod memory;
+pub use memory::{ResidentMemory, ResidentStorage, StorageIdentity};
 mod update;
 use super::{Device, PlanCache};
 use crate::{DeviceResources, EvictionPolicy, ModelCache};
@@ -50,6 +52,7 @@ pub struct ResidentPipeline<D: Device> {
     capacity: usize,
     hits: u64,
     pending: bool,
+    ledger: Option<memory::Ledger<D::Buffer>>,
 }
 
 impl<D: Device> ResidentPipeline<D> {
@@ -63,14 +66,29 @@ impl<D: Device> ResidentPipeline<D> {
             capacity,
             hits: 0,
             pending: false,
+            ledger: None,
         }
     }
 
     pub fn set_budget(&mut self, bytes: usize) {
-        self.weights.set_budget(bytes);
+        if let Some(m) = &mut self.ledger {
+            m.budget = bytes;
+            // Pending work is checked at the next fallible boundary.
+            if !self.pending {
+                self.trim_to(None, bytes);
+            }
+        } else {
+            self.weights.set_budget(bytes);
+        }
+    }
+    pub fn model_evictions(&self) -> u64 {
+        self.weights.evictions()
     }
     pub fn cached_bytes(&self) -> usize {
-        self.weights.bytes()
+        match &self.ledger {
+            Some(m) => m.cached(self.weights.buffers(None)),
+            None => self.weights.bytes(),
+        }
     }
     pub fn plan_hits(&self) -> u64 {
         self.hits
@@ -140,9 +158,85 @@ impl<D: Device> ResidentPipeline<D> {
         let types: Vec<_> = inputs.iter().map(|i| i.descriptor.clone()).collect();
         let before = slot.plan.hits();
         let result = slot.graph.resolve(&types).and_then(|resolved| {
-            self.pending |= self.device.supports_resident_queue();
-            self.weights
-                .with_session(&mut self.device, id, working_set, |session, available| {
+            let queued = self.device.supports_resident_queue();
+            let mut base = 0;
+            let mut limit = None;
+            if let Some(m) = &mut self.ledger {
+                for b in resident.iter().flatten() {
+                    m.track(b, false);
+                }
+                // working_set describes one graph, including inputs. Remove
+                // locally counted inputs already paid for by the ledger.
+                let external = inputs
+                    .iter()
+                    .zip(resident)
+                    .filter(|(_, b)| b.is_some())
+                    .try_fold(0usize, |n, (input, _)| {
+                        Ok::<_, TensorError>(
+                            n.saturating_add(input.descriptor.byte_size(if input.is_constant {
+                                1
+                            } else {
+                                rows
+                            })?),
+                        )
+                    })?;
+                let cached = self.weights.retain_matching(id, |i, key, desc| {
+                    !resident.get(i).is_some_and(Option::is_some)
+                        && keys.get(i) == Some(&Some(key))
+                        && inputs.get(i).is_some_and(|x| x.descriptor == *desc)
+                        && slot.graph.inputs().get(i).is_some_and(|&v| {
+                            slot.graph.is_required(v)
+                                && slot.graph.cardinality(v)
+                                    == tensor_engine_ir::Cardinality::Shared
+                        })
+                });
+                // Fully resident graphs can pass a released output slot to
+                // a new GPU result without a host fence. Skip aliases and
+                // repeated outputs, which do not require new allocations.
+                if self.pending
+                    && queued
+                    && rows != 0
+                    && resident.iter().flatten().count() + self.weights.buffers(Some(id)).count()
+                        == inputs.len()
+                {
+                    let outputs = slot.graph.outputs();
+                    for (i, (&v, desc)) in outputs
+                        .iter()
+                        .zip(resolved.output_descriptors())
+                        .enumerate()
+                    {
+                        if !outputs[..i].contains(&v)
+                            && !matches!(
+                                slot.graph.node(v),
+                                Node::Input { .. } | Node::Slice { .. } | Node::Reshape { .. }
+                            )
+                        {
+                            m.reuse_output(desc.byte_size(rows)?);
+                        }
+                    }
+                }
+                base = self.reserve(
+                    Some(id),
+                    working_set.saturating_sub(external).saturating_sub(cached),
+                )?;
+                let m = self.ledger.as_mut().unwrap();
+                limit = Some(m.budget - base);
+                for b in resident
+                    .iter()
+                    .flatten()
+                    .chain(self.weights.buffers(Some(id)))
+                {
+                    m.track(b, queued);
+                }
+            }
+            self.pending |= queued;
+            let result = self.weights.with_session(
+                &mut self.device,
+                id,
+                if limit.is_some() { 0 } else { working_set },
+                |session, available| {
+                    let available = limit.unwrap_or(available);
+                    session.unified = limit.is_some();
                     session.pipeline = true;
                     session.query = signal;
                     if self.capacity > 0 {
@@ -156,7 +250,24 @@ impl<D: Device> ResidentPipeline<D> {
                         descriptors: resolved.output_descriptors().to_vec(),
                         resources: session.resources(),
                     })
-                })
+                },
+            );
+            let mut out = result?;
+            if let Some(m) = &mut self.ledger {
+                for b in out.buffers.iter().chain(self.weights.buffers(Some(id))) {
+                    m.track(b, queued);
+                }
+                let peak = (base + out.resources.peak_bytes).max(m.used());
+                m.peak = m.peak.max(peak);
+                out.resources.peak_bytes = peak;
+                if peak > m.budget {
+                    return Err(TensorError::new(
+                        tensor_engine_core::ErrorCode::ResourceExhausted,
+                        "resident exports exceed the pipeline budget",
+                    ));
+                }
+            }
+            Ok(out)
         });
         if result.is_err() {
             let _ = self.finish();
@@ -173,10 +284,19 @@ impl<D: Device> ResidentPipeline<D> {
 
     /// Wait once for the entire chain and surface delayed device errors.
     pub fn finish(&mut self) -> Result<(), TensorError> {
-        if std::mem::take(&mut self.pending) {
-            self.device.finish().inspect_err(|_| self.weights.clear())?;
+        let result = if std::mem::take(&mut self.pending) {
+            self.device.finish().inspect_err(|_| self.weights.clear())
+        } else {
+            Ok(())
+        };
+        if let Some(m) = &mut self.ledger {
+            m.collect(true);
+            let budget = m.budget;
+            if m.used() > budget {
+                self.trim_to(None, budget);
+            }
         }
-        Ok(())
+        result
     }
 
     pub fn download_output(

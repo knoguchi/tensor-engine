@@ -245,9 +245,22 @@ impl Prefetch {
     }
 }
 
+impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
+    fn storage(&self) -> (&tensor_engine_runtime::StorageIdentity, usize) {
+        match &self.storage {
+            Storage::View(root) => root.storage(),
+            _ => (&self.identity, self.bytes),
+        }
+    }
+    fn is_view(&self) -> bool {
+        !matches!(self.storage, Storage::Owned) || self.pending.is_some()
+    }
+}
+
 /// Storage for one graph input or intermediate, bound to its CUDA stream.
 /// Elements of any type are stored in whole 32-bit words.
 pub struct GraphBuffer {
+    identity: tensor_engine_runtime::StorageIdentity,
     words: ManuallyDrop<CudaSlice<f32>>,
     storage: Storage,
     pending: Option<Arc<PinnedHostSlice<u8>>>,
@@ -293,6 +306,7 @@ impl GraphBuffer {
     pub fn from_values(values: CudaSlice<f32>) -> Self {
         let bytes = values.len() * 4;
         Self {
+            identity: Default::default(),
             words: ManuallyDrop::new(values),
             pending: None,
             storage: Storage::Owned,
@@ -307,6 +321,7 @@ impl GraphBuffer {
         let words = unsafe { stream.alloc::<f32>(bytes.div_ceil(4).max(1)) }
             .map_err(|e| driver_error("allocate graph output", &e))?;
         Ok(Self {
+            identity: Default::default(),
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Owned,
@@ -398,6 +413,7 @@ impl Device {
         // relinquishes the pointer on all exits, including unwinding.
         let words = unsafe { self.stream.upgrade_device_ptr(address, bytes / 4) };
         Some(GraphBuffer {
+            identity: Default::default(),
             words: ManuallyDrop::new(words),
             pending: None,
             storage: Storage::Borrowed,
@@ -744,6 +760,10 @@ impl tensor_engine_runtime::Device for Device {
         }
         .map_err(|e| driver_error("update resident slice", &e))?;
         Ok(replacement)
+    }
+
+    fn shares_resident_slice(&self, _source: &GraphBuffer, range: std::ops::Range<usize>) -> bool {
+        !range.is_empty() && range.start.is_multiple_of(4) && range.len().is_multiple_of(4)
     }
 
     fn resident_slice(

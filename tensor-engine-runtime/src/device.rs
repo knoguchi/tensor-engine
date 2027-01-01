@@ -3,7 +3,10 @@ mod admission;
 mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod pipeline;
-pub use pipeline::{ResidentChain, ResidentOutputs, ResidentPipeline, SliceUpdate};
+pub use pipeline::{
+    ResidentChain, ResidentMemory, ResidentOutputs, ResidentPipeline, ResidentStorage, SliceUpdate,
+    StorageIdentity,
+};
 mod replay;
 pub use replay::PlanCache;
 pub(crate) mod inputs;
@@ -106,6 +109,14 @@ pub trait Device {
     }
     /// Copy a whole storage allocation to the device.
     fn upload(&mut self, data: BufferView<'_>) -> Result<Self::Buffer, TensorError>;
+    /// Can this export share its source without a compact allocation?
+    fn shares_resident_slice(
+        &self,
+        _source: &Self::Buffer,
+        _range: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
     /// Export a contiguous byte range in a resident buffer. Views must keep
     /// the allocation alive and apply the offset on every read. Return None
     /// for the portable host-staging path. Never expose allocation padding.
@@ -404,6 +415,16 @@ impl<B> Default for DeviceCache<B> {
 }
 
 impl<B> DeviceCache<B> {
+    pub(super) fn buffers(&self) -> impl Iterator<Item = &Arc<B>> {
+        self.weights.values().map(|w| &w.buffer)
+    }
+    pub(super) fn retain_matching(
+        &mut self,
+        keep: impl Fn(usize, [u8; 16], &TensorDescriptor) -> bool,
+    ) {
+        self.weights.retain(|&i, w| keep(i, w.key, &w.descriptor));
+        self.bytes = self.slots().map(|(_, n, _)| n).sum();
+    }
     pub(super) fn slots(&self) -> impl Iterator<Item = (usize, usize, u8)> + '_ {
         self.weights.iter().map(|(&slot, w)| {
             (
@@ -580,6 +601,7 @@ pub struct DeviceSession<'d, D: Device> {
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     pipeline: bool,
+    unified: bool,
     replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
     // Shift on first execution in a frequency-tracked callback, then zero.
@@ -614,6 +636,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             device,
             fusion: None,
             pipeline: false,
+            unified: false,
             replay: None,
             shared_aliases: None,
             query: None,
@@ -1098,7 +1121,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         if let Some(profile) = &mut self.profile {
             profile.clear();
         }
-        if self.cache.bytes > budget {
+        if !self.unified && self.cache.bytes > budget {
             self.clear();
         }
         self.run_resident(graph, inputs, on_device, cache_keys, (rows, true), budget)
@@ -1343,6 +1366,21 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         let mut placement = Placement::new(ir, plan, budget);
         placement.query = self.query.clone();
+        // Root storage has already been reserved across submissions. Local
+        // slots are pinned aliases and cannot free bytes through eviction.
+        let mut local_sizes;
+        if self.unified {
+            local_sizes = plan.byte_len.clone();
+            for (i, &id) in ir.inputs().iter().enumerate() {
+                if on_device.get(i).is_some_and(Option::is_some)
+                    || self.cache.weights.contains_key(&i)
+                {
+                    local_sizes[id.index()] = 0;
+                    placement.pin(id);
+                }
+            }
+            placement.set_sizes(&local_sizes);
+        }
         let weight_key = |id: ValueId| {
             if cache_keys.is_empty() || ir.cardinality(id) != Cardinality::Shared {
                 return None;
@@ -1831,6 +1869,30 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             for &id in ir.outputs() {
                 let owner = plan.storage[id.index()];
                 let whole = host.descriptor(id)?.byte_size(rows)? == plan.byte_len[owner.index()];
+                if self.unified {
+                    let len = host.descriptor(id)?.byte_size(rows)?;
+                    let shares = placement.get(owner).is_some_and(|b| {
+                        whole
+                            || plan.start[id.index()].is_some_and(|start| {
+                                start
+                                    .checked_add(len)
+                                    .is_some_and(|end| device.shares_resident_slice(b, start..end))
+                            })
+                    });
+                    if !shares {
+                        let needed = copies
+                            .bytes()
+                            .checked_add(len)
+                            .filter(|n| *n <= placement.remaining())
+                            .ok_or_else(|| {
+                                TensorError::new(
+                                    ErrorCode::ResourceExhausted,
+                                    "resident export exceeds remaining budget",
+                                )
+                            })?;
+                        placement.account_workspace(needed);
+                    }
+                }
                 let buffer = match placement.get(owner) {
                     Some(buffer) if whole => buffer.clone(),
                     _ => {

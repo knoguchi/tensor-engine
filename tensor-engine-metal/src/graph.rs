@@ -50,6 +50,10 @@ impl tensor_engine_runtime::Device for Device {
         Ok(replacement)
     }
 
+    fn shares_resident_slice(&self, source: &GraphBuffer, range: std::ops::Range<usize>) -> bool {
+        !range.is_empty() && (source.buffer.offset + range.start).is_multiple_of(4)
+    }
+
     fn resident_slice(
         &mut self,
         source: &std::sync::Arc<GraphBuffer>,
@@ -89,6 +93,7 @@ impl tensor_engine_runtime::Device for Device {
             },
             len,
             pool: source.pool.clone(),
+            identity: Default::default(),
             owner: Some(source.owner.as_ref().unwrap_or(source).clone()),
         })))
     }
@@ -367,6 +372,7 @@ impl Device {
             buffer,
             len,
             pool: self.pool.clone(),
+            identity: Default::default(),
             owner: None,
         }
     }
@@ -390,6 +396,16 @@ pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Resul
         }
     }
     Ok(())
+}
+
+impl tensor_engine_runtime::ResidentStorage for GraphBuffer {
+    fn storage(&self) -> (&tensor_engine_runtime::StorageIdentity, usize) {
+        let root = self.owner.as_deref().unwrap_or(self);
+        (&root.identity, root.len)
+    }
+    fn is_view(&self) -> bool {
+        self.owner.is_some()
+    }
 }
 
 impl GraphBuffer {

@@ -126,14 +126,37 @@ impl<D: Device> ResidentPipeline<D> {
         patch: &Arc<D::Buffer>,
         update: SliceUpdate,
     ) -> Result<DeviceResources, TensorError> {
-        let available = self.weights.available();
+        let queued = self.device.supports_resident_queue();
+        let mut base = 0;
+        let available = if let Some(m) = &mut self.ledger {
+            m.track(target, false);
+            m.track(patch, false);
+            let copy = m.is_view(target) || Arc::get_mut(target).is_none();
+            base = self.reserve(
+                None,
+                if copy && update.patch > 0 {
+                    update.bytes
+                } else {
+                    0
+                },
+            )?;
+            let m = self.ledger.as_mut().unwrap();
+            m.track(target, queued);
+            m.track(patch, queued);
+            m.budget - base
+        } else {
+            self.weights.available()
+        };
         let result = self.device.enqueue_update(target, patch, update, available);
-        self.pending |= self.device.supports_resident_queue();
+        self.pending |= queued;
         let result = if self.pending && result.is_ok() {
             result
         } else {
             let finished = self.device.finish();
             self.pending = false;
+            if let Some(m) = &mut self.ledger {
+                m.collect(true);
+            }
             result.and_then(|v| finished.map(|_| v))
         };
         let replacement = result.inspect_err(|_| self.weights.clear())?;
@@ -142,6 +165,11 @@ impl<D: Device> ResidentPipeline<D> {
             let _live = hold(Space::Device, update.bytes);
             stats.peak_bytes = update.bytes;
             *target = Arc::new(buffer);
+        }
+        if let Some(m) = &mut self.ledger {
+            m.track(target, queued);
+            stats.peak_bytes += base;
+            m.peak = m.peak.max(stats.peak_bytes);
         }
         Ok(stats)
     }

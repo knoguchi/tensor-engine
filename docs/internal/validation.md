@@ -1,5 +1,58 @@
 # Cross-platform validation
 
+## Shared resident memory
+
+[Hardware test](../../tensor-engine/tests/resident_budget.rs) · [Raw samples](../../benchmarks/performance/resident-pipeline/shared-budget.csv)
+
+Run `cargo test --release --locked -p tensor-engine --features metal --test resident_budget -- --ignored --exact measure_budget --nocapture`
+on M4 Pro or substitute `cuda` on black. Runs a and d used the original order.
+Runs b and c set `TE_UNIFIED_FIRST=1`. Each cell reports the median of
+84 cycles across four runs after three warmup cycles per run.
+
+Each cycle submits three Float32 Add graphs under different model IDs.
+They alternate between overlapping 2 MiB views of one 4 MiB allocation
+and rotate through three 2 MiB weights with LRU eviction. Drop each
+2 MiB output before the next submission. The #212 API reserves the
+4 MiB owner manually and includes the 2 MiB input in each 6 MiB working
+set. The shared budget charges the owner once across graphs.
+Times sum submission and completion waits, including pressure waits.
+Each waits after every graph. End waits explicitly only after graph three.
+Parsing, setup and exact result checks are outside timing.
+
+Values run from manual to shared. Transfers, model evictions and memory
+counts matched on both machines. D2H was zero outside verification.
+Metal transfers count logical uploads. Live peak samples the owner,
+distinct cached weights and current result after each submission.
+The last column includes queued reservations and workspace in shared
+mode. Neither measure includes driver or allocator pool overhead.
+
+| Wait | Budget MiB | Metal µs | CUDA µs | H2D MiB | Evictions | Live peak MiB | Shared peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Each | 10 | 893.31 → 883.06 (-1.1%) | 465.55 → 462.04 (-0.8%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| Each | 11 | 633.56 → 643.60 (+1.6%) | 467.55 → 468.28 (+0.2%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| Each | 12 | 624.23 → 505.00 (-19.1%) | 466.97 → 26.20 (-94.4%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| Each | 13 | 613.56 → 492.00 (-19.8%) | 466.73 → 26.24 (-94.4%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| Each | 14 | 472.48 → 466.17 (-1.3%) | 25.65 → 26.18 (+2.1%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+| Each | 16 | 392.73 → 427.52 (+8.9%) | 25.58 → 26.33 (+2.9%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+| End | 10 | 314.96 → 531.37 (+68.7%) | 455.19 → 462.83 (+1.7%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| End | 11 | 302.25 → 523.88 (+73.3%) | 454.32 → 463.06 (+1.9%) | 6 → 6 | 3 → 3 | 8 → 10 | 10 |
+| End | 12 | 329.00 → 228.35 (-30.6%) | 451.49 → 15.82 (-96.5%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| End | 13 | 349.75 → 221.23 (-36.7%) | 453.80 → 15.86 (-96.5%) | 6 → 0 | 3 → 0 | 10 → 12 | 12 |
+| End | 14 | 225.94 → 221.85 (-1.8%) | 15.93 → 15.87 (-0.4%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+| End | 16 | 219.69 → 219.69 (+0.0%) | 15.90 → 15.80 (-0.6%) | 0 → 0 | 0 → 0 | 12 → 12 | 12 |
+
+The full working set fits at 12 MiB instead of 14 MiB. At 10–11 MiB
+each weight still misses. The shared path drains queued readers before
+reclaiming space for a host upload, costing up to 73.3% on queued Metal.
+At 14–16 MiB both paths keep all weights and queued times differ by
+less than 2%. These thresholds depend on the working set.
+
+Both devices passed checks for a root held by two cache entries and
+multiple views, copy-on-write at the budget boundary, compact byte
+exports, and release after the final queued reader. A dropped 32-byte
+owner stayed pending until completion. Releasing the last result then
+left zero registered allocations.
+
 ## Dependent CUDA graphs
 
 On black (RTX 4070 Ti SUPER), compare the #211 per-graph wait policy
