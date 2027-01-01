@@ -56,6 +56,8 @@ mod product;
 mod q81;
 mod tile_pipeline;
 pub use q81::Q81Gemm;
+mod sparse;
+pub use sparse::SparseMatrix;
 mod scan;
 pub use scan::RankOneScan;
 mod strided;
@@ -101,6 +103,7 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     bf16: Option<bf16::Policy>,
+    sparse_f32: CudaFunction,
     kernel_f32: CudaFunction,
     graph_scratch: graph::Scratch,
     #[cfg(not(te_rocm))]
@@ -539,6 +542,7 @@ impl Device {
             graph_kernel: None,
             gemv: function("gemv_f32")?,
             bf16: None,
+            sparse_f32: function("csr_product_f32")?,
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,
             grouped_rows: function("grouped_rows_f32")?,

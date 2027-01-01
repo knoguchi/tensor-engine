@@ -175,6 +175,42 @@ fn main() -> Result<(), TensorError> {
 }
 ```
 
+### Sparse left operands
+
+Use `Coo::new` for zero-based row and column coordinates, or `Csr::new`
+for row offsets and column indices. Both use Float32 values and UInt32
+indices. Dimensions must be positive. Empty rows and completely empty
+sets of entries are valid.
+
+```rust
+use tensor_engine_core::{sparse::{Coo, Duplicates}, TensorError};
+
+fn main() -> Result<(), TensorError> {
+    let entries = Coo::new(3, 2, &[2, 0, 2], &[1, 0, 1], &[4., 2., -1.])?;
+    let left = entries.to_csr(Duplicates::Sum)?;
+    assert_eq!(left.offsets(), &[0, 1, 1, 2]);
+    assert_eq!(left.indices(), &[0, 1]);
+    assert_eq!(left.values(), &[2., 3.]);
+    Ok(())
+}
+```
+
+Convert once and reuse the CSR matrix. Each row stores columns in ascending
+order. Repeated coordinates add in input order with `Duplicates::Sum`.
+Choose `Duplicates::Reject` to report them as errors instead.
+
+Call `tensor_engine_cpu::sparse::matmul(&left, &right, width)` with a
+row-major Float32 slice of shape `[left.cols(), width]`. The result has
+shape `[left.rows(), width]`. Omitted entries skip multiplication, while
+stored zeros still multiply their corresponding values, including NaN and
+infinity.
+
+On CUDA and Metal, call `device.upload_csr(&left)` once and keep the
+returned matrix on the same device as the dense Float32 buffer. Use
+`device.sparse_matmul(&matrix, &right_buffer, width)` to produce a dense
+device buffer. The output can be the right operand of another product.
+This direct Rust API requires explicit selection of sparse storage.
+
 ## Bind buffers
 
 Use `descriptor.byte_size(count)` for allocation and `descriptor.align()` for

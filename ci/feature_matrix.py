@@ -33,6 +33,7 @@ HOOKS = {
 # Separate entry points outside the Device trait. These checks only flag
 # source drift. They cannot promote a backend to Sim or HW.
 SYMBOLS = {
+    "Sparse CSR and COO products": ("sparse.rs", "pub fn sparse_matmul("),
     "Ordered resident graph repetition": ("graph.rs", "fn logical_bytes(&self)"),
     "Metal dispatch plan and binding reuse": (
         "bindings.rs",
