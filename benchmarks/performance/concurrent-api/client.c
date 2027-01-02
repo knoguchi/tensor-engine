@@ -21,6 +21,16 @@ int start(const char *graph) {
     return 0;
 }
 
+#ifdef TE_QUEUE_TEST
+int cancel_request(float *y, const te_query *query) {
+    te_error err;
+    te_descriptor row = {TE_FLOAT32, TE_PLAIN, 1, shape};
+    te_batch input = {row, x, sizeof x, 1024, 0, NULL};
+    te_batch_output output = {row, y, sizeof x, 1024};
+    return te_model_execute_cancellable(model, &input, 1, &output, 1, query, &err);
+}
+#endif
+
 int request(float *y) {
     te_error err;
     te_descriptor row = {TE_FLOAT32, TE_PLAIN, 1, shape};

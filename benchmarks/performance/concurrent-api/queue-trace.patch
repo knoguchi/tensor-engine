@@ -1,0 +1,22 @@
+--- a/tensor-engine/src/queued.rs
++++ b/tensor-engine/src/queued.rs
+@@ -55,9 +55,18 @@
+ ) -> Option<Result<(), TensorError>> {
+     let queue = QUEUE.read().unwrap_or_else(|e| e.into_inner());
+     let query = queue.as_ref()?.query_with_cancellation(cancellation);
+-    Some(query.with_worker(WORKER_BYTES, |worker, context, _wait| {
++    Some(query.with_worker(WORKER_BYTES, |worker, context, wait| {
++        let start = std::time::Instant::now();
+         let before = worker.constant_bytes();
+         let result = worker.execute_queued(model, graph, inputs, keys, outputs, context);
++        let held = start.elapsed();
++        if let Some(path) = std::env::var_os("TE_LOCK_TRACE") {
++            use std::io::Write;
++            static TRACE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
++            let mut file = TRACE.get_or_init(|| std::fs::OpenOptions::new().append(true).open(path).unwrap());
++            let line = format!("{},{},{}\n", outputs[0].rows, wait.as_nanos(), held.as_nanos());
++            file.write_all(line.as_bytes()).unwrap();
++        }
+         let after = worker.constant_bytes();
+         if after >= before {
+             CONSTANT_BYTES.fetch_add(after - before, Ordering::Relaxed);

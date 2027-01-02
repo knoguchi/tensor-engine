@@ -212,6 +212,7 @@ and use `require_device()` to reject fallback on the supported session path.
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
 | C graph execution | HW | HW | HW | Sim | [C API](../tensor-engine/docs/c-api.md#select-a-gpu) |
+| Concurrent C host graph execution | N/A | HW | No | No | CUDA device selection uses two engine-owned streams, FIFO admission and one-shot cancellation. |
 | Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
 | Qwen4 inference | HW | HW | HW | Sim | Tiny and Wide fixtures on CUDA, Metal and simulated ROCm |
 

@@ -16,7 +16,7 @@ mod placement;
 mod plan;
 mod query;
 pub mod resources;
-pub use query::{ModelRequest, Query, QueryQueue, QueryReport, QueueStats};
+pub use query::{ModelRequest, Query, QueryContext, QueryQueue, QueryReport, QueueStats};
 pub use resources::ResourceGraph;
 mod row_batch;
 pub use row_batch::RowBatch;

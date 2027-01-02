@@ -48,28 +48,31 @@ def summarize(folder, level):
     ]
 
 
-out = csv.writer(sys.stdout, lineterminator="\n")
-out.writerow(
-    [
-        "path",
-        "clients",
-        "calls",
-        "qps",
-        "mean_ms",
-        "p50_ms",
-        "p95_ms",
-        "p99_ms",
-        "wait_ms",
-        "wait_p95_ms",
-        "held_ms",
-        "wait_pct",
-        "lock_busy_pct",
-        "gpu_pct",
-        "vram_mib",
-        "rss_mib",
-    ]
-)
-for mode in ("c", "ch"):
-    for n in (1, 2, 4, 8, 16, 32):
-        values = summarize(Path(sys.argv[1]) / mode / str(n), n)
-        out.writerow([mode, n, *[round(v, 6) for v in values]])
+if __name__ == "__main__":
+    modes = ("ch",) if len(sys.argv) > 2 else ("c", "ch")
+    levels = tuple(map(int, sys.argv[2:])) or (1, 2, 4, 8, 16, 32)
+    out = csv.writer(sys.stdout, lineterminator="\n")
+    out.writerow(
+        [
+            "path",
+            "clients",
+            "calls",
+            "qps",
+            "mean_ms",
+            "p50_ms",
+            "p95_ms",
+            "p99_ms",
+            "wait_ms",
+            "wait_p95_ms",
+            "held_ms",
+            "wait_pct",
+            "lock_busy_pct",
+            "gpu_pct",
+            "vram_mib",
+            "rss_mib",
+        ]
+    )
+    for mode in modes:
+        for n in levels:
+            values = summarize(Path(sys.argv[1]) / mode / str(n), n)
+            out.writerow([mode, n, *[round(v, 6) for v in values]])

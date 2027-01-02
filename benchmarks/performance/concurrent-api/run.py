@@ -13,6 +13,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "clickhouse"))
 import measure as ch
 
 
+def query():
+    sql = ch.query()
+    if os.environ.get("TE_BENCH_SMALL") == "1":
+        expr = "x"
+        for _ in range(32):
+            expr = f"(matmul {expr} w)"
+        sql = sql.replace(expr, "(matmul x w)")
+    return sql
+
+
 class Process(ct.Structure):
     _fields_ = [
         ("pid", ct.c_uint),
@@ -50,7 +60,7 @@ def run(folder, level, seconds, sample, lib):
     go = threading.Event()
     stop = threading.Event()
     sql = (
-        ch.query()
+        query()
         .replace("tensor_run", "tensorGraphEvaluate")
         .replace(".1.data[1]", ".1[1]")
     )
@@ -139,7 +149,7 @@ if __name__ == "__main__":
         lib.start.argtypes = [ct.c_char_p]
         lib.request.argtypes = [ct.POINTER(ct.c_float)]
         lib.finish.restype = None
-        if lib.start(ch.query().split("'")[1].encode()):
+        if lib.start(query().split("'")[1].encode()):
             raise RuntimeError("model load")
         pid = os.getpid()
     else:
