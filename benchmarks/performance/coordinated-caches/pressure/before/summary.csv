@@ -1,0 +1,3 @@
+models,clients,budget_mib,policy,hit_pct,file_mib,reread_mib,jain_service,worst_model_p95_ms,joined
+4,16,8,private,0.000000,1536.000000,1521.000000,0.997240,0.089875,0.000000
+4,16,8,shared,72.017415,429.812500,414.812500,0.955250,0.252448,7764.500000

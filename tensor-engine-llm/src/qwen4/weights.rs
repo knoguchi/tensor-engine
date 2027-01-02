@@ -4,7 +4,6 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,6 +16,8 @@ struct Entry {
     shape: Vec<usize>,
     data_offsets: [u64; 2],
 }
+use tensor_engine_runtime::{ReadCacheLease, ReadOutcome, SharedReadCache};
+
 struct Tensor {
     file: usize,
     offset: u64,
@@ -29,12 +30,27 @@ enum Key {
     Bank(Vec<String>),
     Transposed(String),
 }
+/// A byte budget for decoded immutable weights, shared by Qwen4 sessions.
+#[derive(Clone)]
+pub struct WeightReadCache(Arc<SharedReadCache<Key, Vec<f32>>>);
+
+impl WeightReadCache {
+    pub fn new(bytes: usize) -> Self {
+        Self(Arc::new(SharedReadCache::new(bytes)))
+    }
+
+    pub fn usage(&self) -> tensor_engine_runtime::ReadCacheUsage {
+        self.0.usage()
+    }
+}
+
 pub struct Weights {
     pub ops: ops::Executor,
     files: Vec<File>,
     entries: HashMap<String, Tensor>,
     packed: HashMap<String, packed::Tensor>,
-    cache: HashMap<Key, (u64, Rc<Vec<f32>>)>,
+    cache: HashMap<Key, (u64, Arc<Vec<f32>>)>,
+    coordinated: Option<Arc<ReadCacheLease<Key, Vec<f32>>>>,
     limit: usize,
     used: usize,
     clock: u64,
@@ -136,6 +152,7 @@ impl Weights {
             packed,
             combine: std::env::var("TE_QWEN4_PROJECTIONS").as_deref() != Ok("0"),
             cache: HashMap::new(),
+            coordinated: None,
             limit,
             used: 0,
             clock: 0,
@@ -146,6 +163,22 @@ impl Weights {
             cancelled: None,
         }
     }
+    pub fn coordinate(&mut self, root: std::path::PathBuf, pool: &WeightReadCache) {
+        self.coordinated = Some(Arc::new(pool.0.register(root)));
+    }
+
+    fn capacity(&self) -> usize {
+        self.coordinated
+            .as_ref()
+            .map_or(self.limit, |pool| pool.share())
+    }
+
+    pub fn peak_cache_bytes(&self) -> usize {
+        self.coordinated
+            .as_ref()
+            .map_or(self.peak, |pool| pool.usage().peak_bytes)
+    }
+
     fn tensor(&self, name: &str) -> Result<&Tensor> {
         self.entries
             .get(name)
@@ -191,27 +224,27 @@ impl Weights {
             .collect())
     }
     pub fn fits_decoded(&self) -> bool {
-        self.total.saturating_mul(2) <= self.limit as u64
+        self.total.saturating_mul(2) <= self.capacity() as u64
     }
-    pub fn get(&mut self, name: &str) -> Result<Rc<Vec<f32>>> {
+    pub fn get(&mut self, name: &str) -> Result<Arc<Vec<f32>>> {
         self.range(name, 0, self.shape(name)?.iter().product())
     }
-    pub fn range(&mut self, name: &str, start: usize, count: usize) -> Result<Rc<Vec<f32>>> {
+    pub fn range(&mut self, name: &str, start: usize, count: usize) -> Result<Arc<Vec<f32>>> {
         self.cached(Key::Range(name.to_owned(), start, count), count)
     }
 
     pub fn fits_bank(&self, count: usize) -> bool {
-        count <= self.limit / 4
+        count <= self.capacity() / 4
     }
 
     // Decode directly into a cacheable bank. Individual ranges never acquire
     // a second cache entry as a side effect of packing.
-    pub fn bank(&mut self, names: Vec<String>, count: usize) -> Result<Rc<Vec<f32>>> {
+    pub fn bank(&mut self, names: Vec<String>, count: usize) -> Result<Arc<Vec<f32>>> {
         self.cached(Key::Bank(names), count)
     }
     // Checkpoint expert matrices are [E,N,K]. Grouped row products
     // use [E,K,N]. Charge the packed copy to the same bounded LRU.
-    pub fn transposed_bank(&mut self, name: &str) -> Result<Rc<Vec<f32>>> {
+    pub fn transposed_bank(&mut self, name: &str) -> Result<Arc<Vec<f32>>> {
         let len = self.shape(name)?.iter().product();
         self.cached(Key::Transposed(name.into()), len)
     }
@@ -219,29 +252,13 @@ impl Weights {
         match key {
             Key::Range(name, start, n) => self.decode(name, *start, *n),
             Key::Transposed(name) => {
-                let &[e, n, k] = self.shape(name)? else {
-                    return Err("expected rank-three bank".into());
+                let key = Key::Range(name.clone(), 0, count);
+                let source = if let Some(pool) = &self.coordinated {
+                    pool.ready(&key)
+                } else {
+                    self.cache.get(&key).map(|(_, data)| data.clone())
                 };
-                let source = self
-                    .cache
-                    .get(&Key::Range(name.clone(), 0, count))
-                    .map(|(_, data)| data.clone());
-                let mut data = vec![0.; count];
-                for i in 0..e {
-                    let start = i * n * k;
-                    let decoded;
-                    let matrix = if let Some(bank) = &source {
-                        &bank[start..start + n * k]
-                    } else {
-                        decoded = self.decode(name, start, n * k)?;
-                        &decoded[..]
-                    };
-                    // Keep a tile of source and destination cache lines hot.
-                    // Writing an entire strided column at once thrashes the
-                    // cache for power-of-two feature sizes.
-                    transpose_matrix(matrix, &mut data[start..start + n * k], n, k);
-                }
-                Ok(data)
+                self.transpose(name, count, source)
             }
             Key::Bank(names) => {
                 let mut data = Vec::with_capacity(count);
@@ -252,6 +269,56 @@ impl Weights {
                 Ok(data)
             }
         }
+    }
+
+    fn transpose(
+        &mut self,
+        name: &str,
+        count: usize,
+        source: Option<Arc<Vec<f32>>>,
+    ) -> Result<Vec<f32>> {
+        let &[e, n, k] = self.shape(name)? else {
+            return Err("expected rank-three bank".into());
+        };
+        let mut data = vec![0.; count];
+        for i in 0..e {
+            self.check_cancelled()?;
+            let start = i * n * k;
+            let decoded;
+            let matrix = if let Some(bank) = &source {
+                &bank[start..start + n * k]
+            } else {
+                decoded = self.decode(name, start, n * k)?;
+                &decoded[..]
+            };
+            transpose_matrix(matrix, &mut data[start..start + n * k], n, k);
+        }
+        Ok(data)
+    }
+
+    fn read_miss(
+        &mut self,
+        key: &Key,
+        count: usize,
+        expert: bool,
+        keep_source: bool,
+    ) -> Result<Vec<f32>> {
+        self.storage.cache_misses += 1;
+        self.storage.expert_cache_misses += u64::from(expert);
+        let mut before = self.bytes;
+        let data = match key {
+            Key::Transposed(name) if keep_source => {
+                let source = self.get(name)?;
+                // The nested range miss has already accounted for its reads.
+                before = self.bytes;
+                self.transpose(name, count, Some(source))
+            }
+            _ => self.load(key, count),
+        };
+        if expert {
+            self.storage.expert_bytes += self.bytes - before;
+        }
+        data
     }
 
     pub fn check_cancelled(&self) -> Result<()> {
@@ -270,9 +337,29 @@ impl Weights {
         }
     }
 
-    fn cached(&mut self, key: Key, count: usize) -> Result<Rc<Vec<f32>>> {
+    fn cached(&mut self, key: Key, count: usize) -> Result<Arc<Vec<f32>>> {
         self.check_cancelled()?;
         let expert = matches!(&key, Key::Range(name, ..) | Key::Transposed(name) if name.contains(".experts."));
+        let size = count.checked_mul(4).ok_or("weight size overflow")?;
+        if let Some(pool) = self.coordinated.clone() {
+            let flag = self.cancelled.clone();
+            let keep_source = size <= pool.share() / 2;
+            let (data, outcome) = pool.get_or_load(
+                &key,
+                size,
+                || {
+                    flag.as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                },
+                || self.read_miss(&key, count, expert, keep_source),
+            )?;
+            if matches!(outcome, ReadOutcome::Hit | ReadOutcome::Coalesced) {
+                self.storage.cache_hits += 1;
+                self.storage.expert_cache_hits += u64::from(expert);
+                self.storage.coalesced_reads += u64::from(outcome == ReadOutcome::Coalesced);
+            }
+            return Ok(data);
+        }
         self.clock += 1;
         if let Some((age, data)) = self.cache.get_mut(&key) {
             *age = self.clock;
@@ -280,7 +367,6 @@ impl Weights {
             self.storage.expert_cache_hits += u64::from(expert);
             return Ok(data.clone());
         }
-        let size = count.checked_mul(4).ok_or("weight size overflow")?;
         // On a cold prefix, retain the original bank for subsequent decode
         // when both layouts fit. Reserve space for the transpose afterwards.
         if let Key::Transposed(name) = &key
@@ -300,16 +386,9 @@ impl Weights {
                 self.used -= 4 * self.cache.remove(&oldest).unwrap().1.len();
             }
         }
-        self.storage.cache_misses += 1;
-        self.storage.expert_cache_misses += u64::from(expert);
-        let before = self.bytes;
-        let data = self.load(&key, count);
-        if expert {
-            self.storage.expert_bytes += self.bytes - before;
-        }
-        let data = data?;
+        let data = self.read_miss(&key, count, expert, false)?;
         self.check_cancelled()?;
-        let data = Rc::new(data);
+        let data = Arc::new(data);
         if size <= self.limit {
             self.used += size;
             self.peak = self.peak.max(self.used);
@@ -381,7 +460,7 @@ mod tests {
         let read = w.bytes;
         let original = w.get(name)?;
         assert_eq!(w.bytes, read);
-        assert!(Rc::ptr_eq(&packed, &w.transposed_bank(name)?));
+        assert!(Arc::ptr_eq(&packed, &w.transposed_bank(name)?));
         for i in 0..e {
             for j in 0..n {
                 for l in 0..k {
@@ -407,7 +486,7 @@ mod tests {
         let bank = w.bank(names.to_vec(), n)?;
         assert_eq!(*bank, [a.as_slice(), b.as_slice()].concat());
         let read = w.bytes;
-        assert!(Rc::ptr_eq(&bank, &w.bank(names.to_vec(), n)?));
+        assert!(Arc::ptr_eq(&bank, &w.bank(names.to_vec(), n)?));
         assert_eq!((w.bytes, w.used, w.cache.len()), (read, 4 * n, 1));
         let reversed = w.bank(names.into_iter().rev().collect(), n)?;
         assert_eq!(*reversed, [b.as_slice(), a.as_slice()].concat());

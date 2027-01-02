@@ -1,0 +1,5 @@
+mode,model,client,query,prefill_ns,decode_ns,first_id,next_id,logical_bytes,hits,coalesced,loads
+private,0,0,0,20037658356,0,4038,0,6074192920,0,0,1427
+private,0,1,0,20078792905,0,4038,0,6074192920,0,0,1427
+private,1,3,0,20091863988,0,65713,0,6074192920,0,0,1427
+private,1,2,0,20096379136,0,65713,0,6074192920,0,0,1427

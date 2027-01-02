@@ -186,7 +186,7 @@ impl<D: Device> Sequence<D> {
         self.history.push(token);
         let e = &mut self.engine;
         let mut b = Build::new();
-        let row = b.input_rc(
+        let row = b.input_shared(
             w.range(
                 "embed_tokens.weight",
                 token as usize * c.hidden_size,

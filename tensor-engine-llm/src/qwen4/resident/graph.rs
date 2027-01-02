@@ -188,7 +188,7 @@ impl<D: Device> Engine<D> {
     }
 }
 enum Data {
-    F32(Rc<Vec<f32>>),
+    F32(Arc<Vec<f32>>),
     Ids(Vec<u32>),
     Resident,
 }
@@ -242,12 +242,12 @@ impl<B> Build<B> {
     pub fn input(&mut self, x: Vec<f32>, shape: impl Into<Vec<usize>>) -> Id {
         self.arg(
             TensorDescriptor::new(DType::Float32, shape),
-            Data::F32(Rc::new(x)),
+            Data::F32(Arc::new(x)),
             None,
             false,
         )
     }
-    pub fn input_rc(&mut self, x: Rc<Vec<f32>>, shape: impl Into<Vec<usize>>) -> Id {
+    pub fn input_shared(&mut self, x: Arc<Vec<f32>>, shape: impl Into<Vec<usize>>) -> Id {
         self.arg(
             TensorDescriptor::new(DType::Float32, shape),
             Data::F32(x),
@@ -263,7 +263,7 @@ impl<B> Build<B> {
             false,
         )
     }
-    pub fn constant(&mut self, x: Rc<Vec<f32>>, shape: impl Into<Vec<usize>>) -> Id {
+    pub fn constant(&mut self, x: Arc<Vec<f32>>, shape: impl Into<Vec<usize>>) -> Id {
         self.arg(
             TensorDescriptor::new(DType::Float32, shape),
             Data::F32(x),
