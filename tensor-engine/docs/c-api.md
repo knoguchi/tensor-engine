@@ -304,6 +304,31 @@ transfers retain ordinary placement. Shared weights are loaded when
 needed by a GPU operation. CPU plans use the caller's host copy.
 The planner makes the decision after admission to a worker.
 
+For CUDA host graphs submitted through the queue, the same file can
+contain measured whole-graph alternatives. Each additional line has the
+following layout.
+
+```text
+plan ROWS BUDGET_BYTES RESIDENT POLICY WARM_NS P95_NS SETUP_NS PEAK_BYTES | GRAPH_KEY
+```
+
+Use `whole`, `tile` or `stream` for the first comma-separated policy field,
+`fused` or `separate` for the second, and `direct` or `replay` for the third.
+Output-axis tiling and K-axis streaming apply to supported matrix products
+under memory pressure. The planner requires a `whole,fused,direct`
+measurement for the same conditions. It compares warm and setup time at
+the observed reuse count, checks p95 and enforces the worker budget.
+Include queue wait in the latency samples when comparing concurrent calls.
+
+`GRAPH_KEY` is the resolved signature produced by the Rust runtime's
+`execution_key`. `RESIDENT` contains one bit per input, in graph order.
+A set bit means that an immutable device allocation was available when
+the call started. `PEAK_BYTES` is the GPU working storage charged to the
+worker, excluding reserved shared weights. A profile miss retains the
+ordinary execution policy. Set `TE_C_ABI_WORK_BYTES` before CUDA device
+selection to cap each queued worker's working storage at a smaller value
+than the default of 768 MiB.
+
 For cancellation, allocate a one-shot handle with `te_query_create` and
 pass it to `te_model_execute_cancellable`. Another thread can call
 `te_query_cancel`. CUDA checks cancellation during queue wait and between

@@ -809,6 +809,10 @@ impl tensor_engine_runtime::Device for Device {
         self.regions.as_ref().map(|r| r.stats).unwrap_or_default()
     }
     #[cfg(not(te_rocm))]
+    fn enable_automatic_replay(&mut self) {
+        self.enable_region_replay();
+    }
+    #[cfg(not(te_rocm))]
     fn region_replay_enabled(&self) -> bool {
         self.regions.is_some() && self.recording.is_none() && self.graph_outputs.is_empty()
     }
