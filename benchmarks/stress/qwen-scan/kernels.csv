@@ -1,0 +1,17 @@
+source,mode,phase,scan_calls,scan_us,total_kernel_us
+qwen-grouped,fp,prefill,1.0,62.977,1507.128
+qwen-grouped,fp,decode,1.0,7.667,549.306
+qwen-grouped,bf,prefill,1.0,62.625,1203.207
+qwen-grouped,bf,decode,1.0,7.645,454.692
+qwen-grouped,bfptx,prefill,1.0,58.736,1048.662
+qwen-grouped,bfptx,decode,1.0,7.247,394.343
+qwen-grouped,bfptxgraph,prefill,1.0,63.152,1102.295
+qwen-grouped,bfptxgraph,decode,1.0,7.691,406.909
+qwen-scan,fp,prefill,1.0,41.472,1482.184
+qwen-scan,fp,decode,1.0,3.019,545.055
+qwen-scan,bf,prefill,1.0,41.488,1182.743
+qwen-scan,bf,decode,1.0,3.143,450.195
+qwen-scan,bfptx,prefill,1.0,41.553,1085.67
+qwen-scan,bfptx,decode,1.0,3.13,406.941
+qwen-scan,bfptxgraph,prefill,1.0,41.728,1079.541
+qwen-scan,bfptxgraph,decode,1.0,3.083,402.36

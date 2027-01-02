@@ -12,9 +12,9 @@ use tensor_engine_core::{DType, Encoding};
 pub struct BatchStages {
     /// Number of original projections replaced minus matrix products emitted.
     pub products_saved: usize,
-    /// Payload bytes in newly packed left operands. Views do not count.
+    /// Payload bytes in newly packed operands. Views do not count.
     pub packed_bytes: usize,
-    /// Products reading a preceding product matrix or a contiguous range of it.
+    /// Groups reusing a preceding matrix or a contiguous range of it.
     pub matrix_reuses: usize,
     /// Largest group actually batched.
     pub width: usize,
@@ -243,4 +243,161 @@ fn schedule(graph: &Graph) -> Option<Graph> {
         outputs.push(ids[output.index()]?);
     }
     b.finish(outputs).ok()
+}
+
+impl ResolvedGraph<'_> {
+    /// Combine independent Float32 products W_i X (axis 0) or X W_i (axis 1).
+    /// Weights must be shared input matrices or consecutive slices of one
+    /// shared matrix along the packing axis. A group may have unequal output
+    /// widths. Keeping the same input slots allows existing weight keys to
+    /// survive graph specialization. The caller should price concatenations
+    /// and output slices before selecting this graph.
+    pub fn shared_input_products(&self, max_width: usize) -> Option<(Graph, BatchStages)> {
+        if max_width < 2 {
+            return None;
+        }
+        let ir = self.graph();
+        let mut groups =
+            HashMap::<(ValueId, usize, Option<ValueId>), Vec<(ValueId, ValueId)>>::new();
+        for (id, node) in ir.nodes() {
+            let Node::MatMul { lhs, rhs } = *node else {
+                continue;
+            };
+            if !ir.is_required(id)
+                || ![lhs, rhs].iter().all(|&v| {
+                    self.descriptor(v).is_some_and(|t| {
+                        t.plain() == Some(DType::Float32) && t.rank() == 2 && !t.shape.contains(&0)
+                    })
+                })
+            {
+                continue;
+            }
+            for (axis, weight, x) in [(0, lhs, rhs), (1, rhs, lhs)] {
+                if ir.cardinality(weight) == Cardinality::Shared
+                    && ir.cardinality(x) == Cardinality::PerRow
+                {
+                    let bank = match *self.node(weight) {
+                        Node::Input { .. } => None,
+                        Node::Slice {
+                            input,
+                            axis: a,
+                            start: Extent::Fixed(_),
+                            ..
+                        } if a == axis && matches!(self.node(input), Node::Input { .. }) => {
+                            Some(input)
+                        }
+                        _ => continue,
+                    };
+                    groups
+                        .entry((x, axis, bank))
+                        .or_default()
+                        .push((id, weight));
+                }
+            }
+        }
+        // All weights are graph inputs. When the first product becomes ready,
+        // the entire group is ready, even if an early result has a consumer
+        // before the last product in source order.
+        let mut starts = HashMap::new();
+        let offset = |w| match *self.node(w) {
+            Node::Slice {
+                start: Extent::Fixed(i),
+                ..
+            } => i,
+            _ => 0,
+        };
+        for (&key @ (_, axis, bank), group) in &mut groups {
+            // Restore source order even when the graph consumed a later
+            // projection first. Gaps or overlaps must never change the data.
+            if bank.is_some() {
+                group.sort_by_key(|&(_, w)| offset(w));
+            }
+            let mut rest = group.as_slice();
+            while !rest.is_empty() {
+                let mut count = 1;
+                while count < rest.len().min(max_width) {
+                    let prev = rest[count - 1].1;
+                    if bank.is_some()
+                        && offset(prev).checked_add(self.descriptor(prev)?.shape[axis])?
+                            != offset(rest[count].1)
+                    {
+                        break;
+                    }
+                    count += 1;
+                }
+                let (chunk, tail) = rest.split_at(count);
+                if count > 1 {
+                    let first = chunk.iter().map(|(id, _)| *id).min_by_key(|v| v.index())?;
+                    starts.insert(first, (key, chunk));
+                }
+                rest = tail;
+            }
+        }
+        if starts.is_empty() {
+            return None;
+        }
+        let mut b = GraphBuilder::new();
+        let mut ids = vec![None; ir.nodes().count()];
+        for &id in ir.inputs() {
+            let mut ty = ir.value_type(id).clone();
+            ty.shape = ShapeConstraint::Fixed(self.descriptor(id)?.shape.clone());
+            ids[id.index()] = Some(b.input(ty, ir.cardinality(id)));
+        }
+        let mut stats = BatchStages::default();
+        for (id, node) in ir.nodes() {
+            if !ir.is_required(id) || ids[id.index()].is_some() {
+                continue;
+            }
+            let Some(&((x, axis, source), group)) = starts.get(&id) else {
+                ids[id.index()] = Some(b.operator(rewrite(node.clone(), &ids)?).ok()?);
+                continue;
+            };
+            let bank = if let Some(source) = source {
+                stats.matrix_reuses += 1;
+                let start = offset(group[0].1);
+                let last = group.last()?.1;
+                let end = offset(last).checked_add(self.descriptor(last)?.shape[axis])?;
+                let bank = ids[source.index()]?;
+                if start == 0 && end == self.descriptor(source)?.shape[axis] {
+                    bank
+                } else {
+                    b.slice(bank, axis, start, end - start).ok()?
+                }
+            } else {
+                let parts = group
+                    .iter()
+                    .map(|(_, w)| ids[w.index()])
+                    .collect::<Option<Vec<_>>>()?;
+                b.concat_many(&parts, axis).ok()?
+            };
+            let x = ids[x.index()]?;
+            let product = if axis == 0 {
+                b.matmul(bank, x)
+            } else {
+                b.matmul(x, bank)
+            }
+            .ok()?;
+            let mut start = 0usize;
+            for &(out, weight) in group {
+                let t = self.descriptor(weight)?;
+                let len = t.shape[axis];
+                ids[out.index()] = Some(b.slice(product, axis, start, len).ok()?);
+                start = start.checked_add(len)?;
+                if source.is_none() {
+                    stats.packed_bytes = stats.packed_bytes.checked_add(t.byte_size(1).ok()?)?;
+                }
+            }
+            stats.products_saved += group.len() - 1;
+            stats.width = stats.width.max(group.len());
+        }
+        let graph = b
+            .finish(
+                ir.outputs()
+                    .iter()
+                    .map(|id| ids[id.index()])
+                    .collect::<Option<Vec<_>>>()?,
+            )
+            .ok()?;
+        Some((schedule(&graph)?, stats))
+    }
 }

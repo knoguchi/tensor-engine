@@ -3,11 +3,13 @@ mod double;
 pub use double::Float64Op;
 mod joint;
 mod panels;
+mod strategy;
 use crate::{Device, DeviceOp, Operand, Plan, placement::Placement};
 pub use joint::{JointCosts, JointSearch, JointStats};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+pub use strategy::{ExecutionPolicy, Partition, PolicySample, execution_key};
 use tensor_engine_core::{DType, TensorBatch};
 use tensor_engine_ir::{BinaryOp, Cardinality, Node, ResolvedGraph, UnaryOp, ValueId};
 
@@ -31,6 +33,7 @@ type SharingKey = MatmulWorkload;
 /// device pair and memory type. Unmeasured graphs use ordinary placement.
 #[derive(Default)]
 pub struct CostModel {
+    strategies: BTreeMap<String, Vec<strategy::Profile>>,
     double: double::DoubleCosts,
     panels: panels::PanelCosts,
     active_tiles: AtomicUsize,

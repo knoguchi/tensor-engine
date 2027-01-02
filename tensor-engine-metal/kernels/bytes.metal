@@ -11,7 +11,7 @@
 /// use `stored` rows of the left operand: `repeat` consecutive ones use the
 /// same, or they start again after `period`, if it is not 0.
 struct Bytes {
-    uint stored, rows, k, m, groups, matrices, repeat, period;
+    uint stored, rows, k, m, groups, matrices, repeat, period, accumulate;
 };
 
 inline uint stored_row(constant Bytes &p, uint row)
@@ -116,7 +116,8 @@ kernel void rows_i8(
         }
         total = fma(float(sum), scales[index], total);
     }
-    out[ulong(row) * p.m + column] = total;
+    const ulong index = ulong(row) * p.m + column;
+    out[index] = p.accumulate ? out[index] + total : total;
 }
 
 /// For few rows and blocks of Q8_0. Each SIMD group computes one group of the
@@ -164,7 +165,10 @@ kernel void rows_q8(
                 total = fma(sums[i * lanes + lane], scales[first + i], total);
         }
     }
-    if (simd == 0 && column < p.m) out[ulong(row) * p.m + column] = total;
+    if (simd == 0 && column < p.m) {
+        const ulong index = ulong(row) * p.m + column;
+        out[index] = p.accumulate ? out[index] + total : total;
+    }
 }
 
 #define ROWS 32
@@ -264,7 +268,10 @@ kernel void tiles_8bit(
     out += ulong(row) * p.m + column;
     for (uint i = t; i < ROWS * COLUMNS; i += 256) {
         const uint y = i / COLUMNS, x = i % COLUMNS;
-        if (y < rows && x < columns) out[ulong(y) * p.m + x] = right[i];
+        if (y < rows && x < columns) {
+            const ulong index = ulong(y) * p.m + x;
+            out[index] = p.accumulate ? out[index] + right[i] : right[i];
+        }
     }
 }
 

@@ -8,7 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [features]
+c-api = ["cuda"]
 qwen4 = ["dep:serde", "dep:serde_json", "dep:tokenizers"]
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
 hybrid-trace = ["cuda"]
@@ -44,4 +48,8 @@ objc2-metal = { version = "0.3", optional = true }
 
 [[example]]
 name = "qwen4"
+required-features = ["qwen4"]
+
+[[example]]
+name = "qwen4_cache"
 required-features = ["qwen4"]

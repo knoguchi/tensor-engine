@@ -36,6 +36,7 @@ pub struct BatchStats {
 
 pub(super) struct Batcher {
     workspace: usize,
+    dispatch: Option<(usize, usize)>,
     stats: BatchStats,
     loops: VecDeque<Expansion>,
 }
@@ -50,14 +51,16 @@ struct Expansion {
 pub(super) struct Variant {
     source: Arc<Graph>,
     types: Vec<TensorDescriptor>,
-    constants: Vec<bool>,
+    bindings: Vec<(bool, bool)>,
     rows: usize,
     limits: Limits,
     stats: BatchStats,
+    available: std::ops::RangeInclusive<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Limits {
+    dispatch: Option<(usize, usize)>,
     available: usize,
     workspace: usize,
     unified: bool,
@@ -65,10 +68,21 @@ struct Limits {
 
 #[derive(Default)]
 struct Cost {
+    concats: usize,
+    materialized: usize,
     peak: usize,
     stage: usize,
     weights: usize,
+    operands: usize,
+    slices: usize,
+    packed: usize,
     copies: usize,
+}
+
+// Resident-only arguments use empty host views. Cache the distinction
+// because only host-backed constants are candidates for the weight cache.
+fn binding(input: &TensorBatch<'_>) -> (bool, bool) {
+    (input.is_constant, input.data.byte_len() != 0)
 }
 
 // Charge each storage owner once through its last consumer. The shared
@@ -91,11 +105,19 @@ fn cost(
             let bytes = p.byte_len[i];
             live = live.checked_add(bytes)?;
             c.peak = c.peak.max(live);
-            if let Some(slot) = free.get_mut(p.last_use[i]) {
+            // Host-backed immutable weights remain pinned for the entire submission.
+            // Scheduling their last consumer earlier cannot free them.
+            if !matches!(node, Node::Input { index } if binding(&inputs[*index]) == (true,true))
+                && let Some(slot) = free.get_mut(p.last_use[i])
+            {
                 *slot = slot.checked_add(bytes)?;
             }
             match *node {
                 Node::MatMul { lhs, rhs } => {
+                    c.operands = c
+                        .operands
+                        .checked_add(p.byte_len[lhs.index()])?
+                        .checked_add(p.byte_len[rhs.index()])?;
                     c.weights = c.weights.checked_add(p.byte_len[rhs.index()])?;
                     if matches!(g.descriptor(lhs)?.shape.as_slice(), [m, _] if *m > 1) {
                         let owner = p.storage[lhs.index()];
@@ -107,7 +129,15 @@ fn cost(
                         c.stage = c.stage.max(bytes.checked_add(temporary)?);
                     }
                 }
-                Node::Concat { .. } => c.copies = c.copies.checked_add(bytes.checked_mul(2)?)?,
+                Node::Concat { .. } => {
+                    c.concats += 1;
+                    c.copies = c.copies.checked_add(bytes.checked_mul(2)?)?;
+                    c.packed = c.packed.max(bytes);
+                }
+                Node::Slice { .. } if !p.skip[i] => {
+                    c.materialized += 1;
+                    c.slices = c.slices.checked_add(bytes.checked_mul(2)?)?;
+                }
                 _ => {}
             }
         }
@@ -152,6 +182,7 @@ fn choose(
     rows: usize,
     limits: Limits,
     stats: &mut BatchStats,
+    available: &mut std::ops::RangeInclusive<usize>,
 ) -> Option<Graph> {
     stats.decision = BatchDecision::NoIndependentProducts;
     stats.width = 1;
@@ -164,46 +195,90 @@ fn choose(
     }
     let base = cost(g, inputs, rows, limits.unified)?;
     stats.peak_bytes = base.peak;
-    let mut width = usize::MAX;
+
     let mut best = None;
     let mut benefit = 0;
-    while width >= 2 {
-        let Some((candidate, stage)) = g.batch_stages(width) else {
-            break;
-        };
-        width = stage.width.div_ceil(2);
-        let Some(c) = candidate
-            .resolve(types)
-            .ok()
-            .and_then(|cg| cost(&cg, inputs, rows, limits.unified))
-        else {
-            continue;
-        };
-        let extra = c.peak.saturating_sub(base.peak);
-        if c.peak > limits.available || c.stage.max(extra) > limits.workspace {
-            if best.is_none() {
-                stats.decision = BatchDecision::Budget;
+    for projections in [false, true] {
+        let mut width = usize::MAX;
+        while width >= 2 {
+            let candidate = if projections {
+                g.shared_input_products(width)
+            } else {
+                g.batch_stages(width)
+            };
+            let Some((candidate, stage)) = candidate else {
+                break;
+            };
+            width = stage.width.div_ceil(2);
+            let Some(c) = candidate
+                .resolve(types)
+                .ok()
+                .and_then(|cg| cost(&cg, inputs, rows, limits.unified))
+            else {
+                continue;
+            };
+            let extra = c.peak.saturating_sub(base.peak);
+            let mut workspace = c.stage.max(extra);
+            if projections {
+                workspace = workspace.max(c.packed);
             }
-            continue;
-        }
-        // A matrix replaces repeated reads of the shared RHS. Account for
-        // all new concat reads/writes (including the intermediate tree)
-        // and charge additional live storage once. This is a byte proxy.
-        let savings = base.weights.saturating_sub(c.weights);
-        let overhead = c.copies.saturating_sub(base.copies).saturating_add(extra);
-        let score = savings.saturating_sub(overhead);
-        if score > benefit {
-            benefit = score;
-            stats.decision = BatchDecision::Selected;
-            stats.width = stage.width;
-            stats.packed_bytes = stage.packed_bytes.checked_mul(rows)?;
-            stats.matrix_reuses = stage.matrix_reuses;
-            stats.products_saved = stage.products_saved;
-            stats.peak_bytes = c.peak;
-            stats.workspace_bytes = c.stage.max(extra);
-            best = Some(candidate);
-        } else if best.is_none() {
-            stats.decision = BatchDecision::PackingCost;
+            // All feasibility decisions are invariant within this interval.
+            *available = if c.peak <= limits.available {
+                (*available.start()).max(c.peak)..=*available.end()
+            } else {
+                *available.start()..=(*available.end()).min(c.peak - 1)
+            };
+            if limits.workspace == 0 || c.peak > limits.available || workspace > limits.workspace {
+                if best.is_none() {
+                    stats.decision = BatchDecision::Budget;
+                }
+                continue;
+            }
+            // A matrix replaces repeated reads of the shared RHS. Account for
+            // all new concat reads/writes (including the intermediate tree)
+            // and charge additional live storage once. This is a byte proxy.
+            // Shared activations can appear on either side. Count both operands
+            // so that the unchanged total weight payload cancels. Non-contiguous
+            // output slices may need a full device read and write.
+            let savings = if projections {
+                base.operands.saturating_sub(c.operands)
+            } else {
+                base.weights.saturating_sub(c.weights)
+            };
+            let mut overhead = c.copies.saturating_sub(base.copies).saturating_add(extra);
+            if projections {
+                overhead = overhead.saturating_add(c.slices.saturating_sub(base.slices));
+                if let Some((price, launches)) = limits.dispatch {
+                    // Charge only net new launches. Slices of a prepacked
+                    // input can disappear when its original bank is reused.
+                    let maps = |cost: &Cost| {
+                        cost.concats
+                            .saturating_mul(launches)
+                            .saturating_add(cost.materialized)
+                    };
+                    let added = maps(&c)
+                        .saturating_sub(maps(&base))
+                        .saturating_sub(stage.products_saved);
+                    overhead = overhead.saturating_add(added.saturating_mul(price));
+                }
+            }
+            let score = savings.saturating_sub(overhead);
+            if score > benefit {
+                benefit = score;
+                stats.decision = BatchDecision::Selected;
+                stats.width = stage.width;
+                stats.packed_bytes =
+                    stage
+                        .packed_bytes
+                        .checked_mul(if projections { 1 } else { rows })?;
+                stats.matrix_reuses = stage.matrix_reuses;
+                stats.products_saved = stage.products_saved;
+                stats.peak_bytes = c.peak;
+                stats.workspace_bytes = workspace;
+                best = Some(candidate);
+            } else if best.is_none() {
+                stats.decision = BatchDecision::PackingCost;
+            }
         }
     }
     best
@@ -211,14 +286,28 @@ fn choose(
 
 impl<D: Device> ResidentPipeline<D> {
     /// Opt in to Float32 projection batching and shape-specific programs.
+    /// Besides vector batches, consider W_i X and X W_i with shared matrix
+    /// inputs and one common activation. Each submission packs selected
+    /// weights on device. Only the plan is cached.
     /// Matrix kernels may round differently from individual vector products.
     pub fn with_batch_stages(mut self) -> Self {
         self.batch = Some(Box::new(Batcher {
             workspace: usize::MAX,
+            dispatch: self.device.projection_dispatch_cost(),
             stats: BatchStats::default(),
             loops: VecDeque::new(),
         }));
         self
+    }
+
+    /// Override the backend dispatch estimate for shared-input products.
+    /// Supply equivalent activation bytes per extra launch and the number
+    /// of launches for a binary concat. None restores byte-only selection.
+    /// Changing the estimate requires a distinct cached plan.
+    pub fn set_projection_dispatch_cost(&mut self, cost: Option<(usize, usize)>) {
+        if let Some(batch) = &mut self.batch {
+            batch.dispatch = cost;
+        }
     }
 
     /// Limit simultaneous matrix scratch and additional peak live bytes.
@@ -257,24 +346,31 @@ impl<D: Device> ResidentPipeline<D> {
         );
         let batch = self.batch.as_mut().unwrap();
         let limits = Limits {
+            dispatch: batch.dispatch,
             available: limit,
             workspace: batch.workspace,
             unified: self.ledger.is_some(),
         };
-        if let Some(i) = self.slots.iter().position(|s| {
-            s.id == id
+        // Separate execution identity from the model ID used to look up
+        // weights. Keep captured command sequences private to each ID.
+        let share = !self.device.region_replay_enabled();
+        if let Some(i) = self.slots.iter().rposition(|s| {
+            (s.id == id || share)
                 && s.variant.as_ref().is_some_and(|v| {
                     v.rows == rows
                         && v.types == types
-                        && v.constants
-                            .iter()
-                            .copied()
-                            .eq(inputs.iter().map(|x| x.is_constant))
-                        && v.limits == limits
+                        && v.bindings.iter().copied().eq(inputs.iter().map(binding))
+                        && v.available.contains(&limit)
+                        && v.limits
+                            == (Limits {
+                                available: v.limits.available,
+                                ..limits
+                            })
                         && (Arc::ptr_eq(&v.source, &source) || equivalent(&v.source, &source))
                 })
         }) {
-            let slot = self.slots.remove(i).unwrap();
+            let mut slot = self.slots.remove(i).unwrap();
+            slot.id = id;
             batch.stats = BatchStats {
                 hits: batch.stats.hits + 1,
                 builds: batch.stats.builds,
@@ -289,16 +385,27 @@ impl<D: Device> ResidentPipeline<D> {
             builds: batch.stats.builds + 1,
             ..Default::default()
         };
-        let graph = choose(&resolved, types, inputs, rows, limits, &mut stats)
-            .map_or_else(|| source.clone(), Arc::new);
+        let mut available = 0..=usize::MAX;
+        let graph = choose(
+            &resolved,
+            types,
+            inputs,
+            rows,
+            limits,
+            &mut stats,
+            &mut available,
+        )
+        .map_or_else(|| source.clone(), Arc::new);
         batch.stats = stats;
         Ok(Slot {
             id,
             graph,
+            resolution: None,
             variant: Some(Box::new(Variant {
                 source,
+                available,
                 types: types.to_vec(),
-                constants: inputs.iter().map(|x| x.is_constant).collect(),
+                bindings: inputs.iter().map(binding).collect(),
                 rows,
                 limits,
                 stats,
@@ -407,11 +514,13 @@ mod tests {
             &inputs,
             1,
             Limits {
+                dispatch: None,
                 available: 1 << 20,
                 workspace,
                 unified: false,
             },
             &mut stats,
+            &mut (0..=usize::MAX),
         );
         assert_eq!(
             selected.is_some(),

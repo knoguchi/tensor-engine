@@ -169,7 +169,11 @@ fn compare(gpu: &mut Device, rows: usize, m: usize, n: usize, case: &str) {
                             "{case} {profile:?}"
                         );
                     }
-                    if fuse && !matches!(case, "exposed" | "mixed") {
+                    if fuse && case == "mixed" {
+                        assert_eq!(launches, 2);
+                        assert!(profile.iter().any(|p| p.fused == Some("StridedReduction")));
+                        assert_eq!(view_bytes, 0);
+                    } else if fuse && case != "exposed" {
                         assert_eq!(launches, 1, "{case} {profile:?}");
                         assert_eq!(profile[0].fused, Some("StridedView"), "{case}");
                         assert_eq!(view_bytes, 0);
@@ -191,7 +195,11 @@ fn compare(gpu: &mut Device, rows: usize, m: usize, n: usize, case: &str) {
                 gpu.download_output(out, &mut MutableBufferView::from_slice(&mut actual))
                     .unwrap();
                 for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
-                    assert_eq!(a, b, "{case}, rows={rows}, fused={fuse}, index={i}");
+                    if case == "mixed" {
+                        assert!((a - b).abs() < 1e-5);
+                    } else {
+                        assert_eq!(a, b, "{case}, rows={rows}, fused={fuse}, index={i}");
+                    }
                 }
             }
             if measure && round + 1 == rounds {

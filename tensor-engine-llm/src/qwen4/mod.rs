@@ -6,13 +6,19 @@ mod device;
 pub use device::DeviceStats;
 mod model;
 mod ops;
+mod packed;
 mod resident;
 mod weights;
 
 use model::{Config, Decoder};
 use serde::Deserialize;
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+};
 
+pub use weights::WeightReadCache;
 use weights::Weights;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -26,7 +32,18 @@ struct Metadata {
     text_config: Config,
 }
 
-/// Single-sequence decoder for the BF16 Qwen4-35B-A3B checkpoint.
+/// Reads served by the decoded weight cache and the backing files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StorageStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub coalesced_reads: u64,
+    pub expert_cache_hits: u64,
+    pub expert_cache_misses: u64,
+    pub expert_bytes: u64,
+}
+
+/// Single-sequence decoder for Qwen4-35B-A3B.
 pub struct Session {
     model: Decoder,
     resident: Option<Box<dyn resident::Resident>>,
@@ -34,8 +51,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Index the checkpoint without reading tensor payloads. The byte budget
-    /// covers retained F32 weights. Scratch space and sequence state are extra.
+    /// Index the checkpoint without reading tensor payloads. Each session
+    /// starts with a private cache of retained F32 weights. Scratch space and
+    /// sequence state are extra. Use [Self::open_shared] to opt into sharing.
     pub fn open(root: &Path, cache_bytes: usize) -> Result<Self> {
         let meta: Metadata = json(&root.join("config.json"))?;
         if meta.model_type != "qwen4_moe" {
@@ -59,6 +77,17 @@ impl Session {
             model: Decoder::new(meta.text_config, weights)?,
             stop,
         })
+    }
+
+    /// Share decoded host weights across sessions from this checkpoint. The
+    /// canonical checkpoint directory is the namespace. Its files must stay
+    /// immutable until all sessions opened against the cache have been dropped.
+    /// Sequence state and accelerator caches are still owned by each session.
+    pub fn open_shared(root: &Path, cache: &WeightReadCache) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let mut session = Self::open(&root, 0)?;
+        session.model.weights.coordinate(root, cache);
+        Ok(session)
     }
 
     /// Use the same portable graphs with a TE device and a separate byte
@@ -88,6 +117,7 @@ impl Session {
             device,
             budget,
             self.model.c.num_hidden_layers,
+            self.model.weights.combine,
         ));
         self
     }
@@ -114,6 +144,17 @@ impl Session {
         self.model.reset()
     }
 
+    /// Check this flag at weight boundaries and before publishing a prediction.
+    /// An interrupted inference drains queued GPU work and resets sequence state.
+    /// Dropping the session also closes checkpoint files and releases the caches.
+    pub fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.model.weights.cancelled = Some(flag);
+    }
+
+    pub fn storage_stats(&self) -> StorageStats {
+        self.model.weights.storage
+    }
+
     /// Append one token. Request scores only where needed. On an execution
     /// error the sequence is cleared because some layers may have advanced.
     pub fn step(&mut self, token: u32, scores: bool) -> Result<Option<Vec<f32>>> {
@@ -124,6 +165,10 @@ impl Session {
                 .step(token)
                 .and_then(|hidden| scores.then(|| self.model.logits(&hidden)).transpose())
         };
+        let result = result.and_then(|value| {
+            self.model.weights.check_cancelled()?;
+            Ok(value)
+        });
         if result.is_err() {
             self.reset();
         }
@@ -135,7 +180,12 @@ impl Session {
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
         let (&last, prefix) = tokens.split_last().ok_or("empty token sequence")?;
         if let Some(r) = &mut self.resident {
-            let result = r.prefill(&mut self.model.weights, &self.model.c, tokens);
+            let result = r
+                .prefill(&mut self.model.weights, &self.model.c, tokens)
+                .and_then(|next| {
+                    self.model.weights.check_cancelled()?;
+                    Ok(next)
+                });
             if result.is_err() {
                 self.reset();
             }
@@ -153,13 +203,16 @@ impl Session {
     pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
         if let Some(r) = &mut self.resident {
             let mut next = 0;
-            if let Err(error) = r.step(
-                &mut self.model.weights,
-                &self.model.c,
-                token,
-                true,
-                Some(&mut next),
-            ) {
+            if let Err(error) = r
+                .step(
+                    &mut self.model.weights,
+                    &self.model.c,
+                    token,
+                    true,
+                    Some(&mut next),
+                )
+                .and_then(|_| self.model.weights.check_cancelled())
+            {
                 self.reset();
                 return Err(error);
             }
@@ -189,9 +242,9 @@ impl Session {
     pub fn bytes_read(&self) -> u64 {
         self.model.weights.bytes
     }
-    /// High water mark of retained weights.
+    /// High water mark of retained weights in the private or shared cache.
     pub fn peak_cache_bytes(&self) -> usize {
-        self.model.weights.peak
+        self.model.weights.peak_cache_bytes()
     }
 }
 
@@ -219,6 +272,74 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_checkpoint_read_can_restart_the_sequence() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let mut session = Session::open(&root, 0)?;
+        let ids = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        session.step_greedy(ids[0])?;
+        let bytes = session.bytes_read();
+        let flag = Arc::new(AtomicBool::new(true));
+        session.set_cancel_flag(flag.clone());
+        let error = session.step_greedy(ids[1]).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<tensor_engine_core::TensorError>()
+                .unwrap()
+                .code(),
+            tensor_engine_core::ErrorCode::Cancelled
+        );
+        assert_eq!(session.bytes_read(), bytes);
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(session.prefill_greedy(&ids)?, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_checkpoint_cache_matches_private_cpu_outputs() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let cache = WeightReadCache::new(1 << 20);
+        let ids = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        let mut private = Session::open(&root, 1 << 20)?;
+        let mut separate = Session::open(&root, 1 << 20)?;
+        let expected = private.prefill_greedy(&ids)?;
+        assert_eq!(expected, 9);
+        assert_eq!(separate.prefill_greedy(&ids)?, expected);
+        assert_eq!(private.bytes_read(), separate.bytes_read());
+        assert!(private.bytes_read() > 0);
+
+        let mut first = Session::open_shared(&root, &cache)?;
+        let mut second = Session::open_shared(&root, &cache)?;
+        assert_eq!(first.prefill_greedy(&ids)?, expected);
+        assert_eq!(second.prefill_greedy(&ids)?, expected);
+        assert!(second.storage_stats().cache_hits > 0);
+        assert!(second.bytes_read() < first.bytes_read());
+        drop(first);
+        assert!(cache.usage().bytes > 0);
+        drop(second);
+        assert_eq!(cache.usage().bytes, 0);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn cuda_sessions_share_decoded_weights() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let cache = WeightReadCache::new(1 << 20);
+        let ids = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        let mut first = Session::open_shared(&root, &cache)?
+            .with_resident_device(tensor_engine_cuda::Device::new()?, 1 << 20);
+        let mut second = Session::open_shared(&root, &cache)?
+            .with_resident_device(tensor_engine_cuda::Device::new()?, 1 << 20);
+        assert_eq!(first.prefill_greedy(&ids)?, 9);
+        assert_eq!(second.prefill_greedy(&ids)?, 9);
+        assert!(second.storage_stats().cache_hits > 0);
+        assert!(second.bytes_read() < first.bytes_read());
+        assert!(second.device_stats().unwrap().device_graphs > 0);
+        Ok(())
+    }
 
     fn fixture(cache: usize) -> Result<Decoder> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
@@ -334,11 +455,25 @@ mod tests {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         // Nonempty initial state, partial index groups and a second
         // chunk. Compare every continuation logit with sequential execution.
-        let mut batched = Session::open(&root, 1 << 20)?.with_resident_device(new()?, 1 << 20);
-        let mut sequential = Session::open(&root, 1 << 20)?.with_resident_device(new()?, 1 << 20);
+        let mut batched = Session::open(&root, 1 << 20)?;
+        batched.model.weights.combine = true;
+        let gpu = new()?;
+        let routes = gpu.grouped_row_dispatches().is_some()
+            && std::env::var("TE_QWEN4_DEVICE_ROUTES").as_deref() != Ok("0");
+        let mut batched = batched.with_resident_device(gpu, 1 << 20);
+        // Exercise both the original per-matrix bindings and packed banks
+        // without changing a process-wide environment variable during tests.
+        let mut sequential = Session::open(&root, 1 << 20)?;
+        sequential.model.weights.combine = false;
+        let mut sequential = sequential.with_resident_device(new()?, 1 << 20);
         for len in [3, 5, 34, 8] {
             let ids: Vec<u32> = (0..len).map(|i| (i * 17 + 4) % 64).collect();
+            let before = batched.device_stats().unwrap().downloaded_bytes;
             let predicted = batched.prefill_greedy(&ids)?;
+            if routes {
+                // Only the predicted token crosses the device boundary.
+                assert_eq!(batched.device_stats().unwrap().downloaded_bytes - before, 4);
+            }
             for &id in &ids[..ids.len() - 1] {
                 sequential.step(id, false)?;
             }
@@ -353,6 +488,11 @@ mod tests {
             batched.device_stats().unwrap().device_graphs
                 < sequential.device_stats().unwrap().device_graphs
         );
+        if routes {
+            assert!(batched.device_stats().unwrap().grouped_dispatches >= 2);
+        }
+        assert_eq!(sequential.device_stats().unwrap().products_saved, 0);
+        assert!(batched.device_stats().unwrap().products_saved > 0);
         let mut too_small = Session::open(&root, 0)?.with_resident_device(new()?, 1);
         assert!(too_small.step(4, true).is_err());
         for (budget, strict) in [
@@ -402,7 +542,9 @@ mod tests {
                     session.device_stats().unwrap().downloaded_bytes - stats.downloaded_bytes,
                     // Batching includes the final token in the first layer.
                     // Only the streamed path also reads selectors in decode.
-                    if selectors == 0 {
+                    if selectors == 0 && routes {
+                        8 * 4
+                    } else if selectors == 0 {
                         (12 * 2 + 8) * 4
                     } else {
                         (11 * 2 + 8 * selectors + 8) * 4

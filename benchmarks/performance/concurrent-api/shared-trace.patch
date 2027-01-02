@@ -1,0 +1,26 @@
+--- a/tensor-engine/src/queued.rs
++++ b/tensor-engine/src/queued.rs
+@@ -168,7 +168,8 @@
+     // Keep entries alive until after with_worker returns or unwinds, including
+     // its drain callback. Only idle entries can be evicted.
+     let mut pins = Vec::new();
+-    Some(query.with_worker(WORKER_BYTES, |worker, context, _wait| {
++    Some(query.with_worker(WORKER_BYTES, |worker, context, wait| {
++        let started = std::time::Instant::now();
+         let before = worker.constant_bytes();
+         let mut reserved = Vec::new();
+         for (slot, (&id, input)) in graph.graph().inputs().iter().zip(inputs).enumerate() {
+@@ -209,6 +210,13 @@
+             }
+         }
+         let result = worker.execute_queued(model, graph, inputs, keys, outputs, context, reserved);
++        if let Some(path) = std::env::var_os("TE_LOCK_TRACE") {
++            use std::io::Write;
++            static TRACE: OnceLock<std::fs::File> = OnceLock::new();
++            let mut file = TRACE.get_or_init(|| std::fs::OpenOptions::new().append(true).open(path).unwrap());
++            let line = format!("{},{},{}\n", outputs[0].rows, wait.as_nanos(), started.elapsed().as_nanos());
++            file.write_all(line.as_bytes()).unwrap();
++        }
+         let after = worker.constant_bytes();
+         if after >= before {
+             CONSTANT_BYTES.fetch_add(after - before, Ordering::Relaxed);

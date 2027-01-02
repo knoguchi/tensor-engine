@@ -42,6 +42,8 @@ pub(super) struct Functions {
     wide: CudaFunction,
     pub(super) resident_update: CudaFunction,
     map: CudaFunction,
+    #[cfg(not(te_rocm))]
+    view_reduce: CudaFunction,
     matmul: CudaFunction,
     transposed: CudaFunction,
     matmul_8: CudaFunction,
@@ -98,6 +100,8 @@ impl Functions {
             wide: function("wide_arithmetic")?,
             resident_update: function("resident_update")?,
             map: function("strided_map")?,
+            #[cfg(not(te_rocm))]
+            view_reduce: function("strided_view_reduce")?,
             matmul: function("strided_matmul")?,
             transposed: function("transposed_f32")?,
             matmul_8: function("strided_matmul_8")?,
@@ -596,6 +600,16 @@ impl Device {
         inputs: &[&GraphBuffer],
         transpose: [bool; 2],
     ) -> Result<GraphBuffer, TensorError> {
+        Self::validate_strided_inputs(op, inputs)?;
+        let mut out = self.graph_output(op)?;
+        self.strided_with_layout(call, op, inputs, &mut out, transpose)?;
+        Ok(out)
+    }
+
+    pub(super) fn validate_strided_inputs(
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<(), TensorError> {
         if inputs.len() != op.operands.len() {
             return Err(error(
                 ErrorCode::InputMismatch,
@@ -615,8 +629,53 @@ impl Device {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[cfg(not(te_rocm))]
+    pub(super) fn strided_reduction(
+        &mut self,
+        (space, len, stride): (Strided, u32, u32),
+        op: &DeviceOp<'_>,
+        inputs: &[&GraphBuffer],
+    ) -> Result<GraphBuffer, TensorError> {
+        Self::validate_strided_inputs(op, inputs)?;
+        let [input] = inputs else {
+            return Err(error(
+                ErrorCode::InputMismatch,
+                "expected one reduction input",
+            ));
+        };
+        if !input.is_on(self) {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "view belongs to another stream",
+            ));
+        }
         let mut out = self.graph_output(op)?;
-        self.strided_with_layout(call, op, inputs, &mut out, transpose)?;
+        // Mirror the dense product/min/max reduction tree, including rounding.
+        // Sum a line within a warp to avoid block-wide barriers and
+        // a separate partial-sum buffer for ordinary views.
+        let (parallel, config) = match space.op {
+            0 if (32..2048).contains(&len) => (2u32, blocks(space.count.div_ceil(8))),
+            0 if len >= 2048 => (1, blocks(space.count)),
+            1..=3 if len >= 64 && space.count < 4096 => (1, blocks(space.count)),
+            _ => (0, threads(space.count)),
+        };
+        let params = Space(space);
+        let stream = self.kernel_stream().clone();
+        let mut launch = stream.launch_builder(&self.strided.view_reduce);
+        launch
+            .arg(input.values())
+            .arg(out.values_mut())
+            .arg(&params)
+            .arg(&len)
+            .arg(&stride)
+            .arg(&parallel);
+        // SAFETY: ViewReduction::call validates the view geometry against the
+        // base operand, checked above. Each line writes one dense output.
+        unsafe { launch.launch(config) }.map_err(|e| driver_error("reduce strided view", &e))?;
+        self.reduction_dispatches += 1;
         Ok(out)
     }
 

@@ -1,0 +1,13 @@
+prompt,mode,field,control_tok_s,current_tok_s,paired_change_pct,wins
+128,bf,prefill_ns,77603.46,80180.23,4.5,7
+128,bf,decode16_ns,1775.19,1780.23,3.33,5
+128,bfptx,prefill_ns,82406.08,85726.99,4.61,7
+128,bfptx,decode16_ns,1915.83,1980.07,3.68,7
+32,bf,prefill_ns,28612.83,29294.67,2.04,6
+32,bf,decode16_ns,1818.91,1890.29,3.85,8
+32,bfptx,prefill_ns,30140.58,31576.62,4.06,6
+32,bfptx,decode16_ns,1965.68,2058.7,4.14,6
+32,bfptxgraph,prefill_ns,28051.18,28782.88,3.15,8
+32,bfptxgraph,decode16_ns,2049.55,2113.98,3.29,8
+32,fp,prefill_ns,23173.8,24017.26,3.75,8
+32,fp,decode16_ns,1543.81,1606.41,3.36,8

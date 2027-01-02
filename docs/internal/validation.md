@@ -1,5 +1,72 @@
 # Cross-platform validation
 
+## Qwen4 shared projections
+
+[Wide measurements and reproduction](../../benchmarks/stress/qwen-projections/README.md)
+cover Metal on M4 Pro and CUDA on RTX 4070 Ti SUPER. Tests on the tiny
+checkpoint compare combined prefill with uncombined sequential execution,
+including continuation logits, resets and tight budgets. The resident batch
+tests exercise both a one-byte budget change and a change that forces
+a narrower group.
+
+## Shared-input matrix products
+
+The [projection tests](../../tensor-engine/tests/shared_input_products.rs)
+passed on Apple M4 Pro CPU and Metal and on black CPU and RTX 4070 Ti SUPER
+CUDA. Run `cargo test -p tensor-engine --features metal --test shared_input_products -- --include-ignored`
+on macOS and substitute `cuda` on Linux. The GPU tests use strict resident
+execution and compare every returned element with individual CPU products.
+The small integer-valued Float32 inputs allow exact comparison.
+
+- Three projections of widths 2, 5 and 3 at K = 128 with 256 input
+  positions became one matrix product in both operand orders. Five outputs
+  include a branch, a duplicate and a permutation. The CPU rewrite also
+  covered two logical rows, a two-product chunk, gaps and overlaps.
+- Separate matrices packed 5,120 payload bytes per submission. Adjacent
+  slices reused the original matrix with zero packing. Both paths recorded
+  zero host transfers during submission, before explicit result readback.
+- A second submission with different resident weights reused the plan and
+  returned the updated results. Zero workspace and an unprofitable small
+  activation retained the original products.
+- Product counts describe the selected graph. The [CUDA comparison](../../benchmarks/performance/shared-input-products/README.md)
+  includes elapsed time and pre-change Nsight Systems launch counts.
+  The calibrated CUDA planner retained seven of eight combinations. Metal
+  and CUDA both rebuilt the cached plan when the dispatch estimate changed. The path requires `with_batch_stages()`.
+  Existing model pipelines without this option keep their original plans.
+
+## v0.7.0 release candidate
+
+The [final validation](../../benchmarks/stress/v0.7.0/final/README.md)
+records the release review after #281 and the CUDA query worker fix.
+It uses the #263 numerical results as its baseline.
+
+The [black rerun](../../benchmarks/stress/v0.7.0/idle/README.md) supersedes
+the original black timings. It reused the Mac data. Run
+`python3 benchmarks/stress/v0.7.0/idle/compare.py` for the three-way
+comparison and matched controls.
+
+The [#263 archive](../../benchmarks/stress/v0.7.0/README.md) covers develop
+at `12233b0`. Run `python3 benchmarks/stress/v0.7.0/review.py` to compare
+the two releases. Reproduce the original absolute checks with the
+[shared runner](../../benchmarks/stress/README.md). Run both short and long
+reports even when one fails.
+
+The short check passed. Long weather still fails 48 comparisons. The
+maximum errors, tolerances, conservation records and ordered predictions
+match #244 on both hosts. The instrumented long replay reproduced each
+backend's snapshots. Scheduled operations and fused counts stayed the
+same across all 20 stage and backend pairs. Keep the timing controls
+separate from the saved-run comparison because black had concurrent
+CPU and memory load.
+
+## Resident indices and storage
+
+The [selection benchmark](../../benchmarks/performance/resident-weight-blocks/README.md)
+covers an on-device TopK producer and a selected matrix product on Metal
+and CUDA. Both paths preserve duplicate routes and output order. Check
+selection time separately from complete calls. A smaller ID readback did
+not consistently improve latency. The feature remains opt-in.
+
 ## v0.6.0 release candidate
 
 The [#244 results](../../benchmarks/stress/v0.6.0/README.md) cover the

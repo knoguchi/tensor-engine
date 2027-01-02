@@ -272,6 +272,95 @@ under memory pressure can require copies. For repeated calls the device can
 keep one private intermediate of up to 16 MiB matching an output size.
 Caller memory never enters this cache.
 
+### Concurrent CUDA graph calls
+
+On Linux CUDA, `te_gpu_set_device` enables two independent streams for
+host-backed `te_model_execute` calls with shared inputs. A synchronous
+call waits for admission, then returns after the output is ready. Eligible keyed weights share immutable storage in the selected CUDA
+context. The 2 GiB queue allowance includes up to 512 MiB of shared
+weights and 768 MiB of working storage per stream. A worker can use
+its local cache when an input cannot be shared. These allowances
+describe tensor storage, including both retained and active reservations. Device
+configuration, explicit caller-owned streams, resident tensor handles
+and checked execution use their existing paths.
+
+Set `TE_C_ABI_COSTS` before device selection to load a measured placement
+table for that CPU, GPU and memory type. The normal host graph call
+uses the same placement planner as Rust sessions. The table lists
+contiguous Float32 operations and blocking transfer costs in nanoseconds.
+For example:
+
+```text
+op matmul 1 512 512 7989 6383
+upload 2048 4610
+upload 1048576 81574
+download 2048 4722
+```
+
+Operation columns are name, rows, K, N, CPU time and resident GPU time.
+Supported names are `add`, `mul`, `exp`, `sum`, `softmax` and `matmul`.
+Use measurements from the target machine. Unpriced operations or
+transfers retain ordinary placement. Shared weights are loaded when
+needed by a GPU operation. CPU plans use the caller's host copy.
+The planner makes the decision after admission to a worker.
+
+For CUDA host graphs submitted through the queue, the same file can
+contain measured whole-graph alternatives. Each additional line has the
+following layout.
+
+```text
+plan ROWS BUDGET_BYTES RESIDENT POLICY WARM_NS P95_NS SETUP_NS PEAK_BYTES | GRAPH_KEY
+```
+
+Use `whole`, `tile` or `stream` for the first comma-separated policy field,
+`fused` or `separate` for the second, and `direct` or `replay` for the third.
+Output-axis tiling and K-axis streaming apply to supported matrix products
+under memory pressure. The planner requires a `whole,fused,direct`
+measurement for the same conditions. It compares warm and setup time at
+the observed reuse count, checks p95 and enforces the worker budget.
+Include queue wait in the latency samples when comparing concurrent calls.
+
+`GRAPH_KEY` is the resolved signature produced by the Rust runtime's
+`execution_key`. `RESIDENT` contains one bit per input, in graph order.
+A set bit means that an immutable device allocation was available when
+the call started. `PEAK_BYTES` is the GPU working storage charged to the
+worker, excluding reserved shared weights. A profile miss retains the
+ordinary execution policy. Set `TE_C_ABI_WORK_BYTES` before CUDA device
+selection to cap each queued worker's working storage at a smaller value
+than the default of 768 MiB.
+
+Set `TE_C_ABI_NUMERICS` before CUDA device selection to enforce a
+numerical policy on queued host-output graphs.
+
+| Value | Execution |
+| --- | --- |
+| `fast` | Use ordinary graph planning. This is the default for existing callers. |
+| `deterministic` | Use the unpartitioned CPU graph on this host. Results depend on the host CPU and its kernel configuration. |
+| `bounded:<absolute>:<relative>` | Run the selected plan and compare every output with the same-host CPU reference. |
+
+For floating-point outputs, the bound is
+`abs(actual - reference) <= absolute + relative * abs(reference)`.
+Use finite nonnegative tolerances. NaNs must occur at the same positions,
+infinities must have the same sign, and both signs of zero compare equal.
+Integer and block-encoded outputs require exact storage equality. FP16
+and BF16 elements are compared by their decoded value. Bounded mode
+returns `TE_NUMERICAL_MISMATCH` without publishing candidate outputs when
+a check fails. This mode computes a CPU reference on every call and
+requires host storage for both sets of outputs.
+
+The setting applies to the normal host-output graph call through the
+CUDA queue. Resident calls, caller-owned streams and external output
+buffers use their corresponding execution APIs.
+
+For cancellation, allocate a one-shot handle with `te_query_create` and
+pass it to `te_model_execute_cancellable`. Another thread can call
+`te_query_cancel`. CUDA checks cancellation during queue wait and between
+graph operations. Issued work drains before the call returns. CPU
+execution and caller-owned streams check at the call boundaries.
+Discard outputs on error and release the handle after both execution and
+cancellation calls have returned.
+
+
 ## Decode columns
 
 `te_decode` reads blocks of the ClickHouse codecs `ALP`, for floats, and `T64`,

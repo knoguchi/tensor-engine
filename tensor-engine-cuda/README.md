@@ -62,8 +62,54 @@ integer types use the same wide accumulation as graph products.
 Use `Float32` with `Float32`, `Int8` or `Q8_0` weights, or `Float64` with
 `Float64` weights. The build script compiles kernels to PTX. Set `NVCC`
 if nvcc is outside `PATH` and `/usr/local/cuda/bin`. A build without nvcc
-can run CPU tests, but opening a device requires embedded PTX and a working
-CUDA driver.
+can run CPU tests and the limited Pascal backend.
+
+### Pascal GPUs
+
+Use `PascalDevice::new()` or `PascalDevice::with_ordinal(index)` with
+`tensor_engine_runtime::DeviceSession` on a GPU with compute capability
+6.1 or later. The driver compiles embedded PTX. This path requires neither
+nvcc nor cuBLAS. The full `Device` keeps its existing hardware requirements.
+
+The synchronous Pascal backend accepts nonempty, contiguous Float32 inputs
+at offset zero. It supports equal-shape addition and rank-two matrix
+multiplication. It also supports Slice, Transpose and single-axis sum,
+maximum, minimum and product. Attach a fresh `PascalExpressions::default()`
+to each resolved graph with `DeviceSession::set_fusion` to reduce sliced
+or transposed Float32 inputs directly. With multiple logical rows, supply both addition inputs
+per row and share the right matrix across rows for multiplication. Inspect
+`prepare_backend` and call `require_device()` or execute with strict mode
+to reject CPU fallback before submitting any work.
+
+For an immutable matrix bank, use `WeightBlocks::select_resident` or
+`WeightBlocks::on_device` with the same Pascal device. Call
+`cached_product(x, bank, ids, [rows, slots, k, n])` directly with Float32
+vectors and matrices and one resident UInt32 slot per row. This path
+does not extend the set of operations accepted by the graph planner.
+
+## Specialize repeated expressions
+
+On the full CUDA backend, call `Device::enable_expression_specialization()`
+before submitting work or set `TE_PTX=1` before device creation. The default
+is off because the first use can be expensive. Reuse the same device for
+many executions and inspect `Device::specialization_stats()` for module
+loads, cache hits, failures and time spent generating and loading PTX.
+Set `TE_PTX_STATS=1` to print those five counters (compiled, hits, misses,
+failures and nanoseconds) to stderr at device teardown.
+
+The CUDA driver loads generated PTX directly. No NVRTC library is needed.
+The expression provider can specialize pointwise programs, checked stencil
+gathers, and thread or warp sums with a Float64 accumulator and an optional
+Float32 consumer. Programs containing exp, block reductions and unsupported
+operations retain their existing kernels. A driver load failure also falls
+back. Launch errors still propagate to the caller.
+
+Each device retains up to 256 specializations including failed attempts.
+Instructions, shape, strides and operand types identify a specialization.
+Input addresses, offsets and scalar constants can change between launches.
+A full cache still serves hits and uses existing kernels for new programs.
+CUDA graph replay can bypass selection, so hits count dispatch selections
+only. The driver may separately cache compiled code across processes.
 
 ## Dense F32 products
 

@@ -7,9 +7,11 @@ pub mod codec;
 mod exp;
 mod half;
 mod int8;
+pub mod native_half;
 pub mod ops;
 mod packed;
 mod q8;
+pub mod sparse;
 #[cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     allow(unused)

@@ -84,7 +84,12 @@ impl<D: Device> Sequence<D> {
             }
         }
         stage(0, &[h, kv, kv, index, index]);
-        Ok(batch.rows())
+        // GroupedRows uses a 16-bit route count. Split at token boundaries.
+        let rows = batch.rows();
+        if self.engine.device_routes && (1..=u16::MAX as usize).contains(&c.num_experts_per_tok) {
+            return Ok(rows.min(u16::MAX as usize / c.num_experts_per_tok));
+        }
+        Ok(rows)
     }
 
     pub(super) fn batch(
@@ -156,7 +161,7 @@ impl<D: Device> Sequence<D> {
                 let z = b.norm_channels(w, &format!("{p}.hc_norm"), prev, c, t)?;
                 let flat = b.shape(z, &[t, h * n])?;
                 let flat = b.g.transpose(flat, [1, 0])?;
-                let low = b.matrix(w, &format!("{p}.input_mix_weight_down"), flat)?;
+                let (low, gain) = b.mix_inputs(w, &p, flat, i + 1 != c.num_hidden_layers)?;
                 let low = scale(&mut b.g, low, 1. / n as f64)?;
                 let low = b.silu(low)?;
                 let weights = b.matrix(w, &format!("{p}.input_mix_weight_up"), low)?;
@@ -173,26 +178,25 @@ impl<D: Device> Sequence<D> {
                     e.cache_batch(w, c, &format!("{root}.self_attn"), &mix, state, start)?;
                     return Ok(last);
                 }
-                let gain = b.matrix(w, &format!("{p}.block_inject_weight"), flat)?;
+                let gain = gain.ok_or("missing injection")?;
                 let gain = scale(&mut b.g, gain, 1. / n as f64)?;
                 let gain = b.sigmoid(gain)?;
                 let gain = scale(&mut b.g, gain, 2.)?;
                 let gain = b.g.transpose(gain, [1, 0])?;
                 let gain = b.shape(gain, &[t, n, 1])?;
                 let [mix, gain] = e.run(&format!("{p}.prefix"), b, [mix, gain])?;
-                let y = if kind == "attn" {
-                    e.linear_batch(w, c, &format!("{root}.linear_attn"), &mix, state)?
-                } else {
-                    e.expert_batch(w, c, &format!("{root}.mlp"), &mix)?
+                let residual = Residual {
+                    previous: &x,
+                    gain: &gain,
                 };
+                if kind == "mlp" {
+                    x = e.expert_batch(w, c, &format!("{root}.mlp"), &mix, residual)?;
+                    continue;
+                }
+                let y = e.linear_batch(w, c, &format!("{root}.linear_attn"), &mix, state)?;
                 let mut b = Build::new();
-                let prev = b.resident(&x);
                 let y = b.resident(&y);
-                let y = b.g.transpose(y, [1, 0])?;
-                let y = b.shape(y, &[t, 1, h])?;
-                let gain = b.resident(&gain);
-                let update = b.g.binary(Mul, y, gain)?;
-                let sum = b.g.binary(Add, prev, update)?;
+                let sum = residual.build(&mut b, y)?;
                 [x] = e.run("prefix.residual", b, [sum])?;
             }
         }
@@ -343,8 +347,7 @@ impl<D: Device> Engine<D> {
         let key = b.expand(key, t * h, t * k, d, 1.)?;
         let q = b.shape(q, &[t, h, d])?;
         let key = b.shape(key, &[t, h, d])?;
-        let a = b.matrix(w, &format!("{p}.in_proj_a"), x)?;
-        let beta = b.matrix(w, &format!("{p}.in_proj_b"), x)?;
+        let [a, beta] = b.projections(w, p, ["in_proj_a", "in_proj_b"], x)?;
         let bias = b.constant(w.get(&format!("{p}.dt_bias"))?, [h, 1]);
         let log = b.constant(w.get(&format!("{p}.A_log"))?, [h, 1]);
         let a = b.g.binary(Add, a, bias)?;
@@ -436,6 +439,7 @@ impl<D: Device> Engine<D> {
         c: &Config,
         p: &str,
         x: &Tensor<D::Buffer>,
+        residual: Residual<'_, D::Buffer>,
     ) -> Result<Tensor<D::Buffer>> {
         let (t, k, h) = (x.desc.shape[1], c.num_experts_per_tok, c.hidden_size);
         let mut b = Build::new();
@@ -449,6 +453,40 @@ impl<D: Device> Engine<D> {
             let sum = b.g.reduce_sum(shares, 1)?;
             let inv = b.g.unary(Reciprocal, sum)?;
             shares = b.g.binary(Mul, shares, inv)?;
+        }
+        let gu = format!("{p}.experts.gate_up_proj");
+        let down = format!("{p}.experts.down_proj");
+        let [experts, width, hidden] = *w.shape(&gu)? else {
+            return Err("expected packed experts".into());
+        };
+        let mid = width / 2;
+        if experts != c.num_experts
+            || hidden != h
+            || width != 2 * mid
+            || w.shape(&down)? != [experts, h, mid]
+        {
+            return Err("bad expert shape".into());
+        }
+        // Keep the route tensor in the graph. Both products restore
+        // [token, choice] order, including repeated choices across tokens.
+        if self.device_routes && t.checked_mul(k).is_some_and(|n| u16::try_from(n).is_ok()) {
+            let bank = b.constant(w.transposed_bank(&gu)?, [experts, h, width]);
+            let output = b.constant(w.transposed_bank(&down)?, [experts, mid, h]);
+            let tokens = b.g.transpose(input, [1, 0])?;
+            let tokens = b.shape(tokens, &[t, 1, 1, h])?;
+            let pair = b.g.grouped_matmul(tokens, bank, ids)?;
+            let gate = b.g.slice(pair, 3, 0, mid)?;
+            let up = b.g.slice(pair, 3, mid, mid)?;
+            let hidden = Op::SiluMul { gate, up }.lower(&mut b.g)?;
+            let values = b.g.grouped_matmul(hidden, output, ids)?;
+            let values = b.shape(values, &[t, k, h])?;
+            let shares = b.shape(shares, &[t, k, 1])?;
+            let weighted = b.g.binary(Mul, values, shares)?;
+            let sum = b.g.reduce_sum(weighted, 1)?;
+            let sum = b.shape(sum, &[t, h])?;
+            let sum = b.g.transpose(sum, [1, 0])?;
+            let [total] = self.run(&format!("{p}.prefix.resident_groups"), b, [sum])?;
+            return self.shared_expert(w, p, x, &total, residual);
         }
         let [ids, shares] = self.run(&format!("{p}.prefix.route"), b, [ids, shares])?;
         // Only routing metadata crosses the boundary. The activations,
@@ -465,19 +503,6 @@ impl<D: Device> Engine<D> {
                 .get_mut(id as usize)
                 .ok_or("invalid device route")?
                 .push(rank);
-        }
-        let gu = format!("{p}.experts.gate_up_proj");
-        let down = format!("{p}.experts.down_proj");
-        let [experts, width, hidden] = *w.shape(&gu)? else {
-            return Err("expected packed experts".into());
-        };
-        let mid = width / 2;
-        if experts != c.num_experts
-            || hidden != h
-            || width != 2 * mid
-            || w.shape(&down)? != [experts, h, mid]
-        {
-            return Err("bad expert shape".into());
         }
         let mut b = Build::new();
         let features = b.resident(x);
@@ -519,7 +544,7 @@ impl<D: Device> Engine<D> {
         // Keep the shared expert's weight slots independent of the
         // number of selected experts.
         let [total] = self.run(&format!("{p}.prefix.groups"), b, [y])?;
-        self.shared_expert(w, p, x, &total)
+        self.shared_expert(w, p, x, &total, residual)
     }
 }
 
@@ -536,8 +561,7 @@ impl<D: Device> Engine<D> {
         let (t, kv, d) = (x.desc.shape[1], c.num_key_value_heads, c.head_dim);
         let mut b = Build::new();
         let x = b.resident(x);
-        let key = b.matrix(w, &format!("{p}.k_proj"), x)?;
-        let value = b.matrix(w, &format!("{p}.v_proj"), x)?;
+        let [key, value] = b.projections(w, p, ["k_proj", "v_proj"], x)?;
         let key = b.g.transpose(key, [1, 0])?;
         let key = b.shape(key, &[t * kv, d])?;
         let key = b.rms(w, &format!("{p}.k_norm"), key, d, c.rms_norm_eps, true)?;

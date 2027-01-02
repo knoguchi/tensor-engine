@@ -10,38 +10,53 @@ mod grouped_rows;
 pub use grouped_rows::GroupedRows;
 pub mod expression;
 mod model_cache;
+mod numerical;
+pub use numerical::{NumericalPolicy, NumericalReport, Tolerance};
 mod packed;
+pub mod partition;
 mod placement;
 mod plan;
 mod query;
-pub use query::{ModelRequest, Query, QueryQueue, QueryReport, QueueStats};
+mod read_cache;
+pub mod resources;
+pub use query::{
+    ModelRequest, Query, QueryContext, QueryQueue, QueryReport, QueueStats, RetainedReservation,
+};
+pub use read_cache::{ReadCacheLease, ReadCacheUsage, ReadOutcome, SharedReadCache};
+pub use resources::ResourceGraph;
 mod row_batch;
 pub use row_batch::RowBatch;
 mod scan;
 pub use scan::RankOneScan;
 mod scratch;
+pub mod streaming;
 pub mod strided;
 mod tiles;
 mod weight_blocks;
 #[cfg(unix)]
 pub use weight_blocks::WeightFile;
-pub use weight_blocks::{SelectedWeights, WeightBlocks};
+pub use weight_blocks::{
+    BlockGenerator, DeviceWeightBlocks, PartitionBudget, PartitionStats, ResidentWeights,
+    SelectedWeights, TrafficCosts, TrafficPolicy, TrafficStats, WeightBlocks, WeightPartition,
+    WeightPipelineStats,
+};
 mod worker;
 pub use tiles::Tiles as MatmulTiles;
 pub use worker::WorkerStats;
 
 pub use buffer::{Allocation, BufferPlan};
 pub use cost::{
-    CostModel, Float64Op, FusionChoice, FusionCosts, JointCosts, JointSearch, JointStats,
-    MatmulSharing, MatmulWorkload, Operation,
+    CostModel, ExecutionPolicy, Float64Op, FusionChoice, FusionCosts, JointCosts, JointSearch,
+    JointStats, MatmulSharing, MatmulWorkload, Operation, Partition, PolicySample, execution_key,
 };
 pub use device::{
     Admission, BackendPlan, BackendStep, BatchDecision, BatchStats, Device, DeviceCache, DeviceOp,
-    DeviceSession, Fallback, Fusion, FusionCandidate, HostStreamStats, OpProfile, Operand,
-    PlanCache, PlanCacheStats, PreparedRegions, RegionStats, RepeatResult, RepeatedRegion,
-    Replacement, ResidentChain, ResidentMemory, ResidentOutputs, ResidentPipeline,
-    ResidentPoolStats, ResidentSlice, ResidentStorage, SharedDeviceBudget, SharedModelCache,
-    SliceUpdate, StepBoundary, StorageIdentity, StreamStats, TileIo, execute_on, rows_per_batch,
+    DeviceSession, Fallback, Fusion, FusionCandidate, HostStreamStats, ObservationDevice,
+    OpProfile, Operand, PlanCache, PlanCacheStats, PreparedRegions, RegionStats, RepeatResult,
+    RepeatedRegion, Replacement, ReservedInputLoader, ResidentChain, ResidentMemory,
+    ResidentOutputs, ResidentPipeline, ResidentPoolStats, ResidentSlice, ResidentStorage,
+    SharedDeviceBudget, SharedModelCache, SliceUpdate, StepBoundary, StorageIdentity, StreamStats,
+    TileIo, execute_on, rows_per_batch,
 };
 pub use model_cache::{EvictionPolicy, ModelCache};
 pub use packed::PackedInputs;

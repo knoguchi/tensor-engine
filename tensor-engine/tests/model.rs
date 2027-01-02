@@ -1221,6 +1221,25 @@ fn collect_samples_steps_without_skipping_state_updates() {
 }
 
 #[test]
+fn paired_submissions_keep_both_state_versions_and_sample_order() {
+    let graph = b"(graph (per_row x Float32) (per_row y Float32) (per_row limit UInt32)
+        (loop limit ((a x) (b y))
+          (let* ((next_a (add b 1.0)) (next_b (add a 2.0)))
+            (next next_a next_b) (collect (every 4 last) next_b next_a))))";
+    let model = load(graph, &[]).unwrap();
+    let x = tensor(&[1], &[0.]);
+    let y = tensor(&[1], &[10.]);
+    for limit in [6, 6, 5, 6] {
+        let [b, a] = run(&model, &[&x, &y, &indices(&[limit])]).unwrap();
+        let last = if limit == 6 { (19., 9.) } else { (8., 17.) };
+        assert_eq!(read(&b), (vec![2], vec![16., last.0]));
+        assert_eq!(read(&a), (vec![2], vec![6., last.1]));
+    }
+    assert_eq!(read(&x).1, [0.]);
+    assert_eq!(read(&y).1, [10.]);
+}
+
+#[test]
 fn batch_loop_keeps_prefix_order_and_sampling() {
     let graph = b"(graph (shared w Float32 (2 2)) (per_row x Float32) (per_row limit UInt32)
         (loop limit ((tail x) (acc (zeros Float32 (1 2))))

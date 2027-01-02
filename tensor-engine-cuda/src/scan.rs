@@ -66,12 +66,19 @@ impl Device {
         for start in &starts {
             launch.arg(start);
         }
+        // Full CUDA tiles use eight adjacent columns per block. Each batch
+        // starts at a tile boundary, including on grid-stride iterations.
+        let warps = if cfg!(not(te_rocm)) && shape[2] == 128 && c.is_multiple_of(8) {
+            8
+        } else {
+            4
+        };
         // SAFETY: checked contiguous ranges and uint indexing above. Each
         // warp writes one disjoint column, including every projected step.
         unsafe {
             launch.launch(LaunchConfig {
-                grid_dim: (((b * c).div_ceil(4).min(65535)) as u32, 1, 1),
-                block_dim: (128, 1, 1),
+                grid_dim: (((b * c).div_ceil(warps).min(65535)) as u32, 1, 1),
+                block_dim: (32 * warps as u32, 1, 1),
                 shared_mem_bytes: 0,
             })
         }

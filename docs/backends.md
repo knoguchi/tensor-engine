@@ -10,6 +10,7 @@ Compare [backend features and validation coverage](feature-matrix.md) and
 | Run a CPU graph | `execute` | Nothing |
 | Run consecutive operations on one GPU | `execute_on` | Live tensors within this call, subject to the byte budget |
 | Reuse immutable graph weights | [`DeviceSession::execute`](../tensor-engine-runtime/docs/memory-management.md#keep-weights-across-calls) | Keyed shared inputs that fit alongside the working set |
+| Reuse selected blocks of an immutable bank | [`WeightBlocks::on_device`](../tensor-engine-runtime/docs/memory-management.md#cache-immutable-blocks-on-device) | A fixed number of whole blocks on CUDA or Metal, addressed by resident UInt32 IDs |
 | Accelerate selected matrix products | `execute_with` and CUDA or ROCm `CachedDevice` | Eligible constant matrices across calls, subject to cache eviction |
 | Reuse one matrix directly | CUDA, ROCm or Metal `Device::upload` and `Device::matmul` | The uploaded matrix until you drop it |
 | Decode [column codecs](../tensor-engine-core/docs/tensor-semantics.md#column-codecs) | CPU `codec::decode`, CUDA or ROCm `Decoder` or Metal `Device::decode` | The decoded column, in memory of the caller |

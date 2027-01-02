@@ -1,6 +1,6 @@
 use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
 use objc2_metal::{MTLBuffer, MTLComputePipelineState, MTLResource};
-use tensor_engine_core::{BufferView, ErrorCode, TensorError};
+use tensor_engine_core::{BufferView, DType, ErrorCode, TensorError};
 use tensor_engine_runtime::{
     DeviceOp, GroupedRows,
     dense::{Kernel, binary_upload_code},
@@ -8,6 +8,10 @@ use tensor_engine_runtime::{
 };
 
 impl tensor_engine_runtime::Device for Device {
+    fn grouped_row_dispatches(&self) -> Option<u64> {
+        Some(Device::grouped_row_dispatches(self))
+    }
+
     type Buffer = GraphBuffer;
 
     fn resident_fusion(
@@ -35,6 +39,330 @@ impl tensor_engine_runtime::Device for Device {
             )
         })?;
         self.encode_rank_one_scan(shape, inputs, Some(offsets))
+    }
+
+    fn compact_indices(
+        &mut self,
+        ids: &GraphBuffer,
+        count: usize,
+        blocks: usize,
+    ) -> Result<(Vec<u32>, GraphBuffer), TensorError> {
+        let args = [super::to_u32(count)?, super::to_u32(blocks)?];
+        if count == 0
+            || blocks == 0
+            || ids.len != count * 4
+            || !ids.pool.same_queue(&self.pool)
+            || !ids.buffer.offset.is_multiple_of(4)
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal weight indices",
+            ));
+        }
+        if self.compact_indices.maxTotalThreadsPerThreadgroup() < 256 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "Metal index group too large",
+            ));
+        }
+        let ranks = self.graph_buffer(ids.len)?;
+        let capacity = count.min(blocks);
+        let list = self.graph_buffer((capacity + 1) * 4)?;
+        self.queued(|device, queue| {
+            device.groups(
+                &*queue.encoder()?,
+                &device.compact_indices,
+                &[
+                    &ids.buffer,
+                    &ranks.buffer,
+                    &list.buffer,
+                    &device.invalid_index,
+                ],
+                &args,
+                1,
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        let start = crate::timeline::start();
+        let words = list.buffer.contents().cast::<u32>().as_ptr();
+        // SAFETY: list is a fresh, aligned graph allocation (not a slice).
+        // The completed dispatch wrote the count at word zero.
+        let n = unsafe { words.read() } as usize;
+        if n == 0 || n > capacity {
+            return Err(error(ErrorCode::Internal, "invalid Metal distinct count"));
+        }
+        // SAFETY: only the sorted prefix was initialized. The kernel wrote
+        // that many distinct IDs and the list is still exclusively held.
+        let unique = unsafe { std::slice::from_raw_parts(words.add(1), n) }.to_vec();
+        crate::timeline::copied(start, "down", (n + 1) * 4);
+        self.pool.download((n + 1) * 4);
+        Ok((unique, ranks))
+    }
+
+    fn lookup_blocks(
+        &mut self,
+        ids: &GraphBuffer,
+        count: usize,
+        blocks: usize,
+        slots: &[u32],
+        hand: usize,
+    ) -> Result<(Vec<(u32, u32)>, usize, GraphBuffer), TensorError> {
+        let args = [
+            super::to_u32(count)?,
+            super::to_u32(blocks)?,
+            super::to_u32(slots.len())?,
+            super::to_u32(hand)?,
+        ];
+        if count == 0
+            || blocks == 0
+            || hand >= slots.len()
+            || ids.len != count * 4
+            || !ids.pool.same_queue(&self.pool)
+            || !ids.buffer.offset.is_multiple_of(4)
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal block lookup",
+            ));
+        }
+        if self.lookup_blocks.maxTotalThreadsPerThreadgroup() < 256 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "Metal block lookup group too large",
+            ));
+        }
+        let keys = self.upload(BufferView::from_slice(slots))?;
+        let used = self.graph_buffer(size_of_val(slots))?;
+        let ranks = self.graph_buffer(ids.len)?;
+        let list = self.graph_buffer((slots.len() + 1) * 8)?;
+        self.queued(|device, queue| {
+            device.groups(
+                &*queue.encoder()?,
+                &device.lookup_blocks,
+                &[
+                    &ids.buffer,
+                    &keys.buffer,
+                    &used.buffer,
+                    &ranks.buffer,
+                    &list.buffer,
+                    &device.invalid_index,
+                ],
+                &args,
+                1,
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        let start = crate::timeline::start();
+        let ptr = list.buffer.contents().cast::<u32>().as_ptr();
+        // SAFETY: the completed dispatch initializes both header words
+        // even on capacity failure. The list is a new aligned allocation.
+        let [misses, total] = unsafe { [ptr.read(), ptr.add(1).read()] };
+        if total == 0 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "distinct weights exceed Metal cache capacity",
+            ));
+        }
+        if misses > total || total as usize > slots.len().min(count) {
+            return Err(error(
+                ErrorCode::Internal,
+                "invalid Metal block lookup counts",
+            ));
+        }
+        // SAFETY: only the prefix with a complete pair per miss is initialized.
+        let pairs =
+            unsafe { std::slice::from_raw_parts(ptr.add(2).cast::<[u32; 2]>(), misses as usize) };
+        let result = pairs.iter().map(|&[id, slot]| (id, slot)).collect();
+        let downloaded = (1 + pairs.len()) * 8;
+        crate::timeline::copied(start, "down", downloaded);
+        self.pool.download(downloaded);
+        Ok((result, total as usize, ranks))
+    }
+
+    fn selection_bytes(&self, buffer: &GraphBuffer) -> Option<usize> {
+        buffer.pool.same_queue(&self.pool).then_some(buffer.len)
+    }
+
+    fn pack_rows(
+        &mut self,
+        features: &GraphBuffer,
+        ranks: &GraphBuffer,
+        rows: usize,
+        window: std::ops::Range<u32>,
+    ) -> Result<(usize, GraphBuffer, GraphBuffer, GraphBuffer), TensorError> {
+        let args = [super::to_u32(rows)?, window.start, window.end];
+        if rows == 0
+            || window.is_empty()
+            || ranks.len != rows * 4
+            || features.len == 0
+            || !features.len.is_multiple_of(rows * 4)
+            || [features, ranks]
+                .iter()
+                .any(|b| !b.pool.same_queue(&self.pool) || !b.buffer.offset.is_multiple_of(4))
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal row selection",
+            ));
+        }
+        if self.window_positions.maxTotalThreadsPerThreadgroup() < 256 {
+            return Err(error(
+                ErrorCode::ResourceExhausted,
+                "Metal row selection group too large",
+            ));
+        }
+        let row_bytes = features.len / rows;
+        let params = [super::to_u32(row_bytes / 4)?, window.start];
+        let list = self.graph_buffer(ranks.len + 4)?;
+        self.queued(|device, queue| {
+            device.groups(
+                &*queue.encoder()?,
+                &device.window_positions,
+                &[&ranks.buffer, &list.buffer],
+                &args,
+                1,
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        let start = crate::timeline::start();
+        // SAFETY: the completed dispatch always writes the first aligned
+        // word. The remaining row positions stay on the device.
+        let count = unsafe { list.buffer.contents().cast::<u32>().as_ptr().read() } as usize;
+        crate::timeline::copied(start, "down", 4);
+        self.pool.download(4);
+        if count == 0 || count > rows {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "empty or invalid Metal row selection",
+            ));
+        }
+        let packed = self.graph_buffer(count * row_bytes)?;
+        let local = self.graph_buffer(count * 4)?;
+        let positions = self.graph_buffer(count * 4)?;
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.pack_rows,
+                &[
+                    &features.buffer,
+                    &ranks.buffer,
+                    &list.buffer,
+                    &packed.buffer,
+                    &local.buffer,
+                    &positions.buffer,
+                ],
+                &params,
+                [row_bytes / 4, count, 1],
+            );
+            Ok(())
+        })?;
+        self.wait()?;
+        Ok((count, packed, local, positions))
+    }
+
+    fn scatter_rows(
+        &mut self,
+        output: &mut GraphBuffer,
+        positions: &GraphBuffer,
+        values: &GraphBuffer,
+        count: usize,
+    ) -> Result<(), TensorError> {
+        super::to_u32(count)?;
+        if count == 0
+            || positions.len != count * 4
+            || values.len == 0
+            || !values.len.is_multiple_of(count * 4)
+            || output.owner.is_some()
+            || output.len < values.len
+            || [&*output, positions, values]
+                .iter()
+                .any(|b| !b.pool.same_queue(&self.pool) || !b.buffer.offset.is_multiple_of(4))
+        {
+            return Err(error(ErrorCode::InvalidBuffer, "invalid Metal row scatter"));
+        }
+        let row_bytes = values.len / count;
+        if !output.len.is_multiple_of(row_bytes) {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "misaligned Metal row scatter",
+            ));
+        }
+        let args = [
+            super::to_u32(row_bytes / 4)?,
+            super::to_u32(output.len / row_bytes)?,
+        ];
+        output.packed = None;
+        self.queued(|device, queue| {
+            device.step(
+                &*queue.encoder()?,
+                &device.scatter_rows,
+                &[
+                    &positions.buffer,
+                    &values.buffer,
+                    &output.buffer,
+                    &device.invalid_index,
+                ],
+                &args,
+                [row_bytes / 4, count, 1],
+            );
+            Ok(())
+        })?;
+        self.wait()
+    }
+
+    fn weight_bank(&mut self, bytes: usize) -> Result<GraphBuffer, TensorError> {
+        if bytes == 0 {
+            return Err(error(ErrorCode::InvalidBuffer, "empty Metal weight bank"));
+        }
+        self.wait()?;
+        let bank = self.graph_buffer(bytes)?;
+        // SAFETY: no outstanding GPU operations and the bank exclusively
+        // owns this allocation. Initialize unused slots even on pool reuse.
+        unsafe {
+            bank.buffer
+                .contents()
+                .cast::<u8>()
+                .as_ptr()
+                .write_bytes(0, bytes)
+        };
+        Ok(bank)
+    }
+
+    fn write_blocks(
+        &mut self,
+        bank: &mut GraphBuffer,
+        offset: usize,
+        src: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        let data = src.as_slice::<u8>()?;
+        if !bank.pool.same_queue(&self.pool)
+            || bank.owner.is_some()
+            || offset > bank.len
+            || data.len() > bank.len - offset
+        {
+            return Err(error(
+                ErrorCode::InvalidBuffer,
+                "invalid Metal weight patch",
+            ));
+        }
+        self.wait()?;
+        let start = crate::timeline::start();
+        bank.packed = None;
+        // SAFETY: this queue is idle, the range is checked and the caller
+        // has exclusive access to the owning bank, not a view.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                bank.buffer.contents().cast::<u8>().as_ptr().add(offset),
+                data.len(),
+            );
+        }
+        crate::timeline::copied(start, "up", data.len());
+        self.pool.upload(data.len());
+        Ok(())
     }
 
     fn enqueue_update(
@@ -198,6 +526,93 @@ impl tensor_engine_runtime::Device for Device {
         })?;
         self.wait()?;
         Ok(out)
+    }
+
+    fn accumulate_matmul(
+        &mut self,
+        shape: (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        let (m, k, n) = check_dense_panel(self, shape, [x, w, out], size_of::<f32>())?;
+        let mut product = Product::new(m, k, n, 0);
+        product.accumulate = 1;
+        let submitted =
+            self.queued(|d, q| d.product(q, &product, [&x.buffer, &w.buffer, &out.buffer]));
+        submitted.and(self.wait())?;
+        Ok(true)
+    }
+
+    fn accumulate_matmul_f64(
+        &mut self,
+        shape: (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        let (m, k, n) = check_dense_panel(self, shape, [x, w, out], size_of::<f64>())?;
+        let elements = out.len / size_of::<f64>();
+        super::to_u32(elements)?;
+        let mut args = tensor_engine_runtime::strided::Wide::direct(DType::Float64, m, k, n);
+        args.space.op = 8; // Soft-double product followed by one binary64 addition.
+        let submitted = self.queued(|d, q| {
+            d.step(
+                &*q.encoder()?,
+                &d.double,
+                &[&x.buffer, &w.buffer, &out.buffer],
+                &args,
+                [elements, 1, 1],
+            );
+            Ok(())
+        });
+        submitted.and(self.wait())?;
+        Ok(true)
+    }
+
+    fn accumulate_quantized(
+        &mut self,
+        op: &DeviceOp<'_>,
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        let Some(Call::Bytes(call)) = Call::select(op) else {
+            return Ok(false);
+        };
+        let [a, b] = op.operands else {
+            return Ok(false);
+        };
+        if call.matrices != 0
+            || a.is_constant
+            || !b.is_constant
+            || a.descriptor.shape != [call.k as usize]
+            || op.output.shape != [call.m as usize]
+            || op.rows == 0
+            || op.rows != call.rows as usize
+        {
+            return Ok(false);
+        }
+        check_panel_buffers(
+            self,
+            [x, w, out],
+            [
+                a.descriptor.byte_size(op.rows)?,
+                b.descriptor.byte_size(1)?,
+                op.output.byte_size(op.rows)?,
+            ],
+        )?;
+        let submitted = self.queued(|d, q| {
+            d.bytes(
+                &q.encoder()?,
+                &call,
+                &[&x.buffer, &w.buffer],
+                &out.buffer,
+                true,
+            )
+        });
+        submitted.and(self.wait())?;
+        Ok(true)
     }
 
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
@@ -490,17 +905,8 @@ impl Device {
             .borrow_mut()
             .wait_with_transfers(Some(&self.pool));
         self.pool.finished();
-        // SAFETY: the GPU has finished all operations. The buffer has one
-        // number, and only the GPU and this function use it.
-        let is_invalid = unsafe { self.invalid_index.contents().cast::<u32>().replace(0) } != 0;
-        result?;
-        if is_invalid {
-            return Err(error(
-                ErrorCode::IndexOutOfRange,
-                "index is out of range on the device",
-            ));
-        }
-        Ok(())
+        // SAFETY: the GPU has finished all operations using this flag.
+        result.and(unsafe { super::queue::check_indices(&self.invalid_index) })
     }
 
     /// Encodes one operation.
@@ -566,6 +972,48 @@ impl Device {
     }
 }
 
+fn check_dense_panel(
+    device: &Device,
+    (m, k, n): (usize, usize, usize),
+    buffers: [&GraphBuffer; 3],
+    word: usize,
+) -> Result<(u32, u32, u32), TensorError> {
+    if m == 0 || k == 0 || n == 0 {
+        return Err(error(ErrorCode::InvalidBuffer, "empty Metal K panel"));
+    }
+    let bytes = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .and_then(|v| v.checked_mul(word))
+            .ok_or_else(|| error(ErrorCode::SizeOverflow, "Metal K panel size overflow"))
+    };
+    check_panel_buffers(device, buffers, [bytes(m, k)?, bytes(k, n)?, bytes(m, n)?])?;
+    Ok((super::to_u32(m)?, super::to_u32(k)?, super::to_u32(n)?))
+}
+
+fn check_panel_buffers(
+    device: &Device,
+    buffers: [&GraphBuffer; 3],
+    lengths: [usize; 3],
+) -> Result<(), TensorError> {
+    // All three bindings are dense allocations on this ordered queue.
+    // An in-place write may not modify either input or a resident view.
+    let [x, w, out] = buffers;
+    if buffers
+        .into_iter()
+        .zip(lengths)
+        .any(|(b, len)| b.len != len || b.owner.is_some() || !b.pool.same_queue(&device.pool))
+        || [x, w]
+            .iter()
+            .any(|b| std::ptr::eq(&*b.buffer, &*out.buffer))
+    {
+        return Err(error(
+            ErrorCode::InvalidBuffer,
+            "invalid Metal K panel buffers",
+        ));
+    }
+    Ok(())
+}
+
 /// Every operand must be inside of its buffer.
 pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Result<(), TensorError> {
     if inputs.len() != op.operands.len() {
@@ -576,7 +1024,9 @@ pub(super) fn check_lengths(op: &DeviceOp<'_>, inputs: &[&GraphBuffer]) -> Resul
     }
     for (input, operand) in inputs.iter().zip(op.operands) {
         let rows = if operand.is_constant { 1 } else { op.rows };
-        if input.len < operand.offset + operand.descriptor.byte_size(rows)? {
+        if input.len.saturating_sub(operand.offset) < operand.descriptor.byte_size(rows)?
+            || operand.offset > input.len
+        {
             return Err(error(
                 ErrorCode::InvalidBuffer,
                 "device operand is too short",
@@ -616,8 +1066,8 @@ impl GraphBuffer {
                 "invalid Metal graph download",
             ));
         }
-        // SAFETY: the GPU has finished all operations, so the shared storage
-        // is initialized for this length, and nothing writes to it.
+        // SAFETY: all writes to this buffer are complete, so the logical
+        // range is initialized and no writer races with this read.
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 self.buffer

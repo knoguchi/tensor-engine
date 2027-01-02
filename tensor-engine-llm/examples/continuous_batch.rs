@@ -23,6 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let dev = Device::new()?;
     let budget = 3usize << 30;
+    if let Some(work) = std::env::args_os().nth(1) {
+        return compare_c(&model, &dev, budget, std::path::Path::new(&work));
+    }
     let mut single = model.cuda_session_q81_ordered_down(&dev, budget)?;
     let mut generate =
         |prompt: &[u32], n: usize| -> Result<Vec<u32>, tensor_engine_core::TensorError> {
@@ -181,4 +184,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[ignore = "requires a CUDA GPU and exported Granite Q8 weights in model/"]
 fn staggered_generation() {
     main().unwrap();
+}
+
+/// A direct Rust control for the C ABI benchmark's shared workload file.
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+fn compare_c(
+    model: &tensor_engine_llm::GraniteQ8,
+    device: &tensor_engine_cuda::Device,
+    budget: usize,
+    path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, time::Instant};
+    let work = fs::read_to_string(path)?;
+    let work: Vec<_> = work
+        .lines()
+        .map(|line| -> Result<_, Box<dyn std::error::Error>> {
+            let mut fields = line.split_whitespace();
+            let len: usize = fields.next().ok_or("missing prompt length")?.parse()?;
+            let count: usize = fields.next().ok_or("missing generation length")?.parse()?;
+            let ids = fields
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()?;
+            if len == 0 || len != ids.len() || count == 0 {
+                return Err("invalid prompt or generation length".into());
+            }
+            Ok((ids, count))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut single = model.cuda_session_q81_ordered_down(device, budget)?;
+    single.step(&work[0].0)?;
+    for round in 0..5 {
+        let mut results = Vec::with_capacity(work.len());
+        let start = Instant::now();
+        for (prompt, count) in &work {
+            let begin = Instant::now();
+            single.reset();
+            let mut tokens = vec![single.step(prompt)?];
+            while tokens.len() < *count {
+                tokens.push(single.step(&tokens[tokens.len() - 1..])?);
+            }
+            results.push((begin.elapsed().as_nanos(), tokens));
+        }
+        let n: usize = results.iter().map(|(_, t)| t.len()).sum();
+        println!("round,0,{round},{},{n},0,0", start.elapsed().as_nanos());
+        for (id, (latency, tokens)) in results.iter().enumerate() {
+            print!("request,0,{round},{id},{latency}");
+            for token in tokens {
+                print!(",{token}");
+            }
+            println!();
+        }
+    }
+    drop(single);
+
+    for slots in [1, 2, 4, 8] {
+        let mut batch = model.continuous_batch(device, budget, slots, 64, slots * 12)?;
+        let warm = batch.submit(&work[0].0, 1, None)?;
+        batch.step()?;
+
+        // Admit work at the same points as the C client to compare the
+        // full ordered output of the native packed execution path.
+        let base = warm + 1;
+        let mut submitted = 0;
+        let mut outputs = vec![Vec::new(); work.len()];
+        while submitted < work.len() || batch.active() != 0 {
+            while submitted < work.len() && batch.active() < slots {
+                let (prompt, count) = &work[submitted];
+                batch.submit(prompt, *count, None)?;
+                submitted += 1;
+            }
+            for token in batch.step()? {
+                outputs[(token.id - base) as usize].push(token.token);
+            }
+        }
+        for (id, tokens) in outputs.iter().enumerate() {
+            print!("control,{slots},0,{id},0");
+            for token in tokens {
+                print!(",{token}");
+            }
+            println!();
+        }
+    }
+    Ok(())
 }

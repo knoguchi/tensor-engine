@@ -67,7 +67,8 @@ enum {
     TE_INVALID_GRAPH = 11,
     TE_INPUT_MISMATCH = 12,
     TE_INDEX_OUT_OF_RANGE = 13,
-    TE_CANCELLED = 14
+    TE_CANCELLED = 14,
+    TE_NUMERICAL_MISMATCH = 15
 };
 
 /* Type of one row. `shape` has `rank` entries; NULL only if rank is 0. */
@@ -435,6 +436,23 @@ int32_t te_model_execute(const te_model *model,
                          const te_batch_output *outputs,
                          uint64_t output_count,
                          te_error *error);
+
+/* One cancellation handle per execution. Cancel may run on another
+ * thread. Release only after execution and any cancel calls finish.
+ * After TE_CANCELLED discard every output. Active CUDA work drains before
+ * the call returns. CPU and caller-owned-stream paths check at call boundaries.
+ */
+typedef struct te_query te_query;
+te_query *te_query_create(void);
+void te_query_cancel(const te_query *query);
+void te_query_release(te_query *query);
+int32_t te_model_execute_cancellable(const te_model *model,
+                                     const te_batch *inputs,
+                                     uint64_t input_count,
+                                     const te_batch_output *outputs,
+                                     uint64_t output_count,
+                                     const te_query *query,
+                                     te_error *error);
 
 /* Explicit cold, host-to-host graph execution on the selected GPU.
  * Supports models without shared inputs. No loops or weight caching.

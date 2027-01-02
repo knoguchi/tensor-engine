@@ -8,8 +8,8 @@ check uses llama.cpp.
 
 **Experimental.** The small synthetic checkpoint below has been tested
 against llama.cpp on CPU and Metal. The small checkpoint also passes the resident execution tests on Linux CUDA.
-ROCm has not been validated on physical hardware. The full 35B model
-has not been run on a machine with less RAM than the checkpoint.
+ROCm has not been validated on physical hardware. The packed 35B text
+model has been run with CUDA on a host with less RAM than the checkpoint.
 
 ## Run the small example
 
@@ -63,6 +63,14 @@ final attention layer use linear attention and twice the checkpoint
 payload fits in half the device budget. The batch size depends on the
 remaining device budget and each stage’s estimated peak storage.
 
+Resident execution offers paired projections to the shared-input planner.
+The host weight cache holds adjacent rows in projection order when the
+bank fits. The planner can still keep the products separate based on the
+device budget, estimated traffic and downstream operations. Inspect
+`DeviceStats::products_saved` and `combined_graphs` for cumulative counts.
+Set `TE_QWEN4_PROJECTIONS=0` before opening a session to use individual
+weights and disable projection batching.
+
 Use `--device cuda --cuda-replay` to let the CUDA backend reuse commands
 for stable regions in the resident pipeline. Inspect
 `Session::device_stats().unwrap().regions` to distinguish captures, replays
@@ -79,7 +87,9 @@ sequential. It queues up to four tokens between waits for resident
 weights and drains after each token for streamed weights. All paths
 check for deferred device errors and reset the sequence on failure.
 With a device attached, `Session::device_stats` reports plan reuse in
-`DeviceStats::plan_hits`. A missing kernel or insufficient
+`DeviceStats::plan_hits` and `plan_misses`. The separate `resolution_hits`
+field counts reuse of inferred shapes while binding current tokens and
+expert IDs. A missing kernel or insufficient
 device memory fails the step and resets the sequence. The default device
 budget is 512 MiB. Increase it for larger models or longer contexts.
 
@@ -99,11 +109,18 @@ columns. The graph preserves the order of recurrent updates and appends
 the final layer’s KV and index entries in chunks. Earlier prompt tokens
 skip the final layer’s query, attention result and expert computation.
 
-During batched expert execution, the host reads one UInt32 expert ID
-per token and selected expert, groups the routes and uploads the row
-permutations. Activations, routing probabilities and weights stay on
-the GPU. Sequential steps gather from the resident expert bank when it
-fits. Otherwise they download expert IDs to load selected file ranges.
+On CUDA and Metal, batched prefill passes TopK IDs directly to two
+grouped matrix products. Both preserve token and choice order. The host
+weight cache stores transposed expert banks for this path within its
+existing budget. The first use pays for layout conversion. A small cache
+can require repacking. Each chunk supports up to 65,535 routes.
+
+`DeviceStats::grouped_dispatches` counts encoded grouped kernels.
+Small groups may use direct per-row kernels on the same device.
+Set `TE_QWEN4_DEVICE_ROUTES=0` before attaching the GPU to group routes
+on the host. Backends without resident grouped products use this fallback.
+Sequential steps gather from the resident expert bank when it fits.
+Otherwise they download expert IDs to load selected file ranges.
 The CLI reports logical transfers, cache reuse and live state bytes.
 On CUDA, Metal and ROCm, `DeviceStats::scan_dispatches` counts fused
 rank-one scans in the resident path. Each eligible prefix chunk uses
@@ -152,6 +169,54 @@ also use memory. The CLI reports peak cached weights and bytes requested
 from shard files. To measure peak resident memory separately, prefix
 `target/release/examples/qwen4` and its arguments with `/usr/bin/time -l`
 on macOS or `/usr/bin/time -v` on Linux.
+
+### Share a host weight budget across sessions
+
+Create one `WeightReadCache` and pass it to `Session::open_shared` when
+opening each query's session. The cache uses the canonical checkpoint
+directory as the model namespace. Keep that checkpoint immutable until
+the last session closes. Sessions from the same checkpoint reuse
+decoded ranges and can share an in-flight read. Different model
+namespaces compete for the same byte budget.
+
+Each open model can reclaim a share of the cache. A model can borrow
+unused capacity when another model has a smaller working set. In-flight
+and borrowed values retain their reservation while active. A read
+bypasses retention when reclaiming idle entries cannot make room.
+The budget covers retained and reserved decoded weights. Sequence
+state, temporary decode buffers, uncached reads and GPU allocations
+use their respective memory budgets.
+
+The default constructor, `Session::open`, gives each session a private
+cache. The `qwen4` CLI uses the same default. Pass `--shared-cache` to
+select the shared-cache policy with the existing `--cache-mib` budget.
+To share one budget across queries in an application, pass the same
+`WeightReadCache` to each `Session::open_shared` call.
+
+### Use local GGUF shards
+
+The indexer accepts the split Qwen4Exp text layout used by the
+Qwen4-35B-A3B UD-Q4_K_XL checkpoint. It needs the GGUF Python package
+and a new output directory. It leaves token embeddings, n-gram
+embeddings, experts and other large matrices in their original files.
+The generated layout file holds smaller tensors in Tensor Engine's
+expected head order and normalization convention. Keep the original
+shards at their indexed paths.
+
+```sh
+example=tensor-engine-llm/examples/qwen4
+python3 "$example/index_gguf.py" checkpoint /path/to/model-00001-of-00002.gguf /path/to/model-00002-of-00002.gguf
+target/release/examples/qwen4 checkpoint "785 6807 315 9625 374 11"   --ids --device cuda --device-mib 10240 --cache-mib 128 --bench 4 1
+```
+
+With an indexed GGUF, pass token IDs or provide the matching compatibility
+tokenizer in the index directory. Set `TE_QWEN4_TRACE_STORAGE=1` to report
+logical bytes delivered by the file API, Linux physical read bytes, cache
+hits and peak host memory. A page-cache hit still counts as a logical
+read. Packed blocks are decoded before CUDA execution. For a cancellation
+probe, use `--ids` with at least two IDs and `--cancel-after-ms 250` in
+place of `--bench`. It starts a decode step after prefill and drops the
+session after cancellation.
 
 ## Compare directly with llama.cpp
 

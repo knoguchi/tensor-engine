@@ -6,7 +6,7 @@
 struct Product {
     Strided batch;
     uint rows, k, m, period;
-    uint left, right;
+    uint left, right, accumulate;
 };
 
 /// One thread for each element of the result.
@@ -25,7 +25,8 @@ kernel void product_elements(
     float sum = 0.0f;
     #pragma unroll 8
     for (uint i = 0; i < p.k; i++) sum = fma(a[ulong(i) * da], b[ulong(i) * db], sum);
-    out[(ulong(at.z) * p.rows + at.y) * p.m + at.x] = sum;
+    const ulong index = (ulong(at.z) * p.rows + at.y) * p.m + at.x;
+    out[index] = p.accumulate ? out[index] + sum : sum;
 }
 
 /// A SIMD group reduces one row of a matrix-vector product. Adjacent
@@ -55,7 +56,10 @@ kernel void product_vector(
     }
     for (; i < p.k; i += lanes) sum = fma(a[i], b[i], sum);
     sum = simd_sum(sum);
-    if (at.x == 0) out[ulong(at.z) * p.rows + at.y] = sum;
+    if (at.x == 0) {
+        const ulong index = ulong(at.z) * p.rows + at.y;
+        out[index] = p.accumulate ? out[index] + sum : sum;
+    }
 }
 
 // Compact a byte range that cannot be bound at a word-aligned offset.
@@ -203,4 +207,193 @@ kernel void grouped_rows_f32(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+// One group ranks all routes in ascending block order. A bitmap covers
+// 8,192 IDs per pass. Skip unoccupied ranges without a bank-sized table.
+kernel void compact_indices(
+    device const uint *ids [[buffer(0)]], device uint *ranks [[buffer(1)]],
+    device uint *list [[buffer(2)]], device atomic_uint &invalid [[buffer(3)]],
+    constant uint2 &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint bitmap[256], next_id;
+    threadgroup uint prefix[256], total;
+    const uint count = p.x, blocks = p.y;
+    if (tid == 0) total = 0;
+    uint base = 0;
+    do {
+        atomic_store_explicit(&bitmap[tid], 0u, memory_order_relaxed);
+        if (tid == 0) atomic_store_explicit(&next_id, blocks, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint next = blocks;
+        for (ulong i = tid; i < count; i += 256) {
+            const uint id = ids[i];
+            if (id >= blocks) {
+                atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+            } else if (id >= base) {
+                uint slot = id - base;
+                if (slot >= 8192)
+                    next = min(next, id);
+                else
+                    atomic_fetch_or_explicit(&bitmap[slot / 32], 1u << (slot % 32), memory_order_relaxed);
+            }
+        }
+        if (next < blocks) atomic_fetch_min_explicit(&next_id, next, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint words = min(256u, 1u + (blocks - base - 1) / 32);
+        if (tid == 0) {
+            uint offset = total;
+            for (uint w = 0; w < words; ++w) {
+                prefix[w] = offset;
+                offset += popcount(atomic_load_explicit(&bitmap[w], memory_order_relaxed));
+            }
+            total = offset;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < words) {
+            ulong out = ulong(prefix[tid]) + 1;
+            uint bits = atomic_load_explicit(&bitmap[tid], memory_order_relaxed);
+            while (bits) {
+                list[out++] = base + tid * 32 + ctz(bits);
+                bits &= bits - 1;
+            }
+        }
+        for (ulong i = tid; i < count; i += 256) {
+            const uint id = ids[i];
+            if (id < base || id >= blocks || id - base >= 8192) continue;
+            const uint slot = id - base, word = slot / 32;
+            const uint bits = atomic_load_explicit(&bitmap[word], memory_order_relaxed);
+            ranks[i] = prefix[word] + popcount(bits & ((1u << (slot % 32)) - 1));
+        }
+        base = atomic_load_explicit(&next_id, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } while (base < blocks);
+    if (tid == 0) list[0] = total;
+}
+
+// Protect all referenced slots before choosing any victims. This single
+// workgroup keeps all hit IDs and the inverse map on the device.
+kernel void lookup_blocks(
+    device const uint *ids [[buffer(0)]], device const uint *keys [[buffer(1)]],
+    device atomic_uint *used [[buffer(2)]], device uint *ranks [[buffer(3)]],
+    device uint2 *list [[buffer(4)]], device atomic_uint &invalid [[buffer(5)]],
+    constant uint4 &p [[buffer(6)]], uint tid [[thread_index_in_threadgroup]])
+{
+    const uint count = p.x, blocks = p.y, capacity = p.z;
+    threadgroup atomic_uint first_miss;
+    if (tid == 0) atomic_store_explicit(&first_miss, blocks, memory_order_relaxed);
+    for (ulong s = tid; s < capacity; s += 256)
+        atomic_store_explicit(&used[s], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    uint first = blocks;
+    for (ulong i = tid; i < count; i += 256) {
+        const uint id = ids[i];
+        if (id >= blocks) {
+            atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+            ranks[i] = 0;
+            continue;
+        }
+        uint s = 0;
+        while (s < capacity && keys[s] != id) ++s;
+        ranks[i] = s;
+        if (s < capacity)
+            atomic_store_explicit(&used[s], 1u, memory_order_relaxed);
+        else
+            first = min(first, ids[i]);
+    }
+    if (first < blocks) atomic_fetch_min_explicit(&first_miss, first, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    threadgroup uint slot, key;
+    uint total = 0, misses = 0, hand = p.w;
+    if (tid == 0) {
+        for (uint s = 0; s < capacity; ++s)
+            total += atomic_load_explicit(&used[s], memory_order_relaxed);
+    }
+    // Choose one destination per distinct miss, in storage order.
+    // Resolve all duplicates in parallel and find the next missing ID
+    // in the same pass. A warm request needs no second scan of the IDs.
+    for (;;) {
+        if (tid == 0) {
+            uint next = atomic_load_explicit(&first_miss, memory_order_relaxed);
+            if (next == blocks) {
+                list[0] = uint2(misses, total);
+                slot = capacity;
+            } else if (total == capacity) {
+                list[0] = uint2(0);
+                slot = capacity;
+            } else {
+                while (atomic_load_explicit(&used[hand], memory_order_relaxed))
+                    hand = hand + 1 == capacity ? 0 : hand + 1;
+                slot = hand;
+                atomic_store_explicit(&used[hand], 1u, memory_order_relaxed);
+                hand = hand + 1 == capacity ? 0 : hand + 1;
+                key = next;
+                list[++misses] = uint2(key, slot);
+                ++total;
+                atomic_store_explicit(&first_miss, blocks, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (slot == capacity) return;
+        first = blocks;
+        // Each thread exclusively owns these positions across all passes.
+        for (ulong i = tid; i < count; i += 256) {
+            if (ranks[i] != capacity) continue;
+            if (ids[i] == key) ranks[i] = slot;
+            else first = min(first, ids[i]);
+        }
+        if (first < blocks) atomic_fetch_min_explicit(&first_miss, first, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// A single workgroup builds a bounded list of row positions. A position
+// occurs once, even when many rows select the same weight.
+kernel void window_positions(
+    device const uint *ranks [[buffer(0)]], device uint *list [[buffer(1)]],
+    constant uint *p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint count;
+    if (tid == 0) atomic_store_explicit(&count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ulong i = tid; i < p[0]; i += 256) {
+        uint rank = ranks[i];
+        if (rank >= p[1] && rank < p[2]) {
+            uint dest = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
+            list[1ul + dest] = uint(i);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) list[0] = atomic_load_explicit(&count, memory_order_relaxed);
+}
+
+// Copy words without interpreting their scalar type. All three outputs
+// use the same compact row order, which need not be stable across runs.
+kernel void pack_rows(
+    device const uint *features [[buffer(0)]], device const uint *ranks [[buffer(1)]],
+    device const uint *list [[buffer(2)]], device uint *packed [[buffer(3)]],
+    device uint *local_ranks [[buffer(4)]], device uint *positions [[buffer(5)]],
+    constant uint2 &p [[buffer(6)]], uint2 at [[thread_position_in_grid]])
+{
+    uint source = list[1ul + at.y];
+    if (at.x == 0) {
+        positions[at.y] = source;
+        local_ranks[at.y] = ranks[source] - p.y;
+    }
+    packed[ulong(at.y) * p.x + at.x] = features[ulong(source) * p.x + at.x];
+}
+
+kernel void scatter_rows(
+    device const uint *positions [[buffer(0)]], device const uint *values [[buffer(1)]],
+    device atomic_uint *out [[buffer(2)]], device atomic_uint &invalid [[buffer(3)]],
+    constant uint2 &p [[buffer(4)]], uint2 at [[thread_position_in_grid]])
+{
+    uint dest = positions[at.y];
+    if (dest >= p.y) {
+        atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        return;
+    }
+    atomic_store_explicit(&out[ulong(dest) * p.x + at.x],
+                          values[ulong(at.y) * p.x + at.x], memory_order_relaxed);
 }

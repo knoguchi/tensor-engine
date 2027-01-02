@@ -1,0 +1,6 @@
+Benchmark affinity: P-core CPU 8
+cuda budget 12884901888 bytes
+storage prefill logical=22866290784 physical=Some(0) peak_cache=536870912 peak_rss_kib=Some(1242192) StorageStats { cache_hits: 0, cache_misses: 5448, expert_cache_hits: 0, expert_cache_misses: 2512, expert_bytes: 2618621952 }
+storage decode logical=6074192920 physical=Some(0) peak_cache=536870912 peak_rss_kib=Some(1274984) StorageStats { cache_hits: 0, cache_misses: 6875, expert_cache_hits: 0, expert_cache_misses: 3152, expert_bytes: 3287089152 }
+storage decode logical=6074192920 physical=Some(0) peak_cache=536870912 peak_rss_kib=Some(1274984) StorageStats { cache_hits: 0, cache_misses: 8302, expert_cache_hits: 0, expert_cache_misses: 3792, expert_bytes: 3955556352 }
+weight bytes read 35014676624, device Some(DeviceStats { device_graphs: 3762, plan_hits: 3729, plan_misses: 33, resolution_hits: 3729, regions: RegionStats { captures: 0, replays: 0, invalidations: 0 }, peak_pool_bytes: Some(12870212880), scan_dispatches: 180, grouped_dispatches: 0, products_saved: 704, combined_graphs: 704, uploaded_bytes: 36215647472, downloaded_bytes: 7596, matched_weight_bytes: 36760448512, cached_bytes: 12763109888, resident_bytes: 66414592 })

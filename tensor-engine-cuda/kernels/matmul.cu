@@ -1,5 +1,34 @@
 #define GROUP 32
 
+// One logical warp owns a row and 32 adjacent output columns. Load CSR
+// entries cooperatively and broadcast them in canonical order. Tail lanes
+// must still participate in the shuffles, even for a single output column.
+extern "C" __global__ void csr_product_f32(
+    const unsigned *offsets, const unsigned *indices, const float *values,
+    const float *rhs, float *out, unsigned rows, unsigned width)
+{
+    const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % 32;
+    const size_t end = offsets[row + 1];
+    for (size_t tile = (size_t)blockIdx.y * 32; tile < width; tile += (size_t)gridDim.y * 32) {
+        const size_t col = tile + lane;
+        float sum = 0.0f;
+        for (size_t start = offsets[row]; start < end; start += 32) {
+            const size_t entry = start + lane;
+            const unsigned index = entry < end ? indices[entry] : 0;
+            const float value = entry < end ? values[entry] : 0.0f;
+            const unsigned count = end - start < 32 ? (unsigned)(end - start) : 32;
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned k = __shfl_sync(0xffffffffu, index, i);
+                const float a = __shfl_sync(0xffffffffu, value, i);
+                if (col < width) sum = fmaf(a, rhs[(size_t)k * width + col], sum);
+            }
+        }
+        if (col < width) out[row * width + col] = sum;
+    }
+}
+
 extern "C" __global__ void matmul_f32(
     const float *lhs, const float *rhs, float *out,
     unsigned int rows, unsigned int n, unsigned int m, unsigned int lhs_period)
@@ -491,6 +520,194 @@ extern "C" __global__ void gemv_f32(
     vector_product(x, w, out, k, n);
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+// One 128-thread block owns both the sorted request list and its inverse.
+// Process 4096 block IDs per page. A sparse bank can skip empty pages, and
+// even a very large bank needs no scratch proportional to its extent.
+extern "C" __global__ void compact_indices(
+    const unsigned *ids, unsigned *requests, unsigned *ranks,
+    unsigned count, unsigned blocks)
+{
+    __shared__ unsigned bits[128], prefix[128], ends[4], next_page;
+    const unsigned t = threadIdx.x, warp = t / 32, lane = t % 32;
+    unsigned page = 0, total = 0;
+    for (;;) {
+        bits[t] = 0;
+        if (!t) next_page = ~0u;
+        __syncthreads();
+
+        bool invalid = false;
+        unsigned next = ~0u;
+        for (size_t i = t; i < count; i += 128) {
+            const unsigned id = ids[i], p = id >> 12;
+            invalid |= id >= blocks;
+            if (p == page) atomicOr(bits + ((id >> 5) & 127), 1u << (id & 31));
+            if (p > page && p < next) next = p;
+        }
+        if (next != ~0u) atomicMin(&next_page, next);
+        if (__syncthreads_or(invalid)) {
+            // A nonempty valid selection always produces at least one ID.
+            if (!t) requests[0] = 0;
+            return;
+        }
+
+        unsigned mask = bits[t], sum = __popc(mask);
+        for (unsigned d = 1; d < 32; d *= 2) {
+            unsigned prev = __shfl_up_sync(~0u, sum, d);
+            if (lane >= d) sum += prev;
+        }
+        if (lane == 31) ends[warp] = sum;
+        __syncthreads();
+        unsigned rank = total + sum - __popc(mask);
+        for (unsigned w = 0; w < warp; ++w) rank += ends[w];
+        prefix[t] = rank;
+        while (mask) {
+            const unsigned bit = __ffs(mask) - 1;
+            requests[1ull + rank++] = (page << 12) + 32 * t + bit;
+            mask &= mask - 1;
+        }
+        __syncthreads();
+        for (size_t i = t; i < count; i += 128) {
+            const unsigned id = ids[i], word = (id >> 5) & 127;
+            if ((id >> 12) == page) {
+                const unsigned lower = (1u << (id & 31)) - 1;
+                ranks[i] = prefix[word] + __popc(bits[word] & lower);
+            }
+        }
+        total += ends[0] + ends[1] + ends[2] + ends[3];
+        page = next_page;
+        if (page == ~0u) break;
+        // All readers must finish before the next page clears the bitmap.
+        __syncthreads();
+    }
+    if (!t) requests[0] = total;
+}
+
+// Reserve one span per matching warp. The order of spans is immaterial:
+// every packed row keeps its original position through the product.
+extern "C" __global__ void window_positions(
+    const unsigned *ranks, unsigned *list, unsigned rows,
+    unsigned first, unsigned end)
+{
+    const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned lane = threadIdx.x & 31;
+    const bool keep = row < rows && ranks[row] >= first && ranks[row] < end;
+    const unsigned mask = __ballot_sync(~0u, keep);
+    if (!mask) return;
+    unsigned base = 0;
+    if (lane == 0) base = atomicAdd(list, __popc(mask));
+    base = __shfl_sync(~0u, base, 0);
+    if (keep) list[1ull + base + __popc(mask & ((1u << lane) - 1))] = row;
+}
+
+extern "C" __global__ void pack_rows(
+    const unsigned *x, const unsigned *ranks, const unsigned *list,
+    unsigned *packed, unsigned *local, unsigned *positions,
+    unsigned count, unsigned first, size_t width)
+{
+    const unsigned lane = threadIdx.x & 31;
+    for (size_t i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+         i < count; i += gridDim.x * (blockDim.x / 32)) {
+        const size_t row = list[1 + i];
+        if (!lane) {
+            positions[i] = (unsigned)row;
+            local[i] = ranks[row] - first;
+        }
+        for (size_t j = lane; j < width; j += 32)
+            packed[i * width + j] = x[row * width + j];
+    }
+}
+
+extern "C" __global__ void scatter_rows(
+    unsigned *out, const unsigned *positions, const unsigned *values,
+    unsigned count, size_t rows, size_t width)
+{
+    const unsigned lane = threadIdx.x & 31;
+    for (size_t i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+         i < count; i += gridDim.x * (blockDim.x / 32)) {
+        const size_t row = positions[i];
+        if (row >= rows) continue;
+        for (size_t j = lane; j < width; j += 32)
+            atomicExch(out + row * width + j, values[i * width + j]);
+    }
+}
+
+// One block protects all requested hits before assigning any victim. Only
+// the two counts and (missing key, physical slot) pairs leave the GPU.
+extern "C" __global__ void lookup_blocks(
+    const unsigned *ids, const unsigned *keys, unsigned *used,
+    unsigned *requests, unsigned *ranks, unsigned count,
+    unsigned blocks, unsigned capacity, unsigned hand)
+{
+    __shared__ unsigned next, key, slot, distinct;
+    const unsigned t = threadIdx.x;
+    for (size_t s = t; s < capacity; s += blockDim.x) used[s] = 0;
+    if (!t) {
+        next = blocks;
+        distinct = 0;
+    }
+    __syncthreads();
+
+    bool invalid = false;
+    unsigned first = blocks;
+    for (size_t i = t; i < count; i += blockDim.x) {
+        const unsigned id = ids[i];
+        invalid |= id >= blocks;
+        unsigned s = 0;
+        while (s < capacity && keys[s] != id) ++s;
+        ranks[i] = s;
+        if (s < capacity) atomicExch(used + s, 1u);
+        else first = min(first, ids[i]);
+    }
+    if (first < blocks) atomicMin(&next, first);
+    if (__syncthreads_or(invalid)) {
+        if (!t) requests[0] = requests[1] = 0;
+        return;
+    }
+
+    unsigned hits = 0;
+    for (size_t s = t; s < capacity; s += blockDim.x) hits += used[s];
+    if (hits) atomicAdd(&distinct, hits);
+    __syncthreads();
+    unsigned misses = 0;
+    for (;;) {
+        if (!t) {
+            if (next == blocks) {
+                requests[0] = distinct;
+                requests[1] = misses;
+                slot = capacity;
+            } else if (distinct == capacity) {
+                requests[0] = 0;
+                requests[1] = 1; // request exceeds cache capacity
+                slot = capacity;
+            } else {
+                while (used[hand]) hand = (hand + 1 == capacity) ? 0 : hand + 1;
+                slot = hand;
+                used[hand] = 1;
+                ++distinct;
+                key = next;
+                requests[2ull + 2ull * misses] = key;
+                requests[3ull + 2ull * misses] = slot;
+                next = blocks;
+            }
+        }
+        __syncthreads();
+        if (slot == capacity) return;
+        // Resolve all duplicates in parallel, then choose the lowest remaining
+        // missing ID to coalesce adjacent block writes. A warm request bypasses this scan.
+        first = blocks;
+        for (size_t i = t; i < count; i += blockDim.x) {
+            if (ranks[i] != capacity) continue;
+            if (ids[i] == key) ranks[i] = slot;
+            else first = min(first, ids[i]);
+        }
+        if (first < blocks) atomicMin(&next, first);
+        ++misses;
+        __syncthreads();
+    }
+}
+#endif
+
 // Each block computes 32 adjacent output columns for one (token, choice).
 // Eight warps split the reduction, keeping consecutive matrix loads coalesced.
 extern "C" __global__ void selected_matmul_f32(
@@ -516,11 +733,18 @@ extern "C" __global__ void grouped_rows_f32(
 {
     const unsigned tid = threadIdx.x, tile = blockIdx.x;
     const unsigned pair = blockIdx.y, first = pair & ~31u;
-    const unsigned lane = tid % 32, stripe = tid / 32, col = tile * 32 + lane;
+    const unsigned lane = tid % 32;
+    const bool vector = blockDim.x == 128;
+    const unsigned stripe = vector ? tid / 16 : tid / 32;
+    const unsigned col = vector ? tile * 64 + (tid % 16) * 4 : tile * 32 + lane;
     const unsigned group = ids[pair];
     if (group >= matrices) {
         if (tid == 0) atomicExch(invalid, 1u);
-        if (stripe == 0 && col < n) out[size_t(pair) * n + col] = 0;
+        if (stripe == 0 && col < n) {
+            float *dst = out + size_t(pair) * n + col;
+            if (vector) *reinterpret_cast<float4 *>(dst) = make_float4(0,0,0,0);
+            else *dst = 0;
+        }
         return;
     }
 
@@ -546,6 +770,44 @@ extern "C" __global__ void grouped_rows_f32(
         ranks[r] = rank;
         base[r] = size_t(broadcast ? rank / choices : rank) * k;
         mask &= mask - 1;
+    }
+    // Same eight reduction stripes and output order as the scalar tile.
+    // A half warp reads 64 adjacent weights. Each input load now feeds
+    // four FMAs and each vector of weights serves up to four routes.
+    if (vector) {
+        float4 acc[4] = {};
+        if (col < n) {
+            const float *w = bank + size_t(group) * k * n + col;
+            #pragma unroll 2
+            for (size_t j = stripe; j < k; j += 8) {
+                const float4 v = *reinterpret_cast<const float4 *>(w + j*n);
+                #pragma unroll
+                for (unsigned r = 0; r < 4; ++r) {
+                    const float a = x[base[r] + j];
+                    acc[r].x += a * v.x;
+                    acc[r].y += a * v.y;
+                    acc[r].z += a * v.z;
+                    acc[r].w += a * v.w;
+                }
+            }
+        }
+        __shared__ float4 parts[4][128];
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r) parts[r][tid] = acc[r];
+        __syncthreads();
+        if (stripe < rows && col < n) {
+            float4 sum = parts[stripe][tid % 16];
+            #pragma unroll
+            for (unsigned i = 1; i < 8; ++i) {
+                const float4 v = parts[stripe][tid % 16 + 16*i];
+                sum.x += v.x;
+                sum.y += v.y;
+                sum.z += v.z;
+                sum.w += v.w;
+            }
+            *reinterpret_cast<float4 *>(out + size_t(ranks[stripe])*n + col) = sum;
+        }
+        return;
     }
     float sums[4] = {};
     if (col < n) {
@@ -1088,6 +1350,15 @@ extern "C" __global__ void expression_rms_norm(
         out[j] = (x[j] * inv) * w[j];
 }
 
+__device__ __forceinline__ double sum_line_warp(const float *x, unsigned len, unsigned inner)
+{
+    const unsigned lane = threadIdx.x % 32;
+    double sum = 0.0f;
+    for (unsigned int j = lane; j < len; j += 32) sum += x[(size_t)j * inner];
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    return sum;
+}
+
 /// `reduce_sum` with a warp for each result.
 extern "C" __global__ void warp_reduce_sum(
     const float *x, float *out, unsigned int count, unsigned int len, unsigned int inner)
@@ -1095,9 +1366,7 @@ extern "C" __global__ void warp_reduce_sum(
     const unsigned int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (i >= count) return;
     x += (size_t)(i / inner) * len * inner + i % inner;
-    double sum = 0.0f;
-    for (unsigned int j = lane; j < len; j += 32) sum += x[(size_t)j * inner];
-    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    const double sum = sum_line_warp(x, len, inner);
     if (lane == 0) out[i] = sum;
 }
 
@@ -1149,11 +1418,12 @@ extern "C" __global__ void reduce_in_threads(
 /// With a block of 256 threads for each result.
 template<class T>
 __device__ __forceinline__ void reduce_in_blocks_impl(
-    const T *x, T *out, unsigned int len, unsigned int inner, unsigned int op)
+    const T *x, T *out, unsigned int len, unsigned int inner, unsigned int op,
+    bool positioned = false)
 {
     __shared__ T shared[256];
     const unsigned int i = blockIdx.x, t = threadIdx.x;
-    x += (size_t)(i / inner) * len * inner + i % inner;
+    if (!positioned) x += (size_t)(i / inner) * len * inner + i % inner;
     T value = neutral(op);
     for (unsigned int j = t; j < len; j += 256) value = combine(op, value, x[(size_t)j * inner]);
     shared[t] = value;
@@ -1164,6 +1434,40 @@ __device__ __forceinline__ void reduce_in_blocks_impl(
     }
     if (t == 0) out[i] = shared[0];
 }
+
+#ifndef __HIP_PLATFORM_AMD__
+// The reduced axis has its own stride. locate() indexes only surviving axes.
+extern "C" __global__ void strided_view_reduce(
+    const float *x, float *out, Strided s, unsigned len, unsigned stride, unsigned parallel)
+{
+    const unsigned i = parallel == 2 ? blockIdx.x * 8 + threadIdx.x / 32 :
+                       parallel ? blockIdx.x : blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.count) return;
+    size_t base, unused_b, unused_out;
+    locate(s, i, base, unused_b, unused_out);
+    x += base;
+    if (s.op == 0) {
+        double sum = 0;
+        if (parallel == 2) {
+            sum = sum_line_warp(x, len, stride);
+            if (threadIdx.x % 32 != 0) return;
+        } else if (parallel) {
+            sum = block_sum<double>(len, 1, 0, [=](unsigned j) { return x[(size_t)j * stride]; });
+            if (threadIdx.x != 0) return;
+        } else {
+            for (unsigned j = 0; j < len; ++j) sum += x[(size_t)j * stride];
+        }
+        out[i] = sum;
+    } else if (parallel) {
+        reduce_in_blocks_impl(x, out, len, stride, s.op - 1, true);
+    } else {
+        float value = neutral(s.op - 1);
+        for (unsigned j = 0; j < len; ++j)
+            value = combine(s.op - 1, value, x[(size_t)j * stride]);
+        out[i] = value;
+    }
+}
+#endif
 
 extern "C" __global__ void reduce_in_blocks(const float *x, float *out, unsigned int len, unsigned int inner, unsigned int op)
 {
@@ -1885,6 +2189,13 @@ extern "C" __global__ void expression_register_map(Expression e, unsigned op)
         out[p.out] = p.read(e, 0) * (1.f/(e.step[1].constant+expf(p.read(e, 1)*e.step[3].constant)));
         break;
     }
+    case 11: {
+        ExprPosition<5> p(e, i);
+        const float gate = 1.f / (e.step[3].constant + expf(p.read(e, 3) * e.step[5].constant));
+        const float value = p.read(e, 1) + expr_mul(p.read(e, 2), gate);
+        out[p.out] = p.read(e, 0) + expr_mul(value, p.read(e, 4));
+        break;
+    }
     }
 }
 
@@ -1909,11 +2220,38 @@ __device__ __forceinline__ void expr_short(const Expression &e, unsigned i) {
     ((float *)e.out)[p.out] = sum;
 }
 
+// Short sums followed by a gate, an optional residual pair, or scaling.
+// Preserve the interpreter's rounding boundaries and sequential FP64 sum.
+template<int Op>
+__device__ __forceinline__ void expr_short_post(const Expression &e, unsigned i) {
+    constexpr int first = Op == 5 ? 2 : 0;
+    ExprPosition<first + 2> p(e, i);
+    double sum = 0;
+    for (unsigned j = 0; j < e.reduce_len; ++j) {
+        if constexpr (Op == 7) sum += expr_item<3>(e, p, j);
+        else sum += expr_mul(p.read(e, first, j), p.read(e, first + 1, j));
+    }
+    const float x = (float)sum;
+    float result;
+    if constexpr (Op == 7) {
+        result = expr_mul(x, e.step[9].constant);
+    } else {
+        constexpr int c = Op == 5 ? 6 : 3;
+        const float gate = 1.f / (e.step[c].constant + expf(expr_mul(x, e.step[c+1].constant)));
+        result = expr_mul(x, gate);
+        if constexpr (Op == 5) result = (p.read(e, 0) + p.read(e, 1)) + result;
+    }
+    ((float *)e.out)[p.out] = result;
+}
+
 extern "C" __global__ void expression_register_sum(Expression e, unsigned op) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e.count) return;
     if (op == 2) expr_short<2>(e, i);
-    else expr_short<3>(e, i);
+    else if (op == 3) expr_short<3>(e, i);
+    else if (op == 4) expr_short_post<4>(e, i);
+    else if (op == 5) expr_short_post<5>(e, i);
+    else expr_short_post<7>(e, i);
 }
 
 template<int N>
@@ -1954,22 +2292,29 @@ extern "C" __global__ void expression_stencil(Expression e, StencilIndices indic
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e.count) return;
+    // Neighbor IDs are relative to one field, even for per-row maps.
+    // Compute the row once, including for partial final thread blocks.
+    const unsigned int cells = e.dims[0];
+    const unsigned int row = e.row_step ? i / cells : 0;
+    const unsigned int cell = i - row * cells;
     long long at[LEAVES];
     bool bad = false;
     #pragma unroll
     for (unsigned int l = 0; l < LEAVES; ++l) {
         if (l < e.leaves) {
             const unsigned int *map = indices.map[l];
+            const Leaf &leaf = e.leaf[l];
+            const long long base = (long long)row * leaf.row_step;
             if (map) {
-                const unsigned int j = map[i];
-                bad |= j >= e.count;
-                at[l] = j;
+                const unsigned int j = map[(size_t)row * leaf.reduce_step + cell];
+                bad |= j >= cells;
+                at[l] = base + j;
             } else {
-                at[l] = e.leaf[l].start + (long long)i * e.leaf[l].steps[0];
+                at[l] = base + leaf.start + (long long)cell * leaf.steps[0];
             }
         }
     }
-    const size_t out = e.out_start + (long long)i * e.out_steps[0];
+    const size_t out = e.out_start + (long long)row * e.row_step + (long long)cell * e.out_steps[0];
     if (bad) {
         ((float *)e.out)[out] = 0.0f;
         atomicExch(invalid, 1u);
@@ -2297,12 +2642,56 @@ extern "C" __global__ void pack_rows_f32(RowPointers inputs, float *out, unsigne
         out[(unsigned long long)blockIdx.y * width + i] = inputs.row[blockIdx.y][i];
 }
 
+// Keep the recurrence and reduction order identical across state layouts.
+template<bool Full>
+__device__ __forceinline__ void scan_steps(
+    float (&s)[4], unsigned lane, unsigned b, unsigned col,
+    unsigned steps, unsigned batch, unsigned rows, unsigned cols,
+    const float *key, const float *target, const float *query,
+    const float *decay, const float *gain, float *__restrict__ output)
+{
+    // Expose independent loads for subsequent samples before the current
+    // warp reduction finishes. Only the state depends on the prior step.
+    #pragma unroll (Full ? 8 : 1)
+    for (unsigned t = 0; t < steps; ++t) {
+        const unsigned sample = t * batch + b;
+        const unsigned j = sample * cols + col;
+        float pred = 0, k[4] = {};
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned r = lane + 32*i;
+            if (Full || r < rows) {
+                s[i] *= decay[sample];
+                k[i] = key[sample * (Full ? 128 : rows) + r];
+                pred = fmaf(k[i], s[i], pred);
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1)
+            pred += __shfl_xor_sync(0xffffffff, pred, d);
+        const float residual = gain[sample] * (target[j] - pred);
+        float y = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned r = lane + 32*i;
+            if (Full || r < rows) {
+                s[i] = fmaf(k[i], residual, s[i]);
+                y = fmaf(query[sample * (Full ? 128 : rows) + r], s[i], y);
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1)
+            y += __shfl_down_sync(0xffffffff, y, d);
+        if (!lane) output[j] = y;
+    }
+}
+
 // Each logical warp owns one state column throughout the sequence.
 // wave.h keeps the two halves of a HIP wave64 independent.
 extern "C" __global__ void rank_one_scan_f32(
-    const float *initial, const float *key, const float *target,
-    const float *query, const float *decay, const float *gain,
-    float *state, float *output,
+    const float *__restrict__ initial, const float *__restrict__ key, const float *__restrict__ target,
+    const float *__restrict__ query, const float *__restrict__ decay, const float *__restrict__ gain,
+    float *__restrict__ state, float *__restrict__ output,
     unsigned steps, unsigned batch, unsigned rows, unsigned cols,
     unsigned long long oi, unsigned long long ok, unsigned long long ot,
     unsigned long long oq, unsigned long long od, unsigned long long og)
@@ -2310,6 +2699,37 @@ extern "C" __global__ void rank_one_scan_f32(
     const unsigned lane = threadIdx.x % 32;
     initial += oi; key += ok; target += ot;
     query += oq; decay += od; gain += og;
+#ifndef __HIP_PLATFORM_AMD__
+    if (blockDim.x == 256) {
+        // Eight warps stage adjacent columns. Padding makes column reads
+        // conflict-free. The host selects only complete 128 x 8 tiles.
+        __shared__ float tile[128][9];
+        const unsigned warp = threadIdx.x / 32;
+        const unsigned x = threadIdx.x % 8, y = threadIdx.x / 8;
+        for (size_t p = size_t(blockIdx.x)*8; p < batch*cols; p += gridDim.x*8) {
+            const unsigned b = p / cols, col = p % cols;
+            const size_t base = size_t(b)*128*cols + col;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                tile[y + 32*i][x] = initial[base + (y + 32*i)*cols + x];
+            __syncthreads();
+            float s[4];
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) s[i] = tile[lane + 32*i][warp];
+            scan_steps<true>(s, lane, b, col + warp, steps, batch, rows, cols,
+                key, target, query, decay, gain, output);
+            __syncthreads();
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) tile[lane + 32*i][warp] = s[i];
+            __syncthreads();
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                state[base + (y + 32*i)*cols + x] = tile[y + 32*i][x];
+            if (p + gridDim.x*8 < batch*cols) __syncthreads();
+        }
+        return;
+    }
+#endif
     for (size_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
          p < batch * cols; p += gridDim.x * blockDim.x / 32) {
         const unsigned b = p / cols, col = p % cols;
@@ -2320,37 +2740,8 @@ extern "C" __global__ void rank_one_scan_f32(
             const unsigned r = lane + 32*i;
             if (r < rows) s[i] = initial[first + r*cols];
         }
-        for (unsigned t = 0; t < steps; ++t) {
-            const unsigned sample = t * batch + b;
-            const unsigned j = sample * cols + col;
-            float pred = 0, k[4] = {};
-            #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                const unsigned r = lane + 32*i;
-                if (r < rows) {
-                    s[i] *= decay[sample];
-                    k[i] = key[sample * rows + r];
-                    pred = fmaf(k[i], s[i], pred);
-                }
-            }
-            #pragma unroll
-            for (int d = 16; d; d >>= 1)
-                pred += __shfl_xor_sync(0xffffffff, pred, d);
-            const float residual = gain[sample] * (target[j] - pred);
-            float y = 0;
-            #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                const unsigned r = lane + 32*i;
-                if (r < rows) {
-                    s[i] = fmaf(k[i], residual, s[i]);
-                    y = fmaf(query[sample * rows + r], s[i], y);
-                }
-            }
-            #pragma unroll
-            for (int d = 16; d; d >>= 1)
-                y += __shfl_down_sync(0xffffffff, y, d);
-            if (!lane) output[j] = y;
-        }
+        scan_steps<false>(s, lane, b, col, steps, batch, rows, cols,
+            key, target, query, decay, gain, output);
         #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned r = lane + 32*i;

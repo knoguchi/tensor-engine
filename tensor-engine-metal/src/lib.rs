@@ -29,18 +29,21 @@ mod double;
 mod expression;
 mod graph;
 pub use expression::Expressions;
+mod native_half;
 mod operators;
 mod packed;
 mod product;
 mod queue;
 mod scan;
+mod sparse;
 pub use scan::RankOneScan;
+pub use sparse::SparseMatrix;
 mod transfer;
 pub use transfer::Readback;
 mod timeline;
 pub use timeline::flush_timeline;
 
-pub use queue::GraphBuffer;
+pub use queue::{GraphBuffer, Observation};
 
 use operators::Operators;
 use product::Product;
@@ -72,6 +75,11 @@ pub struct Device {
     binary_upload: Pipeline,
     product_elements: Pipeline,
     product_vector: Pipeline,
+    compact_indices: Pipeline,
+    lookup_blocks: Pipeline,
+    window_positions: Pipeline,
+    pack_rows: Pipeline,
+    scatter_rows: Pipeline,
     selected_rows: Pipeline,
     grouped_rows: Pipeline,
     grouped_rows_simd: Option<Pipeline>,
@@ -81,6 +89,8 @@ pub struct Device {
     copy_slice: Pipeline,
     resident_update: Pipeline,
     rank_one_scan: Pipeline,
+    sparse_matmul: Pipeline,
+    native_half: [Option<Pipeline>; 2],
     transpose_product: Option<[Pipeline; 3]>,
     double: Pipeline,
     column: Pipeline,
@@ -164,6 +174,19 @@ impl Device {
         self.mps_products.get()
     }
 
+    /// Remaining recommended working set after current Metal allocations.
+    /// This is an advisory limit, not system-wide free physical RAM.
+    pub fn working_set_headroom(&self) -> u64 {
+        self.device
+            .recommendedMaxWorkingSetSize()
+            .saturating_sub(self.device.currentAllocatedSize() as u64)
+    }
+
+    /// Whether CPU and GPU allocations draw on the same physical memory.
+    pub fn has_unified_memory(&self) -> bool {
+        self.device.hasUnifiedMemory()
+    }
+
     /// Opens the default Metal device and compiles the kernels.
     pub fn new() -> Result<Self, TensorError> {
         // On some Macs with two GPUs the default device is missing for a
@@ -206,6 +229,8 @@ impl Device {
             tensor_engine_core::WIDE_KERNEL,
             "\n",
             elementwise,
+            "\n",
+            include_str!("../kernels/sparse.metal"),
             "\n",
             include_str!("../kernels/conv2d.metal"),
             "\n",
@@ -261,8 +286,15 @@ impl Device {
             product_elements: pipeline(&library, "product_elements")?,
             resident_update: pipeline(&library, "resident_update")?,
             rank_one_scan: pipeline(&exact, "rank_one_scan")?,
+            sparse_matmul: pipeline(&exact, "csr_matmul_f32")?,
+            native_half: [None, None],
             copy_slice: pipeline(&library, "copy_slice")?,
             product_vector: pipeline(&library, "product_vector")?,
+            compact_indices: pipeline(&library, "compact_indices")?,
+            lookup_blocks: pipeline(&library, "lookup_blocks")?,
+            window_positions: pipeline(&library, "window_positions")?,
+            pack_rows: pipeline(&library, "pack_rows")?,
+            scatter_rows: pipeline(&library, "scatter_rows")?,
             selected_rows: pipeline(&library, "selected_rows_f32")?,
             grouped_rows: pipeline(&library, "grouped_rows_f32")?,
             grouped_rows_simd: if simd {
@@ -435,7 +467,13 @@ impl Device {
                     is_q8: rhs.descriptor.encoding == Encoding::Q8_0,
                 };
                 let encoder = queue.encoder()?;
-                self.bytes(&encoder, &call, &[&lhs_buffer, &rhs.buffer], &out_buffer)?;
+                self.bytes(
+                    &encoder,
+                    &call,
+                    &[&lhs_buffer, &rhs.buffer],
+                    &out_buffer,
+                    false,
+                )?;
             }
         }
         queue.wait()?;

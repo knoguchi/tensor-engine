@@ -1,14 +1,136 @@
 # Roadmap
 
 The goal is one execution plan for a graph that spans the CPU and one or
-more GPUs, even when a single tensor exceeds a device budget. Today one
-session can move live values, schedule independent branches and optionally
+more locally attached GPUs, even when a single tensor exceeds a device
+budget. Today one session can move live values, schedule independent
+branches and optionally
 [tile floating-point and integer products](../../tensor-engine-runtime/docs/memory-management.md#tiled-matrix-products).
 The [backend guide](../backends.md) lists supported operations and types.
 
 Track implementation and verification in the [backend feature matrix](../feature-matrix.md).
 Review all four columns when changing a backend. Follow the
 [maintenance checks](writing.md#backend-feature-matrix) before marking a path verified.
+
+## Runtime integration
+
+The CUDA C ABI can use the common execution planner and Cost Model
+for synchronous host calls. A caller supplies a graph, inputs,
+resource limits and precision requirements. Keep inter-host scheduling
+in ClickHouse. The engine manages local CPUs, storage and attached GPUs.
+Use measured application costs to prioritize further kernel work.
+
+| Priority | Status | Work | Acceptance criteria |
+| --- | --- | --- | --- |
+| S | [Measured](../../benchmarks/performance/concurrent-api/README.md) | Establish C ABI and ClickHouse concurrency baselines | Match the graph and check every response, graph lock, throughput, p95, GPU busy time and peak process memory at 1–32 clients. |
+| S | [Implemented on CUDA](../../benchmarks/performance/concurrent-api/queue.md) | Integrate QueryQueue into the C ABI | Synchronous host graph calls lease one of two CUDA streams. Verify wait, cancellation, retry and memory against the serial baseline. |
+| S | [Implemented on CUDA](../../benchmarks/performance/concurrent-api/shared.md) | Share immutable weights and reservations across streams | Retain one allocation per keyed descriptor in the local context. Charge cached allocations and active reservations to the same queue budget. Fence active readers before eviction. |
+| S | [Implemented on CUDA](../../benchmarks/performance/concurrent-api/planner.md) | Use the common placement planner from the C ABI | Load a calibration for the host and selected GPU. Verify actual placement and transfers on large and small calls. Keep uncalibrated graphs on the ordinary capacity-based path. |
+| S | [Implemented on CUDA](../../benchmarks/performance/concurrent-api/strategies.md) | Select tiling, streaming, fusion and replay jointly | Compare measured host-call policies at matched graph, rows, budget and shared-input residency. Include admission delay, setup, reuse and peak working storage. |
+| S | [Implemented for host outputs](../../benchmarks/performance/numerical-policies/README.md) | Enforce numerical policies across plans | Select the same-host CPU reference, enforce a caller-owned error bound, or explicitly use the selected fast plan. Compare placement, tiling, fusion and the known #263 exceptions separately. |
+| S | [Measured on CPU and CUDA](../../benchmarks/stress/full-model-storage/README.md) | Run a full model beyond RAM | Run the full Qwen4 text trunk from a packed checkpoint larger than black’s RAM and VRAM. Record selected expert reads, short-context state, predictions, peak memory and cancellation. |
+| A | [Measured on black](../../benchmarks/performance/coordinated-caches/README.md) | Coordinate caches across models and queries | Keep per-session host weight caches as the default and let queries opt into a common byte budget. Measure hit rate, fairness, rereads and p95 under competing working sets and concurrent full-model inference. |
+| A | [Implemented on CUDA](../../benchmarks/performance/c-continuous-batch/README.md) | Expose continuous batching through C | The LLM C ABI exposes Granite admission, iteration, cancellation and KV page statistics. Mixed prompts match the direct Rust batch. At eight slots, throughput rises 1.91× over independent generation and request p95 rises from 45.35 to 178.84 ms. |
+| A | [Implemented on Metal](../../benchmarks/performance/k-panel-accumulation/README.md) | Accumulate Metal K panels on device | Keep Float32, software Float64 and Int8 or Q8_0 products resident through the final K panel. Verified placement, precision, traffic and wall time against host merging and the CPU reference on Metal and CUDA. |
+| A | Deferred | Validate multiple local physical GPUs | Require two devices on one host. Check peer copies, reservations, placement and scaling. |
+| A | Deferred | Validate ROCm on AMD hardware | Separate simulator evidence from hardware correctness and performance. |
+
+## Prior runtime work
+
+| Priority | Status | Work | Verification |
+| --- | --- | --- | --- |
+| S | [Implemented](validation.md#shared-input-matrix-products) | Combine matrix products sharing an input | Compare packing and output traffic with repeated input reads. Reuse adjacent weight slices. Verified both operand orders and budget fallback on Metal and CUDA. [CUDA measurements](../../benchmarks/performance/shared-input-products/README.md) show a 17.81% slowdown for separate right weights at K=128 and 256 positions. Keep batching opt-in. |
+| S | [Implemented](../../benchmarks/performance/shared-input-products/README.md#dispatch-aware-selection) | Account for packing and output materialization when combining products | CUDA prices extra launches using measured map spacing. The former +17.81% case now stays independent (0.00% paired change). Seven other cases retained batching. Revalidate the calibration on other GPU families. |
+| S | [Implemented](validation.md#qwen4-shared-projections) | Apply shared-input batching to Qwen4 resident graphs | Cache ordered weight banks, preserve plans across equivalent memory budgets and check predictions against #263 on Metal and CUDA. |
+| S | [Implemented](../../benchmarks/stress/qwen-routing/README.md) | Keep Qwen4 prefill routing on device | Two grouped products per Wide prompt on Metal and CUDA. Verify route order and only 17 token IDs downloaded per sequence. Track cold layout conversion and Metal decode variability. |
+| S | [Implemented](../../benchmarks/stress/qwen-plans/README.md) | Reuse plans with dynamic indices | Bind current indices and model weights to cached shape and execution plans. Metal and CUDA checked repeated IDs, changed shapes, out-of-range IDs, retry and Qwen4 predictions against #266. |
+| S | [Implemented](../../benchmarks/stress/qwen-replay/README.md) | Reduce CUDA Graph argument updates and replay overhead | Stable allocation order cut Qwen4 Wide node updates by 96–98% on CUDA. Paired throughput rose 0.38–1.10% with identical predictions and replay counts. |
+| S | [Implemented](../../benchmarks/stress/qwen-sums/README.md) | Accelerate fused ReduceSum expressions | CUDA executes three short gated sums in registers. On Qwen4 Wide at 128 tokens with BF16 and PTX, short sums took 51% less GPU time in prefill and 52% less in decode. Paired throughput rose 4.61% and 3.68%. |
+| S | [Implemented](../../benchmarks/stress/qwen-grouped/README.md) | Reuse input values across grouped matrix product columns | Vector loads cut CUDA grouped_rows_f32 time from 188.32 to 120.83 µs at 128 tokens with BF16 cache and PTX. All 9,792 predictions matched #269. Decode uses a different path. |
+| S | [Implemented](../../benchmarks/stress/qwen-scan/README.md) | Accelerate rank-one scan state access | Verified ordered projections and final state for explicit and automatically recognized scans. At 128 tokens on Qwen4 Wide with BF16 cache and PTX, CUDA scan time fell 29% in prefill and 57% in decode. |
+
+## v0.7.0 priorities
+
+Install ClickHouse with TE linked into the same binary on each machine.
+ClickHouse distributes query work between machines. Each TE instance
+schedules only its own CPU and locally attached GPUs. Local multi-GPU
+scheduling remains in scope, including data locality, transfer costs,
+per-device reservations and replanning when a device becomes unavailable.
+
+```mermaid
+flowchart TB
+    subgraph A["Machine A"]
+        CA["ClickHouse with TE"] --> A0["Local GPU 0"]
+        CA --> A1["Local GPU 1"]
+    end
+    subgraph B["Machine B"]
+        CB["ClickHouse with TE"] --> B0["Local GPU 0"]
+        CB --> B1["Local GPU 1"]
+    end
+    CA <-->|"ClickHouse query and result traffic"| CB
+```
+
+The diagram shows the scheduling boundary. The current ClickHouse CUDA
+adapter selects device 0. The [local placement test](../../tensor-engine-runtime/tests/placement_reservations.rs)
+models two GPUs on one worker with separate pools and host-device links.
+Verify execution on two physical GPUs in one machine when available.
+
+The v0.7.0 implementation list is complete. The [final validation](../../benchmarks/stress/v0.7.0/final/README.md)
+rechecked all four workloads against #263 on Mac and black. Physical
+multi-GPU and AMD hardware validation remain deferred.
+
+A reviewer attributed 39% of Qwen4 prefill and 41% of decode kernel time
+to expressions at `2008000`. Direct PTX reduced wind tunnel time by 21.8%
+but had little effect on Wide throughput. Measure projections sharing an
+input, device-side expert grouping and replay argument binding separately
+before attributing more wall time to interpretation. Keep NVRTC out of
+the process due to the ClickHouse startup failure recorded in `f128e61`.
+
+### Execution foundations
+
+| Priority | Status | Deliverable | Acceptance check |
+| --- | --- | --- | --- |
+| S | [Implemented in #247](../../benchmarks/performance/resource-graph/README.md) | Resource graph | Describe local devices, shared physical pools and transfer paths. Separate capabilities from measured costs and availability. |
+| S | [Implemented in #248](../../benchmarks/performance/logical-stream/README.md) | Logical tasks and streaming sources and sinks | Give output ranges stable identities across retries. Bound in-flight work under both source and sink stalls. |
+| S | [Implemented in #249](../../benchmarks/performance/partition-exchange/README.md) | Partition and exchange planning | Derive row, halo and MatMul dependencies and merge partials in logical order. |
+| S | [Implemented in #250](../../benchmarks/performance/placement-reservations/README.md) | Placement and reservations | Use compute and transfer costs, available capacity and atomic reservations within one process. |
+
+The multi-host SSH fixtures in #249 and #250 are historical experiments.
+They do not describe the ClickHouse integration. Future comparisons on
+Mac, black and vostro should run independently on each machine.
+
+### Indexed storage and operator work
+
+Use the storage path to test each new execution contract. Preserve row order,
+duplicates and cancellation semantics. Keep the portable graph as the
+correctness reference. Follow the [shared protocol](#validation-protocol)
+and pin black to a P-core.
+
+| Priority | Status | Deliverable | Acceptance check |
+| --- | --- | --- | --- |
+| S | [Implemented in #246](../../benchmarks/performance/resident-weight-blocks/README.md) | Select stored weights from resident IDs | Return only distinct IDs to the host. Reuse the device inverse map, coalesce reads and compare cold, warm and failed requests with the host route. |
+| S | [Implemented](../../benchmarks/performance/device-weight-blocks/README.md) | Cache immutable blocks on device | Key entries by source, layout and block. Return only device misses to the host. Verify zero warm weight uploads, eviction, overlapping users and release on cancellation. |
+| S | [Implemented](../../benchmarks/performance/weight-block-pipeline/README.md) | Pipeline storage, staging and GPU execution | Overlap bounded reads and staging with products and output downloads. Weight uploads serialize with users of the same bank. Check ordering, backpressure, short reads and safe buffer reuse. |
+| S | [Implemented](../../benchmarks/performance/partition-selections/README.md) | Partition oversized selections | Stream distinct weights once and restore repeated rows on device. Verified on a 1 TiB sparse source with bounded staging and device weights. The selected payload exceeded the configured budgets, not physical RAM or VRAM. |
+| S | [Implemented](../../benchmarks/performance/weight-traffic/README.md) | Plan traffic across storage, host and GPU | Price full reads, selected ranges, regeneration and retention per request. Compared with exhaustive cold-device cases and fixed policies on three GPUs. The predicted winner can differ from minimum elapsed time, especially on full replacement. |
+| A | [Implemented in #256](../../benchmarks/performance/strided-reductions/README.md) | Extend strided consumers | Read Float32 slices and permutations in four reductions. Check aliases, returned views and materializations. |
+| A | [Implemented in #257](../../benchmarks/stress/ptx/README.md) | Specialize repeated expression plans | Opt-in CUDA driver PTX generation, bounded module reuse, Float64 sum accumulation and fallback. Compare Qwen4 and wind tunnel results, compilation and warm timing. |
+| A | [Implemented in #258](../../benchmarks/stress/submissions/README.md) | Fuse across graph submissions | Join explicitly linked graphs before dispatch. Preserve retained outputs, separate updates and observations, and pair eligible loop steps. Count actual launches in Qwen4 and wind. |
+| A | [Implemented in #259](../../benchmarks/stress/multi-row-stencils/README.md) | Fuse multi-row stencils | Independent row-local fields and index maps, checked periodic neighbors and immutable source grids. Verified 5 → 1 CUDA launches and four fewer grid allocations. |
+| A | [Implemented in #260](../../benchmarks/stress/sparse-products/README.md) | Sparse CSR and COO operations | Float32 sparse × dense products on CPU, CUDA and Metal. Checked empty rows, unsorted entries, duplicate policies and dense agreement across 20 shape and density combinations. |
+| A | [Implemented in #261](../../benchmarks/stress/native-half/README.md) | Native Float16 and BFloat16 computation | Explicit resident Add, Sub, Mul and MatMul on CUDA and Metal. Verified rounded products, native or Float32 sums, overflow and placement. M4 Pro flushes BFloat16 subnormals. |
+| A | [Implemented in #262](../../benchmarks/stress/async-observation/README.md) | Asynchronous observation points | CUDA and Metal resident chains validate a selected output while later work is queued. Verified rejection, cancellation, release and retry from immutable inputs. |
+
+AMD hardware and same-host CUDA peer transfers stay on hold. Continue
+tracking simulator and physical hardware evidence separately.
+
+### v0.7.0 release review (#263)
+
+| Area | Status | Evidence and next action |
+| --- | --- | --- |
+| Four workloads | Verified | [Mac and black results](../../benchmarks/stress/v0.7.0/README.md) cover CPU, Metal and CUDA. GPU simulation stages ran without CPU fallback. All recorded memory and transfer counters match v0.6.0. |
+| Numerical accuracy | Known exceptions | All 312 short checks pass. Keep the strict long check red for 48 unchanged weather discrepancies. Disclose Granite 128 CUDA differences at token positions 11 and 110. |
+| Timing | Rechecked | [Lower-load rerun](../../benchmarks/stress/v0.7.0/idle/README.md) on black. CPU long wind and weather within 2.4% of #244. CUDA Qwen4 128 paired elapsed times within 0.2%. Monitor sibling activity and swapping in future releases. |
+| Publication | Release candidate checked | The [final validation](../../benchmarks/stress/v0.7.0/final/README.md) compares the same fixtures and checks the CUDA queue regression before release. |
 
 ## v0.6.0 priorities
 
@@ -18,7 +140,8 @@ separate counters. The [direct controls](../../benchmarks/stress/replay/README.m
 and [persistent bindings](../../benchmarks/stress/bindings/README.md)
 favored replay for prepared Granite steps and both field simulations before
 [direct allocation reuse](../../benchmarks/stress/allocations/README.md).
-Qwen4 Wide still runs faster with direct submission. Keep replay opt-in.
+The latest [Qwen4 Wide comparison](../../benchmarks/stress/qwen-replay/README.md)
+slightly favors replay. Keep replay opt-in until gains hold across workloads.
 
 | Priority | Status | Deliverable | Acceptance check |
 | --- | --- | --- | --- |
@@ -62,13 +185,6 @@ and [validation record](validation.md#v060-release-candidate).
 | Performance | Monitor | Qwen4 Wide 128 CUDA prefill did not reproduce the reported sustained 3–4% drop. Paired decode throughput fell 0.73–0.96% vs #240. Keep these data as the next comparison point. |
 | Compatibility | Verified before version bump | ABI 3 callers with old and current headers, new storage codes, package verification, handbook and feature matrix passed. Repeat package verification on the versioned tree before publishing. |
 
-After release, consider connecting device-resident row selection to
-storage-backed weights. [Grouped rows](../../benchmarks/performance/grouped-rows/README.md)
-can consume device IDs, while [sparse reads](../../benchmarks/performance/weight-blocks/README.md)
-require host IDs. A useful experiment would transfer only distinct misses,
-keep the inverse mapping on device and compare sparse and dense requests
-under bounded host and GPU budgets.
-
 ### Standard stress tests
 
 Use the same application inputs on either side of a runtime change. Each
@@ -78,7 +194,7 @@ or unoptimized control even when a specialized path is faster.
 | Workload and fixed inputs | Current execution path | Correctness and performance signals |
 | --- | --- | --- |
 | [Granite 3.1 1B A400M](../../benchmarks/granite/README.md), Q8_0, prompts 128 and 4096, 128 fixed decode steps | [PreparedQ8](../../tensor-engine-llm/src/prepared.rs) binds input, output and shared scratch for serial CUDA execution. Compare prepared direct and replay with the existing path. | Check top-1 IDs and KV growth. Separate setup, prefill and decode rates, scratch bytes and graph replays. |
-| [Qwen4 Wide](../../tensor-engine-llm/examples/qwen4/README.md), synthetic two-layer model, prompts 32 and 128, 16 fixed decode steps | [Resident execution](../../tensor-engine-llm/src/qwen4/resident/mod.rs) caches plans. [Prefill](../../tensor-engine-llm/src/qwen4/resident/prefill.rs) batches through the final token before terminal attention and uses a [compact scan](../../benchmarks/stress/qwen-cuda/README.md#compact-scan-and-cached-bf16-products) on supported queues. Prefill routing IDs still return to the host. | Check prediction IDs, recurrent state and routed row order. Separate projections, recurrence and expert work. Count allocations, events and host reads per token. |
+| [Qwen4 Wide](../../tensor-engine-llm/examples/qwen4/README.md), synthetic two-layer model, prompts 32 and 128, 16 fixed decode steps | [Resident execution](../../tensor-engine-llm/src/qwen4/resident/mod.rs) caches plans. [Prefill](../../tensor-engine-llm/src/qwen4/resident/prefill.rs) batches through the final token before terminal attention and uses a [compact scan](../../benchmarks/stress/qwen-cuda/README.md#compact-scan-and-cached-bf16-products) on supported queues. Metal and CUDA keep batched prefill routing IDs on device. Streamed decode can still read selectors. | Check prediction IDs, recurrent state and routed row order. Separate projections, recurrence and expert work. Count allocations, events and host reads per token. |
 | [Wind tunnel](../../examples/lbm/lbm.py), D2Q9 cylinder, 256 × 96, Re 100 | A TE loop gathers neighbors, updates nine populations and samples through collect. Run 256 steps sampling every 8, then 4096 every 64. | Compare every sampled population, boundaries and sample order against the original loop. Record time per step, lattice updates/s and history bytes separately from scratch. |
 | [Weather](../../examples/weather/run.py), 16³ warm bubble, 0.5 s steps, 1200 and 2400 steps | A host loop invokes three Runge–Kutta graphs and Kessler physics. The GPU runner defaults to resident fields on macOS. Check actual transfers on CUDA. | Compare fields every 600 steps, water inventory and Courant decisions. Record time per stage and step, readbacks and waits. Use the [Float64 diagnostic](../../examples/weather/diagnose.py) to investigate the first divergence. |
 
@@ -111,7 +227,7 @@ also runs on all three backends with the same resident input layout.
 and [wide RMS normalization](../../benchmarks/performance/rms-fusion/README.md)
 use shared matchers across Metal, CUDA and HIP. The [repeated region tests](../../benchmarks/performance/repeated-region/README.md)
 cover sampled observations, early exits and grid loops. Multi-row stencil
-fusion is a possible follow-up. AMD hardware validation is on hold.
+fusion is covered in v0.7.0. AMD hardware validation is on hold.
 
 ### Follow-up on persistent bindings
 

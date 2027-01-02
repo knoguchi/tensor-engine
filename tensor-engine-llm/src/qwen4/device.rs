@@ -11,12 +11,22 @@ pub struct DeviceStats {
     pub device_graphs: usize,
     /// Resident submissions that reused a cached execution plan.
     pub plan_hits: u64,
+    /// Structural lookups requiring a fresh plan.
+    pub plan_misses: u64,
+    /// Graphs that reused resolved shapes independently of plan hits.
+    pub resolution_hits: u64,
     /// GPU command reuse counters, separate from structural plan hits.
     pub regions: tensor_engine_runtime::RegionStats,
     /// High-water mark for the resident graph-buffer pool, excluding driver resources.
     pub peak_pool_bytes: Option<usize>,
     /// Ordered rank-one updates submitted as a single kernel per sequence chunk.
     pub scan_dispatches: u64,
+    /// Grouped row products encoded on device, excluding direct row kernels.
+    pub grouped_dispatches: u64,
+    /// Original matrix products eliminated by resident plan selection.
+    pub products_saved: usize,
+    /// Submissions where the planner combined projections.
+    pub combined_graphs: usize,
     pub uploaded_bytes: usize,
     pub downloaded_bytes: usize,
     pub matched_weight_bytes: usize,

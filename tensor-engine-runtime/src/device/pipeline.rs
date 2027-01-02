@@ -2,6 +2,8 @@
 mod batches;
 pub use batches::{BatchDecision, BatchStats};
 mod memory;
+mod observation;
+pub use observation::ObservationDevice;
 mod repeat;
 pub use memory::{ResidentMemory, ResidentStorage, StorageIdentity};
 pub use repeat::{RepeatResult, RepeatedRegion, StepBoundary};
@@ -68,6 +70,7 @@ fn binary_upload<D: Device>(
 struct Slot<D: Device> {
     id: u64,
     graph: Arc<Graph>,
+    resolution: Option<tensor_engine_ir::Resolution>,
     fusion: Option<Programs<D>>,
     variant: Option<Box<batches::Variant>>,
 }
@@ -163,6 +166,7 @@ pub struct ResidentPipeline<D: Device> {
     batch: Option<Box<batches::Batcher>>,
     capacity: usize,
     plans: PlanCache,
+    resolution_hits: u64,
     pending: bool,
     scan_dispatches: u64,
     ledger: Option<memory::Ledger<D::Buffer>>,
@@ -180,6 +184,7 @@ impl<D: Device> ResidentPipeline<D> {
             fusion: false,
             batch: None,
             capacity,
+            resolution_hits: 0,
             plans: PlanCache::with_capacity(capacity),
             pending: false,
             scan_dispatches: 0,
@@ -202,6 +207,11 @@ impl<D: Device> ResidentPipeline<D> {
     /// Physical allocations for graph buffers, when exposed by the backend.
     pub fn pool_stats(&self) -> Option<super::ResidentPoolStats> {
         self.device.resident_pool_stats()
+    }
+
+    /// Encoded grouped products, excluding direct per-row kernels.
+    pub fn grouped_row_dispatches(&self) -> Option<u64> {
+        self.device.grouped_row_dispatches()
     }
 
     /// Number of fused rank-one scans submitted by successful graphs.
@@ -286,6 +296,11 @@ impl<D: Device> ResidentPipeline<D> {
     pub fn region_stats(&self) -> super::RegionStats {
         self.device.region_stats()
     }
+    /// Submissions that reused shape inference and fixed slice extents.
+    pub fn resolution_hits(&self) -> u64 {
+        self.resolution_hits
+    }
+
     pub fn plan_hits(&self) -> u64 {
         self.plans.hits()
     }
@@ -329,9 +344,21 @@ impl<D: Device> ResidentPipeline<D> {
             let mut chain = ResidentChain {
                 pipeline: self,
                 signal,
+                observing: false,
+                failed: None,
             };
             let value = run(&mut chain);
             let finished = chain.pipeline.finish();
+            if let Some(err) = chain.failed.take() {
+                return Err(err);
+            }
+            if chain.observing {
+                // The request closure caught a panic in an observation.
+                return Err(TensorError::new(
+                    tensor_engine_core::ErrorCode::InvalidGraph,
+                    "incomplete observation",
+                ));
+            }
             value.and_then(|v| finished.map(|_| v))
         });
         result.inspect_err(|_| self.weights.clear())
@@ -406,12 +433,23 @@ impl<D: Device> ResidentPipeline<D> {
                         id,
                         graph: graph.into(),
                         variant: None,
+                        resolution: None,
                         fusion: None,
                     }
                 }
             }
         };
-        let result = slot.graph.resolve(&types).and_then(|resolved| {
+        let resolved = if let Some(cached) = slot
+            .resolution
+            .take()
+            .and_then(|r| r.bind(&slot.graph, &types))
+        {
+            self.resolution_hits += 1;
+            Ok(cached)
+        } else {
+            slot.graph.resolve(&types)
+        };
+        let result = resolved.and_then(|resolved| {
             if self.fusion {
                 if slot
                     .fusion
@@ -432,7 +470,9 @@ impl<D: Device> ResidentPipeline<D> {
                         });
                 }
             }
-            run(self, &resolved, &mut slot.fusion)
+            let result = run(self, &resolved, &mut slot.fusion);
+            slot.resolution = Some(resolved.into_resolution());
+            result
         });
         if result.is_err() {
             self.device.forget_regions(slot.graph.identity());
@@ -628,6 +668,8 @@ impl<D: Device> Drop for ResidentPipeline<D> {
 pub struct ResidentChain<'a, D: Device> {
     pipeline: &'a mut ResidentPipeline<D>,
     signal: Arc<crate::query::Signal>,
+    observing: bool,
+    failed: Option<TensorError>,
 }
 
 impl<D: Device> ResidentChain<'_, D> {
@@ -644,8 +686,8 @@ impl<D: Device> ResidentChain<'_, D> {
         rows: usize,
         working_set: usize,
     ) -> Result<ResidentOutputs<D::Buffer>, TensorError> {
-        self.signal.check()?;
-        self.pipeline.submit_inner(
+        self.check_request()?;
+        let result = self.pipeline.submit_inner(
             Some(self.signal.clone()),
             id,
             graph,
@@ -654,7 +696,12 @@ impl<D: Device> ResidentChain<'_, D> {
             keys,
             rows,
             working_set,
-        )
+        );
+        if self.observing {
+            self.record_failure(result)
+        } else {
+            result
+        }
     }
 }
 

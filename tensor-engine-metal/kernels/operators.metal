@@ -238,13 +238,28 @@ inline float group_max(float value, threadgroup float *shared, uint simd, uint s
     return value;
 }
 
+// View reductions only change the input base of each logical line.
+// The dense reduction tree and the stride within a line remain unchanged.
+struct Reduction {
+    Lines lines;
+    Strided view;
+};
+
+inline ulong line_start(constant Reduction &r, uint i)
+{
+    if (r.view.count) return locate(r.view, i).x;
+    constant Lines &p = r.lines;
+    return ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+}
+
 kernel void sum_threads(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
-    constant Lines &p [[buffer(2)]],
+    constant Reduction &r [[buffer(2)]],
     uint i [[thread_position_in_grid]])
 {
-    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+    constant Lines &p = r.lines;
+    x += line_start(r, i);
     float3 sum(0,0,1);
     for (uint j = 0; j < p.len; j++) sum = sum_pair(sum,float3(x[ulong(j)*p.inner],0,1));
     out[i] = sum.x*sum.z;
@@ -253,12 +268,13 @@ kernel void sum_threads(
 kernel void sum_simds(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
-    constant Lines &p [[buffer(2)]],
+    constant Reduction &r [[buffer(2)]],
     THREAD)
 {
+    constant Lines &p = r.lines;
     const uint i = group * simds + simd;
     if (i >= p.count) return;
-    x += p.parts > 1 ? ulong(i)*p.len*4 : ulong(i / p.inner)*p.len*p.inner + i%p.inner;
+    x += p.parts > 1 ? ulong(i)*p.len*4 : line_start(r, i);
     float3 sum(0,0,1);
     for (uint j = lane; j < p.len; j += lanes) {
         float3 next = p.parts > 1 ? ((device const float3 *)x)[j]
@@ -272,13 +288,14 @@ kernel void sum_simds(
 kernel void sum_groups(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
-    constant Lines &p [[buffer(2)]],
+    constant Reduction &r [[buffer(2)]],
     THREAD)
 {
+    constant Lines &p = r.lines;
     threadgroup float3 shared[SIMDS];
     const uint i = group / p.parts;
     const uint2 range = part_of(p.len, p.parts, group % p.parts);
-    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+    x += line_start(r, i);
     float3 sum(0,0,1);
     for (uint j = range.x + thread_index; j < range.y; j += threads)
         sum = sum_pair(sum,float3(x[ulong(j)*p.inner],0,1));
@@ -309,10 +326,11 @@ inline float neutral(uint op)
 kernel void reduce_threads(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
-    constant Lines &p [[buffer(2)]],
+    constant Reduction &r [[buffer(2)]],
     uint i [[thread_position_in_grid]])
 {
-    x += ulong(i / p.inner) * p.len * p.inner + i % p.inner;
+    constant Lines &p = r.lines;
+    x += line_start(r, i);
     float value = neutral(p.k);
     for (uint j = 0; j < p.len; j++) value = combine(p.k, value, x[ulong(j) * p.inner]);
     out[i] = value;
@@ -322,12 +340,13 @@ kernel void reduce_threads(
 kernel void reduce_groups(
     device const float *x [[buffer(0)]],
     device float *out [[buffer(1)]],
-    constant Lines &p [[buffer(2)]],
+    constant Reduction &r [[buffer(2)]],
     uint group [[threadgroup_position_in_grid]],
     uint t [[thread_index_in_threadgroup]])
 {
+    constant Lines &p = r.lines;
     threadgroup float shared[256];
-    x += ulong(group / p.inner) * p.len * p.inner + group % p.inner;
+    x += line_start(r, group);
     float value = neutral(p.k);
     for (uint j = t; j < p.len; j += 256) value = combine(p.k, value, x[ulong(j) * p.inner]);
     shared[t] = value;

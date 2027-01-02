@@ -1,0 +1,9 @@
+device,prompt,phase,tok_s_266,tok_s,change_pct
+mac-metal,32,prefill,14169.74,15698.46,10.79
+mac-metal,32,decode16,853.37,897.3,5.15
+mac-metal,128,prefill,35419.45,37244.03,5.15
+mac-metal,128,decode16,808.71,883.02,9.19
+black-cuda,32,prefill,24056.33,23324.77,-3.04
+black-cuda,32,decode16,1588.7,1596.5,0.49
+black-cuda,128,prefill,66582.99,64810.78,-2.66
+black-cuda,128,decode16,1509.92,1518.39,0.56

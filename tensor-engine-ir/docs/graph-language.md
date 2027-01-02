@@ -424,7 +424,10 @@ With one logical batch row, a shared Float32 bank and contiguous inputs
 at offset zero, CUDA and Metal can consume resident IDs directly. Keep
 the gather private to the product. The grouped path accepts up to 65,535
 row-choice pairs. The GPU groups matching rows within windows of 32 and
-writes each product back to its original position. Floating-point sums
+writes each product back to its original position. For widths of at least
+64 columns divisible by four, CUDA can reuse each input value across four
+adjacent columns. The matrix bank and output must both start on a 16-byte
+boundary. Other widths and alignments use scalar loads. Floating-point sums
 can round differently from separate products.
 
 For eligible inputs the device uses individual products when T is one

@@ -2,7 +2,8 @@
 use super::{DType, Kernel, Node, Replacement, ResolvedGraph, ValueId};
 
 /// An indirect Float32 load. The backend must bounds-check the UInt32
-/// index against the expression element count before reading the source.
+/// index against the length of ONE logical row before reading the source.
+/// The source and the index map can have different row strides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lookup {
     /// Leaf number. Its part input now identifies the original source tensor.
@@ -29,7 +30,7 @@ pub fn candidates(graph: &ResolvedGraph<'_>) -> Vec<bool> {
         .collect()
 }
 
-/// Rewrite a single logical row's map to read through neighbor indices.
+/// Rewrite the row-local map to read through neighbor indices.
 ///
 /// Pass the candidate table for this graph, and a replacement and kernel
 /// returned together by [super::Cones::select]. An empty result leaves both
@@ -48,7 +49,7 @@ pub fn fold(
         return vec![];
     };
     let e = &part.expression;
-    if program.sums || e.axes != 1 {
+    if program.sums || e.axes != 1 || e.count == 0 || e.dims[0] != e.count {
         return vec![];
     }
     let shape = [e.count as usize];

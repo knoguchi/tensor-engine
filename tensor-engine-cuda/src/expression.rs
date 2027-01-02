@@ -25,6 +25,8 @@ use tensor_engine_runtime::expression::{
     Expression, Kernel, LEAVES, RmsNorm, stencil, transpose_product,
 };
 use tensor_engine_runtime::strided::ViewMap;
+#[cfg(not(te_rocm))]
+use tensor_engine_runtime::strided::ViewReduction;
 use tensor_engine_runtime::{DeviceOp, Fusion, Operand, Replacement};
 
 pub(super) struct Functions {
@@ -122,6 +124,21 @@ fn register_program(e: &Expression, sums: bool) -> Option<u32> {
             _ => return None,
         };
     }
+    // In a post-sum program only register split-1 survives the reduction.
+    // Match both sides and the exact split before selecting a short sum.
+    if sums && e.step[0].unused != 0 {
+        #[rustfmt::skip]
+        return match (e.step[0].unused, &*pattern) {
+            (3, [Input(0), Input(1), Mul(0, 1), Scalar, Scalar, Mul(2, 4),
+                 Exp(5), Add(3, 6), Inv(7), Mul(2, 8)]) => Some(4),
+            (3, [Input(2), Input(3), Mul(0, 1), Input(0), Input(1), Add(3, 4),
+                 Scalar, Scalar, Mul(2, 7), Exp(8), Add(6, 9), Inv(10),
+                 Mul(2, 11), Add(5, 12)]) => Some(5),
+            (9, [Input(0), Scalar, Input(1), Scalar, Mul(2, 3), Exp(4),
+                 Add(1, 5), Inv(6), Mul(0, 7), Scalar, Mul(8, 9)]) => Some(7),
+            _ => None,
+        };
+    }
     // Inputs index leaves. All other operands are earlier instruction
     // positions. Match exactly, including shared constants (same register).
     #[rustfmt::skip]
@@ -150,6 +167,13 @@ fn register_program(e: &Expression, sums: bool) -> Option<u32> {
             Input(0), Scalar, Input(1), Scalar, Mul(2, 3), Exp(4), Add(1, 5), Inv(6),
             Mul(0, 7),
         ]) => 10,
+        // Compose the gated map (10) with two scaled additions. All
+        // coefficients and broadcast strides remain launch parameters.
+        (false, [
+            Input(0), Input(1), Input(2), Scalar, Input(3), Scalar, Mul(4, 5),
+            Exp(6), Add(3, 7), Inv(8), Mul(2, 9), Add(1, 10),
+            Input(4), Mul(11, 12), Add(0, 13),
+        ]) => 11,
         (true, [Input(0), Mul(0, 0)]) => 1,
         (true, [Input(0), Input(1), Mul(0, 1)]) => 2,
         (true, [
@@ -179,6 +203,8 @@ unsafe impl DeviceRepr for Indices {}
 
 enum Program {
     View(ViewMap),
+    #[cfg(not(te_rocm))]
+    ViewReduction(ViewReduction),
     Column(selected_column::Column),
     RmsNorm(RmsNorm),
     Standard(Kernel, Vec<stencil::Lookup>),
@@ -273,7 +299,7 @@ impl<'a> Expressions<'a> {
                 },
             )
         } else if let Some((mut spec, mut kernel)) = self.cones.select(graph, id, rows, mode) {
-            let lookups = if self.stencil && rows == 1 {
+            let lookups = if self.stencil {
                 let candidates = self.candidates.get_or_init(|| stencil::candidates(graph));
                 stencil::fold(graph, candidates, &mut spec, &mut kernel)
             } else {
@@ -281,6 +307,13 @@ impl<'a> Expressions<'a> {
             };
             (spec, Program::Standard(kernel, lookups))
         } else {
+            #[cfg(not(te_rocm))]
+            if let Some((spec, plan)) = ViewReduction::select(graph, id, rows) {
+                self.programs
+                    .borrow_mut()
+                    .insert(id, Program::ViewReduction(plan));
+                return Some(spec);
+            }
             // Larger expression cones already fold views. A single consumer
             // with only views below it can instead use the strided map.
             let (spec, plan) = ViewMap::select(graph, id, rows)?;
@@ -400,6 +433,13 @@ impl Expressions<'_> {
             .get(&op.id)
             .ok_or_else(|| error(ErrorCode::Internal, "the expression was not selected"))?
         {
+            #[cfg(not(te_rocm))]
+            Program::ViewReduction(plan) => {
+                let call = plan
+                    .call(op)
+                    .ok_or_else(|| error(ErrorCode::InvalidGraph, "invalid strided reduction"))?;
+                return device.strided_reduction(call, op, inputs);
+            }
             Program::View(plan) => {
                 if inputs.iter().any(|b| !b.is_on(device)) {
                     return Err(error(
@@ -459,6 +499,17 @@ impl Expressions<'_> {
             }
             Kernel::Expression(program) => program,
         };
+        if !lookups.is_empty() {
+            Device::validate_strided_inputs(op, inputs)?;
+            if inputs.iter().any(|v| !v.is_on(device))
+                || op
+                    .operands
+                    .iter()
+                    .any(|v| v.is_converted || !v.offset.is_multiple_of(4))
+            {
+                return Err(error(ErrorCode::InvalidBuffer, "invalid stencil operands"));
+            }
+        }
         #[cfg(not(te_rocm))]
         let out = if let Some(graph) = _region {
             device.region_output(graph, op)?
@@ -502,10 +553,23 @@ impl Expressions<'_> {
             {
                 leaf.data = address(inputs[index]);
                 let operand = &op.operands[index];
+                if !lookups.is_empty() {
+                    leaf.data += operand.offset as u64;
+                }
                 if op.rows > 1 && !operand.is_constant {
                     let bytes = operand.descriptor.byte_size(1)?;
                     leaf.row_step = (if leaf.kind != 0 { bytes } else { bytes / 4 }) as u32;
                 }
+            }
+            // A map never reduces. Use the otherwise idle reduction stride
+            // for the independent UInt32 map stride, keeping the launch ABI.
+            for lookup in lookups {
+                let map = &op.operands[lookup.indices];
+                expression.leaf[lookup.leaf].reduce_step = if op.rows > 1 && !map.is_constant {
+                    expression.dims[0]
+                } else {
+                    0
+                };
             }
             let kernels = &device.expression;
             let post = program.sums && expression.step[0].unused != 0;
@@ -556,19 +620,43 @@ impl Expressions<'_> {
                 }
             };
             let mut register = None;
-            if !post
-                && lookups.is_empty()
+            if lookups.is_empty()
                 && let Some(op) = register_program(&expression, program.sums)
             {
                 if !program.sums {
                     register = Some((&kernels.register_map, op));
                 } else if parts.is_some() && matches!(op, 1 | 2 | 6) {
                     register = Some((&kernels.register_long, op));
-                } else if expression.reduce_len < 32 && matches!(op, 2 | 3) {
+                } else if matches!(
+                    Adders::select(expression.count, expression.reduce_len),
+                    Adders::Thread
+                ) && matches!(op, 2..=5 | 7)
+                {
                     register = Some((&kernels.register_sum, op));
                 }
             }
             let function = register.map_or(function, |(f, _)| f);
+            #[cfg(not(te_rocm))]
+            let function = if device.specialization.enabled && parts.is_none() {
+                let stencil = lookups.iter().fold(0u8, |mask, l| mask | (1 << l.leaf));
+                let warp = program.sums
+                    && matches!(
+                        Adders::select(expression.count, expression.reduce_len),
+                        Adders::Warp
+                    );
+                if let Some(compiled) =
+                    device
+                        .specialization
+                        .select(stream, &expression, program.sums, warp, stencil)
+                {
+                    register = None;
+                    compiled
+                } else {
+                    function
+                }
+            } else {
+                function
+            };
             // Count both stages of split reductions, including queued nodes.
             if post {
                 device.reduction_dispatches += 1 + u64::from(parts.is_some_and(|n| n > 1));
@@ -578,7 +666,8 @@ impl Expressions<'_> {
                 let stencil = (!lookups.is_empty()).then(|| {
                     let mut indices = [0; LEAVES];
                     for lookup in lookups {
-                        indices[lookup.leaf] = address(inputs[lookup.indices]);
+                        indices[lookup.leaf] = address(inputs[lookup.indices])
+                            + op.operands[lookup.indices].offset as u64;
                     }
                     device.check_status = true;
                     (indices, device.status.device_ptr(stream).0)
@@ -612,7 +701,8 @@ impl Expressions<'_> {
                 // Use the same deferred error as a standalone gather. No host
                 // read or stream barrier is needed between dependent kernels.
                 for lookup in lookups {
-                    indices.0[lookup.leaf] = address(inputs[lookup.indices]);
+                    indices.0[lookup.leaf] =
+                        address(inputs[lookup.indices]) + op.operands[lookup.indices].offset as u64;
                 }
                 device.check_status = true;
                 launch.arg(&indices).arg(&mut device.status);
@@ -812,6 +902,42 @@ mod tests {
     use tensor_engine_runtime::expression::Step;
 
     #[test]
+    fn post_sum_requires_the_exact_split_and_gate() {
+        let mut e = Expression {
+            leaves: 2,
+            steps: 10,
+            ..Default::default()
+        };
+        let ops = [
+            (5, 0, 0),
+            (5, 1, 0),
+            (1, 0, 1),
+            (6, 0, 0),
+            (6, 0, 0),
+            (1, 2, 4),
+            (2, 5, 2),
+            (0, 3, 6),
+            (4, 7, 2),
+            (1, 2, 8),
+        ];
+        for (step, (op, a, b)) in e.step.iter_mut().zip(ops) {
+            *step = Step {
+                op,
+                a,
+                b,
+                ..Default::default()
+            };
+        }
+        e.step[0].unused = 3;
+        assert_eq!(register_program(&e, true), Some(4));
+        e.step[0].unused = 5;
+        assert_eq!(register_program(&e, true), None);
+        e.step[0].unused = 3;
+        e.step[9].a = 4;
+        assert_eq!(register_program(&e, true), None);
+    }
+
+    #[test]
     fn register_program_requires_exact_operands_and_layout() {
         let mut e = Expression {
             leaves: 3,
@@ -841,6 +967,43 @@ mod tests {
         e.step[3].a = 0;
         assert_eq!(register_program(&e, false), None);
         e.steps = 25;
+        assert_eq!(register_program(&e, false), None);
+    }
+
+    #[test]
+    fn composed_gate_checks_operand_order() {
+        let mut e = Expression {
+            leaves: 5,
+            steps: 15,
+            ..Default::default()
+        };
+        for (s, (op, a, b)) in e.step.iter_mut().zip([
+            (5, 0, 0),
+            (5, 1, 0),
+            (5, 2, 0),
+            (6, 0, 0),
+            (5, 3, 0),
+            (6, 0, 0),
+            (1, 4, 5),
+            (2, 6, 0),
+            (0, 3, 7),
+            (4, 8, 0),
+            (1, 2, 9),
+            (0, 1, 10),
+            (5, 4, 0),
+            (1, 11, 12),
+            (0, 0, 13),
+        ]) {
+            *s = Step {
+                op,
+                a,
+                b,
+                ..Default::default()
+            };
+        }
+        assert_eq!(register_program(&e, false), Some(11));
+        assert_eq!(register_program(&e, true), None);
+        e.step[13].a = 10;
         assert_eq!(register_program(&e, false), None);
     }
 

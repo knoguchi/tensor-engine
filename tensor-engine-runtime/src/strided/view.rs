@@ -2,7 +2,7 @@
 use super::{AXES, Call, Space, binary_code, start, steps, unary_code, with_rows};
 use crate::{DeviceOp, Replacement};
 use tensor_engine_core::{DType, TensorDescriptor};
-use tensor_engine_ir::{Extent, Node, ResolvedGraph, ValueId};
+use tensor_engine_ir::{Extent, Node, ReduceOp, ResolvedGraph, ValueId};
 
 struct Layout {
     base: TensorDescriptor,
@@ -132,6 +132,10 @@ impl ViewMap {
     }
 
     pub fn call(&self, op: &DeviceOp<'_>) -> Option<Call> {
+        Some(Call::Map(self.bind(op)?, None))
+    }
+
+    fn bind(&self, op: &DeviceOp<'_>) -> Option<super::Strided> {
         if !(1..=self.rows).contains(&op.rows)
             || op.output != &self.output
             || op.operands.len() != self.inputs.len()
@@ -156,7 +160,134 @@ impl ViewMap {
             space.steps[i][0] = super::row_step(operand);
             space.steps[i][1..].copy_from_slice(&view.strides);
         }
-        Some(Call::Map(space.build(self.code)?, None))
+        space.build(self.code)
+    }
+}
+
+/// A reduction reads a line for each dense output element. The reduced
+/// dimension is retained with extent one in the IR, so the same offset
+/// calculation as ViewMap addresses the first element of each line.
+pub struct ViewReduction {
+    map: ViewMap,
+    len: u32,
+    stride: u32,
+}
+
+fn reduction(node: &Node) -> Option<(ValueId, usize, u32)> {
+    match *node {
+        Node::ReduceSum { input, axis } => Some((input, axis, 0)),
+        Node::Reduce { input, axis, op } => Some((
+            input,
+            axis,
+            match op {
+                ReduceOp::Max => 1,
+                ReduceOp::Min => 2,
+                ReduceOp::Prod => 3,
+                _ => return None,
+            },
+        )),
+        _ => None,
+    }
+}
+
+impl ViewReduction {
+    /// Compose fixed slices and permutations back to the actual owner.
+    pub fn select(g: &ResolvedGraph<'_>, id: ValueId, rows: usize) -> Option<(Replacement, Self)> {
+        let (input, axis, code) = reduction(g.node(id))?;
+        // A returned view already needs dense storage. Consume that copy
+        // so its owner can die before the reduction.
+        if g.graph().outputs().contains(&input) {
+            return None;
+        }
+        if !matches!(
+            g.node(input),
+            Node::Transpose { .. }
+                | Node::Slice {
+                    start: Extent::Fixed(_),
+                    ..
+                }
+        ) {
+            return None;
+        }
+        let output = descriptor(g, id, rows)?;
+        let rank = output.rank();
+        if rank + usize::from(rows > 1) > AXES {
+            return None;
+        }
+        let (base, layout) = layout(g, input, rank, rows)?;
+        let mut plan = Self::new(
+            layout,
+            &descriptor(g, input, rows)?.shape,
+            output,
+            axis,
+            code,
+        )?;
+        plan.map.rows = rows;
+        Some((
+            Replacement {
+                name: "StridedReduction",
+                inputs: vec![base],
+            },
+            plan,
+        ))
+    }
+
+    fn new(
+        layout: Layout,
+        shape: &[usize],
+        output: &TensorDescriptor,
+        axis: usize,
+        code: u32,
+    ) -> Option<Self> {
+        let len = (*shape.get(axis)?).try_into().ok()?;
+        if len == 0
+            || output.rank() != shape.len()
+            || shape
+                .iter()
+                .enumerate()
+                .any(|(i, &n)| output.shape[i] != if i == axis { 1 } else { n })
+        {
+            return None;
+        }
+        let stride = (*layout.strides.get(axis)?).try_into().ok()?;
+        Some(Self {
+            map: ViewMap {
+                code,
+                inputs: vec![layout],
+                output: output.clone(),
+                rows: 1,
+            },
+            len,
+            stride,
+        })
+    }
+    /// Return a map to line starts, the number of terms and their stride
+    /// in elements. Operation codes 0 to 3 denote sum, max, min and product.
+    pub fn call(&self, op: &DeviceOp<'_>) -> Option<(super::Strided, u32, u32)> {
+        Some((self.map.bind(op)?, self.len, self.stride))
+    }
+    /// Bind an ordinary dense operand using the same line ABI.
+    pub fn dense(op: &DeviceOp<'_>) -> Option<(super::Strided, u32, u32)> {
+        let [arg] = op.operands else {
+            return None;
+        };
+        let (_, axis, code) = reduction(op.node)?;
+        let d = arg.descriptor;
+        if d.plain() != Some(DType::Float32)
+            || op.output.plain() != Some(DType::Float32)
+            || d.rank() + usize::from(op.rows > 1) > AXES
+            || d.byte_size(op.rows).ok()? > u32::MAX as usize
+        {
+            return None;
+        }
+        let layout = Layout {
+            base: d.clone(),
+            first: 0,
+            strides: steps(&d.shape, d.rank()),
+        };
+        let mut plan = Self::new(layout, &d.shape, op.output, axis, code)?;
+        plan.map.rows = op.rows;
+        plan.call(op)
     }
 }
 
@@ -200,6 +331,48 @@ mod tests {
         assert_eq!(&space.a[..4], &[105, 1, 35, 7]);
         assert_eq!(&space.b[..4], &[0, 0, 5, 0]);
         assert!(plan.call(&DeviceOp { rows: 9, ..op }).is_none());
+    }
+
+    #[test]
+    fn reduce_nested_view_with_a_tail_and_operand_offset() {
+        let graph: Graph = "(graph (per_row x Float32)
+            (output (reduce_sum (slice (transpose (slice x 1 2 5) 1 0) 1 1 3) 1)))"
+            .parse()
+            .unwrap();
+        let types = [TensorDescriptor::new(DType::Float32, [5, 9])];
+        let g = graph.resolve(&types).unwrap();
+        let id = graph.outputs()[0];
+        let (spec, plan) = ViewReduction::select(&g, id, 4).unwrap();
+        assert_eq!(spec.inputs, graph.inputs());
+        let op = DeviceOp {
+            id,
+            node: g.node(id),
+            rows: 2,
+            output: g.descriptor(id).unwrap(),
+            operands: &[Operand {
+                descriptor: &types[0],
+                offset: 8,
+                is_constant: false,
+                is_converted: false,
+            }],
+        };
+        let (space, len, stride) = plan.call(&op).unwrap();
+        assert_eq!((space.a_start, space.count, len, stride), (13, 10, 3, 9));
+        assert_eq!(&space.a[..2], &[45, 1]);
+        assert!(plan.call(&DeviceOp { rows: 5, ..op }).is_none());
+    }
+
+    #[test]
+    fn consume_an_already_dense_or_returned_value_in_place() {
+        let graph: Graph = "(graph (per_row x Float32)
+            (let* ((v (transpose x 1 0))) (output (reduce_max v 0) (reduce_sum x 1) v)))"
+            .parse()
+            .unwrap();
+        let types = [TensorDescriptor::new(DType::Float32, [5, 9])];
+        let g = graph.resolve(&types).unwrap();
+        for &id in graph.outputs() {
+            assert!(ViewReduction::select(&g, id, 1).is_none());
+        }
     }
 
     #[test]

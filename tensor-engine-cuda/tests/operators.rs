@@ -1015,3 +1015,28 @@ fn reductions_cumulative_operators_and_sorts_match_the_cpu() {
         check(&mut device, graph, 1, &[input]);
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn gated_short_sums_match_the_cpu() {
+    let mut device = Device::new().unwrap();
+    for k in [1, 4, 7, 31, 32] {
+        let x = || Input::f32(&[k, 257], 1, false);
+        let b = || Input::f32(&[257], 1, false);
+        let pair = "(per_row x Float32) (per_row y Float32)";
+        let dot = "(reduce_sum (mul x y) 0)";
+        let gate = "(mul s (reciprocal (add 1.25 (exp (mul s -0.75)))))";
+        let simple = format!("(graph {pair} (let* ((s {dot})) (output {gate})))");
+        let residual = format!(
+            "(graph (per_row a Float32) (per_row b Float32) {pair}
+            (let* ((s {dot})) (output (add (add a b) {gate}))))"
+        );
+        let scaled = format!(
+            "(graph {pair} (output (mul (reduce_sum
+            (mul x (reciprocal (add 1.25 (exp (mul y -0.75))))) 0) 0.5)))"
+        );
+        check(&mut device, &simple, 1, &[x(), x()]);
+        check(&mut device, &residual, 1, &[b(), b(), x(), x()]);
+        check(&mut device, &scaled, 1, &[x(), x()]);
+    }
+}

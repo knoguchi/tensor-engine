@@ -9,6 +9,14 @@ use crate::{Extent, Graph, MAX_RANK, Node, ValueId};
 #[derive(Debug)]
 pub struct ResolvedGraph<'g> {
     graph: &'g Graph,
+    resolution: Resolution,
+}
+
+/// Shape-dependent tables for a single immutable graph. No tensor values
+/// or buffers are retained. Move these tables back into a compatible call.
+#[derive(Debug)]
+pub struct Resolution {
+    identity: u64,
     /// By value position. `None` for operators no output uses.
     descriptors: Vec<Option<TensorDescriptor>>,
     outputs: Vec<TensorDescriptor>,
@@ -75,9 +83,12 @@ impl Graph {
             .collect::<Result<_, _>>()?;
         Ok(ResolvedGraph {
             graph: self,
-            descriptors,
-            outputs,
-            slices,
+            resolution: Resolution {
+                identity: self.identity(),
+                descriptors,
+                outputs,
+                slices,
+            },
         })
     }
 }
@@ -133,14 +144,44 @@ fn required(
     })
 }
 
+impl Resolution {
+    /// Reattach to the same graph with exactly matching input metadata.
+    /// Dynamic index values and their validity are checked at execution.
+    pub fn bind<'g>(
+        self,
+        graph: &'g Graph,
+        inputs: &[TensorDescriptor],
+    ) -> Option<ResolvedGraph<'g>> {
+        if self.identity != graph.identity()
+            || inputs.len() != graph.inputs().len()
+            || graph
+                .inputs()
+                .iter()
+                .zip(inputs)
+                .any(|(id, d)| self.descriptors[id.index()].as_ref() != Some(d))
+        {
+            return None;
+        }
+        Some(ResolvedGraph {
+            graph,
+            resolution: self,
+        })
+    }
+}
+
 impl<'g> ResolvedGraph<'g> {
+    /// Detach the inferred metadata for a subsequent submission.
+    pub fn into_resolution(self) -> Resolution {
+        self.resolution
+    }
+
     pub fn graph(&self) -> &'g Graph {
         self.graph
     }
 
     /// Like [`Graph::node`]. The extents of a slice are fixed.
     pub fn node(&self, id: ValueId) -> &Node {
-        match self.slices.get(&id.index()) {
+        match self.resolution.slices.get(&id.index()) {
             Some(node) => node,
             None => self.graph.node(id),
         }
@@ -148,13 +189,41 @@ impl<'g> ResolvedGraph<'g> {
 
     /// Types of the outputs for one row. The caller allocates `rows` of each.
     pub fn output_descriptors(&self) -> &[TensorDescriptor] {
-        &self.outputs
+        &self.resolution.outputs
     }
 
     /// Actual type of a value, or `None` for an unused operator.
     ///
     /// Panics if `id` is out of range.
     pub fn descriptor(&self, id: ValueId) -> Option<&TensorDescriptor> {
-        self.descriptors[id.index()].as_ref()
+        self.resolution.descriptors[id.index()].as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensor_engine_core::DType;
+
+    #[test]
+    fn detached_resolution_requires_graph_and_complete_input_signature() {
+        let text = "(graph (per_row x Float32) (per_row ids UInt32) (output (gather x ids 0)))";
+        let g: Graph = text.parse().unwrap();
+        let other: Graph = text.parse().unwrap();
+        let args = [
+            TensorDescriptor::new(DType::Float32, [5, 3]),
+            TensorDescriptor::new(DType::UInt32, [2]),
+        ];
+        let tables = || g.resolve(&args).unwrap().into_resolution();
+        assert!(tables().bind(&other, &args).is_none());
+        assert!(tables().bind(&g, &args[..1]).is_none());
+        for changed in [
+            TensorDescriptor::new(DType::UInt32, [3]),
+            TensorDescriptor::new(DType::Float32, [2]),
+        ] {
+            assert!(tables().bind(&g, &[args[0].clone(), changed]).is_none());
+        }
+        let current = tables().bind(&g, &args).unwrap();
+        assert_eq!(current.output_descriptors()[0].shape, [2, 3]);
     }
 }

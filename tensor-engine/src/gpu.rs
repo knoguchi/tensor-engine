@@ -27,6 +27,14 @@ const LIMIT: usize = DEFAULT_CACHE_BYTES;
 /// models leave the device to make room for it.
 const WORKING_BYTES: usize = LIMIT / 4;
 
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+struct ObservedGraph {
+    identity: u64,
+    types: Vec<(tensor_engine_core::TensorDescriptor, bool)>,
+    signature: Arc<str>,
+    calls: u64,
+}
+
 pub(crate) struct Gpu {
     /// Runs products of graphs without shared inputs, and `te_matmul`.
     products: CachedDevice,
@@ -34,11 +42,23 @@ pub(crate) struct Gpu {
     // without capturing commands or borrowing a caller's stream.
     pool_direct: bool,
     weights: ModelCache<GraphBuffer>,
+    limit: usize,
     cones: HashMap<u64, (u64, Cones)>,
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    observed: HashMap<u64, ObservedGraph>,
 }
 
 impl Gpu {
     pub fn open(ordinal: usize) -> Result<Self, TensorError> {
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        let gpu = {
+            let limit = LIMIT - crate::queued::TOTAL_BYTES;
+            let mut legacy = Self::new(CachedDevice::with_limit(ordinal, limit)?);
+            legacy.limit = limit;
+            legacy.weights.set_budget(limit);
+            legacy
+        };
+        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
         let gpu = Self::new(CachedDevice::with_ordinal(ordinal)?);
         #[cfg(all(feature = "cuda", not(feature = "rocm")))]
         let gpu = {
@@ -53,12 +73,128 @@ impl Gpu {
         Ok(gpu)
     }
 
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn queue_worker(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        // SAFETY: the queue leases this stream exclusively for synchronous
+        // graph calls. Shared weights are published after upload completion
+        // and pinned through every reader's completion or cancellation drain.
+        // Tiled transfers and graph replay fence their own cross-stream work.
+        let mut worker = Self::new(unsafe { CachedDevice::with_ordered_worker(ordinal, limit)? });
+        worker.limit = limit;
+        worker.weights.set_budget(limit);
+        if std::env::var_os("TE_CUDA_REGION_REPLAY").as_deref() == Some("1".as_ref()) {
+            worker.products.device_mut().enable_region_replay();
+        } else {
+            worker.pool_direct = true;
+        }
+        Ok(worker)
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn drain(&mut self) -> Result<(), TensorError> {
+        self.products.device_mut().finish()
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn bind_weight(&mut self, weight: &Arc<GraphBuffer>) -> Option<Arc<GraphBuffer>> {
+        // SAFETY: shared weights finish upload before publication. The queue
+        // retains a pin outside its lease until the graph or drain completes.
+        unsafe { self.products.device_mut().bind_shared_weight(weight) }
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_queued(
+        &mut self,
+        model: u64,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        context: tensor_engine_runtime::QueryContext,
+        reserved: Vec<Option<Arc<GraphBuffer>>>,
+        costs: Option<Arc<tensor_engine_runtime::CostModel>>,
+        loader: &mut tensor_engine_runtime::ReservedInputLoader<'_, Device>,
+    ) -> Result<tensor_engine_runtime::DeviceResources, TensorError> {
+        let observed = costs
+            .as_ref()
+            .filter(|costs| costs.has_strategies())
+            .map(|_| {
+                let identity = graph.graph().identity();
+                let signature = || ObservedGraph {
+                    identity,
+                    types: inputs
+                        .iter()
+                        .map(|b| (b.descriptor.clone(), b.is_constant))
+                        .collect(),
+                    signature: tensor_engine_runtime::execution_key(graph, inputs).into(),
+                    calls: 0,
+                };
+                let entry = self.observed.entry(model).or_insert_with(signature);
+                if entry.identity != identity
+                    || entry.types.len() != inputs.len()
+                    || !entry.types.iter().zip(inputs).all(|((ty, constant), b)| {
+                        ty == &b.descriptor && *constant == b.is_constant
+                    })
+                {
+                    *entry = signature();
+                }
+                entry.calls = entry.calls.saturating_add(1);
+                let resident = (0..inputs.len())
+                    .map(|i| {
+                        if reserved.get(i).is_some_and(Option::is_some) {
+                            '1'
+                        } else {
+                            '0'
+                        }
+                    })
+                    .collect::<String>();
+                (entry.signature.clone(), entry.calls, resident)
+            });
+        let replay_by_default = !self.pool_direct;
+        self.with_session(model, graph, inputs, keys, Vec::new(), |session, budget| {
+            context.attach(session);
+            let policy = observed.as_ref().and_then(|(signature, calls, resident)| {
+                costs.as_ref()?.execution_policy(
+                    signature,
+                    outputs.first()?.rows,
+                    budget,
+                    resident,
+                    *calls,
+                )
+            });
+            session.set_cost_model(costs);
+            if let Some(policy) = policy {
+                session.set_execution_policy(policy);
+            } else {
+                session.allow_execution_replay(replay_by_default);
+            }
+            // SAFETY: every supplied alias mirrors a validated immutable host
+            // input and is bound to this worker in its CUDA context.
+            unsafe {
+                session.execute_with_shared_loader(
+                    graph,
+                    inputs,
+                    keys,
+                    outputs,
+                    budget,
+                    reserved,
+                    Some(loader),
+                )?;
+            }
+            Ok(session.resources())
+        })
+    }
+
     pub fn new(products: CachedDevice) -> Self {
         Self {
             products,
             pool_direct: false,
             weights: ModelCache::new(LIMIT, EvictionPolicy::Lru),
+            limit: LIMIT,
             cones: HashMap::new(),
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            observed: HashMap::new(),
         }
     }
 
@@ -69,6 +205,8 @@ impl Gpu {
 
     pub fn release(&mut self, model: u64) {
         self.weights.release(model);
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        self.observed.remove(&model);
         let Some((identity, _)) = self.cones.remove(&model) else {
             return;
         };
@@ -153,7 +291,7 @@ impl Gpu {
         if self.pool_direct {
             // Graph weights already occupy this pool. The standalone
             // matrix cache allocates separately and shares the same limit.
-            let limit = LIMIT.saturating_sub(self.products.cached_bytes());
+            let limit = self.limit.saturating_sub(self.products.cached_bytes());
             self.products
                 .device_mut()
                 .set_resident_pool_limit(Some(limit));
@@ -173,7 +311,7 @@ impl Gpu {
             .iter()
             .zip(cache_keys)
             .filter(|(_, key)| key.is_some())
-            .fold(WORKING_BYTES, |n, (input, _)| {
+            .fold(self.limit / 4, |n, (input, _)| {
                 n.saturating_add(input.data.byte_len())
             });
         self.products
@@ -357,7 +495,7 @@ impl Gpu {
         _rows: usize,
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
-        let available = LIMIT.saturating_sub(self.constant_bytes());
+        let available = self.limit.saturating_sub(self.constant_bytes());
         let cones = Cones::new(graph.graph());
         let mut session = DeviceSession::new(self.products.device_mut());
         session.set_fusion(Expressions::new(&cones));

@@ -1,0 +1,75 @@
+--- a/tensor-engine/src/gpu.rs
++++ b/tensor-engine/src/gpu.rs
+@@ -114,2 +114,5 @@
+     ) -> Result<tensor_engine_runtime::DeviceResources, TensorError> {
++        let probe = std::env::var("TE_PLAN_PROBE").ok().map(|s| {
++            crate::queued::costs::parse_policy(&s).expect("invalid probe policy")
++        });
+         let observed = costs
+@@ -161,2 +164,22 @@
+             });
++            let policy = probe.or(policy);
++            let trace = std::env::var_os("TE_LOCK_TRACE");
++            if let Some(path) = &trace {
++                use std::io::Write;
++                static SEEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
++                let resident = (0..inputs.len())
++                    .map(|i| if reserved.get(i).is_some_and(Option::is_some) { '1' } else { '0' })
++                    .collect::<String>();
++                let marker = format!("{} {budget} {resident}", outputs[0].rows);
++                let mut seen = SEEN.lock().unwrap();
++                if seen.as_ref() != Some(&marker) {
++                    let key = tensor_engine_runtime::execution_key(graph, inputs);
++                    let metadata = format!("{marker} | {key}");
++                    let mut file = std::fs::OpenOptions::new().create(true).append(true)
++                        .open(std::path::Path::new(path).with_extension("keys")).unwrap();
++                    writeln!(file, "{metadata}").unwrap();
++                    *seen = Some(marker);
++                }
++            }
++            let start = tensor_engine_runtime::Device::region_stats(session.device());
+             session.set_cost_model(costs);
+@@ -180,3 +203,17 @@
+             }
+-            Ok(session.resources())
++            let stats = session.resources();
++            if let Some(path) = trace {
++                use std::io::Write;
++                static TRACE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
++                let mut file = TRACE.get_or_init(|| std::fs::OpenOptions::new().create(true)
++                    .append(true).open(std::path::Path::new(&path).with_extension("strategies")).unwrap());
++                let end = tensor_engine_runtime::Device::region_stats(session.device());
++                let chosen = policy.unwrap_or_default();
++                let line = format!("{},{},{},{},{},{},{},{},{}\n", stats.peak_bytes, stats.fused_steps,
++                    stats.tile_steps, stats.stream_steps, end.captures-start.captures,
++                    end.replays-start.replays, chosen.partition as u8, u8::from(chosen.fusion),
++                    u8::from(chosen.replay));
++                file.write_all(line.as_bytes()).unwrap();
++            }
++            Ok(stats)
+         })
+--- a/tensor-engine/src/queued.rs
++++ b/tensor-engine/src/queued.rs
+@@ -199,3 +199,4 @@
+     Some(
+-        query.with_worker(scheduler.worker_bytes, |worker, context, _wait| {
++        query.with_worker(scheduler.worker_bytes, |worker, context, wait| {
++            let started = std::time::Instant::now();
+             let before = worker.constant_bytes();
+@@ -272,2 +273,16 @@
+             );
++            if let (Ok(stats), Some(path)) = (&result, std::env::var_os("TE_LOCK_TRACE")) {
++                use std::io::Write;
++                static TRACE: OnceLock<std::fs::File> = OnceLock::new();
++                static PLACEMENT: OnceLock<std::fs::File> = OnceLock::new();
++                let open = |path| std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
++                let path = std::path::Path::new(&path);
++                let placement_path = path.with_extension("placement");
++                let mut file = TRACE.get_or_init(|| open(path));
++                let mut placements = PLACEMENT.get_or_init(|| open(&placement_path));
++                let line = format!("{},{},{}\n", outputs[0].rows, wait.as_nanos(), started.elapsed().as_nanos());
++                file.write_all(line.as_bytes()).unwrap();
++                let line = format!("{},{},{},{},{}\n", stats.cpu_steps, stats.gpu_steps, stats.uploaded_bytes, stats.downloaded_bytes, u8::from(stats.cost_placed));
++                placements.write_all(line.as_bytes()).unwrap();
++            }
+             let after = worker.constant_bytes();

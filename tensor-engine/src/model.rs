@@ -71,6 +71,8 @@ pub struct te_model {
 pub(crate) struct LoopPlan {
     pub types: Vec<TensorDescriptor>,
     pub limit: u32,
+    pub fuse: bool,
+    pub paired: bool,
     pub graph: Option<std::sync::Arc<Graph>>,
 }
 
@@ -642,7 +644,86 @@ pub unsafe extern "C" fn te_model_execute(
     output_count: u64,
     error: *mut te_error,
 ) -> i32 {
+    // SAFETY: the nullable query adds no pointer requirements for this entry point.
+    unsafe {
+        te_model_execute_cancellable(
+            model,
+            inputs,
+            input_count,
+            outputs,
+            output_count,
+            std::ptr::null(),
+            error,
+        )
+    }
+}
+
+/// A one-shot cancellation flag. The caller keeps it alive through execution.
+pub struct te_query {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    submitted: std::sync::atomic::AtomicBool,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn te_query_create() -> *mut te_query {
+    Box::into_raw(Box::new(te_query {
+        cancelled: Default::default(),
+        submitted: Default::default(),
+    }))
+}
+
+/// # Safety
+/// The handle must be live for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_query_cancel(query: *const te_query) {
+    // SAFETY: the caller keeps the handle live.
+    if let Some(query) = unsafe { query.as_ref() } {
+        query
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// # Safety
+/// No calls may be using this handle when it is released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_query_release(query: *mut te_query) {
+    if !query.is_null() {
+        // SAFETY: the caller relinquishes its only owning pointer.
+        drop(unsafe { Box::from_raw(query) });
+    }
+}
+
+/// # Safety
+/// As for te_model_execute. A non-null query must be live and submitted once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn te_model_execute_cancellable(
+    model: *const te_model,
+    inputs: *const te_batch,
+    input_count: u64,
+    outputs: *const te_batch_output,
+    output_count: u64,
+    query: *const te_query,
+    error: *mut te_error,
+) -> i32 {
+    use std::sync::atomic::Ordering;
     let outcome = measure(|| {
+        // SAFETY: the caller keeps a non-null query live.
+        let query = unsafe { query.as_ref() };
+        if query.is_some_and(|q| q.submitted.swap(true, Ordering::AcqRel)) {
+            return Err(TensorError::new(
+                ErrorCode::InvalidBuffer,
+                "query already submitted",
+            ));
+        }
+        let check = || {
+            if query.is_some_and(|q| q.cancelled.load(Ordering::Acquire)) {
+                Err(TensorError::new(ErrorCode::Cancelled, "query cancelled"))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         // SAFETY: guaranteed by the caller.
         let model = unsafe { model.as_ref() }.ok_or_else(|| null("model"))?;
         model.check_no_loop()?;
@@ -676,9 +757,16 @@ pub unsafe extern "C" fn te_model_execute(
         let bound = model.bind(shared_input, inputs)?;
         let cache_keys = model.bind(|index, _| Some(model.cache_keys[index]), call_cache_keys)?;
         if model.runs_on_device()
-            && execute_on_device(model.id, &resolved, &bound, &cache_keys, &mut outputs)?
+            && execute_on_device(
+                model.id,
+                &resolved,
+                &bound,
+                &cache_keys,
+                &mut outputs,
+                query.map(|q| q.cancelled.clone()),
+            )?
         {
-            return Ok(());
+            return check();
         }
         execute_packed(
             &resolved,
@@ -687,7 +775,8 @@ pub unsafe extern "C" fn te_model_execute(
             &mut outputs,
             Some(&mut SharedDevice),
             &model.packed,
-        )
+        )?;
+        check()
     });
     // SAFETY: guaranteed by the caller.
     unsafe { report(&outcome, error) }

@@ -4,8 +4,9 @@ mod preflight;
 pub use preflight::{BackendPlan, BackendStep, Fallback};
 mod pipeline;
 pub use pipeline::{
-    BatchDecision, BatchStats, RepeatResult, RepeatedRegion, ResidentChain, ResidentMemory,
-    ResidentOutputs, ResidentPipeline, ResidentStorage, SliceUpdate, StepBoundary, StorageIdentity,
+    BatchDecision, BatchStats, ObservationDevice, RepeatResult, RepeatedRegion, ResidentChain,
+    ResidentMemory, ResidentOutputs, ResidentPipeline, ResidentStorage, SliceUpdate, StepBoundary,
+    StorageIdentity,
 };
 mod replay;
 mod scan;
@@ -87,9 +88,25 @@ pub struct RegionStats {
 pub trait Device {
     type Buffer;
 
+    /// Equivalent activation bytes per additional dispatch and dispatches per
+    /// binary concatenation for resident shared-input products. None keeps
+    /// the byte-only estimate on backends without a calibration.
+    fn projection_dispatch_cost(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Grouped row kernels issued by this backend. None means the backend
+    /// does not offer resident grouped row products.
+    fn grouped_row_dispatches(&self) -> Option<u64> {
+        None
+    }
+
     fn region_stats(&self) -> RegionStats {
         RegionStats::default()
     }
+    /// Allow this backend to create automatic replay regions.
+    fn enable_automatic_replay(&mut self) {}
+
     fn region_replay_enabled(&self) -> bool {
         false
     }
@@ -144,6 +161,98 @@ pub trait Device {
         Err(TensorError::new(
             ErrorCode::InvalidGraph,
             "unsupported rank-one scan",
+        ))
+    }
+
+    /// Compact a dense UInt32 buffer for an immutable axis-zero bank.
+    /// Return ascending distinct IDs on the host and their zero-based ranks
+    /// in original order on device. Validate all IDs before exposing results.
+    /// Implementations use at most count + min(count, blocks) + 1 device words
+    /// beyond the input. No implicit full-buffer host fallback.
+    fn compact_indices(
+        &mut self,
+        _ids: &Self::Buffer,
+        _count: usize,
+        _blocks: usize,
+    ) -> Result<(Vec<u32>, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "resident index compaction unsupported",
+        ))
+    }
+
+    /// Logical payload length for validating local row selection buffers.
+    fn selection_bytes(&self, _buffer: &Self::Buffer) -> Option<usize> {
+        None
+    }
+
+    /// Pack every row whose rank lies in the half-open window. Return the
+    /// count, packed features, ranks relative to the window and original row
+    /// positions. Only the count crosses to the host. Rows contain whole words.
+    #[allow(clippy::type_complexity)]
+    fn pack_rows(
+        &mut self,
+        _features: &Self::Buffer,
+        _ranks: &Self::Buffer,
+        _rows: usize,
+        _window: std::ops::Range<u32>,
+    ) -> Result<(usize, Self::Buffer, Self::Buffer, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "resident row packing unsupported",
+        ))
+    }
+
+    /// Restore rows using the distinct, in-bounds positions from pack_rows.
+    /// Values have a fixed row width in 32-bit words.
+    fn scatter_rows(
+        &mut self,
+        _output: &mut Self::Buffer,
+        _positions: &Self::Buffer,
+        _values: &Self::Buffer,
+        _count: usize,
+    ) -> Result<(), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "resident row scatter unsupported",
+        ))
+    }
+
+    /// Resolve resident UInt32 IDs to physical cache slots. Return only
+    /// (missing block, destination slot) pairs, the distinct count and device
+    /// ranks. Protect all hits before assigning misses in circular order.
+    /// u32::MAX denotes a vacant slot. Never fall back to downloading IDs.
+    #[allow(clippy::type_complexity)]
+    fn lookup_blocks(
+        &mut self,
+        _ids: &Self::Buffer,
+        _count: usize,
+        _blocks: usize,
+        _slots: &[u32],
+        _hand: usize,
+    ) -> Result<(Vec<(u32, u32)>, usize, Self::Buffer), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "device block lookup unsupported",
+        ))
+    }
+    /// Allocate an initialized bank of immutable weight slots.
+    fn weight_bank(&mut self, _bytes: usize) -> Result<Self::Buffer, TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "device weight banks unsupported",
+        ))
+    }
+    /// Patch an exclusively owned bank and complete the host copy before return.
+    fn write_blocks(
+        &mut self,
+        _bank: &mut Self::Buffer,
+        _offset: usize,
+        _src: BufferView<'_>,
+    ) -> Result<(), TensorError> {
+        Err(TensorError::new(
+            ErrorCode::InvalidGraph,
+            "device weight uploads unsupported",
         ))
     }
 
@@ -709,6 +818,7 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
                 self.budget,
                 false,
                 None,
+                None,
             )
         })
     }
@@ -722,17 +832,27 @@ fn declared_inputs(graph: &ResolvedGraph<'_>, inputs: &[TensorBatch<'_>]) -> boo
         .all(|(&v, input)| input.is_constant == (ir.cardinality(v) == Cardinality::Shared))
 }
 
+/// Fetch an immutable input when the plan first needs it on the GPU.
+pub type ReservedInputLoader<'a, D> = dyn FnMut(
+        &mut D,
+        usize,
+        BufferView<'_>,
+    ) -> Result<Option<(Arc<<D as Device>::Buffer>, usize)>, TensorError>
+    + 'a;
+
 /// Keep immutable shared graph inputs on one device across synchronous calls.
 /// The exclusive borrow binds all retained buffers to their original device.
 /// Drop the session or call [Self::clear] to release them.
 pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
     shared_aliases: Option<Vec<(ValueId, ValueId)>>,
+    reserved_inputs: Vec<Option<Arc<D::Buffer>>>,
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     pipeline: bool,
     scan_dispatches: u64,
     unified: bool,
+    replay_policy: Option<bool>,
     binary_upload: Option<pipeline::BinaryUpload>,
     replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
@@ -750,6 +870,7 @@ pub struct DeviceSession<'d, D: Device> {
     prefetch_limit: usize,
     input_prefetch_limit: usize,
     matmul_tiling: bool,
+    policy_tiles: bool,
     k_tiling: bool,
     tile_pipeline: bool,
     k_pipeline: Option<bool>,
@@ -770,9 +891,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             pipeline: false,
             scan_dispatches: 0,
             unified: false,
+            replay_policy: None,
             binary_upload: None,
             replay: None,
             shared_aliases: None,
+            reserved_inputs: Vec::new(),
             query: None,
             cache,
             age: None,
@@ -788,6 +911,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             prefetch_limit: 0,
             input_prefetch_limit: 0,
             matmul_tiling: false,
+            policy_tiles: false,
             k_tiling: false,
             tile_pipeline: false,
             k_pipeline: None,
@@ -805,6 +929,27 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// with forced host inputs or missing measurements use ordinary placement.
     pub fn set_cost_model(&mut self, model: Option<Arc<super::CostModel>>) {
         self.costs = model;
+    }
+
+    /// Install a calibrated policy before executing a graph. A separate
+    /// policy removes the current fusion provider. Ordinary planning still
+    /// checks kernel eligibility and the live budget.
+    pub fn set_execution_policy(&mut self, policy: crate::ExecutionPolicy) {
+        self.policy_tiles = policy.partition == crate::Partition::Tiles;
+        self.matmul_tiling = self.policy_tiles;
+        self.k_tiling = policy.partition == crate::Partition::Stream;
+        if !policy.fusion {
+            self.fusion = None;
+        }
+        self.allow_execution_replay(policy.replay);
+    }
+
+    /// Configure region replay for this session while retaining backend caches.
+    pub fn allow_execution_replay(&mut self, replay: bool) {
+        self.replay_policy = Some(replay);
+        if replay && !self.device.region_replay_enabled() {
+            self.device.enable_automatic_replay();
+        }
     }
 
     /// Preferred whole-graph variant for the last successful call.
@@ -1201,8 +1346,75 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let budget = budget.min(self.budget_limit);
         self.begin_host(budget);
         self.finish(budget, |session| {
-            session.run(graph, inputs, cache_keys, outputs, None, budget)
+            session.run(graph, inputs, cache_keys, outputs, None, budget, None)
         })
+    }
+
+    /// Execute with initialized immutable shared inputs already reserved by
+    /// the caller. Host copies remain available for CPU execution.
+    ///
+    /// # Safety
+    /// Each buffer must be fully initialized, match the corresponding input
+    /// descriptor and remain accessible from this device until completion.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn execute_with_reserved_inputs(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        cache_keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        budget: usize,
+        reserved: Vec<Option<Arc<D::Buffer>>>,
+    ) -> Result<(), TensorError> {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            self.execute_with_shared_loader(
+                graph, inputs, cache_keys, outputs, budget, reserved, None,
+            )
+        }
+    }
+
+    /// Execute with resident shared inputs and an optional demand loader.
+    ///
+    /// # Safety
+    /// The same requirements as execute_with_reserved_inputs apply to both
+    /// prebound buffers and every buffer returned by the loader.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn execute_with_shared_loader(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        cache_keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        budget: usize,
+        reserved: Vec<Option<Arc<D::Buffer>>>,
+        loader: Option<&mut ReservedInputLoader<'_, D>>,
+    ) -> Result<(), TensorError> {
+        if reserved.is_empty() && loader.is_none() {
+            return self.execute(graph, inputs, cache_keys, outputs, budget);
+        }
+        if (!reserved.is_empty() && reserved.len() != inputs.len())
+            || reserved.iter().enumerate().any(|(slot, buffer)| {
+                buffer.is_some()
+                    && graph.graph().inputs().get(slot).is_none_or(|&id| {
+                        graph.graph().cardinality(id) != Cardinality::Shared
+                            || !graph.graph().is_required(id)
+                    })
+            })
+        {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                "invalid reserved input slots",
+            ));
+        }
+        self.reserved_inputs = reserved;
+        let budget = budget.min(self.budget_limit);
+        self.begin_host(budget);
+        let result = self.finish(budget, |session| {
+            session.run(graph, inputs, cache_keys, outputs, None, budget, loader)
+        });
+        self.reserved_inputs.clear();
+        result
     }
 
     /// Like [Self::execute], for one row, with values that stay on the device.
@@ -1278,7 +1490,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 rows,
                 device_only,
             };
-            session.run(graph, inputs, cache_keys, &mut [], Some(resident), budget)
+            session.run(
+                graph,
+                inputs,
+                cache_keys,
+                &mut [],
+                Some(resident),
+                budget,
+                None,
+            )
         })?;
         Ok(outputs)
     }
@@ -1315,6 +1535,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         graph: &ResolvedGraph<'_>,
@@ -1323,6 +1544,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         outputs: &mut [TensorBatchOutput<'_>],
         resident: Option<Resident<'_, D::Buffer>>,
         budget: usize,
+        loader: Option<&mut ReservedInputLoader<'_, D>>,
     ) -> Result<(), TensorError> {
         if budget == 0 && self.profile.is_none() && resident.is_none() {
             return super::execute(graph, inputs, outputs);
@@ -1379,6 +1601,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             self.choice = choice;
             self.resources.peak_bytes = self.cache.bytes;
             self.resources.matched_weight_bytes = self.cache.bytes;
+            self.resources.cost_placed = true;
+            self.resources.cpu_steps = ir
+                .nodes()
+                .filter(|(id, node)| ir.is_required(*id) && !matches!(node, Node::Input { .. }))
+                .count();
             return super::execute(graph, inputs, outputs);
         }
         let mode = replay::Mode {
@@ -1440,7 +1667,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         self.choice = choice;
         let result = self.run_plan(
-            &plan, inputs, cache_keys, outputs, resident, rows, budget, false, None,
+            &plan, inputs, cache_keys, outputs, resident, rows, budget, false, None, loader,
         );
         if cacheable
             && result.is_ok()
@@ -1510,6 +1737,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         budget: usize,
         strict: bool,
         mut transfer: Option<&mut stream::Handoff<'_>>,
+        mut loader: Option<&mut ReservedInputLoader<'_, D>>,
     ) -> Result<(), TensorError> {
         let graph = plan.graph;
         let ir = graph.graph();
@@ -1530,17 +1758,25 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         // Root storage has already been reserved across submissions. Local
         // slots are pinned aliases and cannot free bytes through eviction.
         let mut local_sizes;
-        if self.unified {
+        if self.unified || !self.reserved_inputs.is_empty() {
             local_sizes = plan.byte_len.clone();
             for (i, &id) in ir.inputs().iter().enumerate() {
-                if on_device.get(i).is_some_and(Option::is_some)
-                    || self.cache.weights.contains_key(&i)
+                if self.reserved_inputs.get(i).is_some_and(Option::is_some)
+                    || (self.unified
+                        && (on_device.get(i).is_some_and(Option::is_some)
+                            || self.cache.weights.contains_key(&i)))
                 {
                     local_sizes[id.index()] = 0;
                     placement.pin(id);
                 }
             }
             placement.set_sizes(&local_sizes);
+        }
+        for (&id, buffer) in ir.inputs().iter().zip(&self.reserved_inputs) {
+            if let Some(buffer) = buffer {
+                placement.insert_kept(id, buffer.clone());
+                placement.stats.matched_weight_bytes += plan.byte_len[id.index()];
+            }
         }
         let weight_key = |id: ValueId| {
             if cache_keys.is_empty() || ir.cardinality(id) != Cardinality::Shared {
@@ -1549,6 +1785,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let Node::Input { index } = *ir.node(id) else {
                 return None;
             };
+            if self.reserved_inputs.get(index).is_some_and(Option::is_some) {
+                return None;
+            }
             cache_keys.get(index).copied().flatten()
         };
         let weights = || {
@@ -1679,7 +1918,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         // A region owns operands until launch. Charge last-use buffers
         // even after logical placement releases them, and close the region
         // before any operation that could observe or reuse that memory.
-        let regions = device.region_replay_enabled()
+        let regions = self.replay_policy != Some(false)
+            && device.region_replay_enabled()
             && self.profile.is_none()
             && schedule.is_none()
             && uploads.is_empty()
@@ -1693,6 +1933,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let mut retained = 0usize;
         let mut staged = 0usize;
         let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
+        let mut loaded_reserved = std::collections::BTreeSet::new();
+        placement.stats.cost_placed = decisions.is_some() || self.choice.is_some();
         for (position, original) in ir.nodes().enumerate() {
             if let Some(query) = &self.query {
                 query.check()?;
@@ -1802,6 +2044,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 for &owner in &reads {
                     if placement.get(owner).is_none() {
                         let data = host.operand(owner, plan, rows)?.data;
+                        if let Node::Input { index } = *ir.node(owner)
+                            && weight_key(owner).is_some()
+                            && let Some(load) = loader.as_mut()
+                            && let Some((buffer, sent)) = load(device, index, data)?
+                        {
+                            uploaded += sent;
+                            placement.insert_kept(owner, buffer);
+                            placement.pin(owner);
+                            loaded_reserved.insert(index);
+                            continue;
+                        }
                         uploaded += data.byte_len();
                         let buffer = Arc::new(
                             if self.profile.is_none()
@@ -1971,6 +2224,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             p.pipeline(model, sessions, device.k_pinned_capacity())
                         })
                     });
+                    placement.stats.stream_steps += usize::from(p.splits_contraction());
                     let mut actual_peak = p.peak;
                     let run = |out: &mut [u8]| {
                         let (up, down, peak, used) = p.run(
@@ -2009,6 +2263,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         self.costs.as_deref(),
                     )
                     && (!host_step(id, &reads)
+                        || self.policy_tiles
                         || tiles
                             .ns
                             .zip(self.costs.as_ref().and_then(|m| m.cpu_ns(&op)))
@@ -2037,6 +2292,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             )
                         })
                         .unwrap_or(tiles);
+                    placement.stats.tile_steps += 1;
                     shared_cpu_rows = op.rows - tiles.shape().0;
                     let x = host.operand(lhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
@@ -2074,6 +2330,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             {
                 query.submitted();
             }
+            placement.stats.fused_steps += usize::from(on_device && fused.is_some());
+            placement.stats.gpu_steps += usize::from(on_device);
+            placement.stats.cpu_steps += usize::from(!on_device);
             placement.stats.uploaded_bytes += uploaded;
             placement.stats.downloaded_bytes += downloaded;
             for owner in reads {
@@ -2203,6 +2462,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             host.finish(plan, outputs)?;
         }
         for (id, index, key) in weights() {
+            if loaded_reserved.contains(&index) {
+                continue;
+            }
             if let Some(buffer) = placement.remove(id) {
                 self.cache.bytes += plan.byte_len[id.index()];
                 self.cache.weights.insert(

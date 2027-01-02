@@ -24,10 +24,11 @@ pub use codec::{te_decode, te_decode_on_device, te_decode_scratch_bytes, te_enco
 
 pub use model::{
     TE_MAX_RANK, TE_UNKNOWN_DIM, te_graph_shared_inputs, te_model, te_model_check_on_device,
-    te_model_execute, te_model_execute_on_device, te_model_has_loop, te_model_input_count,
-    te_model_input_dtype, te_model_input_encoding, te_model_load, te_model_output_count,
-    te_model_output_dtype, te_model_output_encoding, te_model_output_shapes, te_model_release,
-    te_model_resolve, te_model_result, te_shared,
+    te_model_execute, te_model_execute_cancellable, te_model_execute_on_device, te_model_has_loop,
+    te_model_input_count, te_model_input_dtype, te_model_input_encoding, te_model_load,
+    te_model_output_count, te_model_output_dtype, te_model_output_encoding, te_model_output_shapes,
+    te_model_release, te_model_resolve, te_model_result, te_query, te_query_cancel,
+    te_query_create, te_query_release, te_shared,
 };
 
 pub use tensor::{
@@ -50,6 +51,9 @@ use tensor_engine_core::{
 };
 use tensor_engine_cpu::matmul;
 use tensor_engine_ir::ResolvedGraph;
+
+#[cfg(all(target_os = "linux", feature = "cuda", not(feature = "rocm")))]
+mod queued;
 
 /// The device for graphs and products with constant inputs, set by `te_gpu_set_device`.
 /// `None` means the CPU computes everything.
@@ -151,14 +155,21 @@ impl NoDevice {
 }
 
 /// Runs a graph of `model` on the selected device. Returns false if none is
-/// selected. Graphs take turns, because they share the memory of the device.
+/// selected. CUDA host graphs on engine-owned streams use bounded admission.
 pub(crate) fn execute_on_device(
     model: u64,
     graph: &ResolvedGraph<'_>,
     inputs: &[TensorBatch<'_>],
     cache_keys: &[Option<[u8; 16]>],
     outputs: &mut [TensorBatchOutput<'_>],
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<bool, TensorError> {
+    #[cfg(all(target_os = "linux", feature = "cuda", not(feature = "rocm")))]
+    if let Some(result) = queued::execute(model, graph, inputs, cache_keys, outputs, cancellation) {
+        return result.map(|()| true);
+    }
+    #[cfg(not(all(target_os = "linux", feature = "cuda", not(feature = "rocm"))))]
+    let _ = cancellation;
     let mut device = lock_device();
     let Some(device) = device.as_mut() else {
         return Ok(false);
@@ -236,6 +247,8 @@ pub(crate) fn check_graph_on_device(
 
 /// Frees what the device keeps for a model.
 pub(crate) fn release_on_device(model: u64) {
+    #[cfg(all(target_os = "linux", feature = "cuda", not(feature = "rocm")))]
+    queued::release(model);
     let mut device = lock_device();
     if let Some(device) = device.as_mut() {
         device.release(model);
@@ -374,7 +387,19 @@ pub unsafe extern "C" fn te_gpu_set_device(index: i32, error: *mut te_error) -> 
         } else {
             Some(open_device(index as usize)?)
         };
-        *lock_device() = device;
+        #[cfg(all(target_os = "linux", feature = "cuda", not(feature = "rocm")))]
+        {
+            let queue = if index >= 0 {
+                Some(queued::open(index as usize)?)
+            } else {
+                None
+            };
+            queued::replace(device, queue);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "cuda", not(feature = "rocm"))))]
+        {
+            *lock_device() = device;
+        }
         Ok(())
     });
     // SAFETY: guaranteed by the caller.
@@ -440,7 +465,12 @@ pub unsafe extern "C" fn te_gpu_set_stream(
             ));
         }
         let device = open_device_on_stream(index as usize, cu_stream)?;
-        *lock_device() = Some(device);
+        #[cfg(all(target_os = "linux", feature = "cuda", not(feature = "rocm")))]
+        queued::replace(Some(device), None);
+        #[cfg(not(all(target_os = "linux", feature = "cuda", not(feature = "rocm"))))]
+        {
+            *lock_device() = Some(device);
+        }
         Ok(())
     });
     // SAFETY: guaranteed by the caller.
@@ -473,7 +503,10 @@ pub extern "C" fn te_last_call_memory() -> te_memory {
 /// calls, for the whole process.
 #[unsafe(no_mangle)]
 pub extern "C" fn te_device_constant_bytes() -> u64 {
-    CONSTANT_BYTES.load(Ordering::Relaxed)
+    let bytes = CONSTANT_BYTES.load(Ordering::Relaxed);
+    #[cfg(all(target_os = "linux", feature = "cuda", not(feature = "rocm")))]
+    let bytes = bytes + queued::constant_bytes();
+    bytes
 }
 
 /// Determines the output type and size of [`te_matmul`] without data.

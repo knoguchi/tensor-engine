@@ -16,17 +16,30 @@
 //!
 //! Use graph execution for Float16 or BFloat16 storage. Either matrix can
 //! use either encoding. Tiles are widened on load and summed in Float32.
+//! The separate `Device::native_half` CUDA API rounds products to the
+//! input format and lets the caller select the accumulator precision.
 //!
 //! The CUDA driver is loaded when `Device::new` runs. Building the crate
-//! needs nvcc, from the CUDA toolkit. The GPU may fuse operations differently
+//! for the full backend needs nvcc from the CUDA toolkit. The limited PascalDevice
+//! uses embedded PTX and requires only a driver. The GPU may fuse operations differently
 //! from the CPU, so floating-point results agree with
 //! `tensor_engine_cpu::matmul` only up to the rounding error of the sum.
 
 #![cfg(any(target_os = "linux", te_rocm))]
 
+#[cfg(not(te_rocm))]
+mod native_half;
+#[cfg(not(te_rocm))]
+mod pascal;
+#[cfg(not(te_rocm))]
+pub use pascal::{PascalDevice, PascalExpressions};
 mod codec;
 pub use codec::{Decoder, EncodedBlock};
 mod expression;
+#[cfg(not(te_rocm))]
+mod specialize;
+#[cfg(not(te_rocm))]
+pub use specialize::SpecializationStats;
 mod graph;
 mod graph_pipeline;
 #[cfg(not(te_rocm))]
@@ -47,6 +60,8 @@ mod product;
 mod q81;
 mod tile_pipeline;
 pub use q81::Q81Gemm;
+mod sparse;
+pub use sparse::SparseMatrix;
 mod scan;
 pub use scan::RankOneScan;
 mod strided;
@@ -92,6 +107,9 @@ impl Scalar for f64 {}
 pub struct Device {
     stream: Arc<CudaStream>,
     bf16: Option<bf16::Policy>,
+    #[cfg(not(te_rocm))]
+    half_functions: [Option<native_half::Functions>; 2],
+    sparse_f32: CudaFunction,
     kernel_f32: CudaFunction,
     graph_scratch: graph::Scratch,
     #[cfg(not(te_rocm))]
@@ -109,6 +127,16 @@ pub struct Device {
     blas: Option<cudarc::cublas::CudaBlas>,
     selected_f32: CudaFunction,
     grouped_rows: CudaFunction,
+    #[cfg(not(te_rocm))]
+    compact_indices: CudaFunction,
+    #[cfg(not(te_rocm))]
+    lookup_blocks: CudaFunction,
+    #[cfg(not(te_rocm))]
+    window_positions: CudaFunction,
+    #[cfg(not(te_rocm))]
+    pack_rows: CudaFunction,
+    #[cfg(not(te_rocm))]
+    scatter_rows: CudaFunction,
     grouped_rows_enabled: bool,
     grouped_row_dispatches: u64,
     elementwise: CudaFunction,
@@ -124,6 +152,8 @@ pub struct Device {
     recording: Option<Arc<CudaStream>>,
     strided: strided::Functions,
     expression: expression::Functions,
+    #[cfg(not(te_rocm))]
+    specialization: specialize::Cache,
     /// Set to 1 by a kernel that finds an index out of range.
     status: CudaSlice<u32>,
     /// Whether a kernel that writes `status` was queued since the last check.
@@ -208,6 +238,35 @@ impl CachedDevice {
     pub fn with_limit(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
         Ok(Self {
             device: Device::with_ordinal(ordinal)?,
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit,
+            clock: 0,
+        })
+    }
+
+    #[cfg(not(te_rocm))]
+    pub fn with_owned_stream(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        Ok(Self {
+            device: Device::with_owned_stream(ordinal)?,
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit,
+            clock: 0,
+        })
+    }
+
+    /// Open a dedicated worker with explicit cross-stream ordering.
+    ///
+    /// # Safety
+    /// The caller must order every cross-stream access, including
+    /// allocation, publication and deallocation. Fence initialization
+    /// before handing off a buffer and fence its last outstanding use
+    /// before writing it again or releasing its owner.
+    #[cfg(not(te_rocm))]
+    pub unsafe fn with_ordered_worker(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        Ok(Self {
+            device: Device::open(ordinal, StreamSelection::OrderedWorker)?,
             matrices: HashMap::new(),
             cached_bytes: 0,
             limit,
@@ -414,6 +473,15 @@ impl Dims {
     }
 }
 
+enum StreamSelection {
+    Default,
+    Borrowed(CUstream),
+    #[cfg(not(te_rocm))]
+    Owned,
+    #[cfg(not(te_rocm))]
+    OrderedWorker,
+}
+
 impl Device {
     /// Enable grouped Float32 products for compatible matrix banks (default).
     /// Disable to compare with the direct one-vector-per-route kernel.
@@ -439,7 +507,7 @@ impl Device {
 
     /// Opens the CUDA device with the given ordinal, from 0.
     pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
-        Self::open(ordinal, None)
+        Self::open(ordinal, StreamSelection::Default)
     }
 
     /// Opens the CUDA device with the given ordinal, from 0, and runs the products on `stream`, which the caller
@@ -455,16 +523,32 @@ impl Device {
         ordinal: usize,
         stream: CUstream,
     ) -> Result<Self, TensorError> {
-        Self::open(ordinal, Some(stream))
+        Self::open(ordinal, StreamSelection::Borrowed(stream))
     }
 
-    fn open(ordinal: usize, external_stream: Option<CUstream>) -> Result<Self, TensorError> {
+    /// Open an independent, non-default CUDA stream.
+    #[cfg(not(te_rocm))]
+    pub fn with_owned_stream(ordinal: usize) -> Result<Self, TensorError> {
+        Self::open(ordinal, StreamSelection::Owned)
+    }
+
+    fn open(ordinal: usize, selection: StreamSelection) -> Result<Self, TensorError> {
         let context = open_context(ordinal)?;
-        let stream = match external_stream {
-            // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
-            // and outlives the device.
-            Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
-            None => context.default_stream(),
+        let stream = match selection {
+            StreamSelection::Default => context.default_stream(),
+            // SAFETY: as guaranteed by the caller of with_external_stream.
+            StreamSelection::Borrowed(stream) => unsafe { context.wrap_borrowed_stream(stream) },
+            #[cfg(not(te_rocm))]
+            StreamSelection::Owned | StreamSelection::OrderedWorker => {
+                if matches!(selection, StreamSelection::OrderedWorker) {
+                    // SAFETY: this fresh wrapper belongs to one ordered worker,
+                    // whose constructor requires fencing cross-stream access.
+                    unsafe { context.disable_event_tracking() };
+                }
+                context
+                    .new_stream()
+                    .map_err(|e| driver_error("open independent stream", &e))?
+            }
         };
         if PTX.is_empty() {
             return Err(error(
@@ -498,6 +582,8 @@ impl Device {
             partial_sums,
             strided: strided::Functions::load(&module)?,
             expression: expression::Functions::load(&module)?,
+            #[cfg(not(te_rocm))]
+            specialization: specialize::Cache::default(),
             status,
             check_status: false,
             blas: product::open_blas(&stream),
@@ -516,9 +602,22 @@ impl Device {
             graph_kernel: None,
             gemv: function("gemv_f32")?,
             bf16: None,
+            #[cfg(not(te_rocm))]
+            half_functions: [None, None],
+            sparse_f32: function("csr_product_f32")?,
             kernel_f32: function("matmul_f32")?,
             selected_f32: function("selected_matmul_f32")?,
             grouped_rows: function("grouped_rows_f32")?,
+            #[cfg(not(te_rocm))]
+            compact_indices: function("compact_indices")?,
+            #[cfg(not(te_rocm))]
+            lookup_blocks: function("lookup_blocks")?,
+            #[cfg(not(te_rocm))]
+            window_positions: function("window_positions")?,
+            #[cfg(not(te_rocm))]
+            pack_rows: function("pack_rows")?,
+            #[cfg(not(te_rocm))]
+            scatter_rows: function("scatter_rows")?,
             grouped_rows_enabled: true,
             grouped_row_dispatches: 0,
             elementwise: function("elementwise_f32")?,

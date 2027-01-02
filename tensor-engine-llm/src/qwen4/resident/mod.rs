@@ -25,6 +25,26 @@ pub(super) trait Resident {
         greedy: Option<&mut u32>,
     ) -> Result<Option<Vec<f32>>>;
 }
+struct Residual<'a, B> {
+    previous: &'a Tensor<B>,
+    gain: &'a Tensor<B>,
+}
+impl<B> Residual<'_, B> {
+    fn build(&self, b: &mut Build<B>, y: Id) -> Result<Id> {
+        let prev = b.resident(self.previous);
+        let y = match self.previous.desc.shape.as_slice() {
+            [_, h] => b.shape(y, &[1, *h])?,
+            [t, _, h] => {
+                let y = b.g.transpose(y, [1, 0])?;
+                b.shape(y, &[*t, 1, *h])?
+            }
+            _ => return Err("invalid residual shape".into()),
+        };
+        let gain = b.resident(self.gain);
+        let update = b.g.binary(Mul, y, gain)?;
+        Ok(b.g.binary(Add, prev, update)?)
+    }
+}
 struct Layer<B> {
     ple: Option<Tensor<B>>,
     conv: Option<Tensor<B>>,
@@ -50,9 +70,14 @@ struct Sequence<D: Device> {
     history: Vec<u32>,
     engine: Engine<D>,
 }
-pub(super) fn new<D: Device + 'static>(device: D, budget: usize, n: usize) -> Box<dyn Resident> {
+pub(super) fn new<D: Device + 'static>(
+    device: D,
+    budget: usize,
+    n: usize,
+    combine: bool,
+) -> Box<dyn Resident> {
     Box::new(Sequence {
-        engine: Engine::new(device, budget),
+        engine: Engine::new(device, budget, combine),
         layers: (0..n).map(|_| Layer::empty()).collect(),
         history: vec![],
     })
@@ -110,6 +135,8 @@ impl<D: Device> Resident for Sequence<D> {
     fn stats(&self) -> DeviceStats {
         DeviceStats {
             plan_hits: self.engine.device.plan_hits(),
+            plan_misses: self.engine.device.plan_stats().misses,
+            resolution_hits: self.engine.device.resolution_hits(),
             regions: self.engine.device.region_stats(),
             peak_pool_bytes: self
                 .engine
@@ -117,6 +144,11 @@ impl<D: Device> Resident for Sequence<D> {
                 .pool_stats()
                 .map(|s| s.peak_reserved_bytes),
             scan_dispatches: self.engine.device.scan_dispatches(),
+            grouped_dispatches: self
+                .engine
+                .device
+                .grouped_row_dispatches()
+                .unwrap_or_default(),
             resident_bytes: self.engine.live_bytes(),
             ..self.engine.stats
         }
@@ -154,7 +186,7 @@ impl<D: Device> Sequence<D> {
         self.history.push(token);
         let e = &mut self.engine;
         let mut b = Build::new();
-        let row = b.input_rc(
+        let row = b.input_shared(
             w.range(
                 "embed_tokens.weight",
                 token as usize * c.hidden_size,
@@ -182,8 +214,8 @@ impl<D: Device> Sequence<D> {
             if !scores && i + 1 == c.num_hidden_layers {
                 let mut b = Build::new();
                 let name = format!("{root}.attn_hyper_connection");
-                let (mixed, _) = b.mix(w, c, &name, &x)?;
-                let [z] = e.run(&name, b, [mixed])?;
+                let (mixed, _) = b.mix(w, c, &name, &x, false)?;
+                let [z] = e.run(&format!("{name}.mix_only"), b, [mixed])?;
                 match c.layer_types[i].as_str() {
                     "linear_attention" => {
                         e.linear(w, c, &format!("{root}.linear_attn"), &z, state)?;
@@ -225,9 +257,15 @@ impl<D: Device> Engine<D> {
         for kind in ["attn", "mlp"] {
             let name = format!("{root}.{kind}_hyper_connection");
             let [z, gain] = e.mix(w, c, &name, &x)?;
-            let y = if kind == "mlp" {
-                e.moe(w, c, &format!("{root}.mlp"), &z)?
-            } else {
+            let residual = Residual {
+                previous: &x,
+                gain: &gain,
+            };
+            if kind == "mlp" {
+                x = e.moe(w, c, &format!("{root}.mlp"), &z, residual)?;
+                continue;
+            }
+            let y = {
                 match c.layer_types[i].as_str() {
                     "linear_attention" => {
                         e.linear(w, c, &format!("{root}.linear_attn"), &z, state)?
@@ -239,12 +277,8 @@ impl<D: Device> Engine<D> {
                 }
             };
             let mut b = Build::new();
-            let residual = b.resident(&x);
             let y = b.resident(&y);
-            let y = b.shape(y, &[1, c.hidden_size])?;
-            let gain = b.resident(&gain);
-            let update = b.g.binary(Mul, y, gain)?;
-            let sum = b.g.binary(Add, residual, update)?;
+            let sum = residual.build(&mut b, y)?;
             [x] = e.run("residual", b, [sum])?;
         }
         Ok(x)
@@ -258,7 +292,7 @@ impl<D: Device> Engine<D> {
     ) -> Result<Option<Vec<f32>>> {
         let e = self;
         let mut b = Build::new();
-        let (mixed, _) = b.mix(w, c, "hyper_connection_mixer", &x)?;
+        let (mixed, _) = b.mix(w, c, "hyper_connection_mixer", &x, false)?;
         let [hidden] = e.run("final", b, [mixed])?;
         let mut tiles = Vec::new();
         for start in (0..c.vocab_size).step_by(4096) {
@@ -304,13 +338,20 @@ impl<D: Device> Engine<D> {
     }
 }
 impl<B> Build<B> {
-    fn mix(&mut self, w: &mut Weights, c: &Config, p: &str, x: &Tensor<B>) -> Result<(Id, Id)> {
+    fn mix(
+        &mut self,
+        w: &mut Weights,
+        c: &Config,
+        p: &str,
+        x: &Tensor<B>,
+        inject: bool,
+    ) -> Result<(Id, Option<Id>)> {
         let h = c.hidden_size;
         let n = c.hc_count;
         let x = self.resident(x);
         let z = self.rms(w, &format!("{p}.hc_norm"), x, h, c.rms_norm_eps, true)?;
         let flat = self.shape(z, &[h * n, 1])?;
-        let low = self.matrix(w, &format!("{p}.input_mix_weight_down"), flat)?;
+        let (low, gain) = self.mix_inputs(w, p, flat, inject)?;
         let low = scale(&mut self.g, low, 1. / n as f64)?;
         let low = self.silu(low)?;
         let weights = self.matrix(w, &format!("{p}.input_mix_weight_up"), low)?;
@@ -319,7 +360,25 @@ impl<B> Build<B> {
         let mixed = self.g.binary(Mul, z, weights)?;
         let mixed = self.g.reduce_sum(mixed, 0)?;
         let mixed = scale(&mut self.g, mixed, 1. / n as f64)?;
-        Ok((self.shape(mixed, &[h, 1])?, flat))
+        Ok((self.shape(mixed, &[h, 1])?, gain))
+    }
+    fn mix_inputs(
+        &mut self,
+        w: &mut Weights,
+        p: &str,
+        flat: Id,
+        inject: bool,
+    ) -> Result<(Id, Option<Id>)> {
+        if inject {
+            let [low, gain] =
+                self.projections(w, p, ["input_mix_weight_down", "block_inject_weight"], flat)?;
+            Ok((low, Some(gain)))
+        } else {
+            Ok((
+                self.matrix(w, &format!("{p}.input_mix_weight_down"), flat)?,
+                None,
+            ))
+        }
     }
 }
 impl<D: Device> Engine<D> {
@@ -331,8 +390,8 @@ impl<D: Device> Engine<D> {
         x: &Tensor<D::Buffer>,
     ) -> Result<[Tensor<D::Buffer>; 2]> {
         let mut b = Build::new();
-        let (mixed, z) = b.mix(w, c, p, x)?;
-        let gains = b.matrix(w, &format!("{p}.block_inject_weight"), z)?;
+        let (mixed, gains) = b.mix(w, c, p, x, true)?;
+        let gains = gains.ok_or("missing injection")?;
         let gains = scale(&mut b.g, gains, 1. / c.hc_count as f64)?;
         let gains = b.sigmoid(gains)?;
         let gains = scale(&mut b.g, gains, 2.)?;
@@ -344,6 +403,7 @@ impl<D: Device> Engine<D> {
         c: &Config,
         p: &str,
         x: &Tensor<D::Buffer>,
+        residual: Residual<'_, D::Buffer>,
     ) -> Result<Tensor<D::Buffer>> {
         let k = c.num_experts_per_tok;
         let mut b = Build::new();
@@ -431,7 +491,7 @@ impl<D: Device> Engine<D> {
             }
             total.ok_or("no experts")?
         };
-        self.shared_expert(w, p, x, &total)
+        self.shared_expert(w, p, x, &total, residual)
     }
 
     fn shared_expert(
@@ -440,20 +500,24 @@ impl<D: Device> Engine<D> {
         p: &str,
         x: &Tensor<D::Buffer>,
         total: &Tensor<D::Buffer>,
+        residual: Residual<'_, D::Buffer>,
     ) -> Result<Tensor<D::Buffer>> {
         let mut b = Build::new();
         let x = b.resident(x);
         let y = b.resident(total);
         let name = format!("{p}.shared_expert");
-        let gate = b.matrix(w, &format!("{name}.gate_proj"), x)?;
-        let up = b.matrix(w, &format!("{name}.up_proj"), x)?;
+        let [gate, up] = b.projections(w, &name, ["gate_proj", "up_proj"], x)?;
         let hidden = Op::SiluMul { gate, up }.lower(&mut b.g)?;
         let value = b.matrix(w, &format!("{name}.down_proj"), hidden)?;
         let gain = b.matrix(w, &format!("{name}_gate"), x)?;
         let gain = b.sigmoid(gain)?;
         let extra = b.g.binary(Mul, value, gain)?;
         let y = b.g.binary(Add, y, extra)?;
-        let [out] = self.run(&name, b, [y])?;
-        Ok(out)
+        let next = if residual.previous.desc.shape.len() == 3 {
+            "prefix.residual"
+        } else {
+            "residual"
+        };
+        self.run_then(&name, b, y, next, |b, y| residual.build(b, y))
     }
 }

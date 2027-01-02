@@ -124,6 +124,12 @@ impl Scratch {
         })
     }
 
+    pub(crate) fn output(&mut self) -> MutableBufferView<'_> {
+        // SAFETY: the allocation contains initialized, exclusively borrowed
+        // storage of this length. The writer may initialize it again.
+        unsafe { MutableBufferView::from_raw_parts(self.memory.as_mut_ptr().cast(), self.byte_len) }
+    }
+
     pub(crate) fn view(&self) -> BufferView<'_> {
         // SAFETY: both constructors initialize all `byte_len` bytes
         // before returning. They are not modified again, and
