@@ -75,7 +75,11 @@ impl Gpu {
 
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     pub fn queue_worker(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
-        let mut worker = Self::new(CachedDevice::with_owned_stream(ordinal, limit)?);
+        // SAFETY: the queue leases this stream exclusively for synchronous
+        // graph calls. Shared weights are published after upload completion
+        // and pinned through every reader's completion or cancellation drain.
+        // Tiled transfers and graph replay fence their own cross-stream work.
+        let mut worker = Self::new(unsafe { CachedDevice::with_ordered_worker(ordinal, limit)? });
         worker.limit = limit;
         worker.weights.set_budget(limit);
         if std::env::var_os("TE_CUDA_REGION_REPLAY").as_deref() == Some("1".as_ref()) {

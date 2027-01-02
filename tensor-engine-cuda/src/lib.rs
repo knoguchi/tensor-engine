@@ -256,6 +256,24 @@ impl CachedDevice {
         })
     }
 
+    /// Open a dedicated worker with explicit cross-stream ordering.
+    ///
+    /// # Safety
+    /// The caller must order every cross-stream access, including
+    /// allocation, publication and deallocation. Fence initialization
+    /// before handing off a buffer and fence its last outstanding use
+    /// before writing it again or releasing its owner.
+    #[cfg(not(te_rocm))]
+    pub unsafe fn with_ordered_worker(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        Ok(Self {
+            device: Device::open(ordinal, StreamSelection::OrderedWorker)?,
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit,
+            clock: 0,
+        })
+    }
+
     /// The device, to run whole graphs on it.
     pub fn device_mut(&mut self) -> &mut Device {
         &mut self.device
@@ -455,6 +473,15 @@ impl Dims {
     }
 }
 
+enum StreamSelection {
+    Default,
+    Borrowed(CUstream),
+    #[cfg(not(te_rocm))]
+    Owned,
+    #[cfg(not(te_rocm))]
+    OrderedWorker,
+}
+
 impl Device {
     /// Enable grouped Float32 products for compatible matrix banks (default).
     /// Disable to compare with the direct one-vector-per-route kernel.
@@ -480,7 +507,7 @@ impl Device {
 
     /// Opens the CUDA device with the given ordinal, from 0.
     pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
-        Self::open(ordinal, None, false)
+        Self::open(ordinal, StreamSelection::Default)
     }
 
     /// Opens the CUDA device with the given ordinal, from 0, and runs the products on `stream`, which the caller
@@ -496,30 +523,32 @@ impl Device {
         ordinal: usize,
         stream: CUstream,
     ) -> Result<Self, TensorError> {
-        Self::open(ordinal, Some(stream), false)
+        Self::open(ordinal, StreamSelection::Borrowed(stream))
     }
 
     /// Open an independent, non-default CUDA stream.
     #[cfg(not(te_rocm))]
     pub fn with_owned_stream(ordinal: usize) -> Result<Self, TensorError> {
-        Self::open(ordinal, None, true)
+        Self::open(ordinal, StreamSelection::Owned)
     }
 
-    fn open(
-        ordinal: usize,
-        external_stream: Option<CUstream>,
-        _independent: bool,
-    ) -> Result<Self, TensorError> {
+    fn open(ordinal: usize, selection: StreamSelection) -> Result<Self, TensorError> {
         let context = open_context(ordinal)?;
-        let stream = match external_stream {
-            // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
-            // and outlives the device.
-            Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
+        let stream = match selection {
+            StreamSelection::Default => context.default_stream(),
+            // SAFETY: as guaranteed by the caller of with_external_stream.
+            StreamSelection::Borrowed(stream) => unsafe { context.wrap_borrowed_stream(stream) },
             #[cfg(not(te_rocm))]
-            None if _independent => context
-                .new_stream()
-                .map_err(|e| driver_error("open independent stream", &e))?,
-            None => context.default_stream(),
+            StreamSelection::Owned | StreamSelection::OrderedWorker => {
+                if matches!(selection, StreamSelection::OrderedWorker) {
+                    // SAFETY: this fresh wrapper belongs to one ordered worker,
+                    // whose constructor requires fencing cross-stream access.
+                    unsafe { context.disable_event_tracking() };
+                }
+                context
+                    .new_stream()
+                    .map_err(|e| driver_error("open independent stream", &e))?
+            }
         };
         if PTX.is_empty() {
             return Err(error(
