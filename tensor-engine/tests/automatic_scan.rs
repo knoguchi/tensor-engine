@@ -200,6 +200,7 @@ fn replay_rebinds_all_inputs_and_returns_both_outputs() {
         [3, 2, 17, 11],
         [4, 2, 32, 13],
         [3, 2, 128, 7],
+        [3, 2, 128, 16],
     ] {
         check(&mut p, shape, Case::Scan, 1);
         let hits = p.plan_hits();

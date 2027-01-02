@@ -224,6 +224,7 @@ fn ordered_scan_matches_reference_and_restarts() {
         [13, 3, 33, 17],
         [3, 1, 96, 4],
         [8, 2, 128, 31],
+        [5, 3, 128, 24],
     ] {
         check(gpu, shape, false);
     }

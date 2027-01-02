@@ -81,8 +81,8 @@ no compute step. A CPU fallback never counts as GPU support here.
 | Transpose and MatMul fusion | N/A | HW | HW | Sim | Float32, swap the final two axes of either or both operands |
 | Flat gather and map fusion | N/A | HW | HW | Sim | One logical row, full-length single-use Float32 gathers with checked UInt32 indices |
 | Multi-row stencil fusion | N/A | HW | HW | Code | Row-local indices, shared or per-row fields and maps. CUDA also supports direct PTX specialization. |
-| Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections |
-| Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported |
+| Explicit rank-one scan | N/A | HW | HW | Sim | Float32, 1–128 state rows, one kernel returning state and projections. CUDA tiles 128-row states with a multiple of eight columns. |
+| Automatic rank-one scan | N/A | HW | HW | Sim | Single logical row, Float32, 1–128 state rows, final state exported. Uses the same CUDA tiles as explicit scans. |
 
 To enable cached weights, call `device.with_bf16_cache(bytes)?` before
 creating the pipeline and deduct those bytes from its memory budget.
@@ -116,6 +116,11 @@ let (next_state, projections) = device.enqueue_rank_one_scan(RankOneScan {
     gain: &gain,
 })?;
 ```
+
+For both scan APIs, CUDA reads and writes adjacent columns together when
+`R = 128` and `C` is divisible by eight. The kernel uses shared memory to
+redistribute the columns without changing the state layout or the order
+of the updates. Other supported shapes keep the general scan path.
 
 Pass `next_state` directly into a subsequent scan. The second buffer holds
 the projection of the updated state onto the query at every step, in
