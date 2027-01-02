@@ -42,7 +42,7 @@ impl Gpu {
     pub fn open(ordinal: usize) -> Result<Self, TensorError> {
         #[cfg(all(feature = "cuda", not(feature = "rocm")))]
         let gpu = {
-            let limit = LIMIT - 2 * crate::queued::WORKER_BYTES;
+            let limit = LIMIT - crate::queued::TOTAL_BYTES;
             let mut legacy = Self::new(CachedDevice::with_limit(ordinal, limit)?);
             legacy.limit = limit;
             legacy.weights.set_budget(limit);
@@ -82,6 +82,19 @@ impl Gpu {
     }
 
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn upload_weight(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
+        self.products.device_mut().upload_shared_weight(data)
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn bind_weight(&mut self, weight: &Arc<GraphBuffer>) -> Option<Arc<GraphBuffer>> {
+        // SAFETY: shared weights finish upload before publication. The queue
+        // retains a pin outside its lease until the graph or drain completes.
+        unsafe { self.products.device_mut().bind_shared_weight(weight) }
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_queued(
         &mut self,
         model: u64,
@@ -90,10 +103,15 @@ impl Gpu {
         keys: &[Option<[u8; 16]>],
         outputs: &mut [TensorBatchOutput<'_>],
         context: tensor_engine_runtime::QueryContext,
+        reserved: Vec<Option<Arc<GraphBuffer>>>,
     ) -> Result<(), TensorError> {
         self.with_session(model, graph, inputs, keys, Vec::new(), |session, budget| {
             context.attach(session);
-            session.execute(graph, inputs, keys, outputs, budget)
+            // SAFETY: every supplied alias mirrors a validated immutable host
+            // input and is bound to this worker in its CUDA context.
+            unsafe {
+                session.execute_with_reserved_inputs(graph, inputs, keys, outputs, budget, reserved)
+            }
         })
     }
 

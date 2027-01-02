@@ -1793,6 +1793,12 @@ Use this API for long-lived sessions with their own CPU workers, packed
 weights and cost models. Use `QueryQueue` for cancellable queries with
 a bounded waiting list and queue-owned devices.
 
+Reserve persistent allocations with `QueryQueue::try_retain` before
+uploading shared weights. The returned handle releases the retained charge
+when dropped. Admission considers retained bytes and active leases under
+one limit. Drop a retained handle after its device allocation and every
+lease that can access it have been released.
+
 To share capacity with existing multi-device owners, use
 `SharedDeviceBudget::from_pool(&budgets, device_id)`. Each handle for
 that ID joins the same FIFO. A nonblocking `DeviceBudgets::reserve`

@@ -241,3 +241,52 @@ fn external_cancel_flag_releases_waiting_and_running_slots() {
     assert_eq!(queue.stats().reserved_bytes, 0);
     execute(&queue.query(), 12).unwrap();
 }
+
+#[test]
+fn retained_weights_and_cancelled_work_share_one_budget() {
+    use std::sync::Arc;
+
+    let (go, blocked) = mpsc::channel();
+    let queue = Arc::new(
+        QueryQueue::new(
+            vec![
+                Mock::default(),
+                Mock {
+                    block_compute: Some(blocked),
+                    ..Default::default()
+                },
+            ],
+            24,
+            0,
+        )
+        .unwrap(),
+    );
+    let weights = queue.try_retain(8).unwrap();
+    let running = queue.query();
+    thread::scope(|scope| {
+        let work = scope.spawn(|| execute(&running, 12));
+        wait(|| queue.stats().live_bytes != 0);
+        assert!(queue.try_retain(5).is_none());
+        assert_eq!(
+            execute(&queue.query(), 8),
+            Err(ErrorCode::ResourceExhausted)
+        );
+        assert!(running.cancel());
+        assert_eq!(queue.stats().reserved_bytes, 12);
+        go.send(()).unwrap();
+        assert_eq!(work.join().unwrap(), Err(ErrorCode::Cancelled));
+    });
+    let stats = queue.stats();
+    assert_eq!(
+        (
+            stats.reserved_bytes,
+            stats.retained_bytes,
+            stats.peak_committed_bytes
+        ),
+        (0, 8, 20)
+    );
+    execute(&queue.query(), 16).unwrap();
+    drop(weights);
+    assert_eq!(queue.stats().retained_bytes, 0);
+    execute(&queue.query(), 24).unwrap();
+}

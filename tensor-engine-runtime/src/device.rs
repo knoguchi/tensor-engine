@@ -834,6 +834,7 @@ fn declared_inputs(graph: &ResolvedGraph<'_>, inputs: &[TensorBatch<'_>]) -> boo
 pub struct DeviceSession<'d, D: Device> {
     device: &'d mut D,
     shared_aliases: Option<Vec<(ValueId, ValueId)>>,
+    reserved_inputs: Vec<Option<Arc<D::Buffer>>>,
     pub(crate) query: Option<Arc<crate::query::Signal>>,
     fusion: Option<Box<dyn Fusion<D> + 'd>>,
     pipeline: bool,
@@ -879,6 +880,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             binary_upload: None,
             replay: None,
             shared_aliases: None,
+            reserved_inputs: Vec::new(),
             query: None,
             cache,
             age: None,
@@ -1311,6 +1313,45 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         })
     }
 
+    /// Execute with initialized immutable shared inputs already reserved by
+    /// the caller. Host copies remain available for CPU execution.
+    ///
+    /// # Safety
+    /// Each buffer must be fully initialized, match the corresponding input
+    /// descriptor and remain accessible from this device until completion.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn execute_with_reserved_inputs(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        cache_keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        budget: usize,
+        reserved: Vec<Option<Arc<D::Buffer>>>,
+    ) -> Result<(), TensorError> {
+        if reserved.is_empty() {
+            return self.execute(graph, inputs, cache_keys, outputs, budget);
+        }
+        if reserved.len() != inputs.len()
+            || reserved.iter().enumerate().any(|(slot, buffer)| {
+                buffer.is_some()
+                    && graph.graph().inputs().get(slot).is_none_or(|&id| {
+                        graph.graph().cardinality(id) != Cardinality::Shared
+                            || !graph.graph().is_required(id)
+                    })
+            })
+        {
+            return Err(TensorError::new(
+                ErrorCode::InputMismatch,
+                "invalid reserved input slots",
+            ));
+        }
+        self.reserved_inputs = reserved;
+        let result = self.execute(graph, inputs, cache_keys, outputs, budget);
+        self.reserved_inputs.clear();
+        result
+    }
+
     /// Like [Self::execute], for one row, with values that stay on the device.
     ///
     /// A buffer in `on_device`, which follows the graph inputs, replaces the
@@ -1636,17 +1677,25 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         // Root storage has already been reserved across submissions. Local
         // slots are pinned aliases and cannot free bytes through eviction.
         let mut local_sizes;
-        if self.unified {
+        if self.unified || !self.reserved_inputs.is_empty() {
             local_sizes = plan.byte_len.clone();
             for (i, &id) in ir.inputs().iter().enumerate() {
-                if on_device.get(i).is_some_and(Option::is_some)
-                    || self.cache.weights.contains_key(&i)
+                if self.reserved_inputs.get(i).is_some_and(Option::is_some)
+                    || (self.unified
+                        && (on_device.get(i).is_some_and(Option::is_some)
+                            || self.cache.weights.contains_key(&i)))
                 {
                     local_sizes[id.index()] = 0;
                     placement.pin(id);
                 }
             }
             placement.set_sizes(&local_sizes);
+        }
+        for (&id, buffer) in ir.inputs().iter().zip(&self.reserved_inputs) {
+            if let Some(buffer) = buffer {
+                placement.insert_kept(id, buffer.clone());
+                placement.stats.matched_weight_bytes += plan.byte_len[id.index()];
+            }
         }
         let weight_key = |id: ValueId| {
             if cache_keys.is_empty() || ir.cardinality(id) != Cardinality::Shared {
@@ -1655,6 +1704,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             let Node::Input { index } = *ir.node(id) else {
                 return None;
             };
+            if self.reserved_inputs.get(index).is_some_and(Option::is_some) {
+                return None;
+            }
             cache_keys.get(index).copied().flatten()
         };
         let weights = || {
