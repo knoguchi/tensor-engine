@@ -75,7 +75,7 @@ fn main() -> Result<()> {
                     }
                     start.wait();
                     let mut session = session?;
-                    let prompt = if model % 2 == 0 { 785 } else { 9625 };
+                    let prompt = if model.is_multiple_of(2) { 785 } else { 9625 };
                     let mut result = Ok(());
                     for query in 0..repeats {
                         if failed.load(Ordering::Acquire) {
@@ -121,7 +121,7 @@ fn configure(session: Session, device_mib: Option<usize>) -> Result<Session> {
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     {
         let bytes = mib.checked_mul(1 << 20).ok_or("device budget overflow")?;
-        return Ok(session.with_resident_device(tensor_engine_cuda::Device::new()?, bytes));
+        Ok(session.with_resident_device(tensor_engine_cuda::Device::new()?, bytes))
     }
     #[cfg(not(all(target_os = "linux", feature = "cuda")))]
     {

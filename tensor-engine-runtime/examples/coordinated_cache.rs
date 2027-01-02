@@ -83,7 +83,7 @@ mod benchmark {
     fn query(model: usize, i: usize) -> impl Iterator<Item = usize> {
         let start = model * WORKING;
         (0..READS).map(move |j| {
-            let block = if model == 0 && i % 4 == 0 {
+            let block = if model == 0 && i.is_multiple_of(4) {
                 // Occasional colder gate blocks of the busier model.
                 32 + (i * READS + j * 7) % (WORKING - 32)
             } else {

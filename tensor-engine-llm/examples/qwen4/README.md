@@ -192,8 +192,6 @@ cache. The `qwen4` CLI uses the same default. Pass `--shared-cache` to
 select the shared-cache policy with the existing `--cache-mib` budget.
 To share one budget across queries in an application, pass the same
 `WeightReadCache` to each `Session::open_shared` call.
-See the [coordinated-cache measurements](../../../benchmarks/performance/coordinated-caches/README.md)
-for the concurrent full-model example.
 
 ### Use local GGUF shards
 
