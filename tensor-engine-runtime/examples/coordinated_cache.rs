@@ -177,7 +177,9 @@ mod benchmark {
     }
 
     pub fn main() -> Result<()> {
-        let fixture = std::env::args_os().nth(1).expect("read-only weight file");
+        let mut args = std::env::args_os().skip(1);
+        let fixture = args.next().expect("read-only weight file");
+        let focus = args.next().is_some_and(|arg| arg == "--focus");
         let file = File::open(Path::new(&fixture))?;
         const CASES: [(usize, usize); 8] = [
             (1, 1),
@@ -203,6 +205,9 @@ mod benchmark {
         )?;
         for (models, clients) in CASES {
             for mib in [4, 8, 16] {
+                if focus && (models, clients, mib) != (4, 16, 8) {
+                    continue;
+                }
                 for round in 0..4 {
                     for shared in [round % 2 != 0, round % 2 == 0] {
                         let rows = run(&file, models, clients, mib << 20, shared)?;

@@ -53,7 +53,8 @@ sets still miss entirely. Coalescing helps the model with 13 workers
 and reduces total rereads. The worst p95 increases. The model-level
 byte entitlement limits capacity interference. The [per-model data](model-summary.csv)
 show different hit rates and service times under unequal working
-sets and query counts.
+sets and query counts. The [contention follow-up](pressure/README.md)
+includes lock timing and the revised cache policy's results.
 
 ## Two queries on the Qwen4-35B-A3B checkpoint
 

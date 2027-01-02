@@ -1,7 +1,7 @@
 //! Shared retention for immutable storage reads. The cache accounts in bytes,
 //! while the caller defines the namespace, range key and decoded representation.
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock,
@@ -27,10 +27,70 @@ pub struct ReadCacheUsage {
     pub evictions: u64,
 }
 
-struct Model {
+struct Model<K, V> {
     path: PathBuf,
     users: usize,
     bytes: usize,
+    demand: Demand,
+    flights: Arc<PendingReads<K, V>>,
+}
+
+// Small, namespace-local frequency estimates used only when retention
+// would displace a resident value. Age counters so a new working set
+// can displace the old one. Collisions influence admission, not identity.
+const DEMAND_SLOTS: usize = 256;
+
+struct Demand {
+    samples: AtomicU64,
+    slots: Box<[AtomicU64; 2 * DEMAND_SLOTS]>,
+}
+
+impl Default for Demand {
+    fn default() -> Self {
+        Self {
+            samples: AtomicU64::new(0),
+            slots: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+        }
+    }
+}
+
+impl Demand {
+    fn indices(key: &impl Hash) -> [usize; 2] {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        let h = h.finish() as usize;
+        [
+            h % DEMAND_SLOTS,
+            DEMAND_SLOTS + (h / DEMAND_SLOTS % DEMAND_SLOTS),
+        ]
+    }
+
+    fn aged(entry: u64, epoch: u64) -> u64 {
+        (entry & 255) >> epoch.saturating_sub(entry >> 8).min(8)
+    }
+
+    fn observe(&self, key: &impl Hash) {
+        let epoch = self.samples.fetch_add(1, Ordering::Relaxed) / (4 * DEMAND_SLOTS as u64);
+        for i in Self::indices(key) {
+            let slot = &self.slots[i];
+            let mut old = slot.load(Ordering::Relaxed);
+            loop {
+                let epoch = epoch.max(old >> 8);
+                let new = (epoch << 8) | (Self::aged(old, epoch) + 1).min(255);
+                match slot.compare_exchange_weak(old, new, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(current) => old = current,
+                }
+            }
+        }
+    }
+
+    fn score(&self, key: &impl Hash) -> u64 {
+        let epoch = self.samples.load(Ordering::Relaxed) / (4 * DEMAND_SLOTS as u64);
+        let [a, b] =
+            Self::indices(key).map(|i| Self::aged(self.slots[i].load(Ordering::Relaxed), epoch));
+        a.min(b)
+    }
 }
 
 struct Read<V> {
@@ -110,7 +170,7 @@ impl<V> Record<V> {
 
 struct State<K, V> {
     paths: HashMap<PathBuf, u64>,
-    models: HashMap<u64, Model>,
+    models: HashMap<u64, Model<K, V>>,
     entries: HashMap<(u64, K), Record<V>>,
     next_model: u64,
     usage: ReadCacheUsage,
@@ -165,6 +225,8 @@ impl<K: Clone + Eq + Hash, V> SharedReadCache<K, V> {
                     path,
                     users: 0,
                     bytes: 0,
+                    demand: Demand::default(),
+                    flights: Arc::default(),
                 },
             );
             model
@@ -200,8 +262,8 @@ impl<K: Clone + Eq + Hash, V> ReadCacheLease<K, V> {
     }
 
     /// Insert or obtain an immutable value sized at `bytes`. Concurrent
-    /// misses for the same key share one loader. If pinned allocations
-    /// prevent retention, run the caller's loader without caching its result.
+    /// misses for the same key share one loader. If admission declines
+    /// retention, the result is shared only by the pending readers.
     /// Loaders must not recursively request their own key.
     pub fn get_or_load<E: From<TensorError>>(
         &self,
@@ -223,8 +285,7 @@ impl<K: Clone + Eq + Hash, V> ReadCacheLease<K, V> {
                 Acquisition::Load(flight) => {
                     let value = Arc::new(load()?);
                     check(&cancelled)?;
-                    flight.publish(value.clone());
-                    return Ok((value, ReadOutcome::Loaded));
+                    return Ok((value.clone(), flight.publish(value)));
                 }
                 Acquisition::Bypass => {
                     let value = Arc::new(load()?);
@@ -253,39 +314,70 @@ impl<K: Clone + Eq + Hash, V> ReadCacheLease<K, V> {
             .elapsed()
             .as_nanos()
             .min(u128::from(u64::MAX)) as u64;
-        {
+        let pending = {
             let s = self.pool.state.read().unwrap_or_else(|e| e.into_inner());
+            let model = &s.models[&self.model];
+            model.demand.observe(&key.1);
             if let Some(record) = s.entries.get(key) {
                 return record.acquire(bytes, last);
             }
+            model.flights.clone()
+        };
+        let mut flights = lock(&pending.0);
+        if let Some(flight) = flights.get(&key.1) {
+            return if flight.bytes == bytes {
+                Acquisition::Wait(flight.read.clone())
+            } else {
+                Acquisition::Bypass
+            };
         }
-        let mut s = self.pool.state.write().unwrap_or_else(|e| e.into_inner());
-        s.prune_inactive();
+        // A loader can have published and withdrawn from the in-flight table
+        // between our initial lookup and taking the namespace lock.
+        let s = self.pool.state.read().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = s.entries.get(key) {
             return record.acquire(bytes, last);
         }
-        if bytes == 0 || bytes > self.pool.bytes || !s.make_room(self.model, bytes, self.pool.bytes)
-        {
-            return Acquisition::Bypass;
-        }
+        let cold = s.cold_replacement(key, bytes, self.pool.bytes);
+        drop(s);
+
         let read = Arc::new(Read::default());
-        s.usage.bytes += bytes;
-        s.usage.peak_bytes = s.usage.peak_bytes.max(s.usage.bytes);
-        s.models.get_mut(&self.model).unwrap().bytes += bytes;
-        s.entries.insert(
-            key.clone(),
-            Record {
-                read: read.clone(),
+        flights.insert(
+            key.1.clone(),
+            PendingRead {
                 bytes,
-                last: AtomicU64::new(last),
+                read: read.clone(),
             },
         );
-        Acquisition::Load(Flight {
+        drop(flights);
+        let mut flight = Flight {
             pool: &self.pool,
             key: key.clone(),
+            pending,
             read,
+            retained: false,
             published: false,
-        })
+        };
+        if !cold && bytes > 0 && bytes <= self.pool.bytes {
+            let mut s = self.pool.state.write().unwrap_or_else(|e| e.into_inner());
+            s.prune_inactive();
+            if !s.cold_replacement(key, bytes, self.pool.bytes)
+                && s.make_room(self.model, bytes, self.pool.bytes)
+            {
+                s.usage.bytes += bytes;
+                s.usage.peak_bytes = s.usage.peak_bytes.max(s.usage.bytes);
+                s.models.get_mut(&self.model).unwrap().bytes += bytes;
+                s.entries.insert(
+                    key.clone(),
+                    Record {
+                        read: flight.read.clone(),
+                        bytes,
+                        last: AtomicU64::new(last),
+                    },
+                );
+                flight.retained = true;
+            }
+        }
+        Acquisition::Load(flight)
     }
 }
 
@@ -325,6 +417,24 @@ impl<K: Clone + Eq + Hash, V> State<K, V> {
         });
         self.models
             .retain(|_, model| model.users > 0 || model.bytes > 0);
+    }
+
+    fn cold_replacement(&self, key: &(u64, K), bytes: usize, budget: usize) -> bool {
+        let short = bytes.saturating_sub(budget - self.usage.bytes);
+        let model = &self.models[&key.0];
+        // Preserve the byte entitlement even for a first read. Consider
+        // frequency only when displacing a same-model resident entry.
+        if short == 0 || bytes <= (budget / self.paths.len()).saturating_sub(model.bytes) {
+            return false;
+        }
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(k, r)| k.0 == key.0 && Read::unused(&r.read))
+            .min_by_key(|(_, r)| r.last.load(Ordering::Relaxed));
+        victim.is_none_or(|(k, record)| {
+            record.bytes >= short && model.demand.score(&key.1) <= model.demand.score(&k.1)
+        })
     }
 
     fn make_room(&mut self, model: u64, bytes: usize, budget: usize) -> bool {
@@ -385,30 +495,53 @@ enum Acquisition<'a, K: Clone + Eq + Hash, V> {
     Bypass,
 }
 
+struct PendingRead<V> {
+    bytes: usize,
+    read: Arc<Read<V>>,
+}
+
+struct PendingReads<K, V>(Mutex<HashMap<K, PendingRead<V>>>);
+
+impl<K, V> Default for PendingReads<K, V> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
 struct Flight<'a, K: Clone + Eq + Hash, V> {
     pool: &'a SharedReadCache<K, V>,
     key: (u64, K),
+    pending: Arc<PendingReads<K, V>>,
     read: Arc<Read<V>>,
+    retained: bool,
     published: bool,
 }
 
 impl<K: Clone + Eq + Hash, V> Flight<'_, K, V> {
-    fn publish(mut self, value: Arc<V>) {
+    fn publish(mut self, value: Arc<V>) -> ReadOutcome {
         let _guard = lock(&self.read.abandoned);
         assert!(self.read.value.set(value).is_ok());
         self.published = true;
         self.read.changed.notify_all();
+        if self.retained {
+            ReadOutcome::Loaded
+        } else {
+            ReadOutcome::Bypassed
+        }
     }
 }
 
 impl<K: Clone + Eq + Hash, V> Drop for Flight<'_, K, V> {
     fn drop(&mut self) {
-        if !self.published {
+        if self.retained && !self.published {
             self.pool
                 .state
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.key);
+        }
+        lock(&self.pending.0).remove(&self.key.1);
+        if !self.published {
             *lock(&self.read.abandoned) = true;
             self.read.changed.notify_all();
         }
@@ -460,10 +593,81 @@ mod tests {
         assert!(a.ready(&1).is_none());
         assert!(a.ready(&2).is_some());
         assert!(a.ready(&3).is_some());
+        assert_eq!(get(&a, 4, 4).1, ReadOutcome::Bypassed);
         assert_eq!(get(&a, 4, 4).1, ReadOutcome::Loaded);
         assert!(b.ready(&1).is_some());
         assert_eq!(pool.usage().peak_bytes, 12);
         assert_eq!(pool.usage().evictions, 2);
+    }
+
+    #[test]
+    fn a_scan_larger_than_its_share_keeps_reused_entries() {
+        let pool = Arc::new(Pool::new(8));
+        let lease = pool.register("a".into());
+        assert_eq!(get(&lease, 1, 4).1, ReadOutcome::Loaded);
+        assert_eq!(get(&lease, 2, 4).1, ReadOutcome::Loaded);
+        for _ in 0..8 {
+            assert_eq!(get(&lease, 3, 4).1, ReadOutcome::Bypassed);
+            assert_eq!(get(&lease, 1, 4).1, ReadOutcome::Hit);
+            assert_eq!(get(&lease, 2, 4).1, ReadOutcome::Hit);
+        }
+        assert_eq!(pool.usage().evictions, 0);
+        assert_eq!(pool.usage().peak_bytes, 8);
+    }
+
+    #[test]
+    fn declined_retention_still_coalesces_waiters() {
+        let pool = Arc::new(Pool::new(0));
+        let loader = pool.register("a".into());
+        let reader = pool.register("a".into());
+        let (started, pending) = mpsc::channel();
+        let (complete, release) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let loading = scope.spawn(move || {
+                loader
+                    .get_or_load(
+                        &1,
+                        4,
+                        || false,
+                        || {
+                            started.send(()).unwrap();
+                            release.recv().unwrap();
+                            Ok::<_, TensorError>(vec![1; 4])
+                        },
+                    )
+                    .unwrap()
+            });
+            pending.recv().unwrap();
+            let (waiting, notified) = mpsc::channel();
+            let lease = &reader;
+            let reading = scope.spawn(move || {
+                let counter = std::cell::Cell::new(0);
+                lease
+                    .get_or_load(
+                        &1,
+                        4,
+                        || {
+                            let count = counter.get();
+                            counter.set(count + 1);
+                            if count == 1 {
+                                waiting.send(()).unwrap();
+                            }
+                            false
+                        },
+                        || -> Result<_, TensorError> { panic!("duplicated transient read") },
+                    )
+                    .unwrap()
+            });
+            notified.recv().unwrap();
+            complete.send(()).unwrap();
+            let (loaded, first) = loading.join().unwrap();
+            let (shared, second) = reading.join().unwrap();
+            assert_eq!(first, ReadOutcome::Bypassed);
+            assert_eq!(second, ReadOutcome::Coalesced);
+            assert!(Arc::ptr_eq(&loaded, &shared));
+        });
+        assert!(reader.ready(&1).is_none());
+        assert_eq!(pool.usage().peak_bytes, 0);
     }
 
     #[test]
