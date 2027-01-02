@@ -2642,12 +2642,56 @@ extern "C" __global__ void pack_rows_f32(RowPointers inputs, float *out, unsigne
         out[(unsigned long long)blockIdx.y * width + i] = inputs.row[blockIdx.y][i];
 }
 
+// Keep the recurrence and reduction order identical across state layouts.
+template<bool Full>
+__device__ __forceinline__ void scan_steps(
+    float (&s)[4], unsigned lane, unsigned b, unsigned col,
+    unsigned steps, unsigned batch, unsigned rows, unsigned cols,
+    const float *key, const float *target, const float *query,
+    const float *decay, const float *gain, float *__restrict__ output)
+{
+    // Expose independent loads for subsequent samples before the current
+    // warp reduction finishes. Only the state depends on the prior step.
+    #pragma unroll (Full ? 8 : 1)
+    for (unsigned t = 0; t < steps; ++t) {
+        const unsigned sample = t * batch + b;
+        const unsigned j = sample * cols + col;
+        float pred = 0, k[4] = {};
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned r = lane + 32*i;
+            if (Full || r < rows) {
+                s[i] *= decay[sample];
+                k[i] = key[sample * (Full ? 128 : rows) + r];
+                pred = fmaf(k[i], s[i], pred);
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1)
+            pred += __shfl_xor_sync(0xffffffff, pred, d);
+        const float residual = gain[sample] * (target[j] - pred);
+        float y = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned r = lane + 32*i;
+            if (Full || r < rows) {
+                s[i] = fmaf(k[i], residual, s[i]);
+                y = fmaf(query[sample * (Full ? 128 : rows) + r], s[i], y);
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1)
+            y += __shfl_down_sync(0xffffffff, y, d);
+        if (!lane) output[j] = y;
+    }
+}
+
 // Each logical warp owns one state column throughout the sequence.
 // wave.h keeps the two halves of a HIP wave64 independent.
 extern "C" __global__ void rank_one_scan_f32(
-    const float *initial, const float *key, const float *target,
-    const float *query, const float *decay, const float *gain,
-    float *state, float *output,
+    const float *__restrict__ initial, const float *__restrict__ key, const float *__restrict__ target,
+    const float *__restrict__ query, const float *__restrict__ decay, const float *__restrict__ gain,
+    float *__restrict__ state, float *__restrict__ output,
     unsigned steps, unsigned batch, unsigned rows, unsigned cols,
     unsigned long long oi, unsigned long long ok, unsigned long long ot,
     unsigned long long oq, unsigned long long od, unsigned long long og)
@@ -2655,6 +2699,37 @@ extern "C" __global__ void rank_one_scan_f32(
     const unsigned lane = threadIdx.x % 32;
     initial += oi; key += ok; target += ot;
     query += oq; decay += od; gain += og;
+#ifndef __HIP_PLATFORM_AMD__
+    if (blockDim.x == 256) {
+        // Eight warps stage adjacent columns. Padding makes column reads
+        // conflict-free. The host selects only complete 128 x 8 tiles.
+        __shared__ float tile[128][9];
+        const unsigned warp = threadIdx.x / 32;
+        const unsigned x = threadIdx.x % 8, y = threadIdx.x / 8;
+        for (size_t p = size_t(blockIdx.x)*8; p < batch*cols; p += gridDim.x*8) {
+            const unsigned b = p / cols, col = p % cols;
+            const size_t base = size_t(b)*128*cols + col;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                tile[y + 32*i][x] = initial[base + (y + 32*i)*cols + x];
+            __syncthreads();
+            float s[4];
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) s[i] = tile[lane + 32*i][warp];
+            scan_steps<true>(s, lane, b, col + warp, steps, batch, rows, cols,
+                key, target, query, decay, gain, output);
+            __syncthreads();
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) tile[lane + 32*i][warp] = s[i];
+            __syncthreads();
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                state[base + (y + 32*i)*cols + x] = tile[y + 32*i][x];
+            if (p + gridDim.x*8 < batch*cols) __syncthreads();
+        }
+        return;
+    }
+#endif
     for (size_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
          p < batch * cols; p += gridDim.x * blockDim.x / 32) {
         const unsigned b = p / cols, col = p % cols;
@@ -2665,37 +2740,8 @@ extern "C" __global__ void rank_one_scan_f32(
             const unsigned r = lane + 32*i;
             if (r < rows) s[i] = initial[first + r*cols];
         }
-        for (unsigned t = 0; t < steps; ++t) {
-            const unsigned sample = t * batch + b;
-            const unsigned j = sample * cols + col;
-            float pred = 0, k[4] = {};
-            #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                const unsigned r = lane + 32*i;
-                if (r < rows) {
-                    s[i] *= decay[sample];
-                    k[i] = key[sample * rows + r];
-                    pred = fmaf(k[i], s[i], pred);
-                }
-            }
-            #pragma unroll
-            for (int d = 16; d; d >>= 1)
-                pred += __shfl_xor_sync(0xffffffff, pred, d);
-            const float residual = gain[sample] * (target[j] - pred);
-            float y = 0;
-            #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                const unsigned r = lane + 32*i;
-                if (r < rows) {
-                    s[i] = fmaf(k[i], residual, s[i]);
-                    y = fmaf(query[sample * rows + r], s[i], y);
-                }
-            }
-            #pragma unroll
-            for (int d = 16; d; d >>= 1)
-                y += __shfl_down_sync(0xffffffff, y, d);
-            if (!lane) output[j] = y;
-        }
+        scan_steps<false>(s, lane, b, col, steps, batch, rows, cols,
+            key, target, query, decay, gain, output);
         #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned r = lane + 32*i;

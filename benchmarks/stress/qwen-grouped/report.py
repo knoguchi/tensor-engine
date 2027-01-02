@@ -1,13 +1,19 @@
 """Compare six CUDA modes against archived Wide predictions and durations."""
 
+import argparse
 import csv
 import re
-import sys
 from pathlib import Path
 from statistics import median
 
 root = Path(__file__).resolve().parent
 base = root.parent / "qwen-sums"
+parser = argparse.ArgumentParser()
+parser.add_argument("--scan", action="store_true")
+parser.add_argument("logs", type=Path, nargs="?")
+args = parser.parse_args()
+if args.scan:
+    base, root = root, root.parent / "qwen-scan"
 modes = ("fp", "fpgraph", "bf", "bfgraph", "bfptx", "bfptxgraph")
 
 
@@ -29,6 +35,8 @@ def extract(logs):
         stderr = p.with_suffix(".err").read_text()
         if "P-core CPU 8" not in stderr or "grouped_dispatches: 12," not in stderr:
             raise ValueError(p)
+        if args.scan and "scan_dispatches: 102," not in stderr:
+            raise ValueError(f"Unexpected rank-one scan count in {p}")
         predictions = re.findall(r"^(\d+) (\d+)$", p.read_text(), re.MULTILINE)
         if len(predictions) != 102:
             raise ValueError(p)
@@ -45,15 +53,25 @@ def extract(logs):
             )
 
 
-if len(sys.argv) > 1:
+if args.logs:
     write(
         "wide.csv",
         "prompt round mode run prefill_ns decode16_ns ids",
-        extract(Path(sys.argv[1])),
+        extract(args.logs),
     )
 data = read(root / "wide.csv")
 previous = read(base / "wide.csv")
-controls = read(base / "paired.csv")
+if args.scan:
+    controls = [
+        dict(
+            r,
+            field="prefill_ns" if r["phase"] == "prefill" else "decode16_ns",
+            current_tok_s=r["current_session_median"],
+        )
+        for r in read(base / "summary.csv")
+    ]
+else:
+    controls = read(base / "paired.csv")
 llama = read(root.parent / "qwen-replay" / "rates.csv")
 summary = []
 for prompt in ("32", "128"):
@@ -125,6 +143,8 @@ write(
     summary,
 )
 
+kernel = "rank_one_scan_f32" if args.scan else "grouped_rows_f32"
+label = "scan" if args.scan else "grouped"
 kernels = []
 for folder in (base, root):
     detail = read(folder / "detail.csv")
@@ -135,9 +155,11 @@ for folder in (base, root):
                 for r in detail
                 if r["tag"] == mode and r["phase"] == phase and r["kind"] == "kernel"
             ]
-            group = [r for r in all_rows if r["name"] == "grouped_rows_f32"]
+            group = [r for r in all_rows if r["name"] == kernel]
             calls = sum(int(r["calls"]) for r in group)
-            if not all_rows or calls != (4 if phase == "prefill" else 0):
+            if not all_rows or calls != (
+                count if args.scan else (4 if phase == "prefill" else 0)
+            ):
                 raise ValueError((folder, mode, phase))
             kernels.append(
                 [
@@ -150,5 +172,7 @@ for folder in (base, root):
                 ]
             )
 write(
-    "kernels.csv", "source mode phase grouped_calls grouped_us total_kernel_us", kernels
+    "kernels.csv",
+    f"source mode phase {label}_calls {label}_us total_kernel_us",
+    kernels,
 )
