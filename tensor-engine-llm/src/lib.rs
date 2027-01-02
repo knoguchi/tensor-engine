@@ -9,6 +9,9 @@
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
 
+#[cfg(all(target_os = "linux", feature = "c-api"))]
+pub mod c_api;
+
 mod granite;
 mod ir;
 #[cfg(all(target_os = "linux", feature = "cuda"))]
