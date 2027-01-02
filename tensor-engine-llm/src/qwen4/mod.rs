@@ -301,10 +301,18 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
         let cache = WeightReadCache::new(1 << 20);
         let ids = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        let mut private = Session::open(&root, 1 << 20)?;
+        let mut separate = Session::open(&root, 1 << 20)?;
+        let expected = private.prefill_greedy(&ids)?;
+        assert_eq!(expected, 9);
+        assert_eq!(separate.prefill_greedy(&ids)?, expected);
+        assert_eq!(private.bytes_read(), separate.bytes_read());
+        assert!(private.bytes_read() > 0);
+
         let mut first = Session::open_shared(&root, &cache)?;
         let mut second = Session::open_shared(&root, &cache)?;
-        assert_eq!(first.prefill_greedy(&ids)?, 9);
-        assert_eq!(second.prefill_greedy(&ids)?, 9);
+        assert_eq!(first.prefill_greedy(&ids)?, expected);
+        assert_eq!(second.prefill_greedy(&ids)?, expected);
         assert!(second.storage_stats().cache_hits > 0);
         assert!(second.bytes_read() < first.bytes_read());
         drop(first);

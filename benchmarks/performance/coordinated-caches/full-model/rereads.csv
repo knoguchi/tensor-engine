@@ -1,0 +1,3 @@
+policy,queries,logical_bytes,distinct_bytes,reread_bytes
+private,4,24296771680,6440639768,17856131912
+shared,4,12159597152,6440639768,5718957384

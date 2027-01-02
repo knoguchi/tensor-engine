@@ -56,6 +56,9 @@ show different hit rates and service times under unequal working
 sets and query counts. The [contention follow-up](pressure/README.md)
 includes lock timing and the revised cache policy's results.
 
+The [four-query CUDA comparison](full-model/README.md) measures the final
+opt-in policy on the full Qwen4 model.
+
 ## Two queries on the Qwen4-35B-A3B checkpoint
 
 A separate CPU run used the same packed checkpoint as #278 and a
