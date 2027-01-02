@@ -1,0 +1,11 @@
+0-15
+name, driver_version, memory.total [MiB], memory.used [MiB], utilization.gpu [%]
+NVIDIA GeForce RTX 4070 Ti SUPER, 595.112.13, 16376 MiB, 753 MiB, 0 %
+ 20:27:25 up 1 day,  1:45,  7 users,  load average: 9.41, 8.93, 7.24
+               total        used        free      shared  buff/cache   available
+Mem:            30Gi        21Gi       2.0Gi        18Mi       8.1Gi       9.2Gi
+Swap:           31Gi        13Gi        18Gi
+ 20:30:47 up 1 day,  1:49,  7 users,  load average: 3.44, 7.65, 7.21
+               total        used        free      shared  buff/cache   available
+Mem:            30Gi        21Gi       3.4Gi        18Mi       6.8Gi       9.3Gi
+Swap:           31Gi        13Gi        18Gi

@@ -13,8 +13,8 @@ Review all four columns when changing a backend. Follow the
 
 ## Runtime integration
 
-Keep v0.7.0 publication deferred. Make the synchronous C ABI and Rust
-entry points use a common plan. A caller supplies a graph, inputs,
+The CUDA C ABI can use the common execution planner and Cost Model
+for synchronous host calls. A caller supplies a graph, inputs,
 resource limits and precision requirements. Keep inter-host scheduling
 in ClickHouse. The engine manages local CPUs, storage and attached GPUs.
 Use measured application costs to prioritize further kernel work.
@@ -74,11 +74,9 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The original v0.7.0 implementation list is complete. Publication
-is deferred and runtime development continues. The [#263 validation](validation.md#v070-release-candidate)
-found no new numerical differences against v0.6.0. Keep the two known
-exceptions visible in release notes. Hardware-dependent checks remain
-separate from the four-workload comparison.
+The v0.7.0 implementation list is complete. The [final validation](../../benchmarks/stress/v0.7.0/final/README.md)
+rechecked all four workloads against #263 on Mac and black. Physical
+multi-GPU and AMD hardware validation remain deferred.
 
 A reviewer attributed 39% of Qwen4 prefill and 41% of decode kernel time
 to expressions at `2008000`. Direct PTX reduced wind tunnel time by 21.8%
@@ -132,7 +130,7 @@ tracking simulator and physical hardware evidence separately.
 | Four workloads | Verified | [Mac and black results](../../benchmarks/stress/v0.7.0/README.md) cover CPU, Metal and CUDA. GPU simulation stages ran without CPU fallback. All recorded memory and transfer counters match v0.6.0. |
 | Numerical accuracy | Known exceptions | All 312 short checks pass. Keep the strict long check red for 48 unchanged weather discrepancies. Disclose Granite 128 CUDA differences at token positions 11 and 110. |
 | Timing | Rechecked | [Lower-load rerun](../../benchmarks/stress/v0.7.0/idle/README.md) on black. CPU long wind and weather within 2.4% of #244. CUDA Qwen4 128 paired elapsed times within 0.2%. Monitor sibling activity and swapping in future releases. |
-| Publication | On hold | Keep #263 as a validation baseline. Recheck the eventual release candidate before changing versions or publishing. |
+| Publication | Release candidate checked | The [final validation](../../benchmarks/stress/v0.7.0/final/README.md) compares the same fixtures and checks the CUDA queue regression before release. |
 
 ## v0.6.0 priorities
 

@@ -27,7 +27,7 @@ To expose the C functions through an existing Rust library, add the dependency a
 
 ```toml
 [dependencies]
-tensor-engine = "0.6"
+tensor-engine = "0.7"
 ```
 
 ```rust

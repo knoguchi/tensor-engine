@@ -34,10 +34,10 @@ the sampling interval reduces history storage while keeping every update.
 
 | Backend | Median time | Peak TE host bytes | Peak TE device bytes |
 | --- | ---: | ---: | ---: |
-| Apple M4 Pro CPU | 3,140.62 ms | 114,130,944 | 0 |
-| Apple M4 Pro Metal | 875.41 ms | 113,246,208 | 4,521,984 |
-| Intel Core i7-14700KF CPU | 4,171.78 ms | 114,130,944 | 0 |
-| RTX 4070 Ti SUPER CUDA | 546.84 ms | 113,246,208 | 4,521,984 |
+| Apple M4 Pro CPU | 2,209.68 ms | 114,130,944 | 0 |
+| Apple M4 Pro Metal | 728.41 ms | 113,246,208 | 4,521,984 |
+| Intel Core i7-14700KF CPU | 4,280.22 ms | 114,130,944 | 0 |
+| RTX 4070 Ti SUPER CUDA | 557.87 ms | 113,246,208 | 4,521,984 |
 
 Times cover three runs after warm-up, including collection and excluding
 the final read into caller memory. All 64 samples matched exactly across

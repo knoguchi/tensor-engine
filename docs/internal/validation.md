@@ -36,6 +36,10 @@ The small integer-valued Float32 inputs allow exact comparison.
 
 ## v0.7.0 release candidate
 
+The [final validation](../../benchmarks/stress/v0.7.0/final/README.md)
+records the release review after #281 and the CUDA query worker fix.
+It uses the #263 numerical results as its baseline.
+
 The [black rerun](../../benchmarks/stress/v0.7.0/idle/README.md) supersedes
 the original black timings. It reused the Mac data. Run
 `python3 benchmarks/stress/v0.7.0/idle/compare.py` for the three-way

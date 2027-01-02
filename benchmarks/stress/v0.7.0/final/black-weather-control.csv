@@ -1,0 +1,9 @@
+order,revision,device,workload,size,phase,median_ms
+1,baseline,cuda,wind,4096,trajectory,553.237596
+1,baseline,cuda,weather,2400,trajectory,5328.393695002887
+2,candidate,cuda,wind,4096,trajectory,552.706382
+2,candidate,cuda,weather,2400,trajectory,5950.689652003347
+3,candidate,cuda,wind,4096,trajectory,553.291419
+3,candidate,cuda,weather,2400,trajectory,5992.667712009279
+4,baseline,cuda,wind,4096,trajectory,554.373133
+4,baseline,cuda,weather,2400,trajectory,5555.693803995382
