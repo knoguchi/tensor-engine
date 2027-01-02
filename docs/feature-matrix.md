@@ -218,6 +218,7 @@ and use `require_device()` to reject fallback on the supported session path.
 | Calibrated C host graph strategies | N/A | HW | No | No | CUDA host calls can choose whole operations, output tiles or contraction panels together with expression fusion and region replay. Profiles match the resolved graph, rows, worker budget and shared-input residency. |
 | Host-output numerical policies | HW | HW | Code | Code | Rust host-output plans can use the same-host CPU reference or validate against an absolute/relative bound. The CUDA C ABI queue also accepts a numerical policy. |
 | Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
+| Granite continuous batching through C | No | HW | No | No | The separate LLM C ABI exposes iteration-level batching and paged KV for local Granite Q8_0 inference. Verified mixed prompts, ordered output, cancellation and page reuse against the direct Rust batch on CUDA. |
 | Qwen4 inference | HW | HW | HW | Sim | Tiny and Wide fixtures on CUDA, Metal and simulated ROCm |
 | Full-model packed Qwen4 streaming | HW | HW | Code | Code | Full Qwen4-35B-A3B text trunk on black from local GGUF ranges larger than host RAM and VRAM. Benchmarked with a short context and cooperative cancellation. |
 | Shared host weight cache across models and queries | HW | HW | Code | Code | Qwen4 uses private caches by default. Sessions can opt into one bounded decoded-weight cache, reclaim unused model shares and coalesce concurrent reads for one immutable weight range. CUDA verification covers shared host weights. |

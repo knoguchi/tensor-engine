@@ -591,6 +591,25 @@ the largest iteration's scratch buffers. The packed path launches eagerly
 and may produce different greedy choices
 from a single-session CUDA Graph.
 
+
+### Continuous batching from C
+
+On Linux with CUDA, build the separate LLM static library with
+`cargo build --release -p tensor-engine-llm --features c-api`. Include
+`tensor_engine_llm.h` from this crate's `include` directory and link
+`libtensor_engine_llm.a` with the platform libraries `pthread`, `dl`
+and `m`. Check `te_llm_abi_version()` against `TE_LLM_ABI_VERSION`.
+
+Load a Granite Q8_0 export with `te_llm_granite_load` and create a batch
+with `te_llm_batch_create`. The batch keeps its own reference to the
+model. Submit token IDs with `te_llm_batch_submit`, call
+`te_llm_batch_step` with room for one event per slot, and route each
+event by request ID. Call `te_llm_batch_cancel` between iterations to
+return the request's pages to that batch. The caller drives iterations
+and uses each handle on its creating thread. Multiple batches can use
+separate handles.
+
+
 ## Expert parallelism
 
 Use `GraniteQ8::expert_parallel_batch` for a continuous batch spanning
