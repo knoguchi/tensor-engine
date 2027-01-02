@@ -127,6 +127,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let overflow =
             |_| TensorError::new(ErrorCode::SizeOverflow, "backend transfer bytes overflow");
         let mut resources = traffic.stats;
+        resources.cpu_steps = steps.iter().filter(|step| step.fallback.is_some()).count();
+        resources.gpu_steps = steps.len() - resources.cpu_steps;
         resources.uploaded_bytes = traffic.up.try_into().map_err(overflow)?;
         resources.downloaded_bytes = traffic.down.try_into().map_err(overflow)?;
         if rows == 0 {

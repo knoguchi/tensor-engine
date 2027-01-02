@@ -4307,6 +4307,8 @@ fn session_variants_distinguish_budget_and_constant_layout() {
 }
 
 #[test]
+// The mock uses Rc internally. The loader exercises the production Arc API on one thread.
+#[allow(clippy::arc_with_non_send_sync)]
 fn calibrated_host_calls_load_shared_weights_only_on_gpu_demand() {
     use std::sync::Arc;
     use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
