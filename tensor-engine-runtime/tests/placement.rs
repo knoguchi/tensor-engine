@@ -4305,3 +4305,68 @@ fn session_variants_distinguish_budget_and_constant_layout() {
     cache.invalidate();
     assert_eq!((cache.stats().entries, cache.stats().invalidations), (0, 3));
 }
+
+#[test]
+fn calibrated_host_calls_load_shared_weights_only_on_gpu_demand() {
+    use std::sync::Arc;
+    use tensor_engine_runtime::{CostModel, DeviceSession, Operation};
+
+    let g: Graph = "(graph (per_row x Float32) (shared w Float32 (1 1)) (output (matmul x w)))"
+        .parse()
+        .unwrap();
+    let mut w = batch(&[3.], 1, true);
+    w.descriptor.shape = vec![1, 1];
+    let inputs = [batch(&[2.], 1, false), w];
+    let types = inputs
+        .iter()
+        .map(|b| b.descriptor.clone())
+        .collect::<Vec<_>>();
+    let graph = g.resolve(&types).unwrap();
+    let keys = [None, Some([1; 16])];
+
+    for (cpu, gpu) in [(1, false), (100, true)] {
+        let mut costs = CostModel::default();
+        costs.operation(Operation::MatMul, (1, 1, 1), cpu, 5);
+        costs.upload(4, 5);
+        costs.download(4, 5);
+        let mut device = Mock {
+            matmul: true,
+            ..Mock::default()
+        };
+        let mut session = DeviceSession::new(&mut device);
+        session.set_cost_model(Some(Arc::new(costs)));
+        let mut result = [0f32];
+        let mut loads = 0;
+        let mut loader = |device: &mut Mock, slot: usize, bytes: BufferView<'_>| {
+            assert_eq!(slot, 1);
+            loads += 1;
+            Ok(Some((Arc::new(device.upload(bytes)?), bytes.byte_len())))
+        };
+        // SAFETY: the loader uploads the exact initialized input to this device.
+        unsafe {
+            session.execute_with_shared_loader(
+                &graph,
+                &inputs,
+                &keys,
+                &mut [TensorBatchOutput {
+                    descriptor: types[0].clone(),
+                    rows: 1,
+                    data: MutableBufferView::from_slice(&mut result),
+                }],
+                64,
+                vec![],
+                Some(&mut loader),
+            )
+        }
+        .unwrap();
+        assert_eq!(result, [6.]);
+        assert_eq!(loads, usize::from(gpu));
+        let stats = session.resources();
+        assert!(stats.cost_placed);
+        assert_eq!(stats.cpu_steps, usize::from(!gpu));
+        assert_eq!(stats.gpu_steps, usize::from(gpu));
+        assert_eq!(stats.uploaded_bytes, if gpu { 8 } else { 0 });
+        assert_eq!(stats.downloaded_bytes, if gpu { 4 } else { 0 });
+        assert_eq!(session.cached_bytes(), 0);
+    }
+}

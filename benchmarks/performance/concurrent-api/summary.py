@@ -18,7 +18,7 @@ def percentile(data, p):
     return sorted(data)[math.ceil(len(data) * p) - 1]
 
 
-def summarize(folder, level):
+def summarize(folder, level, rows=1024):
     requests = read(folder / "requests.csv")
     locks = read(folder / "locks.csv")
     samples = read(folder / "gpu.csv")
@@ -28,7 +28,7 @@ def summarize(folder, level):
     held = [h for _, _, h in locks]
     if (
         len(requests) != len(locks)
-        or any(n != 1024 for n, _, _ in locks)
+        or any(n != rows for n, _, _ in locks)
         or {i for i, _, _ in requests} != set(range(level))
     ):
         raise ValueError(folder)

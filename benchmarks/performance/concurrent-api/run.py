@@ -56,6 +56,9 @@ def reader(pid):
 
 
 def run(folder, level, seconds, sample, lib):
+    rows = int(os.environ.get("TE_BENCH_ROWS", "1024"))
+    expected = 1 if rows == 1 else 523776
+    placements = ch.TRACE.with_suffix(".placement")
     ready = threading.Barrier(level + 1, timeout=120)
     go = threading.Event()
     stop = threading.Event()
@@ -80,7 +83,7 @@ def run(folder, level, seconds, sample, lib):
                     return int(ch.execute(conn, sql))
 
             for _ in range(3):
-                if submit() != 523776:
+                if submit() != expected:
                     raise ValueError("warmup checksum")
             ready.wait()
             go.wait()
@@ -89,7 +92,7 @@ def run(folder, level, seconds, sample, lib):
                 a = time.perf_counter_ns()
                 result = submit()
                 times.append((a, time.perf_counter_ns()))
-                if result != 523776:
+                if result != expected:
                     raise ValueError("checksum")
             return times
         except Exception:
@@ -105,6 +108,9 @@ def run(folder, level, seconds, sample, lib):
         try:
             ready.wait()
             offset = ch.TRACE.stat().st_size
+            placement_offset = (
+                placements.stat().st_size if placements.exists() else None
+            )
             start = time.perf_counter_ns()
             go.set()
             while (now := time.perf_counter_ns()) - start < seconds * 1e9:
@@ -126,7 +132,7 @@ def run(folder, level, seconds, sample, lib):
     with ch.TRACE.open("rb") as f:
         f.seek(offset)
         locks = [tuple(map(int, r.split(b","))) for r in f]
-    if len(locks) != len(requests) or any(r != 1024 for r, _, _ in locks):
+    if len(locks) != len(requests) or any(r != rows for r, _, _ in locks):
         raise ValueError((len(requests), len(locks), locks[:3]))
     folder.mkdir(parents=True)
     for name, header, rows in [
@@ -138,6 +144,19 @@ def run(folder, level, seconds, sample, lib):
             w = csv.writer(f, lineterminator="\n")
             w.writerow(header.split())
             w.writerows(rows)
+    if placement_offset is not None:
+        with (
+            placements.open("rb") as source,
+            (folder / "placement.csv").open("wb") as sink,
+        ):
+            source.seek(placement_offset)
+            records = source.readlines()
+            if len(records) != len(requests):
+                raise ValueError(
+                    f"{len(records)} placement records for {len(requests)} requests"
+                )
+            sink.write(b"cpu_steps,gpu_steps,upload_bytes,download_bytes,calibrated\n")
+            sink.writelines(records)
     print(folder, len(locks), gpu[-1], flush=True)
 
 

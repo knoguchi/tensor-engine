@@ -1,4 +1,5 @@
 //! Synchronous host graph calls lease independent CUDA streams.
+mod costs;
 use crate::gpu::{Gpu, GraphBuffer};
 use crate::lock_device;
 use std::collections::{HashMap, HashSet};
@@ -6,9 +7,7 @@ use std::sync::{
     Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tensor_engine_core::{
-    BufferView, TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError,
-};
+use tensor_engine_core::{TensorBatch, TensorBatchOutput, TensorDescriptor, TensorError};
 use tensor_engine_ir::{Cardinality, ResolvedGraph};
 use tensor_engine_runtime::{QueryQueue, RetainedReservation};
 
@@ -43,12 +42,14 @@ struct Cache {
 pub(super) struct Scheduler {
     queue: Arc<QueryQueue<Gpu>>,
     cache: Mutex<Cache>,
+    costs: Option<Arc<tensor_engine_runtime::CostModel>>,
 }
 
 static QUEUE: RwLock<Option<Scheduler>> = RwLock::new(None);
 static CONSTANT_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn open(ordinal: usize) -> Result<Scheduler, TensorError> {
+    let costs = costs::load()?;
     let workers = (0..WORKERS)
         .map(|_| Gpu::queue_worker(ordinal, WORKER_BYTES))
         .collect::<Result<Vec<_>, _>>()?;
@@ -60,10 +61,22 @@ pub(super) fn open(ordinal: usize) -> Result<Scheduler, TensorError> {
             Gpu::drain,
         )?),
         cache: Mutex::default(),
+        costs,
     })
 }
 
 impl Scheduler {
+    fn resident_weight(&self, model: u64, key: &Key) -> Option<Arc<Entry>> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clock += 1;
+        let clock = cache.clock;
+        let cached = cache.weights.get_mut(key)?;
+        cached.entry.buffer.get()?.as_ref().ok()?;
+        cached.last_use = clock;
+        cached.owners.insert(model);
+        Some(cached.entry.clone())
+    }
+
     fn weight(&self, model: u64, key: Key, bytes: usize) -> Option<Arc<Entry>> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.clock += 1;
@@ -171,6 +184,7 @@ pub(super) fn execute(
     Some(query.with_worker(WORKER_BYTES, |worker, context, _wait| {
         let before = worker.constant_bytes();
         let mut reserved = Vec::new();
+        let mut candidates = Vec::new();
         for (slot, (&id, input)) in graph.graph().inputs().iter().zip(inputs).enumerate() {
             let Some(key) = keys.get(slot).copied().flatten() else {
                 continue;
@@ -189,32 +203,62 @@ pub(super) fn execute(
                 continue;
             }
             let key = (key, input.descriptor.clone());
-            let Some(entry) = scheduler.weight(model, key.clone(), bytes) else {
-                continue;
-            };
-            pins.push(entry.clone());
-            let data: BufferView<'_> = input.data;
-            let weight = entry
-                .buffer
-                .get_or_init(|| worker.upload_weight(data).map(Arc::new));
-            match weight {
-                Ok(weight) => {
-                    reserved.resize_with(inputs.len(), || None);
-                    reserved[slot] = worker.bind_weight(weight);
-                }
-                Err(error) => {
-                    scheduler.failed(&key, &entry);
-                    return Err(error.clone());
-                }
+            if let Some(entry) = scheduler.resident_weight(model, &key) {
+                let weight = entry.buffer.get().unwrap().as_ref().unwrap();
+                reserved.resize_with(inputs.len(), || None);
+                reserved[slot] = worker.bind_weight(weight);
+                pins.push(entry);
+            } else {
+                candidates.resize_with(inputs.len(), || None);
+                candidates[slot] = Some((key, bytes));
             }
         }
-        let result = worker.execute_queued(model, graph, inputs, keys, outputs, context, reserved);
+        let mut load = |device: &mut crate::accelerator::Device,
+                        slot: usize,
+                        data: tensor_engine_core::BufferView<'_>| {
+            let Some((key, bytes)) = candidates.get(slot).and_then(Option::as_ref) else {
+                return Ok(None);
+            };
+            let Some(entry) = scheduler.weight(model, key.clone(), *bytes) else {
+                return Ok(None);
+            };
+            pins.push(entry.clone());
+            let mut sent = 0;
+            let weight = entry.buffer.get_or_init(|| {
+                device.upload_shared_weight(data).map(|buffer| {
+                    sent = *bytes;
+                    Arc::new(buffer)
+                })
+            });
+            match weight {
+                Ok(weight) => {
+                    // SAFETY: publication follows upload completion. The query
+                    // retains the entry across both execution and unwind drain.
+                    Ok(unsafe { device.bind_shared_weight(weight) }.map(|buffer| (buffer, sent)))
+                }
+                Err(error) => {
+                    scheduler.failed(key, &entry);
+                    Err(error.clone())
+                }
+            }
+        };
+        let result = worker.execute_queued(
+            model,
+            graph,
+            inputs,
+            keys,
+            outputs,
+            context,
+            reserved,
+            scheduler.costs.clone(),
+            &mut load,
+        );
         let after = worker.constant_bytes();
         if after >= before {
             CONSTANT_BYTES.fetch_add(after - before, Ordering::Relaxed);
         } else {
             CONSTANT_BYTES.fetch_sub(before - after, Ordering::Relaxed);
         }
-        result
+        result.map(|_| ())
     }))
 }

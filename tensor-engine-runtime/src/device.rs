@@ -815,6 +815,7 @@ impl<D: Device> PreparedRegions<'_, '_, '_, D> {
                 self.budget,
                 false,
                 None,
+                None,
             )
         })
     }
@@ -827,6 +828,14 @@ fn declared_inputs(graph: &ResolvedGraph<'_>, inputs: &[TensorBatch<'_>]) -> boo
         .zip(inputs)
         .all(|(&v, input)| input.is_constant == (ir.cardinality(v) == Cardinality::Shared))
 }
+
+/// Fetch an immutable input when the plan first needs it on the GPU.
+pub type ReservedInputLoader<'a, D> = dyn FnMut(
+        &mut D,
+        usize,
+        BufferView<'_>,
+    ) -> Result<Option<(Arc<<D as Device>::Buffer>, usize)>, TensorError>
+    + 'a;
 
 /// Keep immutable shared graph inputs on one device across synchronous calls.
 /// The exclusive borrow binds all retained buffers to their original device.
@@ -1309,7 +1318,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let budget = budget.min(self.budget_limit);
         self.begin_host(budget);
         self.finish(budget, |session| {
-            session.run(graph, inputs, cache_keys, outputs, None, budget)
+            session.run(graph, inputs, cache_keys, outputs, None, budget, None)
         })
     }
 
@@ -1329,10 +1338,34 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         budget: usize,
         reserved: Vec<Option<Arc<D::Buffer>>>,
     ) -> Result<(), TensorError> {
-        if reserved.is_empty() {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            self.execute_with_shared_loader(
+                graph, inputs, cache_keys, outputs, budget, reserved, None,
+            )
+        }
+    }
+
+    /// Execute with resident shared inputs and an optional demand loader.
+    ///
+    /// # Safety
+    /// The same requirements as execute_with_reserved_inputs apply to both
+    /// prebound buffers and every buffer returned by the loader.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn execute_with_shared_loader(
+        &mut self,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        cache_keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        budget: usize,
+        reserved: Vec<Option<Arc<D::Buffer>>>,
+        loader: Option<&mut ReservedInputLoader<'_, D>>,
+    ) -> Result<(), TensorError> {
+        if reserved.is_empty() && loader.is_none() {
             return self.execute(graph, inputs, cache_keys, outputs, budget);
         }
-        if reserved.len() != inputs.len()
+        if (!reserved.is_empty() && reserved.len() != inputs.len())
             || reserved.iter().enumerate().any(|(slot, buffer)| {
                 buffer.is_some()
                     && graph.graph().inputs().get(slot).is_none_or(|&id| {
@@ -1347,7 +1380,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             ));
         }
         self.reserved_inputs = reserved;
-        let result = self.execute(graph, inputs, cache_keys, outputs, budget);
+        let budget = budget.min(self.budget_limit);
+        self.begin_host(budget);
+        let result = self.finish(budget, |session| {
+            session.run(graph, inputs, cache_keys, outputs, None, budget, loader)
+        });
         self.reserved_inputs.clear();
         result
     }
@@ -1425,7 +1462,15 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 rows,
                 device_only,
             };
-            session.run(graph, inputs, cache_keys, &mut [], Some(resident), budget)
+            session.run(
+                graph,
+                inputs,
+                cache_keys,
+                &mut [],
+                Some(resident),
+                budget,
+                None,
+            )
         })?;
         Ok(outputs)
     }
@@ -1462,6 +1507,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         graph: &ResolvedGraph<'_>,
@@ -1470,6 +1516,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         outputs: &mut [TensorBatchOutput<'_>],
         resident: Option<Resident<'_, D::Buffer>>,
         budget: usize,
+        loader: Option<&mut ReservedInputLoader<'_, D>>,
     ) -> Result<(), TensorError> {
         if budget == 0 && self.profile.is_none() && resident.is_none() {
             return super::execute(graph, inputs, outputs);
@@ -1526,6 +1573,11 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             self.choice = choice;
             self.resources.peak_bytes = self.cache.bytes;
             self.resources.matched_weight_bytes = self.cache.bytes;
+            self.resources.cost_placed = true;
+            self.resources.cpu_steps = ir
+                .nodes()
+                .filter(|(id, node)| ir.is_required(*id) && !matches!(node, Node::Input { .. }))
+                .count();
             return super::execute(graph, inputs, outputs);
         }
         let mode = replay::Mode {
@@ -1587,7 +1639,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         }
         self.choice = choice;
         let result = self.run_plan(
-            &plan, inputs, cache_keys, outputs, resident, rows, budget, false, None,
+            &plan, inputs, cache_keys, outputs, resident, rows, budget, false, None, loader,
         );
         if cacheable
             && result.is_ok()
@@ -1657,6 +1709,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         budget: usize,
         strict: bool,
         mut transfer: Option<&mut stream::Handoff<'_>>,
+        mut loader: Option<&mut ReservedInputLoader<'_, D>>,
     ) -> Result<(), TensorError> {
         let graph = plan.graph;
         let ir = graph.graph();
@@ -1851,6 +1904,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         let mut retained = 0usize;
         let mut staged = 0usize;
         let mut scheduled = schedule.as_ref().map(|s| s.order.iter());
+        let mut loaded_reserved = std::collections::BTreeSet::new();
+        placement.stats.cost_placed = decisions.is_some() || self.choice.is_some();
         for (position, original) in ir.nodes().enumerate() {
             if let Some(query) = &self.query {
                 query.check()?;
@@ -1960,6 +2015,17 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                 for &owner in &reads {
                     if placement.get(owner).is_none() {
                         let data = host.operand(owner, plan, rows)?.data;
+                        if let Node::Input { index } = *ir.node(owner)
+                            && weight_key(owner).is_some()
+                            && let Some(load) = loader.as_mut()
+                            && let Some((buffer, sent)) = load(device, index, data)?
+                        {
+                            uploaded += sent;
+                            placement.insert_kept(owner, buffer);
+                            placement.pin(owner);
+                            loaded_reserved.insert(index);
+                            continue;
+                        }
                         uploaded += data.byte_len();
                         let buffer = Arc::new(
                             if self.profile.is_none()
@@ -2232,6 +2298,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             {
                 query.submitted();
             }
+            placement.stats.gpu_steps += usize::from(on_device);
+            placement.stats.cpu_steps += usize::from(!on_device);
             placement.stats.uploaded_bytes += uploaded;
             placement.stats.downloaded_bytes += downloaded;
             for owner in reads {
@@ -2361,6 +2429,9 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             host.finish(plan, outputs)?;
         }
         for (id, index, key) in weights() {
+            if loaded_reserved.contains(&index) {
+                continue;
+            }
             if let Some(buffer) = placement.remove(id) {
                 self.cache.bytes += plan.byte_len[id.index()];
                 self.cache.weights.insert(

@@ -284,6 +284,26 @@ describe tensor storage, including both retained and active reservations. Device
 configuration, explicit caller-owned streams, resident tensor handles
 and checked execution use their existing paths.
 
+Set `TE_C_ABI_COSTS` before device selection to load a measured placement
+table for that CPU, GPU and memory type. The normal host graph call
+uses the same placement planner as Rust sessions. The table lists
+contiguous Float32 operations and blocking transfer costs in nanoseconds.
+For example:
+
+```text
+op matmul 1 512 512 7989 6383
+upload 2048 4610
+upload 1048576 81574
+download 2048 4722
+```
+
+Operation columns are name, rows, K, N, CPU time and resident GPU time.
+Supported names are `add`, `mul`, `exp`, `sum`, `softmax` and `matmul`.
+Use measurements from the target machine. Unpriced operations or
+transfers retain ordinary placement. Shared weights are loaded when
+needed by a GPU operation. CPU plans use the caller's host copy.
+The planner makes the decision after admission to a worker.
+
 For cancellation, allocate a one-shot handle with `te_query_create` and
 pass it to `te_model_execute_cancellable`. Another thread can call
 `te_query_cancel`. CUDA checks cancellation during queue wait and between
