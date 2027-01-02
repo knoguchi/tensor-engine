@@ -82,11 +82,6 @@ impl Gpu {
     }
 
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    pub fn upload_weight(&mut self, data: BufferView<'_>) -> Result<GraphBuffer, TensorError> {
-        self.products.device_mut().upload_shared_weight(data)
-    }
-
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     pub fn bind_weight(&mut self, weight: &Arc<GraphBuffer>) -> Option<Arc<GraphBuffer>> {
         // SAFETY: shared weights finish upload before publication. The queue
         // retains a pin outside its lease until the graph or drain completes.
@@ -104,14 +99,26 @@ impl Gpu {
         outputs: &mut [TensorBatchOutput<'_>],
         context: tensor_engine_runtime::QueryContext,
         reserved: Vec<Option<Arc<GraphBuffer>>>,
-    ) -> Result<(), TensorError> {
+        costs: Option<Arc<tensor_engine_runtime::CostModel>>,
+        loader: &mut tensor_engine_runtime::ReservedInputLoader<'_, Device>,
+    ) -> Result<tensor_engine_runtime::DeviceResources, TensorError> {
         self.with_session(model, graph, inputs, keys, Vec::new(), |session, budget| {
             context.attach(session);
+            session.set_cost_model(costs);
             // SAFETY: every supplied alias mirrors a validated immutable host
             // input and is bound to this worker in its CUDA context.
             unsafe {
-                session.execute_with_reserved_inputs(graph, inputs, keys, outputs, budget, reserved)
+                session.execute_with_shared_loader(
+                    graph,
+                    inputs,
+                    keys,
+                    outputs,
+                    budget,
+                    reserved,
+                    Some(loader),
+                )?;
             }
+            Ok(session.resources())
         })
     }
 

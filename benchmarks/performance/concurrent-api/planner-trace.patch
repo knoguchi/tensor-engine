@@ -1,0 +1,32 @@
+--- a/tensor-engine/src/queued.rs
++++ b/tensor-engine/src/queued.rs
+@@ -181,7 +181,8 @@
+     // Keep entries alive until after with_worker returns or unwinds, including
+     // its drain callback. Only idle entries can be evicted.
+     let mut pins = Vec::new();
+-    Some(query.with_worker(WORKER_BYTES, |worker, context, _wait| {
++    Some(query.with_worker(WORKER_BYTES, |worker, context, wait| {
++        let started = std::time::Instant::now();
+         let before = worker.constant_bytes();
+         let mut reserved = Vec::new();
+         let mut candidates = Vec::new();
+@@ -253,6 +254,19 @@
+             scheduler.costs.clone(),
+             &mut load,
+         );
++        if let (Ok(stats), Some(path)) = (&result, std::env::var_os("TE_LOCK_TRACE")) {
++            use std::io::Write;
++            static TRACE: OnceLock<std::fs::File> = OnceLock::new();
++            static PLACEMENT: OnceLock<std::fs::File> = OnceLock::new();
++            let open = |path| std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
++            let placement_path = std::path::Path::new(&path).with_extension("placement");
++            let mut file = TRACE.get_or_init(|| open(std::path::Path::new(&path)));
++            let mut placements = PLACEMENT.get_or_init(|| open(&placement_path));
++            let line = format!("{},{},{}\n", outputs[0].rows, wait.as_nanos(), started.elapsed().as_nanos());
++            file.write_all(line.as_bytes()).unwrap();
++            let line = format!("{},{},{},{},{}\n", stats.cpu_steps, stats.gpu_steps, stats.uploaded_bytes, stats.downloaded_bytes, u8::from(stats.cost_placed));
++            placements.write_all(line.as_bytes()).unwrap();
++        }
+         let after = worker.constant_bytes();
+         if after >= before {
+             CONSTANT_BYTES.fetch_add(after - before, Ordering::Relaxed);

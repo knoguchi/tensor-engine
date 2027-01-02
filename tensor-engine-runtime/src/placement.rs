@@ -27,6 +27,11 @@ struct Resident<B> {
 /// overhead and buffers outside the runtime budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceResources {
+    /// Operations executed by the CPU or GPU in the serial graph plan.
+    pub cpu_steps: usize,
+    pub gpu_steps: usize,
+    /// Whether measured costs selected the placement or fusion policy.
+    pub cost_placed: bool,
     /// Estimated makespan in ns (ordinary, selected) at fixed placements.
     /// None if the branch comparison was unavailable.
     pub branch_ns: Option<(u128, u128)>,

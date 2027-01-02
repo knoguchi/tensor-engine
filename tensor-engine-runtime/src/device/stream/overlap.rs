@@ -281,6 +281,7 @@ impl<D: Device> DeviceSession<'_, D> {
                             budget,
                             false,
                             Some(&mut tile),
+                            None,
                         )
                     })?;
                     let producer = (begin, Instant::now());
