@@ -21,6 +21,7 @@ Review all four columns when changing a backend. Follow the
 | S | [Implemented](../../benchmarks/stress/qwen-routing/README.md) | Keep Qwen4 prefill routing on device | Two grouped products per Wide prompt on Metal and CUDA. Verify route order and only 17 token IDs downloaded per sequence. Track cold layout conversion and Metal decode variability. |
 | S | [Implemented](../../benchmarks/stress/qwen-plans/README.md) | Reuse plans with dynamic indices | Bind current indices and model weights to cached shape and execution plans. Metal and CUDA checked repeated IDs, changed shapes, out-of-range IDs, retry and Qwen4 predictions against #266. |
 | S | [Implemented](../../benchmarks/stress/qwen-replay/README.md) | Reduce CUDA Graph argument updates and replay overhead | Stable allocation order cut Qwen4 Wide node updates by 96–98% on CUDA. Paired throughput rose 0.38–1.10% with identical predictions and replay counts. |
+| S | [Implemented](../../benchmarks/stress/qwen-sums/README.md) | Accelerate fused ReduceSum expressions | CUDA executes three short gated sums in registers. On Qwen4 Wide at 128 tokens with BF16 and PTX, short sums took 51% less GPU time in prefill and 52% less in decode. Paired throughput rose 4.61% and 3.68%. |
 
 ## v0.7.0 priorities
 
