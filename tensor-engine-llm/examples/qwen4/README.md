@@ -170,6 +170,27 @@ from shard files. To measure peak resident memory separately, prefix
 `target/release/examples/qwen4` and its arguments with `/usr/bin/time -l`
 on macOS or `/usr/bin/time -v` on Linux.
 
+### Share a host weight budget across sessions
+
+Create one `WeightReadCache` and pass it to `Session::open_shared` when
+opening each query's session. The cache uses the canonical checkpoint
+directory as the model namespace. Keep that checkpoint immutable until
+the last session closes. Sessions from the same checkpoint reuse
+decoded ranges and can share an in-flight read. Different model
+namespaces compete for the same byte budget.
+
+Each open model can reclaim a share of the cache. A model can borrow
+unused capacity when another model has a smaller working set. In-flight
+and borrowed values retain their reservation while active. A read
+bypasses retention when reclaiming idle entries cannot make room.
+The budget covers retained and reserved decoded weights. Sequence
+state, temporary decode buffers, uncached reads and GPU allocations
+use their respective memory budgets.
+
+The ordinary `Session::open` constructor uses a private cache.
+See the [coordinated-cache measurements](../../../benchmarks/performance/coordinated-caches/README.md)
+for the concurrent full-model example.
+
 ### Use local GGUF shards
 
 The indexer accepts the split Qwen4Exp text layout used by the

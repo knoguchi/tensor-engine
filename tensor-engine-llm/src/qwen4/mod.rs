@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+pub use weights::WeightReadCache;
 use weights::Weights;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -36,6 +37,7 @@ struct Metadata {
 pub struct StorageStats {
     pub cache_hits: u64,
     pub cache_misses: u64,
+    pub coalesced_reads: u64,
     pub expert_cache_hits: u64,
     pub expert_cache_misses: u64,
     pub expert_bytes: u64,
@@ -74,6 +76,17 @@ impl Session {
             model: Decoder::new(meta.text_config, weights)?,
             stop,
         })
+    }
+
+    /// Share decoded host weights across sessions from this checkpoint. The
+    /// canonical checkpoint directory is the namespace. Its files must stay
+    /// immutable until all sessions opened against the cache have been dropped.
+    /// Sequence state and accelerator caches are still owned by each session.
+    pub fn open_shared(root: &Path, cache: &WeightReadCache) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let mut session = Self::open(&root, 0)?;
+        session.model.weights.coordinate(root, cache);
+        Ok(session)
     }
 
     /// Use the same portable graphs with a TE device and a separate byte
@@ -228,9 +241,9 @@ impl Session {
     pub fn bytes_read(&self) -> u64 {
         self.model.weights.bytes
     }
-    /// High water mark of retained weights.
+    /// High water mark of retained weights in the private or shared cache.
     pub fn peak_cache_bytes(&self) -> usize {
-        self.model.weights.peak
+        self.model.weights.peak_cache_bytes()
     }
 }
 
@@ -279,6 +292,43 @@ mod tests {
         assert_eq!(session.bytes_read(), bytes);
         flag.store(false, std::sync::atomic::Ordering::Release);
         assert_eq!(session.prefill_greedy(&ids)?, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_checkpoint_cache_matches_private_cpu_outputs() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let cache = WeightReadCache::new(1 << 20);
+        let ids = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        let mut first = Session::open_shared(&root, &cache)?;
+        let mut second = Session::open_shared(&root, &cache)?;
+        assert_eq!(first.prefill_greedy(&ids)?, 9);
+        assert_eq!(second.prefill_greedy(&ids)?, 9);
+        assert!(second.storage_stats().cache_hits > 0);
+        assert!(second.bytes_read() < first.bytes_read());
+        drop(first);
+        assert!(cache.usage().bytes > 0);
+        drop(second);
+        assert_eq!(cache.usage().bytes, 0);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn cuda_sessions_share_decoded_weights() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let cache = WeightReadCache::new(1 << 20);
+        let ids = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        let mut first = Session::open_shared(&root, &cache)?
+            .with_resident_device(tensor_engine_cuda::Device::new()?, 1 << 20);
+        let mut second = Session::open_shared(&root, &cache)?
+            .with_resident_device(tensor_engine_cuda::Device::new()?, 1 << 20);
+        assert_eq!(first.prefill_greedy(&ids)?, 9);
+        assert_eq!(second.prefill_greedy(&ids)?, 9);
+        assert!(second.storage_stats().cache_hits > 0);
+        assert!(second.bytes_read() < first.bytes_read());
+        assert!(second.device_stats().unwrap().device_graphs > 0);
         Ok(())
     }
 

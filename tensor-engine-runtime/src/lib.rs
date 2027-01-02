@@ -17,10 +17,12 @@ pub mod partition;
 mod placement;
 mod plan;
 mod query;
+mod read_cache;
 pub mod resources;
 pub use query::{
     ModelRequest, Query, QueryContext, QueryQueue, QueryReport, QueueStats, RetainedReservation,
 };
+pub use read_cache::{ReadCacheLease, ReadCacheUsage, ReadOutcome, SharedReadCache};
 pub use resources::ResourceGraph;
 mod row_batch;
 pub use row_batch::RowBatch;

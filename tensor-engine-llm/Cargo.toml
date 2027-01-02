@@ -45,3 +45,7 @@ objc2-metal = { version = "0.3", optional = true }
 [[example]]
 name = "qwen4"
 required-features = ["qwen4"]
+
+[[example]]
+name = "qwen4_cache"
+required-features = ["qwen4"]

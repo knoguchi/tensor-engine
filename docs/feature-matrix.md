@@ -220,6 +220,7 @@ and use `require_device()` to reject fallback on the supported session path.
 | Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
 | Qwen4 inference | HW | HW | HW | Sim | Tiny and Wide fixtures on CUDA, Metal and simulated ROCm |
 | Full-model packed Qwen4 streaming | HW | HW | Code | Code | Full Qwen4-35B-A3B text trunk on black from local GGUF ranges larger than host RAM and VRAM. Benchmarked with a short context and cooperative cancellation. |
+| Shared host weight cache across models and queries | HW | HW | Code | Code | Qwen4 sessions share a bounded decoded-weight cache, reclaim unused model shares and coalesce concurrent reads for one immutable weight range. CUDA verification covers shared host weights. |
 
 Model support does not imply that the model uses every optimization
 available on its backend. See the [LLM guide](../tensor-engine-llm/README.md)
