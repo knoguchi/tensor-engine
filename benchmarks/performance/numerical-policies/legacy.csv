@@ -1,0 +1,8 @@
+workload,device,checks,changed,max_absolute_delta,archived_ms,current_ms
+wind,cpu,14155776,0,0,4268.826004,4248.966422
+weather,cpu,163840,0,0,4600.578803,4556.366527
+wind,cuda,14155776,0,0,546.503105,555.971518
+weather,cuda,163840,0,0,5284.527980,5981.796351
+granite-128,cpu,129,0,,,
+granite-128,direct,129,0,,,
+granite-128,cuda,129,0,,,

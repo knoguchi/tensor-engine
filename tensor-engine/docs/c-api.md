@@ -329,6 +329,29 @@ ordinary execution policy. Set `TE_C_ABI_WORK_BYTES` before CUDA device
 selection to cap each queued worker's working storage at a smaller value
 than the default of 768 MiB.
 
+Set `TE_C_ABI_NUMERICS` before CUDA device selection to enforce a
+numerical policy on queued host-output graphs.
+
+| Value | Execution |
+| --- | --- |
+| `fast` | Use ordinary graph planning. This is the default for existing callers. |
+| `deterministic` | Use the unpartitioned CPU graph on this host. Results depend on the host CPU and its kernel configuration. |
+| `bounded:<absolute>:<relative>` | Run the selected plan and compare every output with the same-host CPU reference. |
+
+For floating-point outputs, the bound is
+`abs(actual - reference) <= absolute + relative * abs(reference)`.
+Use finite nonnegative tolerances. NaNs must occur at the same positions,
+infinities must have the same sign, and both signs of zero compare equal.
+Integer and block-encoded outputs require exact storage equality. FP16
+and BF16 elements are compared by their decoded value. Bounded mode
+returns `TE_NUMERICAL_MISMATCH` without publishing candidate outputs when
+a check fails. This mode computes a CPU reference on every call and
+requires host storage for both sets of outputs.
+
+The setting applies to the normal host-output graph call through the
+CUDA queue. Resident calls, caller-owned streams and external output
+buffers use their corresponding execution APIs.
+
 For cancellation, allocate a one-shot handle with `te_query_create` and
 pass it to `te_model_execute_cancellable`. Another thread can call
 `te_query_cancel`. CUDA checks cancellation during queue wait and between

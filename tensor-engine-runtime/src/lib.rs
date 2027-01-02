@@ -10,6 +10,8 @@ mod grouped_rows;
 pub use grouped_rows::GroupedRows;
 pub mod expression;
 mod model_cache;
+mod numerical;
+pub use numerical::{NumericalPolicy, NumericalReport, Tolerance};
 mod packed;
 pub mod partition;
 mod placement;

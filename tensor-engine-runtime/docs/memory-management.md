@@ -4,6 +4,29 @@ The caller owns all input and output buffers. The runtime borrows them for
 one synchronous call to `execute`, `execute_with`, `execute_packed` or `execute_on`. It allocates
 temporary storage for intermediate results and releases it before returning.
 
+## Check numerical results across execution plans
+
+Apply `NumericalPolicy::execute` around a synchronous graph plan with host
+inputs and outputs. The same wrapper can validate ordinary, partitioned
+and prepared plans as long as the submitted plan finishes before it
+returns. The CPU reference executes the original graph with the current
+host's CPU kernels.
+
+- `Deterministic` runs the CPU reference directly. Use it for repeatable
+  evaluation with the same host and CPU kernel configuration.
+- `Bounded` runs the selected plan and the reference, compares all
+  outputs and publishes the selected result on success. Construct the
+  bound with `Tolerance::new(absolute, relative)`.
+- `Fast` runs the selected plan directly.
+
+The bound for finite floating-point values is
+`abs(actual - reference) <= absolute + relative * abs(reference)`.
+Bounded mode reports the largest finite-element errors, checks NaN
+positions and infinity signs, and requires exact integer and block
+storage. It allocates two host output sets during validation. Use it for
+synchronous checks where both outputs and the CPU reference fit in host
+memory.
+
 ## Check a resource snapshot
 
 Supply the resources available to your application with
