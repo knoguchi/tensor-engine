@@ -48,6 +48,7 @@ struct Params {
     matrices: u32,
     repeat: u32,
     period: u32,
+    accumulate: u32,
 }
 
 impl Device {
@@ -59,6 +60,7 @@ impl Device {
         call: &Bytes,
         inputs: &[&SharedBuffer],
         out: &SharedBuffer,
+        accumulate: bool,
     ) -> Result<(), TensorError> {
         let kernels = &self.byte_products;
         let params = Params {
@@ -70,6 +72,7 @@ impl Device {
             matrices: call.matrices,
             repeat: call.repeat,
             period: call.period,
+            accumulate: u32::from(accumulate),
         };
         // The left rows are rounded to 8 bits first, then multiplied.
         let quantized = self.graph_buffer(call.quantized_bytes())?;

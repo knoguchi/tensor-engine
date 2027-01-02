@@ -196,9 +196,9 @@ for ownership, eviction and budget rules.
 | Feature | CPU | CUDA | Metal | ROCm | Scope |
 | --- | --- | --- | --- | --- | --- |
 | Integer K panels | HW | HW | HW | Code | Widened partial products before final saturation |
-| Device Float32 accumulation | N/A | HW | No | Code | Accumulate K panels without a host merge |
-| Device Float64 accumulation | N/A | HW | No | Code | Keep double partials on device |
-| Device quantized accumulation | N/A | HW | No | Code | Int8 or Q8_0 panels into Float32 |
+| Device Float32 accumulation | N/A | HW | HW | Code | Accumulate K panels without a host merge. Metal uses MPS or its small-product kernels. |
+| Device Float64 accumulation | N/A | HW | HW | Code | Keep binary64 partials on device. Metal uses software double arithmetic. |
+| Device quantized accumulation | N/A | HW | HW | Code | Int8 or Q8_0 panels into Float32 |
 | Double-buffered K transfers | N/A | HW | No | Code | Dense Float32 with BLAS available |
 | Pipelined matrix tiles | N/A | HW | No | Code | Overlap tile transfer and product execution |
 

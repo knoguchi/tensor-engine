@@ -613,7 +613,7 @@ impl Device {
                     );
                 }
             }
-            Call::Bytes(call) => self.bytes(encoder, &call, inputs, out)?,
+            Call::Bytes(call) => self.bytes(encoder, &call, inputs, out, false)?,
             Call::MatMul { .. } | Call::SelectedMatMul { .. } => {
                 unreachable!("not an operator")
             }

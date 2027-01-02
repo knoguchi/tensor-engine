@@ -135,16 +135,16 @@ kernel void soft_double(device const ulong *a [[buffer(0)]],
                         constant WideParams &p [[buffer(3)]],
                         uint i [[thread_position_in_grid]]) {
     uint op=p.space.op;
-    if (op==2 || op>=5) {
+    if (op==2 || (op>=5 && op<=7)) {
         out[i]=d_reduce(a+ulong(i/p.m)*p.k*p.m+i%p.m,op,p.k,p.m);
-    } else if (op==3) {
+    } else if (op==3 || op==8) {
         ulong3 base=locate(p.space,i/p.m/p.rows);
         ulong row=base.x+ulong(i/p.m%p.rows)*p.k;
         ulong col=base.y+i%p.m;
         ulong total=0;
         for (uint j=0;j<p.k;++j)
             total=d_fma(a[row+j],b[col+ulong(j)*p.m],total);
-        out[i]=total;
+        out[i]=op==8 ? d_add(out[i],total) : total;
     } else {
         ulong3 pos=locate(p.space,i);
         ulong x=a[pos.x], y=b[pos.y];
