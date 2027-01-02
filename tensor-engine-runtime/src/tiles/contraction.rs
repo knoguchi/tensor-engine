@@ -69,6 +69,10 @@ pub(crate) struct Contraction {
 }
 
 impl Contraction {
+    pub(crate) fn splits_contraction(&self) -> bool {
+        self.tile[1] < self.shape[1]
+    }
+
     pub(crate) fn plan<D: Device>(
         device: &D,
         op: &DeviceOp<'_>,

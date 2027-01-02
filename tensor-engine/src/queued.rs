@@ -1,5 +1,5 @@
 //! Synchronous host graph calls lease independent CUDA streams.
-mod costs;
+pub(super) mod costs;
 use crate::gpu::{Gpu, GraphBuffer};
 use crate::lock_device;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +43,7 @@ pub(super) struct Scheduler {
     queue: Arc<QueryQueue<Gpu>>,
     cache: Mutex<Cache>,
     costs: Option<Arc<tensor_engine_runtime::CostModel>>,
+    worker_bytes: usize,
 }
 
 static QUEUE: RwLock<Option<Scheduler>> = RwLock::new(None);
@@ -50,8 +51,21 @@ static CONSTANT_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn open(ordinal: usize) -> Result<Scheduler, TensorError> {
     let costs = costs::load()?;
+    let worker_bytes = match std::env::var_os("TE_C_ABI_WORK_BYTES") {
+        Some(bytes) => bytes
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=WORKER_BYTES).contains(n))
+            .ok_or_else(|| {
+                TensorError::new(
+                    tensor_engine_core::ErrorCode::InvalidBuffer,
+                    "TE_C_ABI_WORK_BYTES exceeds the worker allowance or is invalid",
+                )
+            })?,
+        None => WORKER_BYTES,
+    };
     let workers = (0..WORKERS)
-        .map(|_| Gpu::queue_worker(ordinal, WORKER_BYTES))
+        .map(|_| Gpu::queue_worker(ordinal, worker_bytes))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Scheduler {
         queue: Arc::new(QueryQueue::with_workers(
@@ -62,6 +76,7 @@ pub(super) fn open(ordinal: usize) -> Result<Scheduler, TensorError> {
         )?),
         cache: Mutex::default(),
         costs,
+        worker_bytes,
     })
 }
 
@@ -181,84 +196,87 @@ pub(super) fn execute(
     // Keep entries alive until after with_worker returns or unwinds, including
     // its drain callback. Only idle entries can be evicted.
     let mut pins = Vec::new();
-    Some(query.with_worker(WORKER_BYTES, |worker, context, _wait| {
-        let before = worker.constant_bytes();
-        let mut reserved = Vec::new();
-        let mut candidates = Vec::new();
-        for (slot, (&id, input)) in graph.graph().inputs().iter().zip(inputs).enumerate() {
-            let Some(key) = keys.get(slot).copied().flatten() else {
-                continue;
-            };
-            let Ok(bytes) = input.descriptor.byte_size(1) else {
-                continue;
-            };
-            if graph.graph().cardinality(id) != Cardinality::Shared
-                || !graph.graph().is_required(id)
-                || !input.is_constant
-                || bytes == 0
-                || !bytes.is_multiple_of(4)
-                || bytes > SHARED_BYTES
-                || bytes != input.data.byte_len()
-            {
-                continue;
+    Some(
+        query.with_worker(scheduler.worker_bytes, |worker, context, _wait| {
+            let before = worker.constant_bytes();
+            let mut reserved = Vec::new();
+            let mut candidates = Vec::new();
+            for (slot, (&id, input)) in graph.graph().inputs().iter().zip(inputs).enumerate() {
+                let Some(key) = keys.get(slot).copied().flatten() else {
+                    continue;
+                };
+                let Ok(bytes) = input.descriptor.byte_size(1) else {
+                    continue;
+                };
+                if graph.graph().cardinality(id) != Cardinality::Shared
+                    || !graph.graph().is_required(id)
+                    || !input.is_constant
+                    || bytes == 0
+                    || !bytes.is_multiple_of(4)
+                    || bytes > SHARED_BYTES
+                    || bytes != input.data.byte_len()
+                {
+                    continue;
+                }
+                let key = (key, input.descriptor.clone());
+                if let Some(entry) = scheduler.resident_weight(model, &key) {
+                    let weight = entry.buffer.get().unwrap().as_ref().unwrap();
+                    reserved.resize_with(inputs.len(), || None);
+                    reserved[slot] = worker.bind_weight(weight);
+                    pins.push(entry);
+                } else {
+                    candidates.resize_with(inputs.len(), || None);
+                    candidates[slot] = Some((key, bytes));
+                }
             }
-            let key = (key, input.descriptor.clone());
-            if let Some(entry) = scheduler.resident_weight(model, &key) {
-                let weight = entry.buffer.get().unwrap().as_ref().unwrap();
-                reserved.resize_with(inputs.len(), || None);
-                reserved[slot] = worker.bind_weight(weight);
-                pins.push(entry);
+            let mut load = |device: &mut crate::accelerator::Device,
+                            slot: usize,
+                            data: tensor_engine_core::BufferView<'_>| {
+                let Some((key, bytes)) = candidates.get(slot).and_then(Option::as_ref) else {
+                    return Ok(None);
+                };
+                let Some(entry) = scheduler.weight(model, key.clone(), *bytes) else {
+                    return Ok(None);
+                };
+                pins.push(entry.clone());
+                let mut sent = 0;
+                let weight = entry.buffer.get_or_init(|| {
+                    device.upload_shared_weight(data).map(|buffer| {
+                        sent = *bytes;
+                        Arc::new(buffer)
+                    })
+                });
+                match weight {
+                    Ok(weight) => {
+                        // SAFETY: publication follows upload completion. The query
+                        // retains the entry across both execution and unwind drain.
+                        Ok(unsafe { device.bind_shared_weight(weight) }
+                            .map(|buffer| (buffer, sent)))
+                    }
+                    Err(error) => {
+                        scheduler.failed(key, &entry);
+                        Err(error.clone())
+                    }
+                }
+            };
+            let result = worker.execute_queued(
+                model,
+                graph,
+                inputs,
+                keys,
+                outputs,
+                context,
+                reserved,
+                scheduler.costs.clone(),
+                &mut load,
+            );
+            let after = worker.constant_bytes();
+            if after >= before {
+                CONSTANT_BYTES.fetch_add(after - before, Ordering::Relaxed);
             } else {
-                candidates.resize_with(inputs.len(), || None);
-                candidates[slot] = Some((key, bytes));
+                CONSTANT_BYTES.fetch_sub(before - after, Ordering::Relaxed);
             }
-        }
-        let mut load = |device: &mut crate::accelerator::Device,
-                        slot: usize,
-                        data: tensor_engine_core::BufferView<'_>| {
-            let Some((key, bytes)) = candidates.get(slot).and_then(Option::as_ref) else {
-                return Ok(None);
-            };
-            let Some(entry) = scheduler.weight(model, key.clone(), *bytes) else {
-                return Ok(None);
-            };
-            pins.push(entry.clone());
-            let mut sent = 0;
-            let weight = entry.buffer.get_or_init(|| {
-                device.upload_shared_weight(data).map(|buffer| {
-                    sent = *bytes;
-                    Arc::new(buffer)
-                })
-            });
-            match weight {
-                Ok(weight) => {
-                    // SAFETY: publication follows upload completion. The query
-                    // retains the entry across both execution and unwind drain.
-                    Ok(unsafe { device.bind_shared_weight(weight) }.map(|buffer| (buffer, sent)))
-                }
-                Err(error) => {
-                    scheduler.failed(key, &entry);
-                    Err(error.clone())
-                }
-            }
-        };
-        let result = worker.execute_queued(
-            model,
-            graph,
-            inputs,
-            keys,
-            outputs,
-            context,
-            reserved,
-            scheduler.costs.clone(),
-            &mut load,
-        );
-        let after = worker.constant_bytes();
-        if after >= before {
-            CONSTANT_BYTES.fetch_add(after - before, Ordering::Relaxed);
-        } else {
-            CONSTANT_BYTES.fetch_sub(before - after, Ordering::Relaxed);
-        }
-        result.map(|_| ())
-    }))
+            result.map(|_| ())
+        }),
+    )
 }

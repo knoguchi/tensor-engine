@@ -215,6 +215,7 @@ and use `require_device()` to reject fallback on the supported session path.
 | Concurrent C host graph execution | N/A | HW | No | No | CUDA device selection uses two engine-owned streams, FIFO admission and one-shot cancellation. |
 | Shared C graph weights across streams | N/A | HW | No | No | Keyed immutable inputs use one allocation in the selected CUDA context. The queue accounts for persistent weights and execution reservations. |
 | Calibrated C host graph placement | N/A | HW | No | No | CUDA host graphs with shared inputs can use the common Cost Model and placement planner. Supply a machine-specific table through `TE_C_ABI_COSTS`. |
+| Calibrated C host graph strategies | N/A | HW | No | No | CUDA host calls can choose whole operations, output tiles or contraction panels together with expression fusion and region replay. Profiles match the resolved graph, rows, worker budget and shared-input residency. |
 | Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
 | Qwen4 inference | HW | HW | HW | Sim | Tiny and Wide fixtures on CUDA, Metal and simulated ROCm |
 

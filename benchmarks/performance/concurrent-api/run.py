@@ -15,11 +15,20 @@ import measure as ch
 
 def query():
     sql = ch.query()
-    if os.environ.get("TE_BENCH_SMALL") == "1":
+    expression = os.environ.get("TE_BENCH_EXPRESSION")
+    if os.environ.get("TE_BENCH_SMALL") == "1" or expression:
         expr = "x"
         for _ in range(32):
             expr = f"(matmul {expr} w)"
-        sql = sql.replace(expr, "(matmul x w)")
+        replacement = "(matmul x w)"
+        if expression == "tensor":
+            for _ in range(15):
+                replacement = f"(add {replacement} x)"
+            replacement = f"(mul {replacement} 0.0625)"
+        elif expression:
+            for _ in range(8):
+                replacement = f"(mul (mul {replacement} 2.0) 0.5)"
+        sql = sql.replace(expr, replacement)
     return sql
 
 

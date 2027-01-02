@@ -104,6 +104,9 @@ pub trait Device {
     fn region_stats(&self) -> RegionStats {
         RegionStats::default()
     }
+    /// Allow this backend to create automatic replay regions.
+    fn enable_automatic_replay(&mut self) {}
+
     fn region_replay_enabled(&self) -> bool {
         false
     }
@@ -849,6 +852,7 @@ pub struct DeviceSession<'d, D: Device> {
     pipeline: bool,
     scan_dispatches: u64,
     unified: bool,
+    replay_policy: Option<bool>,
     binary_upload: Option<pipeline::BinaryUpload>,
     replay: Option<&'d mut PlanCache>,
     cache: DeviceCache<D::Buffer>,
@@ -866,6 +870,7 @@ pub struct DeviceSession<'d, D: Device> {
     prefetch_limit: usize,
     input_prefetch_limit: usize,
     matmul_tiling: bool,
+    policy_tiles: bool,
     k_tiling: bool,
     tile_pipeline: bool,
     k_pipeline: Option<bool>,
@@ -886,6 +891,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             pipeline: false,
             scan_dispatches: 0,
             unified: false,
+            replay_policy: None,
             binary_upload: None,
             replay: None,
             shared_aliases: None,
@@ -905,6 +911,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             prefetch_limit: 0,
             input_prefetch_limit: 0,
             matmul_tiling: false,
+            policy_tiles: false,
             k_tiling: false,
             tile_pipeline: false,
             k_pipeline: None,
@@ -922,6 +929,27 @@ impl<'d, D: Device> DeviceSession<'d, D> {
     /// with forced host inputs or missing measurements use ordinary placement.
     pub fn set_cost_model(&mut self, model: Option<Arc<super::CostModel>>) {
         self.costs = model;
+    }
+
+    /// Install a calibrated policy before executing a graph. A separate
+    /// policy removes the current fusion provider. Ordinary planning still
+    /// checks kernel eligibility and the live budget.
+    pub fn set_execution_policy(&mut self, policy: crate::ExecutionPolicy) {
+        self.policy_tiles = policy.partition == crate::Partition::Tiles;
+        self.matmul_tiling = self.policy_tiles;
+        self.k_tiling = policy.partition == crate::Partition::Stream;
+        if !policy.fusion {
+            self.fusion = None;
+        }
+        self.allow_execution_replay(policy.replay);
+    }
+
+    /// Configure region replay for this session while retaining backend caches.
+    pub fn allow_execution_replay(&mut self, replay: bool) {
+        self.replay_policy = Some(replay);
+        if replay && !self.device.region_replay_enabled() {
+            self.device.enable_automatic_replay();
+        }
     }
 
     /// Preferred whole-graph variant for the last successful call.
@@ -1890,7 +1918,8 @@ impl<'d, D: Device> DeviceSession<'d, D> {
         // A region owns operands until launch. Charge last-use buffers
         // even after logical placement releases them, and close the region
         // before any operation that could observe or reuse that memory.
-        let regions = device.region_replay_enabled()
+        let regions = self.replay_policy != Some(false)
+            && device.region_replay_enabled()
             && self.profile.is_none()
             && schedule.is_none()
             && uploads.is_empty()
@@ -2195,6 +2224,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             p.pipeline(model, sessions, device.k_pinned_capacity())
                         })
                     });
+                    placement.stats.stream_steps += usize::from(p.splits_contraction());
                     let mut actual_peak = p.peak;
                     let run = |out: &mut [u8]| {
                         let (up, down, peak, used) = p.run(
@@ -2233,6 +2263,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                         self.costs.as_deref(),
                     )
                     && (!host_step(id, &reads)
+                        || self.policy_tiles
                         || tiles
                             .ns
                             .zip(self.costs.as_ref().and_then(|m| m.cpu_ns(&op)))
@@ -2261,6 +2292,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
                             )
                         })
                         .unwrap_or(tiles);
+                    placement.stats.tile_steps += 1;
                     shared_cpu_rows = op.rows - tiles.shape().0;
                     let x = host.operand(lhs, plan, rows)?;
                     let bytes = plan.byte_len[id.index()];
@@ -2298,6 +2330,7 @@ impl<'d, D: Device> DeviceSession<'d, D> {
             {
                 query.submitted();
             }
+            placement.stats.fused_steps += usize::from(on_device && fused.is_some());
             placement.stats.gpu_steps += usize::from(on_device);
             placement.stats.cpu_steps += usize::from(!on_device);
             placement.stats.uploaded_bytes += uploaded;

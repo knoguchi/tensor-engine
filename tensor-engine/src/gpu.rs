@@ -27,6 +27,14 @@ const LIMIT: usize = DEFAULT_CACHE_BYTES;
 /// models leave the device to make room for it.
 const WORKING_BYTES: usize = LIMIT / 4;
 
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+struct ObservedGraph {
+    identity: u64,
+    types: Vec<(tensor_engine_core::TensorDescriptor, bool)>,
+    signature: Arc<str>,
+    calls: u64,
+}
+
 pub(crate) struct Gpu {
     /// Runs products of graphs without shared inputs, and `te_matmul`.
     products: CachedDevice,
@@ -36,6 +44,8 @@ pub(crate) struct Gpu {
     weights: ModelCache<GraphBuffer>,
     limit: usize,
     cones: HashMap<u64, (u64, Cones)>,
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    observed: HashMap<u64, ObservedGraph>,
 }
 
 impl Gpu {
@@ -102,9 +112,59 @@ impl Gpu {
         costs: Option<Arc<tensor_engine_runtime::CostModel>>,
         loader: &mut tensor_engine_runtime::ReservedInputLoader<'_, Device>,
     ) -> Result<tensor_engine_runtime::DeviceResources, TensorError> {
+        let observed = costs
+            .as_ref()
+            .filter(|costs| costs.has_strategies())
+            .map(|_| {
+                let identity = graph.graph().identity();
+                let signature = || ObservedGraph {
+                    identity,
+                    types: inputs
+                        .iter()
+                        .map(|b| (b.descriptor.clone(), b.is_constant))
+                        .collect(),
+                    signature: tensor_engine_runtime::execution_key(graph, inputs).into(),
+                    calls: 0,
+                };
+                let entry = self.observed.entry(model).or_insert_with(signature);
+                if entry.identity != identity
+                    || entry.types.len() != inputs.len()
+                    || !entry.types.iter().zip(inputs).all(|((ty, constant), b)| {
+                        ty == &b.descriptor && *constant == b.is_constant
+                    })
+                {
+                    *entry = signature();
+                }
+                entry.calls = entry.calls.saturating_add(1);
+                let resident = (0..inputs.len())
+                    .map(|i| {
+                        if reserved.get(i).is_some_and(Option::is_some) {
+                            '1'
+                        } else {
+                            '0'
+                        }
+                    })
+                    .collect::<String>();
+                (entry.signature.clone(), entry.calls, resident)
+            });
+        let replay_by_default = !self.pool_direct;
         self.with_session(model, graph, inputs, keys, Vec::new(), |session, budget| {
             context.attach(session);
+            let policy = observed.as_ref().and_then(|(signature, calls, resident)| {
+                costs.as_ref()?.execution_policy(
+                    signature,
+                    outputs.first()?.rows,
+                    budget,
+                    resident,
+                    *calls,
+                )
+            });
             session.set_cost_model(costs);
+            if let Some(policy) = policy {
+                session.set_execution_policy(policy);
+            } else {
+                session.allow_execution_replay(replay_by_default);
+            }
             // SAFETY: every supplied alias mirrors a validated immutable host
             // input and is bound to this worker in its CUDA context.
             unsafe {
@@ -129,6 +189,8 @@ impl Gpu {
             weights: ModelCache::new(LIMIT, EvictionPolicy::Lru),
             limit: LIMIT,
             cones: HashMap::new(),
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            observed: HashMap::new(),
         }
     }
 
@@ -139,6 +201,8 @@ impl Gpu {
 
     pub fn release(&mut self, model: u64) {
         self.weights.release(model);
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        self.observed.remove(&model);
         let Some((identity, _)) = self.cones.remove(&model) else {
             return;
         };
