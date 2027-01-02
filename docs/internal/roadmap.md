@@ -11,7 +11,30 @@ Track implementation and verification in the [backend feature matrix](../feature
 Review all four columns when changing a backend. Follow the
 [maintenance checks](writing.md#backend-feature-matrix) before marking a path verified.
 
-## Next runtime work
+## Runtime integration
+
+Keep v0.7.0 publication deferred. Make the synchronous C ABI and Rust
+entry points use a common plan. A caller supplies a graph, inputs,
+resource limits and precision requirements. Keep inter-host scheduling
+in ClickHouse. The engine manages local CPUs, storage and attached GPUs.
+Use measured application costs to prioritize further kernel work.
+
+| Priority | Status | Work | Acceptance criteria |
+| --- | --- | --- | --- |
+| S | [Measured](../../benchmarks/performance/concurrent-api/README.md) | Establish C ABI and ClickHouse concurrency baselines | Match the graph and check every response, graph lock, throughput, p95, GPU busy time and peak process memory at 1–32 clients. |
+| S | Open | Integrate QueryQueue into the C ABI | Replace whole-graph serialization with bounded local admission and independent streams. Preserve synchronous completion, caller-owned streams, cancellation, model release and device replacement. Compare with the baseline. |
+| S | Open | Share immutable weights and reservations across streams | Reserve before dispatch, count live allocations once, fence readers and recover capacity after failure. Verify no duplicate uploads or use after eviction. |
+| S | Open | Use the common placement planner from the C ABI | Price compute, transfers, residency, available memory and queue delay. Compare Rust and C plans, including explicit device requirements and fallback reporting. |
+| S | Open | Select tiling, streaming, fusion and replay jointly | Compare with fixed strategies and small exhaustive cases. Keep setup costs, reuse and peak memory in the decision. |
+| S | Open | Enforce numerical policies across plans | Define deterministic ordering, bounded error and opt-in fast arithmetic before enabling automatic rewrites by default. Verify #263 exceptions separately. |
+| S | Open | Run a full model beyond RAM | Validate a real checkpoint beyond VRAM and host RAM, checking storage reads, dynamic expert reuse, KV pressure, predictions and cancellation. |
+| A | Open | Coordinate caches across models and queries | Measure hit rate, fairness, reload traffic and p95 under competing working sets. |
+| A | Open | Expose continuous batching through C | Verify mixed prompts, ordered results, cancellation and page reclamation before connecting ClickHouse inference. |
+| A | Open | Close workload-critical Metal gaps | Start with device accumulation across K tiles. Check placement, precision and traffic against CPU and CUDA. |
+| A | Deferred | Validate multiple local physical GPUs | Require two devices on one host. Check peer copies, reservations, placement and scaling. |
+| A | Deferred | Validate ROCm on AMD hardware | Separate simulator evidence from hardware correctness and performance. |
+
+## Prior runtime work
 
 | Priority | Status | Work | Verification |
 | --- | --- | --- | --- |
@@ -51,7 +74,7 @@ adapter selects device 0. The [local placement test](../../tensor-engine-runtime
 models two GPUs on one worker with separate pools and host-device links.
 Verify execution on two physical GPUs in one machine when available.
 
-The v0.7.0 implementation list has no remaining Open items. Publication
+The original v0.7.0 implementation list is complete. Publication
 is deferred and runtime development continues. The [#263 validation](validation.md#v070-release-candidate)
 found no new numerical differences against v0.6.0. Keep the two known
 exceptions visible in release notes. Hardware-dependent checks remain
