@@ -6,12 +6,17 @@ mod device;
 pub use device::DeviceStats;
 mod model;
 mod ops;
+mod packed;
 mod resident;
 mod weights;
 
 use model::{Config, Decoder};
 use serde::Deserialize;
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use weights::Weights;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -26,7 +31,17 @@ struct Metadata {
     text_config: Config,
 }
 
-/// Single-sequence decoder for the BF16 Qwen4-35B-A3B checkpoint.
+/// Reads served by the decoded weight cache and the backing files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StorageStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub expert_cache_hits: u64,
+    pub expert_cache_misses: u64,
+    pub expert_bytes: u64,
+}
+
+/// Single-sequence decoder for Qwen4-35B-A3B.
 pub struct Session {
     model: Decoder,
     resident: Option<Box<dyn resident::Resident>>,
@@ -115,6 +130,17 @@ impl Session {
         self.model.reset()
     }
 
+    /// Check this flag at weight boundaries and before publishing a prediction.
+    /// An interrupted inference drains queued GPU work and resets sequence state.
+    /// Dropping the session also closes checkpoint files and releases the caches.
+    pub fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.model.weights.cancelled = Some(flag);
+    }
+
+    pub fn storage_stats(&self) -> StorageStats {
+        self.model.weights.storage
+    }
+
     /// Append one token. Request scores only where needed. On an execution
     /// error the sequence is cleared because some layers may have advanced.
     pub fn step(&mut self, token: u32, scores: bool) -> Result<Option<Vec<f32>>> {
@@ -125,6 +151,10 @@ impl Session {
                 .step(token)
                 .and_then(|hidden| scores.then(|| self.model.logits(&hidden)).transpose())
         };
+        let result = result.and_then(|value| {
+            self.model.weights.check_cancelled()?;
+            Ok(value)
+        });
         if result.is_err() {
             self.reset();
         }
@@ -136,7 +166,12 @@ impl Session {
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
         let (&last, prefix) = tokens.split_last().ok_or("empty token sequence")?;
         if let Some(r) = &mut self.resident {
-            let result = r.prefill(&mut self.model.weights, &self.model.c, tokens);
+            let result = r
+                .prefill(&mut self.model.weights, &self.model.c, tokens)
+                .and_then(|next| {
+                    self.model.weights.check_cancelled()?;
+                    Ok(next)
+                });
             if result.is_err() {
                 self.reset();
             }
@@ -154,13 +189,16 @@ impl Session {
     pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
         if let Some(r) = &mut self.resident {
             let mut next = 0;
-            if let Err(error) = r.step(
-                &mut self.model.weights,
-                &self.model.c,
-                token,
-                true,
-                Some(&mut next),
-            ) {
+            if let Err(error) = r
+                .step(
+                    &mut self.model.weights,
+                    &self.model.c,
+                    token,
+                    true,
+                    Some(&mut next),
+                )
+                .and_then(|_| self.model.weights.check_cancelled())
+            {
                 self.reset();
                 return Err(error);
             }
@@ -220,6 +258,29 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_checkpoint_read_can_restart_the_sequence() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");
+        let mut session = Session::open(&root, 0)?;
+        let ids = [4, 9, 1, 2, 7, 13, 33, 19, 5, 8, 10, 20];
+        session.step_greedy(ids[0])?;
+        let bytes = session.bytes_read();
+        let flag = Arc::new(AtomicBool::new(true));
+        session.set_cancel_flag(flag.clone());
+        let error = session.step_greedy(ids[1]).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<tensor_engine_core::TensorError>()
+                .unwrap()
+                .code(),
+            tensor_engine_core::ErrorCode::Cancelled
+        );
+        assert_eq!(session.bytes_read(), bytes);
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(session.prefill_greedy(&ids)?, 9);
+        Ok(())
+    }
 
     fn fixture(cache: usize) -> Result<Decoder> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/qwen4/tiny");

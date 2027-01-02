@@ -6,11 +6,14 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 int main(int argc, char **argv) try {
     if (argc < 4) throw std::runtime_error("expected GGUF, Tensor Engine logits and token IDs");
-    std::ifstream input(argv[2], std::ios::binary);
+    const bool reference_only = std::string(argv[2]) == "-";
+    std::ifstream input;
+    if (!reference_only) input.open(argv[2], std::ios::binary);
     llama_backend_init();
     auto mp = llama_model_default_params();
     ggml_backend_dev_t devices[] = {nullptr};
@@ -44,8 +47,13 @@ int main(int argc, char **argv) try {
             llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch))
             throw std::runtime_error("decode failed");
         auto *ref = llama_get_logits_ith(ctx, -1);
-        if (!ref || !input.read(reinterpret_cast<char *>(scores.data()), vocab*sizeof(float)))
-            throw std::runtime_error("missing logits");
+        if (!ref) throw std::runtime_error("missing reference logits");
+        if (reference_only) {
+            std::cout << pos << " llama.cpp " << std::max_element(ref, ref+vocab) - ref << '\n';
+            continue;
+        }
+        if (!input.read(reinterpret_cast<char *>(scores.data()), vocab*sizeof(float)))
+            throw std::runtime_error("missing Tensor Engine logits");
         if (std::getenv("TE_PRINT_REFERENCE")) {
             for (int j=0; j<vocab; ++j) std::cout << ref[j] << '\n';
         }
@@ -61,11 +69,12 @@ int main(int argc, char **argv) try {
         worst = std::max(worst, err);
         std::cout << pos << " TE " << a << " llama.cpp " << b << " max_abs " << err << '\n';
     }
-    if (input.peek()!=EOF) throw std::runtime_error("extra Tensor Engine logits");
+    if (!reference_only && input.peek()!=EOF) throw std::runtime_error("extra Tensor Engine logits");
     llama_batch_ext_free(batch);
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
+    if (reference_only) return 0;
     std::cout << "top-1 " << matches << "/" << argc-3 << " max_abs " << worst << '\n';
     return matches == argc-3 && worst < 1e-3f ? 0 : 1;
 } catch (const std::exception &e) {

@@ -14,16 +14,25 @@ fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize) 
     }
     let trace = std::env::var_os("TE_QWEN4_TRACE_REGIONS").is_some();
     let trace_pool = std::env::var_os("TE_QWEN4_TRACE_POOL").is_some();
+    let trace_storage = std::env::var_os("TE_QWEN4_TRACE_STORAGE").is_some();
     let mut timings = Vec::with_capacity(input.len() - prompt + 1);
     for _ in 0..repeats {
         model.reset();
+        let before = trace_storage.then(|| weight_counters(model));
         let start = Instant::now();
         let next = model.prefill_greedy(&input[..prompt])?;
         timings.push((start.elapsed(), next));
+        if let Some(before) = before {
+            weight_report(model, "prefill", before);
+        }
         for &id in &input[prompt..] {
+            let before = trace_storage.then(|| weight_counters(model));
             let start = Instant::now();
             let next = model.step_greedy(id)?;
             timings.push((start.elapsed(), next));
+            if let Some(before) = before {
+                weight_report(model, "decode", before);
+            }
         }
         if trace && let Some(stats) = model.device_stats() {
             eprintln!(
@@ -58,6 +67,80 @@ fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize) 
     Ok(())
 }
 
+fn proc_counter(path: &str, key: &str) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix(key))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn weight_counters(model: &Session) -> (u64, Option<u64>) {
+    (
+        model.bytes_read(),
+        proc_counter("/proc/self/io", "read_bytes:"),
+    )
+}
+
+fn weight_report(model: &Session, phase: &str, before: (u64, Option<u64>)) {
+    let (logical, physical) = weight_counters(model);
+    let io = physical.zip(before.1).map(|(now, then)| now - then);
+    eprintln!(
+        "storage {phase} logical={} physical={io:?} peak_cache={} peak_rss_kib={:?} {:?}",
+        logical - before.0,
+        model.peak_cache_bytes(),
+        proc_counter("/proc/self/status", "VmHWM:"),
+        model.storage_stats()
+    );
+}
+
+fn cancellation_probe(mut model: Session, ids: &[u32], millis: u64) -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+    let (&next, prefix) = ids.split_last().ok_or("missing prompt and decode token")?;
+    if prefix.is_empty() {
+        return Err("cancellation probe needs a nonempty prompt".into());
+    }
+    let first = model.prefill_greedy(prefix)?;
+    eprintln!("cancellation armed prompt_top1={first}");
+    let flag = Arc::new(AtomicBool::new(false));
+    model.set_cancel_flag(flag.clone());
+    let before = weight_counters(&model);
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(millis));
+            flag.store(true, Ordering::Release);
+        });
+        model.step_greedy(next)
+    });
+    weight_report(&model, "cancel", before);
+    let err = result.err().ok_or("decode completed before cancellation")?;
+    if err
+        .downcast_ref::<tensor_engine_core::TensorError>()
+        .is_none_or(|e| e.code() != tensor_engine_core::ErrorCode::Cancelled)
+    {
+        return Err(err);
+    }
+    eprintln!(
+        "cancelled elapsed_ms={} device={:?}",
+        started.elapsed().as_millis(),
+        model.device_stats()
+    );
+    drop(model);
+    eprintln!("cancelled session_dropped");
+    // Keep the process live briefly so the external probe can inspect the
+    // device allocations and file handles after the owner has been dropped.
+    std::thread::sleep(Duration::from_millis(1200));
+    Ok(())
+}
+
 fn predict(model: &mut Session, dump: &mut Option<BufWriter<File>>, ids: &[u32]) -> Result<u32> {
     let Some(file) = dump else {
         return model.prefill_greedy(ids);
@@ -77,7 +160,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: qwen4 MODEL PROMPT [--tokens N] [--cache-mib N] [--device cpu|metal|cuda|rocm] [--device-mib N] [--hybrid] [--cuda-replay] [--ids] [--logits FILE] [--bench PROMPT_LENGTH REPEATS]")?;
+        .ok_or("usage: qwen4 MODEL PROMPT [--tokens N] [--cache-mib N] [--device cpu|metal|cuda|rocm] [--device-mib N] [--hybrid] [--cuda-replay] [--ids] [--logits FILE] [--bench PROMPT_LENGTH REPEATS] [--cancel-after-ms N]")?;
     let root = Path::new(&path);
     let prompt = args.next().ok_or("missing prompt")?;
     let mut tokens = None;
@@ -89,6 +172,7 @@ fn main() -> Result<()> {
     let mut hybrid = false;
     let mut replay = false;
     let mut bench = None;
+    let mut cancel = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--bench" => {
@@ -96,6 +180,13 @@ fn main() -> Result<()> {
                     args.next().ok_or("missing prompt length")?.parse()?,
                     args.next().ok_or("missing repeats")?.parse()?,
                 ))
+            }
+            "--cancel-after-ms" => {
+                cancel = Some(
+                    args.next()
+                        .ok_or("missing cancellation delay")?
+                        .parse::<u64>()?,
+                )
             }
             "--device" => device = args.next().ok_or("missing device")?,
             "--device-mib" => {
@@ -115,6 +206,11 @@ fn main() -> Result<()> {
             "--cuda-replay" => replay = true,
             _ => return Err(format!("unknown flag {flag}").into()),
         }
+    }
+    if cancel.is_some() && (!ids || bench.is_some() || logits.is_some() || tokens.is_some()) {
+        return Err(
+            "--cancel-after-ms requires --ids and excludes --bench, --logits and --tokens".into(),
+        );
     }
     if replay && (device != "cuda" || hybrid) {
         return Err("--cuda-replay requires resident CUDA execution".into());
@@ -196,6 +292,9 @@ fn main() -> Result<()> {
     };
     if input.is_empty() {
         return Err("empty token sequence".into());
+    }
+    if let Some(millis) = cancel {
+        return cancellation_probe(model, &input, millis);
     }
     if let Some((prompt, repeats)) = bench {
         return benchmark(&mut model, &input, prompt, repeats);
