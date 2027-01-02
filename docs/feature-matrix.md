@@ -219,6 +219,7 @@ and use `require_device()` to reject fallback on the supported session path.
 | Host-output numerical policies | HW | HW | Code | Code | Rust host-output plans can use the same-host CPU reference or validate against an absolute/relative bound. The CUDA C ABI queue also accepts a numerical policy. |
 | Granite inference | HW | HW | HW | Sim | ROCm uses the portable device session |
 | Qwen4 inference | HW | HW | HW | Sim | Tiny and Wide fixtures on CUDA, Metal and simulated ROCm |
+| Full-model packed Qwen4 streaming | HW | HW | Code | Code | Full Qwen4-35B-A3B text trunk on black from local GGUF ranges larger than host RAM and VRAM. Benchmarked with a short context and cooperative cancellation. |
 
 Model support does not imply that the model uses every optimization
 available on its backend. See the [LLM guide](../tensor-engine-llm/README.md)

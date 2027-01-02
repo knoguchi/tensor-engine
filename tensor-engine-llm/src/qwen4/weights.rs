@@ -5,6 +5,10 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Deserialize)]
@@ -29,6 +33,7 @@ pub struct Weights {
     pub ops: ops::Executor,
     files: Vec<File>,
     entries: HashMap<String, Tensor>,
+    packed: HashMap<String, packed::Tensor>,
     cache: HashMap<Key, (u64, Rc<Vec<f32>>)>,
     limit: usize,
     used: usize,
@@ -37,9 +42,15 @@ pub struct Weights {
     pub bytes: u64,
     pub total: u64,
     pub peak: usize,
+    pub storage: super::StorageStats,
+    pub cancelled: Option<Arc<AtomicBool>>,
 }
 impl Weights {
     pub fn open(root: &Path, limit: usize) -> Result<Self> {
+        if root.join("packed-checkpoint.json").is_file() {
+            let (files, tensors, total) = packed::open(root)?;
+            return Ok(Self::new(files, HashMap::new(), tensors, total, limit));
+        }
         #[derive(Deserialize)]
         struct Index {
             weight_map: HashMap<String, String>,
@@ -109,10 +120,20 @@ impl Weights {
             }
             files.push(f);
         }
-        Ok(Self {
+        Ok(Self::new(files, entries, HashMap::new(), total, limit))
+    }
+    fn new(
+        files: Vec<File>,
+        entries: HashMap<String, Tensor>,
+        packed: HashMap<String, packed::Tensor>,
+        total: u64,
+        limit: usize,
+    ) -> Self {
+        Self {
             ops: ops::Executor::default(),
             files,
             entries,
+            packed,
             combine: std::env::var("TE_QWEN4_PROJECTIONS").as_deref() != Ok("0"),
             cache: HashMap::new(),
             limit,
@@ -121,7 +142,9 @@ impl Weights {
             bytes: 0,
             total,
             peak: 0,
-        })
+            storage: Default::default(),
+            cancelled: None,
+        }
     }
     fn tensor(&self, name: &str) -> Result<&Tensor> {
         self.entries
@@ -129,6 +152,9 @@ impl Weights {
             .ok_or_else(|| format!("missing or unsupported tensor {name}").into())
     }
     pub fn shape(&self, name: &str) -> Result<&[usize]> {
+        if let Some(tensor) = self.packed.get(name) {
+            return Ok(&tensor.shape);
+        }
         Ok(&self.tensor(name)?.shape)
     }
     fn read(&mut self, name: &str, start: usize, count: usize, width: usize) -> Result<Vec<u8>> {
@@ -148,6 +174,10 @@ impl Weights {
         Ok(raw)
     }
     pub fn multipliers(&mut self, name: &str) -> Result<Vec<i64>> {
+        self.check_cancelled()?;
+        if let Some(tensor) = self.packed.get(name) {
+            return tensor.integers(&mut self.files, &mut self.bytes);
+        }
         let t = self.tensor(name)?;
         if t.dtype != "I64" {
             return Err("expected int64 multipliers".into());
@@ -224,10 +254,30 @@ impl Weights {
         }
     }
 
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            Err(tensor_engine_core::TensorError::new(
+                tensor_engine_core::ErrorCode::Cancelled,
+                "Qwen4 inference cancelled",
+            )
+            .into())
+        } else {
+            Ok(())
+        }
+    }
+
     fn cached(&mut self, key: Key, count: usize) -> Result<Rc<Vec<f32>>> {
+        self.check_cancelled()?;
+        let expert = matches!(&key, Key::Range(name, ..) | Key::Transposed(name) if name.contains(".experts."));
         self.clock += 1;
         if let Some((age, data)) = self.cache.get_mut(&key) {
             *age = self.clock;
+            self.storage.cache_hits += 1;
+            self.storage.expert_cache_hits += u64::from(expert);
             return Ok(data.clone());
         }
         let size = count.checked_mul(4).ok_or("weight size overflow")?;
@@ -250,7 +300,15 @@ impl Weights {
                 self.used -= 4 * self.cache.remove(&oldest).unwrap().1.len();
             }
         }
-        let data = self.load(&key, count)?;
+        self.storage.cache_misses += 1;
+        self.storage.expert_cache_misses += u64::from(expert);
+        let before = self.bytes;
+        let data = self.load(&key, count);
+        if expert {
+            self.storage.expert_bytes += self.bytes - before;
+        }
+        let data = data?;
+        self.check_cancelled()?;
         let data = Rc::new(data);
         if size <= self.limit {
             self.used += size;
@@ -260,6 +318,10 @@ impl Weights {
         Ok(data)
     }
     fn decode(&mut self, name: &str, start: usize, count: usize) -> Result<Vec<f32>> {
+        self.check_cancelled()?;
+        if let Some(tensor) = self.packed.get(name) {
+            return tensor.decode(&mut self.files, start, count, &mut self.bytes);
+        }
         Ok(match self.tensor(name)?.dtype.as_str() {
             "BF16" => self
                 .read(name, start, count, 2)?

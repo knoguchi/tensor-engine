@@ -8,8 +8,8 @@ check uses llama.cpp.
 
 **Experimental.** The small synthetic checkpoint below has been tested
 against llama.cpp on CPU and Metal. The small checkpoint also passes the resident execution tests on Linux CUDA.
-ROCm has not been validated on physical hardware. The full 35B model
-has not been run on a machine with less RAM than the checkpoint.
+ROCm has not been validated on physical hardware. The packed 35B text
+model has been run with CUDA on a host with less RAM than the checkpoint.
 
 ## Run the small example
 
@@ -169,6 +169,31 @@ also use memory. The CLI reports peak cached weights and bytes requested
 from shard files. To measure peak resident memory separately, prefix
 `target/release/examples/qwen4` and its arguments with `/usr/bin/time -l`
 on macOS or `/usr/bin/time -v` on Linux.
+
+### Use local GGUF shards
+
+The indexer accepts the split Qwen4Exp text layout used by the
+Qwen4-35B-A3B UD-Q4_K_XL checkpoint. It needs the GGUF Python package
+and a new output directory. It leaves token embeddings, n-gram
+embeddings, experts and other large matrices in their original files.
+The generated layout file holds smaller tensors in Tensor Engine's
+expected head order and normalization convention. Keep the original
+shards at their indexed paths.
+
+```sh
+example=tensor-engine-llm/examples/qwen4
+python3 "$example/index_gguf.py" checkpoint /path/to/model-00001-of-00002.gguf /path/to/model-00002-of-00002.gguf
+target/release/examples/qwen4 checkpoint "785 6807 315 9625 374 11"   --ids --device cuda --device-mib 10240 --cache-mib 128 --bench 4 1
+```
+
+With an indexed GGUF, pass token IDs or provide the matching compatibility
+tokenizer in the index directory. Set `TE_QWEN4_TRACE_STORAGE=1` to report
+logical bytes delivered by the file API, Linux physical read bytes, cache
+hits and peak host memory. A page-cache hit still counts as a logical
+read. Packed blocks are decoded before CUDA execution. For a cancellation
+probe, use `--ids` with at least two IDs and `--cancel-after-ms 250` in
+place of `--bench`. It starts a decode step after prefill and drops the
+session after cancellation.
 
 ## Compare directly with llama.cpp
 

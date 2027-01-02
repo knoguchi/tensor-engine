@@ -1,0 +1,5 @@
+Benchmark affinity: P-core CPU 8
+storage prefill logical=23045244000 physical=Some(36806656) peak_cache=134217728 peak_rss_kib=Some(364728) StorageStats { cache_hits: 0, cache_misses: 6175, expert_cache_hits: 0, expert_cache_misses: 2560, expert_bytes: 2673868800 }
+storage decode logical=6074192920 physical=Some(0) peak_cache=134217728 peak_rss_kib=Some(364728) StorageStats { cache_hits: 0, cache_misses: 7762, expert_cache_hits: 0, expert_cache_misses: 3200, expert_bytes: 3342336000 }
+storage decode logical=6074192920 physical=Some(0) peak_cache=134217728 peak_rss_kib=Some(364728) StorageStats { cache_hits: 0, cache_misses: 9349, expert_cache_hits: 0, expert_cache_misses: 3840, expert_bytes: 4010803200 }
+weight bytes read 35193629840, device None
