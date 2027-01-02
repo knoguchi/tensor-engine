@@ -1,6 +1,6 @@
 use super::{Device, GraphBuffer, Queue, SharedBuffer, error, product::Product};
 use objc2_metal::{MTLBuffer, MTLComputePipelineState, MTLResource};
-use tensor_engine_core::{BufferView, ErrorCode, TensorError};
+use tensor_engine_core::{BufferView, DType, ErrorCode, TensorError};
 use tensor_engine_runtime::{
     DeviceOp, GroupedRows,
     dense::{Kernel, binary_upload_code},
@@ -528,6 +528,93 @@ impl tensor_engine_runtime::Device for Device {
         Ok(out)
     }
 
+    fn accumulate_matmul(
+        &mut self,
+        shape: (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        let (m, k, n) = check_dense_panel(self, shape, [x, w, out], size_of::<f32>())?;
+        let mut product = Product::new(m, k, n, 0);
+        product.accumulate = 1;
+        let submitted =
+            self.queued(|d, q| d.product(q, &product, [&x.buffer, &w.buffer, &out.buffer]));
+        submitted.and(self.wait())?;
+        Ok(true)
+    }
+
+    fn accumulate_matmul_f64(
+        &mut self,
+        shape: (usize, usize, usize),
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        let (m, k, n) = check_dense_panel(self, shape, [x, w, out], size_of::<f64>())?;
+        let elements = out.len / size_of::<f64>();
+        super::to_u32(elements)?;
+        let mut args = tensor_engine_runtime::strided::Wide::direct(DType::Float64, m, k, n);
+        args.space.op = 8; // Soft-double product followed by one binary64 addition.
+        let submitted = self.queued(|d, q| {
+            d.step(
+                &*q.encoder()?,
+                &d.double,
+                &[&x.buffer, &w.buffer, &out.buffer],
+                &args,
+                [elements, 1, 1],
+            );
+            Ok(())
+        });
+        submitted.and(self.wait())?;
+        Ok(true)
+    }
+
+    fn accumulate_quantized(
+        &mut self,
+        op: &DeviceOp<'_>,
+        x: &GraphBuffer,
+        w: &GraphBuffer,
+        out: &mut GraphBuffer,
+    ) -> Result<bool, TensorError> {
+        let Some(Call::Bytes(call)) = Call::select(op) else {
+            return Ok(false);
+        };
+        let [a, b] = op.operands else {
+            return Ok(false);
+        };
+        if call.matrices != 0
+            || a.is_constant
+            || !b.is_constant
+            || a.descriptor.shape != [call.k as usize]
+            || op.output.shape != [call.m as usize]
+            || op.rows == 0
+            || op.rows != call.rows as usize
+        {
+            return Ok(false);
+        }
+        check_panel_buffers(
+            self,
+            [x, w, out],
+            [
+                a.descriptor.byte_size(op.rows)?,
+                b.descriptor.byte_size(1)?,
+                op.output.byte_size(op.rows)?,
+            ],
+        )?;
+        let submitted = self.queued(|d, q| {
+            d.bytes(
+                &q.encoder()?,
+                &call,
+                &[&x.buffer, &w.buffer],
+                &out.buffer,
+                true,
+            )
+        });
+        submitted.and(self.wait())?;
+        Ok(true)
+    }
+
     fn selected_workspace(&self, op: &DeviceOp<'_>) -> Option<usize> {
         if let Some(d) = GroupedRows::select(op) {
             self.row_grid(d)?;
@@ -883,6 +970,48 @@ impl Device {
             owner: None,
         }
     }
+}
+
+fn check_dense_panel(
+    device: &Device,
+    (m, k, n): (usize, usize, usize),
+    buffers: [&GraphBuffer; 3],
+    word: usize,
+) -> Result<(u32, u32, u32), TensorError> {
+    if m == 0 || k == 0 || n == 0 {
+        return Err(error(ErrorCode::InvalidBuffer, "empty Metal K panel"));
+    }
+    let bytes = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .and_then(|v| v.checked_mul(word))
+            .ok_or_else(|| error(ErrorCode::SizeOverflow, "Metal K panel size overflow"))
+    };
+    check_panel_buffers(device, buffers, [bytes(m, k)?, bytes(k, n)?, bytes(m, n)?])?;
+    Ok((super::to_u32(m)?, super::to_u32(k)?, super::to_u32(n)?))
+}
+
+fn check_panel_buffers(
+    device: &Device,
+    buffers: [&GraphBuffer; 3],
+    lengths: [usize; 3],
+) -> Result<(), TensorError> {
+    // All three bindings are dense allocations on this ordered queue.
+    // An in-place write may not modify either input or a resident view.
+    let [x, w, out] = buffers;
+    if buffers
+        .into_iter()
+        .zip(lengths)
+        .any(|(b, len)| b.len != len || b.owner.is_some() || !b.pool.same_queue(&device.pool))
+        || [x, w]
+            .iter()
+            .any(|b| std::ptr::eq(&*b.buffer, &*out.buffer))
+    {
+        return Err(error(
+            ErrorCode::InvalidBuffer,
+            "invalid Metal K panel buffers",
+        ));
+    }
+    Ok(())
 }
 
 /// Every operand must be inside of its buffer.

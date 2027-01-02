@@ -24,6 +24,7 @@ pub(super) struct Product {
     pub(super) m: u32,
     pub(super) period: u32,
     pub(super) transpose: [u32; 2],
+    pub(super) accumulate: u32,
 }
 
 impl Product {
@@ -41,6 +42,7 @@ impl Product {
             m,
             period,
             transpose: [0; 2],
+            accumulate: 0,
         }
     }
 
@@ -91,6 +93,7 @@ impl Product {
             m,
             period: 0,
             transpose: transpose.map(u32::from),
+            accumulate: 0,
         })
     }
 }
@@ -215,6 +218,7 @@ impl Device {
         // along with the operands, including broadcast axes.
         if rows == 1 && product.transpose[1] != 0 && k >= lanes && lanes <= 256 {
             let mut gemv = Product::new(product.m, product.k, 1, 0);
+            gemv.accumulate = product.accumulate;
             gemv.batch = Strided {
                 a_start: batch.b_start,
                 b_start: batch.a_start,
@@ -248,7 +252,7 @@ impl Device {
                 let kernel = unsafe {
                     MPSMatrixMultiplication::initWithDevice_transposeLeft_transposeRight_resultRows_resultColumns_interiorColumns_alpha_beta(
                         MPSMatrixMultiplication::alloc(),
-                        &self.device, left, right, rows, m, k, 1., 0.,
+                        &self.device, left, right, rows, m, k, 1., f64::from(product.accumulate),
                     )
                 };
                 let descriptors: [_; 3] = std::array::from_fn(|i| {

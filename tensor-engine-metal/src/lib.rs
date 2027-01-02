@@ -467,7 +467,13 @@ impl Device {
                     is_q8: rhs.descriptor.encoding == Encoding::Q8_0,
                 };
                 let encoder = queue.encoder()?;
-                self.bytes(&encoder, &call, &[&lhs_buffer, &rhs.buffer], &out_buffer)?;
+                self.bytes(
+                    &encoder,
+                    &call,
+                    &[&lhs_buffer, &rhs.buffer],
+                    &out_buffer,
+                    false,
+                )?;
             }
         }
         queue.wait()?;

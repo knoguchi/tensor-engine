@@ -6,7 +6,7 @@
 struct Product {
     Strided batch;
     uint rows, k, m, period;
-    uint left, right;
+    uint left, right, accumulate;
 };
 
 /// One thread for each element of the result.
@@ -25,7 +25,8 @@ kernel void product_elements(
     float sum = 0.0f;
     #pragma unroll 8
     for (uint i = 0; i < p.k; i++) sum = fma(a[ulong(i) * da], b[ulong(i) * db], sum);
-    out[(ulong(at.z) * p.rows + at.y) * p.m + at.x] = sum;
+    const ulong index = (ulong(at.z) * p.rows + at.y) * p.m + at.x;
+    out[index] = p.accumulate ? out[index] + sum : sum;
 }
 
 /// A SIMD group reduces one row of a matrix-vector product. Adjacent
@@ -55,7 +56,10 @@ kernel void product_vector(
     }
     for (; i < p.k; i += lanes) sum = fma(a[i], b[i], sum);
     sum = simd_sum(sum);
-    if (at.x == 0) out[ulong(at.z) * p.rows + at.y] = sum;
+    if (at.x == 0) {
+        const ulong index = ulong(at.z) * p.rows + at.y;
+        out[index] = p.accumulate ? out[index] + sum : sum;
+    }
 }
 
 // Compact a byte range that cannot be bound at a word-aligned offset.

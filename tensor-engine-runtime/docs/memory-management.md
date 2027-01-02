@@ -464,12 +464,15 @@ panel budget, the CUDA test splits the dot product of [1, 1, 1] and
 [1, 2⁻⁴⁰, −1] into three calls. It uploads 48 bytes and downloads just
 the 8-byte result, 2⁻⁴⁰.
 
-For quantized 8-bit weights the kernel starts from the previous Float32 result and
-applies the next scales in K order. Only the final tile returns to the host.
-Backends declining device accumulation download each partial for host
-accumulation in the output precision. Different addition orders can change
-rounding. When no supported panel fits, ordinary CPU fallback remains
-available.
+Metal keeps the Float32 output on the GPU using MPS or the small-product
+kernels and uses software binary64 for Float64 panels. With Int8 or Q8_0
+weights, CUDA applies the next scales to the previous Float32 result.
+Metal computes the next panel and adds its Float32 partial during the
+output store. Both return only the final tile to the host. Backends
+declining device accumulation download each partial for host
+accumulation in the output precision. Different addition orders can
+change rounding. When no supported panel fits, ordinary CPU fallback
+remains available.
 
 Float64 and 8-bit panels use synchronous transfers even with
 `set_k_pipeline(true)`. There is no calibrated CPU row split for K tiling.
