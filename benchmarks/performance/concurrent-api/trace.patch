@@ -1,0 +1,27 @@
+--- a/tensor-engine/src/lib.rs
++++ b/tensor-engine/src/lib.rs
+@@ -159,10 +159,20 @@
+     cache_keys: &[Option<[u8; 16]>],
+     outputs: &mut [TensorBatchOutput<'_>],
+ ) -> Result<bool, TensorError> {
+-    let mut device = lock_device();
+-    let Some(device) = device.as_mut() else {
+-        return Ok(false);
+-    };
++    use std::io::Write;
++    use std::time::Instant;
++    static TRACE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
++    let mut trace = TRACE.get_or_init(|| std::fs::OpenOptions::new().append(true)
++        .open(std::env::var_os("TE_LOCK_TRACE").unwrap()).unwrap());
++    let start = Instant::now();
++    let mut guard = lock_device();
++    let acquired = Instant::now();
++    let Some(device) = guard.as_mut() else { return Ok(false); };
+     device.execute(model, graph, inputs, cache_keys, outputs)?;
++    let end = Instant::now();
++    drop(guard);
++    let line = format!("{},{},{}\n", outputs[0].rows,
++        (acquired-start).as_nanos(), (end-acquired).as_nanos());
++    trace.write_all(line.as_bytes()).unwrap();
+     Ok(true)
+ }
