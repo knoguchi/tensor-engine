@@ -733,11 +733,18 @@ extern "C" __global__ void grouped_rows_f32(
 {
     const unsigned tid = threadIdx.x, tile = blockIdx.x;
     const unsigned pair = blockIdx.y, first = pair & ~31u;
-    const unsigned lane = tid % 32, stripe = tid / 32, col = tile * 32 + lane;
+    const unsigned lane = tid % 32;
+    const bool vector = blockDim.x == 128;
+    const unsigned stripe = vector ? tid / 16 : tid / 32;
+    const unsigned col = vector ? tile * 64 + (tid % 16) * 4 : tile * 32 + lane;
     const unsigned group = ids[pair];
     if (group >= matrices) {
         if (tid == 0) atomicExch(invalid, 1u);
-        if (stripe == 0 && col < n) out[size_t(pair) * n + col] = 0;
+        if (stripe == 0 && col < n) {
+            float *dst = out + size_t(pair) * n + col;
+            if (vector) *reinterpret_cast<float4 *>(dst) = make_float4(0,0,0,0);
+            else *dst = 0;
+        }
         return;
     }
 
@@ -763,6 +770,44 @@ extern "C" __global__ void grouped_rows_f32(
         ranks[r] = rank;
         base[r] = size_t(broadcast ? rank / choices : rank) * k;
         mask &= mask - 1;
+    }
+    // Same eight reduction stripes and output order as the scalar tile.
+    // A half warp reads 64 adjacent weights. Each input load now feeds
+    // four FMAs and each vector of weights serves up to four routes.
+    if (vector) {
+        float4 acc[4] = {};
+        if (col < n) {
+            const float *w = bank + size_t(group) * k * n + col;
+            #pragma unroll 2
+            for (size_t j = stripe; j < k; j += 8) {
+                const float4 v = *reinterpret_cast<const float4 *>(w + j*n);
+                #pragma unroll
+                for (unsigned r = 0; r < 4; ++r) {
+                    const float a = x[base[r] + j];
+                    acc[r].x += a * v.x;
+                    acc[r].y += a * v.y;
+                    acc[r].z += a * v.z;
+                    acc[r].w += a * v.w;
+                }
+            }
+        }
+        __shared__ float4 parts[4][128];
+        #pragma unroll
+        for (unsigned r = 0; r < 4; ++r) parts[r][tid] = acc[r];
+        __syncthreads();
+        if (stripe < rows && col < n) {
+            float4 sum = parts[stripe][tid % 16];
+            #pragma unroll
+            for (unsigned i = 1; i < 8; ++i) {
+                const float4 v = parts[stripe][tid % 16 + 16*i];
+                sum.x += v.x;
+                sum.y += v.y;
+                sum.z += v.z;
+                sum.w += v.w;
+            }
+            *reinterpret_cast<float4 *>(out + size_t(ranks[stripe])*n + col) = sum;
+        }
+        return;
     }
     float sums[4] = {};
     if (col < n) {

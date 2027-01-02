@@ -22,6 +22,7 @@ Review all four columns when changing a backend. Follow the
 | S | [Implemented](../../benchmarks/stress/qwen-plans/README.md) | Reuse plans with dynamic indices | Bind current indices and model weights to cached shape and execution plans. Metal and CUDA checked repeated IDs, changed shapes, out-of-range IDs, retry and Qwen4 predictions against #266. |
 | S | [Implemented](../../benchmarks/stress/qwen-replay/README.md) | Reduce CUDA Graph argument updates and replay overhead | Stable allocation order cut Qwen4 Wide node updates by 96–98% on CUDA. Paired throughput rose 0.38–1.10% with identical predictions and replay counts. |
 | S | [Implemented](../../benchmarks/stress/qwen-sums/README.md) | Accelerate fused ReduceSum expressions | CUDA executes three short gated sums in registers. On Qwen4 Wide at 128 tokens with BF16 and PTX, short sums took 51% less GPU time in prefill and 52% less in decode. Paired throughput rose 4.61% and 3.68%. |
+| S | [Implemented](../../benchmarks/stress/qwen-grouped/README.md) | Reuse input values across grouped matrix product columns | Vector loads cut CUDA grouped_rows_f32 time from 188.32 to 120.83 µs at 128 tokens with BF16 cache and PTX. All 9,792 predictions matched #269. Decode uses a different path. |
 
 ## v0.7.0 priorities
 

@@ -1736,8 +1736,27 @@ impl Device {
         let grouped = self.grouped_rows_enabled && dims.prefer_grouped();
         let tiles = dims.n.div_ceil(32);
         let (kernel, grid_dim, block_dim) = if grouped {
-            // The grouped kernel initializes invalid routes too.
-            (&self.grouped_rows, (tiles, dims.pairs, 1), (256, 1, 1))
+            // A vector tile reuses each activation across four output columns.
+            // Views and external bindings can start at a non-vector offset
+            // even when the descriptor has zero offset. Check both addresses.
+            if cfg!(not(te_rocm))
+                && dims.n >= 64
+                && dims.n.is_multiple_of(4)
+                && inputs[1]
+                    .values()
+                    .device_ptr(&self.stream)
+                    .0
+                    .is_multiple_of(16)
+                && out.values().device_ptr(&self.stream).0.is_multiple_of(16)
+            {
+                (
+                    &self.grouped_rows,
+                    (dims.n.div_ceil(64), dims.pairs, 1),
+                    (128, 1, 1),
+                )
+            } else {
+                (&self.grouped_rows, (tiles, dims.pairs, 1), (256, 1, 1))
+            }
         } else {
             self.stream
                 .memset_zeros(out.values_mut())

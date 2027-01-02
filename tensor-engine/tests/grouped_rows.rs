@@ -33,6 +33,19 @@ fn grouped_route_boundaries_and_direct_fallback() {
     compare(1, 9, 13, 35, false, false);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CUDA"]
+fn grouped_vector_tiles_and_scalar_tails() {
+    for n in [60, 63, 64, 65, 68, 124, 128, 132] {
+        for broadcast in [true, false] {
+            // Two complete routing windows plus a partial one, with
+            // repeated IDs, an invalid final choice and a valid retry.
+            compare(23, 3, 17, n, broadcast, false);
+        }
+    }
+}
+
 fn compare(t: usize, c: usize, k: usize, n: usize, broadcast: bool, timed: bool) {
     let e = 8;
     let pairs = t * c;

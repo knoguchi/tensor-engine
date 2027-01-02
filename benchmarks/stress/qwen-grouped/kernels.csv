@@ -1,0 +1,17 @@
+source,mode,phase,grouped_calls,grouped_us,total_kernel_us
+qwen-sums,fp,prefill,2.0,193.874,1570.843
+qwen-sums,fp,decode,0.0,0.0,550.024
+qwen-sums,bf,prefill,2.0,190.161,1272.984
+qwen-sums,bf,decode,0.0,0.0,455.344
+qwen-sums,bfptx,prefill,2.0,188.321,1140.968
+qwen-sums,bfptx,decode,0.0,0.0,402.272
+qwen-sums,bfptxgraph,prefill,2.0,191.81,1168.438
+qwen-sums,bfptxgraph,decode,0.0,0.0,407.461
+qwen-grouped,fp,prefill,2.0,130.017,1507.128
+qwen-grouped,fp,decode,0.0,0.0,549.306
+qwen-grouped,bf,prefill,2.0,123.856,1203.207
+qwen-grouped,bf,decode,0.0,0.0,454.692
+qwen-grouped,bfptx,prefill,2.0,120.833,1048.662
+qwen-grouped,bfptx,decode,0.0,0.0,394.343
+qwen-grouped,bfptxgraph,prefill,2.0,126.049,1102.295
+qwen-grouped,bfptxgraph,decode,0.0,0.0,406.909
