@@ -187,7 +187,11 @@ The budget covers retained and reserved decoded weights. Sequence
 state, temporary decode buffers, uncached reads and GPU allocations
 use their respective memory budgets.
 
-The ordinary `Session::open` constructor uses a private cache.
+The default constructor, `Session::open`, gives each session a private
+cache. The `qwen4` CLI uses the same default. Pass `--shared-cache` to
+select the shared-cache policy with the existing `--cache-mib` budget.
+To share one budget across queries in an application, pass the same
+`WeightReadCache` to each `Session::open_shared` call.
 See the [coordinated-cache measurements](../../../benchmarks/performance/coordinated-caches/README.md)
 for the concurrent full-model example.
 

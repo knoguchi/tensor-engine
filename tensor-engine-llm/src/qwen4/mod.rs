@@ -51,8 +51,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Index the checkpoint without reading tensor payloads. The byte budget
-    /// covers retained F32 weights. Scratch space and sequence state are extra.
+    /// Index the checkpoint without reading tensor payloads. Each session
+    /// starts with a private cache of retained F32 weights. Scratch space and
+    /// sequence state are extra. Use [Self::open_shared] to opt into sharing.
     pub fn open(root: &Path, cache_bytes: usize) -> Result<Self> {
         let meta: Metadata = json(&root.join("config.json"))?;
         if meta.model_type != "qwen4_moe" {

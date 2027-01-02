@@ -4,7 +4,7 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
 };
-use tensor_engine_llm::qwen4::{Result, Session, Tokenizer};
+use tensor_engine_llm::qwen4::{Result, Session, Tokenizer, WeightReadCache};
 
 // Same fixed-continuation protocol and output as benchmarks/granite/llama.cpp.
 fn benchmark(model: &mut Session, input: &[u32], prompt: usize, repeats: usize) -> Result<()> {
@@ -160,11 +160,12 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: qwen4 MODEL PROMPT [--tokens N] [--cache-mib N] [--device cpu|metal|cuda|rocm] [--device-mib N] [--hybrid] [--cuda-replay] [--ids] [--logits FILE] [--bench PROMPT_LENGTH REPEATS] [--cancel-after-ms N]")?;
+        .ok_or("usage: qwen4 MODEL PROMPT [--tokens N] [--cache-mib N] [--shared-cache] [--device cpu|metal|cuda|rocm] [--device-mib N] [--hybrid] [--cuda-replay] [--ids] [--logits FILE] [--bench PROMPT_LENGTH REPEATS] [--cancel-after-ms N]")?;
     let root = Path::new(&path);
     let prompt = args.next().ok_or("missing prompt")?;
     let mut tokens = None;
     let mut cache = 256usize;
+    let mut shared_cache = false;
     let mut ids = false;
     let mut logits = None;
     let mut device = String::from("cpu");
@@ -196,6 +197,7 @@ fn main() -> Result<()> {
                         .parse::<usize>()?,
                 )
             }
+            "--shared-cache" => shared_cache = true,
             "--cache-mib" => cache = args.next().ok_or("missing cache size")?.parse()?,
             "--tokens" => {
                 tokens = Some(args.next().ok_or("missing token count")?.parse::<usize>()?)
@@ -222,7 +224,12 @@ fn main() -> Result<()> {
     if tokens == 0 {
         return Err("expected a positive token count".into());
     }
-    let mut model = Session::open(root, cache.checked_mul(1 << 20).ok_or("cache too large")?)?;
+    let cache_bytes = cache.checked_mul(1 << 20).ok_or("cache too large")?;
+    let mut model = if shared_cache {
+        Session::open_shared(root, &WeightReadCache::new(cache_bytes))?
+    } else {
+        Session::open(root, cache_bytes)?
+    };
     let budget = device_mib
         .unwrap_or(512)
         .checked_mul(1 << 20)
