@@ -67,7 +67,8 @@ enum {
     TE_INVALID_GRAPH = 11,
     TE_INPUT_MISMATCH = 12,
     TE_INDEX_OUT_OF_RANGE = 13,
-    TE_CANCELLED = 14
+    TE_CANCELLED = 14,
+    TE_NUMERICAL_MISMATCH = 15
 };
 
 /* Type of one row. `shape` has `rank` entries; NULL only if rank is 0. */

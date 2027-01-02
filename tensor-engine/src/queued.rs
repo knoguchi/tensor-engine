@@ -44,6 +44,7 @@ pub(super) struct Scheduler {
     cache: Mutex<Cache>,
     costs: Option<Arc<tensor_engine_runtime::CostModel>>,
     worker_bytes: usize,
+    numerical: tensor_engine_runtime::NumericalPolicy,
 }
 
 static QUEUE: RwLock<Option<Scheduler>> = RwLock::new(None);
@@ -51,6 +52,16 @@ static CONSTANT_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn open(ordinal: usize) -> Result<Scheduler, TensorError> {
     let costs = costs::load()?;
+    let numerical = match std::env::var("TE_C_ABI_NUMERICS") {
+        Ok(value) => value.parse()?,
+        Err(std::env::VarError::NotPresent) => tensor_engine_runtime::NumericalPolicy::Fast,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(TensorError::new(
+                tensor_engine_core::ErrorCode::InvalidBuffer,
+                "TE_C_ABI_NUMERICS is not UTF-8",
+            ));
+        }
+    };
     let worker_bytes = match std::env::var_os("TE_C_ABI_WORK_BYTES") {
         Some(bytes) => bytes
             .to_str()
@@ -77,6 +88,7 @@ pub(super) fn open(ordinal: usize) -> Result<Scheduler, TensorError> {
         cache: Mutex::default(),
         costs,
         worker_bytes,
+        numerical,
     })
 }
 
@@ -259,17 +271,23 @@ pub(super) fn execute(
                     }
                 }
             };
-            let result = worker.execute_queued(
-                model,
-                graph,
-                inputs,
-                keys,
-                outputs,
-                context,
-                reserved,
-                scheduler.costs.clone(),
-                &mut load,
-            );
+            let result = scheduler
+                .numerical
+                .execute(graph, inputs, outputs, |outputs| {
+                    worker
+                        .execute_queued(
+                            model,
+                            graph,
+                            inputs,
+                            keys,
+                            outputs,
+                            context,
+                            reserved,
+                            scheduler.costs.clone(),
+                            &mut load,
+                        )
+                        .map(|_| ())
+                });
             let after = worker.constant_bytes();
             if after >= before {
                 CONSTANT_BYTES.fetch_add(after - before, Ordering::Relaxed);

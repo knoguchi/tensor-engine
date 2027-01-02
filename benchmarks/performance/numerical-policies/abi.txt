@@ -1,0 +1,5 @@
+fast/0 execute 0 changed 49536
+deterministic/0 execute 0 changed 49536
+bounded:0.0001:0.00001/0 execute 0 changed 49536
+bounded:0:0/15 execute 15 changed 0 output 0, element 0 is -0.6917964220046997, CPU reference is -0.6917961835861206
+bounded:-1:0/8 set_device 8 numerical tolerances must be finite and nonnegative
