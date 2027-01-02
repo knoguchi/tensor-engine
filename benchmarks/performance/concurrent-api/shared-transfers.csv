@@ -1,0 +1,5 @@
+revision,path,source,weight_dma_calls,weight_bytes
+273,c,Nsight,2,2097152
+273,ch,CUDA upload markers,2,2097152
+274,c,Nsight,1,1048576
+274,ch,CUDA upload markers,1,1048576

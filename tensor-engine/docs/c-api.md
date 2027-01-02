@@ -276,8 +276,11 @@ Caller memory never enters this cache.
 
 On Linux CUDA, `te_gpu_set_device` enables two independent streams for
 host-backed `te_model_execute` calls with shared inputs. A synchronous
-call waits for admission, then returns after the output is ready. Workers
-have separate weight caches and 1 GiB logical allowances. Device
+call waits for admission, then returns after the output is ready. Eligible keyed weights share immutable storage in the selected CUDA
+context. The 2 GiB queue allowance includes up to 512 MiB of shared
+weights and 768 MiB of working storage per stream. A worker can use
+its local cache when an input cannot be shared. These allowances
+describe tensor storage, including both retained and active reservations. Device
 configuration, explicit caller-owned streams, resident tensor handles
 and checked execution use their existing paths.
 

@@ -455,6 +455,43 @@ impl Device {
         })
     }
 
+    /// Upload immutable storage outside the stream's scratch pool.
+    #[cfg(not(te_rocm))]
+    pub fn upload_shared_weight(
+        &mut self,
+        data: BufferView<'_>,
+    ) -> Result<GraphBuffer, TensorError> {
+        let mut buffer = GraphBuffer::uninit(&self.stream, data.byte_len())?;
+        // SAFETY: the exclusive allocation covers the requested bytes, including a padded last word.
+        let mut output = unsafe { buffer.words.transmute_mut::<u8>(data.byte_len()) }
+            .ok_or_else(|| error(ErrorCode::InvalidBuffer, "invalid shared weight length"))?;
+        self.stream
+            .memcpy_htod(data.as_slice::<u8>()?, &mut output)
+            .map_err(|e| driver_error("upload shared weight", &e))
+            .and(self.finish_graph_step())?;
+        Ok(buffer)
+    }
+
+    /// Bind immutable storage in the same CUDA context to this stream.
+    ///
+    /// # Safety
+    /// Initialization must have finished and no writer may modify the source.
+    /// The caller must keep the allocation alive until queued reads drain.
+    #[cfg(not(te_rocm))]
+    pub unsafe fn bind_shared_weight(&self, source: &Arc<GraphBuffer>) -> Option<Arc<GraphBuffer>> {
+        if self.stream.context().cu_ctx() != source.values().stream().context().cu_ctx() {
+            return None;
+        }
+        if source.is_on(self) {
+            return Some(source.clone());
+        }
+        let (address, _record) = source.words.device_ptr(source.words.stream());
+        // SAFETY: the caller fences readers and the alias retains the storage owner.
+        let mut alias = unsafe { self.borrow_graph_buffer(address, source.bytes)? };
+        alias.storage = Storage::View(source.clone());
+        Some(Arc::new(alias))
+    }
+
     /// Route materialized results into caller buffers for one graph only.
     /// Unused destinations (views or duplicate outputs) must also be
     /// detached on errors and unwinding.

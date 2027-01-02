@@ -82,6 +82,8 @@ pub struct QueueStats {
     pub waiting: usize,
     pub reserved_bytes: usize,
     pub peak_reserved_bytes: usize,
+    pub retained_bytes: usize,
+    pub peak_committed_bytes: usize,
     pub live_bytes: usize,
     pub peak_bytes: usize,
     pub peak_running: usize,
@@ -178,6 +180,37 @@ impl<D> QueryQueue<D> {
         self.pool.get_mut().unwrap().idle.as_mut_slice()
     }
 
+    /// Mutate idle workers while admission is excluded. Returns false if
+    /// any calls are running or waiting.
+    pub fn visit_idle_workers(&self, mut visit: impl FnMut(&mut D)) -> bool {
+        let mut pool = self.pool.lock().unwrap();
+        if pool.stats.running != 0 || !pool.pending.is_empty() {
+            return false;
+        }
+        // Drop the queue guard only once the visitor finishes.
+        for worker in &mut pool.idle {
+            visit(worker);
+        }
+        true
+    }
+
+    /// Reserve bytes for an allocation retained across worker leases.
+    pub fn try_retain(self: &Arc<Self>, bytes: usize) -> Option<RetainedReservation<D>> {
+        let mut pool = self.pool.lock().unwrap();
+        if bytes > self.budget - pool.stats.reserved_bytes - pool.stats.retained_bytes {
+            return None;
+        }
+        pool.stats.retained_bytes += bytes;
+        pool.stats.peak_committed_bytes = pool
+            .stats
+            .peak_committed_bytes
+            .max(pool.stats.retained_bytes + pool.stats.reserved_bytes);
+        Some(RetainedReservation {
+            queue: self.clone(),
+            bytes,
+        })
+    }
+
     pub fn stats(&self) -> QueueStats {
         let pool = self.pool.lock().unwrap();
         QueueStats {
@@ -186,6 +219,20 @@ impl<D> QueryQueue<D> {
             peak_bytes: self.memory.peak.load(Ordering::Relaxed),
             ..pool.stats
         }
+    }
+}
+
+/// Persistent allocation charge. Drop after releasing the device allocation.
+pub struct RetainedReservation<D> {
+    queue: Arc<QueryQueue<D>>,
+    bytes: usize,
+}
+
+impl<D> Drop for RetainedReservation<D> {
+    fn drop(&mut self) {
+        let mut pool = self.queue.pool.lock().unwrap();
+        pool.stats.retained_bytes -= self.bytes;
+        self.queue.wake.notify_all();
     }
 }
 
@@ -256,7 +303,10 @@ impl<D> Query<'_, D> {
                 "query already submitted",
             ));
         }
-        let fits = |p: &Pool<D>| !p.idle.is_empty() && budget <= q.budget - p.stats.reserved_bytes;
+        let fits = |p: &Pool<D>| {
+            !p.idle.is_empty()
+                && budget <= q.budget - p.stats.reserved_bytes - p.stats.retained_bytes
+        };
         let immediate = p.pending.is_empty() && fits(&p);
         if budget == 0 || budget > q.budget || (!immediate && p.pending.len() >= q.max_waiting) {
             p.stats.rejected += 1;
@@ -300,6 +350,10 @@ impl<D> Query<'_, D> {
         p.stats.running += 1;
         p.stats.reserved_bytes += budget;
         p.stats.peak_reserved_bytes = p.stats.peak_reserved_bytes.max(p.stats.reserved_bytes);
+        p.stats.peak_committed_bytes = p
+            .stats
+            .peak_committed_bytes
+            .max(p.stats.retained_bytes + p.stats.reserved_bytes);
         p.stats.peak_running = p.stats.peak_running.max(p.stats.running);
         let device = p.idle.pop().unwrap();
         // More than one waiter may now fit.
