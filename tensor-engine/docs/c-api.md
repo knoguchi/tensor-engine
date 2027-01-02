@@ -272,6 +272,24 @@ under memory pressure can require copies. For repeated calls the device can
 keep one private intermediate of up to 16 MiB matching an output size.
 Caller memory never enters this cache.
 
+### Concurrent CUDA graph calls
+
+On Linux CUDA, `te_gpu_set_device` enables two independent streams for
+host-backed `te_model_execute` calls with shared inputs. A synchronous
+call waits for admission, then returns after the output is ready. Workers
+have separate weight caches and 1 GiB logical allowances. Device
+configuration, explicit caller-owned streams, resident tensor handles
+and checked execution use their existing paths.
+
+For cancellation, allocate a one-shot handle with `te_query_create` and
+pass it to `te_model_execute_cancellable`. Another thread can call
+`te_query_cancel`. CUDA checks cancellation during queue wait and between
+graph operations. Issued work drains before the call returns. CPU
+execution and caller-owned streams check at the call boundaries.
+Discard outputs on error and release the handle after both execution and
+cancellation calls have returned.
+
+
 ## Decode columns
 
 `te_decode` reads blocks of the ClickHouse codecs `ALP`, for floats, and `T64`,

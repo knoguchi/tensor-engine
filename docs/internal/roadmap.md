@@ -22,7 +22,7 @@ Use measured application costs to prioritize further kernel work.
 | Priority | Status | Work | Acceptance criteria |
 | --- | --- | --- | --- |
 | S | [Measured](../../benchmarks/performance/concurrent-api/README.md) | Establish C ABI and ClickHouse concurrency baselines | Match the graph and check every response, graph lock, throughput, p95, GPU busy time and peak process memory at 1–32 clients. |
-| S | Open | Integrate QueryQueue into the C ABI | Replace whole-graph serialization with bounded local admission and independent streams. Preserve synchronous completion, caller-owned streams, cancellation, model release and device replacement. Compare with the baseline. |
+| S | [Implemented on CUDA](../../benchmarks/performance/concurrent-api/queue.md) | Integrate QueryQueue into the C ABI | Synchronous host graph calls lease one of two CUDA streams. Verify wait, cancellation, retry and memory against the serial baseline. |
 | S | Open | Share immutable weights and reservations across streams | Reserve before dispatch, count live allocations once, fence readers and recover capacity after failure. Verify no duplicate uploads or use after eviction. |
 | S | Open | Use the common placement planner from the C ABI | Price compute, transfers, residency, available memory and queue delay. Compare Rust and C plans, including explicit device requirements and fallback reporting. |
 | S | Open | Select tiling, streaming, fusion and replay jointly | Compare with fixed strategies and small exhaustive cases. Keep setup costs, reuse and peak memory in the decision. |

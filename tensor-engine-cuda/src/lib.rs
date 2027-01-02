@@ -245,6 +245,17 @@ impl CachedDevice {
         })
     }
 
+    #[cfg(not(te_rocm))]
+    pub fn with_owned_stream(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        Ok(Self {
+            device: Device::with_owned_stream(ordinal)?,
+            matrices: HashMap::new(),
+            cached_bytes: 0,
+            limit,
+            clock: 0,
+        })
+    }
+
     /// The device, to run whole graphs on it.
     pub fn device_mut(&mut self) -> &mut Device {
         &mut self.device
@@ -469,7 +480,7 @@ impl Device {
 
     /// Opens the CUDA device with the given ordinal, from 0.
     pub fn with_ordinal(ordinal: usize) -> Result<Self, TensorError> {
-        Self::open(ordinal, None)
+        Self::open(ordinal, None, false)
     }
 
     /// Opens the CUDA device with the given ordinal, from 0, and runs the products on `stream`, which the caller
@@ -485,15 +496,29 @@ impl Device {
         ordinal: usize,
         stream: CUstream,
     ) -> Result<Self, TensorError> {
-        Self::open(ordinal, Some(stream))
+        Self::open(ordinal, Some(stream), false)
     }
 
-    fn open(ordinal: usize, external_stream: Option<CUstream>) -> Result<Self, TensorError> {
+    /// Open an independent, non-default CUDA stream.
+    #[cfg(not(te_rocm))]
+    pub fn with_owned_stream(ordinal: usize) -> Result<Self, TensorError> {
+        Self::open(ordinal, None, true)
+    }
+
+    fn open(
+        ordinal: usize,
+        external_stream: Option<CUstream>,
+        _independent: bool,
+    ) -> Result<Self, TensorError> {
         let context = open_context(ordinal)?;
         let stream = match external_stream {
             // SAFETY: the caller of `with_external_stream` guarantees that the stream belongs to this primary context
             // and outlives the device.
             Some(cu_stream) => unsafe { context.wrap_borrowed_stream(cu_stream) },
+            #[cfg(not(te_rocm))]
+            None if _independent => context
+                .new_stream()
+                .map_err(|e| driver_error("open independent stream", &e))?,
             None => context.default_stream(),
         };
         if PTX.is_empty() {

@@ -203,3 +203,41 @@ fn pre_cancel_rejection_and_backend_error_do_not_leak() {
         (0, 0, 0, 0)
     );
 }
+
+#[test]
+fn external_cancel_flag_releases_waiting_and_running_slots() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (go, blocked) = mpsc::channel();
+    let queue = QueryQueue::new(
+        vec![Mock {
+            block_compute: Some(blocked),
+            ..Default::default()
+        }],
+        12,
+        2,
+    )
+    .unwrap();
+    let running_flag = Arc::new(AtomicBool::new(false));
+    let waiting_flag = Arc::new(AtomicBool::new(false));
+    let running = queue.query_with_cancellation(Some(running_flag.clone()));
+    let waiting = queue.query_with_cancellation(Some(waiting_flag.clone()));
+    thread::scope(|scope| {
+        let a = scope.spawn(|| execute(&running, 12));
+        wait(|| queue.stats().running == 1);
+        let b = scope.spawn(|| execute(&waiting, 12));
+        wait(|| queue.stats().waiting == 1);
+        waiting_flag.store(true, Ordering::Release);
+        assert_eq!(b.join().unwrap(), Err(ErrorCode::Cancelled));
+        assert_eq!(waiting.submitted_ops(), 0);
+        running_flag.store(true, Ordering::Release);
+        assert_eq!(queue.stats().reserved_bytes, 12);
+        go.send(()).unwrap();
+        assert_eq!(a.join().unwrap(), Err(ErrorCode::Cancelled));
+    });
+    assert_eq!(queue.stats().reserved_bytes, 0);
+    execute(&queue.query(), 12).unwrap();
+}

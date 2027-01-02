@@ -34,11 +34,21 @@ pub(crate) struct Gpu {
     // without capturing commands or borrowing a caller's stream.
     pool_direct: bool,
     weights: ModelCache<GraphBuffer>,
+    limit: usize,
     cones: HashMap<u64, (u64, Cones)>,
 }
 
 impl Gpu {
     pub fn open(ordinal: usize) -> Result<Self, TensorError> {
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        let gpu = {
+            let limit = LIMIT - 2 * crate::queued::WORKER_BYTES;
+            let mut legacy = Self::new(CachedDevice::with_limit(ordinal, limit)?);
+            legacy.limit = limit;
+            legacy.weights.set_budget(limit);
+            legacy
+        };
+        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
         let gpu = Self::new(CachedDevice::with_ordinal(ordinal)?);
         #[cfg(all(feature = "cuda", not(feature = "rocm")))]
         let gpu = {
@@ -53,11 +63,46 @@ impl Gpu {
         Ok(gpu)
     }
 
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn queue_worker(ordinal: usize, limit: usize) -> Result<Self, TensorError> {
+        let mut worker = Self::new(CachedDevice::with_owned_stream(ordinal, limit)?);
+        worker.limit = limit;
+        worker.weights.set_budget(limit);
+        if std::env::var_os("TE_CUDA_REGION_REPLAY").as_deref() == Some("1".as_ref()) {
+            worker.products.device_mut().enable_region_replay();
+        } else {
+            worker.pool_direct = true;
+        }
+        Ok(worker)
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn drain(&mut self) -> Result<(), TensorError> {
+        self.products.device_mut().finish()
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    pub fn execute_queued(
+        &mut self,
+        model: u64,
+        graph: &ResolvedGraph<'_>,
+        inputs: &[TensorBatch<'_>],
+        keys: &[Option<[u8; 16]>],
+        outputs: &mut [TensorBatchOutput<'_>],
+        context: tensor_engine_runtime::QueryContext,
+    ) -> Result<(), TensorError> {
+        self.with_session(model, graph, inputs, keys, Vec::new(), |session, budget| {
+            context.attach(session);
+            session.execute(graph, inputs, keys, outputs, budget)
+        })
+    }
+
     pub fn new(products: CachedDevice) -> Self {
         Self {
             products,
             pool_direct: false,
             weights: ModelCache::new(LIMIT, EvictionPolicy::Lru),
+            limit: LIMIT,
             cones: HashMap::new(),
         }
     }
@@ -153,7 +198,7 @@ impl Gpu {
         if self.pool_direct {
             // Graph weights already occupy this pool. The standalone
             // matrix cache allocates separately and shares the same limit.
-            let limit = LIMIT.saturating_sub(self.products.cached_bytes());
+            let limit = self.limit.saturating_sub(self.products.cached_bytes());
             self.products
                 .device_mut()
                 .set_resident_pool_limit(Some(limit));
@@ -173,7 +218,7 @@ impl Gpu {
             .iter()
             .zip(cache_keys)
             .filter(|(_, key)| key.is_some())
-            .fold(WORKING_BYTES, |n, (input, _)| {
+            .fold(self.limit / 4, |n, (input, _)| {
                 n.saturating_add(input.data.byte_len())
             });
         self.products
@@ -357,7 +402,7 @@ impl Gpu {
         _rows: usize,
         run: impl FnOnce(&mut DeviceSession<'_, Device>, usize) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
-        let available = LIMIT.saturating_sub(self.constant_bytes());
+        let available = self.limit.saturating_sub(self.constant_bytes());
         let cones = Cones::new(graph.graph());
         let mut session = DeviceSession::new(self.products.device_mut());
         session.set_fusion(Expressions::new(&cones));

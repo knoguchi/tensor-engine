@@ -4,7 +4,7 @@ use crate::{Device, DeviceResources, DeviceSession};
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use tensor_engine_core::{ErrorCode, TensorBatch, TensorBatchOutput, TensorError};
@@ -29,6 +29,7 @@ pub(crate) struct Signal {
     submitted: AtomicUsize,
     memory: Arc<Memory>,
     bytes: AtomicUsize,
+    cancellation: Option<Arc<AtomicBool>>,
 }
 
 impl Signal {
@@ -39,7 +40,12 @@ impl Signal {
         self.phase.store(phase, Ordering::Release);
     }
     pub(crate) fn check(&self) -> Result<(), TensorError> {
-        if self.phase() == CANCEL {
+        if self.phase() == CANCEL
+            || self
+                .cancellation
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             Err(cancelled())
         } else {
             Ok(())
@@ -92,16 +98,17 @@ struct Pool<D> {
 
 /// One pool per GPU. Each device (typically an independent stream) is
 /// exclusively leased from dispatch through completion of deferred work.
-pub struct QueryQueue<D: Device> {
+pub struct QueryQueue<D> {
     pool: Mutex<Pool<D>>,
     wake: Condvar,
     budget: usize,
     max_waiting: usize,
     memory: Arc<Memory>,
+    drain: fn(&mut D) -> Result<(), TensorError>,
 }
 
 /// Single-use query. Share a reference with another thread to cancel it.
-pub struct Query<'a, D: Device> {
+pub struct Query<'a, D> {
     queue: &'a QueryQueue<D>,
     signal: Arc<Signal>,
 }
@@ -121,6 +128,18 @@ impl<D: Device> QueryQueue<D> {
         total_bytes: usize,
         max_waiting: usize,
     ) -> Result<Self, TensorError> {
+        Self::with_workers(devices, total_bytes, max_waiting, D::finish)
+    }
+}
+
+impl<D> QueryQueue<D> {
+    /// Construct a queue of workers that own their device and caches.
+    pub fn with_workers(
+        devices: Vec<D>,
+        total_bytes: usize,
+        max_waiting: usize,
+        drain: fn(&mut D) -> Result<(), TensorError>,
+    ) -> Result<Self, TensorError> {
         if devices.is_empty() || total_bytes == 0 {
             return Err(exhausted("query queue needs devices and a nonzero budget"));
         }
@@ -134,10 +153,15 @@ impl<D: Device> QueryQueue<D> {
             budget: total_bytes,
             max_waiting,
             memory: Arc::default(),
+            drain,
         })
     }
     /// Creating a handle consumes no admission slot. FIFO order starts at execute.
     pub fn query(&self) -> Query<'_, D> {
+        self.query_with_cancellation(None)
+    }
+
+    pub fn query_with_cancellation(&self, cancellation: Option<Arc<AtomicBool>>) -> Query<'_, D> {
         Query {
             queue: self,
             signal: Arc::new(Signal {
@@ -145,9 +169,15 @@ impl<D: Device> QueryQueue<D> {
                 submitted: AtomicUsize::new(0),
                 memory: self.memory.clone(),
                 bytes: AtomicUsize::new(0),
+                cancellation,
             }),
         }
     }
+    /// Visit every worker when the caller has exclusive access to the queue.
+    pub fn workers_mut(&mut self) -> &mut [D] {
+        self.pool.get_mut().unwrap().idle.as_mut_slice()
+    }
+
     pub fn stats(&self) -> QueueStats {
         let pool = self.pool.lock().unwrap();
         QueueStats {
@@ -159,13 +189,13 @@ impl<D: Device> QueryQueue<D> {
     }
 }
 
-struct Lease<'a, D: Device> {
+struct Lease<'a, D> {
     query: &'a Query<'a, D>,
     device: Option<D>,
     budget: usize,
 }
 
-impl<D: Device> Lease<'_, D> {
+impl<D> Lease<'_, D> {
     // Linearize completion against cancellation after DeviceSession drains.
     fn release(&mut self) -> bool {
         let Some(device) = self.device.take() else {
@@ -174,7 +204,7 @@ impl<D: Device> Lease<'_, D> {
         let q = self.query.queue;
         let signal = &self.query.signal;
         let mut p = q.pool.lock().unwrap();
-        let cancelled = signal.phase() == CANCEL;
+        let cancelled = signal.check().is_err();
         signal.set(DONE);
         signal.resize(0);
         p.stats.running -= 1;
@@ -185,16 +215,16 @@ impl<D: Device> Lease<'_, D> {
     }
 }
 
-impl<D: Device> Drop for Lease<'_, D> {
+impl<D> Drop for Lease<'_, D> {
     fn drop(&mut self) {
         if let Some(d) = &mut self.device {
-            let _ = d.finish();
+            let _ = (self.query.queue.drain)(d);
             self.release();
         }
     }
 }
 
-impl<D: Device> Query<'_, D> {
+impl<D> Query<'_, D> {
     /// Request cooperative cancellation. Waiting queries leave the FIFO
     /// immediately. A running query keeps its reservation until it drains.
     /// Returns false if already cancelled, rejected or finished.
@@ -242,8 +272,20 @@ impl<D: Device> Query<'_, D> {
             p.pending.push_back(self.signal.clone());
             p.stats.peak_waiting = p.stats.peak_waiting.max(p.pending.len());
             loop {
-                p = q.wake.wait(p).unwrap();
-                self.signal.check()?;
+                p = if self.signal.cancellation.is_some() {
+                    q.wake.wait_timeout(p, Duration::from_millis(5)).unwrap().0
+                } else {
+                    q.wake.wait(p).unwrap()
+                };
+                if let Err(error) = self.signal.check() {
+                    p.pending.retain(|v| !Arc::ptr_eq(v, &self.signal));
+                    if self.signal.phase() != CANCEL {
+                        p.stats.cancelled += 1;
+                        self.signal.set(CANCEL);
+                    }
+                    q.wake.notify_all();
+                    return Err(error);
+                }
                 if p.pending
                     .front()
                     .is_some_and(|v| Arc::ptr_eq(v, &self.signal))
@@ -271,9 +313,39 @@ impl<D: Device> Query<'_, D> {
         })
     }
 
-    /// Execute one host-backed graph. No inputs are uploaded while waiting.
-    /// Discard outputs on any error, including cancellation. Already issued
-    /// kernels run to completion. The next graph operation checks cancellation.
+    /// Run on an exclusively leased worker. Complete or drain submitted work
+    /// before returning. On unwinding the queue invokes its drain callback.
+    pub fn with_worker<T>(
+        &self,
+        budget: usize,
+        run: impl FnOnce(&mut D, QueryContext, Duration) -> Result<T, TensorError>,
+    ) -> Result<T, TensorError> {
+        let start = Instant::now();
+        let mut lease = self.acquire(budget)?;
+        let result = run(
+            lease.device.as_mut().unwrap(),
+            QueryContext(self.signal.clone()),
+            start.elapsed(),
+        );
+        if lease.release() && result.is_ok() {
+            Err(cancelled())
+        } else {
+            result
+        }
+    }
+}
+
+/// Cancellation and resource accounting for a leased worker.
+pub struct QueryContext(Arc<Signal>);
+
+impl QueryContext {
+    pub fn attach<D: Device>(self, session: &mut DeviceSession<'_, D>) {
+        session.query = Some(self.0);
+    }
+}
+
+impl<D: Device> Query<'_, D> {
+    /// Execute one host-backed graph. Discard outputs on any error.
     pub fn execute(
         &self,
         graph: &ResolvedGraph<'_>,
@@ -281,24 +353,15 @@ impl<D: Device> Query<'_, D> {
         outputs: &mut [TensorBatchOutput<'_>],
         budget: usize,
     ) -> Result<QueryReport, TensorError> {
-        let start = Instant::now();
-        let mut lease = self.acquire(budget)?;
-        let wait = start.elapsed();
-        let result = {
-            let mut session = DeviceSession::new(lease.device.as_mut().unwrap());
-            session.query = Some(self.signal.clone());
-            session
-                .execute(graph, inputs, &[], outputs, budget)
-                .map(|()| QueryReport {
-                    wait,
-                    resources: session.resources(),
-                })
-        };
-        if lease.release() && result.is_ok() {
-            Err(cancelled())
-        } else {
-            result
-        }
+        self.with_worker(budget, |device, context, wait| {
+            let mut session = DeviceSession::new(device);
+            context.attach(&mut session);
+            session.execute(graph, inputs, &[], outputs, budget)?;
+            Ok(QueryReport {
+                wait,
+                resources: session.resources(),
+            })
+        })
     }
 }
 
